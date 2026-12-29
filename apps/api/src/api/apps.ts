@@ -21,7 +21,7 @@ import { createHmac, timingSafeEqual } from 'crypto';
 import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
-import { appAuthority, appScheme, appsDomain } from '../appDomain';
+import { appUrl } from '../appDomain';
 import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sameSource, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
 import { keepLogin } from '../apps/imageLogin';
 import { refusalText } from '../apps/loopback';
@@ -239,9 +239,6 @@ export async function handleGithubCallback(c: any): Promise<Response> {
 // untagged), and a digest pins.
 const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
   source?.kind === 'image' && source.image !== undefined ? floatingImageRefusal(source.image) : null;
-
-const appUrl = (slug: string): string =>
-  appsDomain() ? `${appScheme()}://${appAuthority(slug)}/` : '';
 
 /** For an answer that ended these deploys: the release command of one had been sent, so what it changes may have changed. */
 const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { release_cmd_may_have_run: true } : {});

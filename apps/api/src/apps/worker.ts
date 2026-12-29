@@ -44,6 +44,7 @@ import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
+import { tellDeployEnded } from './deployWebhooks';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
@@ -325,10 +326,18 @@ async function step(c: Claim): Promise<Next> {
     case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
     case 'booting': return bringUpInTurn(c, app);
     case 'checking': return c.d.switchingAt ? switchOver(c, app) : bringUpInTurn(c, app);
-    case 'live': return app.deletedAt ? giveBack(c, app) : tend(c, app);
-    default: return giveBack(c, app);
+    case 'live': return ended(c, app, app.deletedAt ? giveBack : tend);
+    default: return ended(c, app, giveBack);
   }
 }
+
+/** What is left to do for a release that ended. Its webhooks first, and once more when they could not be written down. */
+async function ended(c: Claim, app: AppRow, rest: (c: Claim, app: AppRow) => Promise<Next>): Promise<Next> {
+  const told = await tellDeployEnded(c.d, app);
+  const next = await rest(c, app);
+  return told ? next : Math.min(next ?? TELL_AGAIN_MS, TELL_AGAIN_MS);
+}
+const TELL_AGAIN_MS = 30_000;
 
 /** Take the release off the queue, at the first step it needs. */
 async function begin(c: Claim, app: AppRow): Promise<Next> {
@@ -818,7 +827,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
   // The count may have changed while it was on its way.
-  return tend(c, app);
+  return ended(c, app, tend);
 }
 
 /**

@@ -70,6 +70,8 @@ export const WEBHOOK_EVENTS = [
   // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
   // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
   'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
+  // A deploy of an app went live, or failed (apps/deployWebhooks.ts).
+  'app.deploy_succeeded', 'app.deploy_failed',
   // An app is in trouble, or out of it again (apps/alertNotify.ts).
   'app.alert_fired', 'app.alert_resolved',
 ] as const;
