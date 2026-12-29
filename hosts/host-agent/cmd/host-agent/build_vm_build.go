@@ -128,21 +128,23 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 				return err
 			}
 			if contextS3Key != "" {
-				if req.ContextBytes, err = putBuildContext(ctx, contextS3Key, jail); err != nil {
+				n, err := putBuildContext(ctx, contextS3Key, jail)
+				if err != nil {
 					return err
 				}
+				req.ContextBytes = n
 			}
 			return newDisk(filepath.Join(jail, out), int64(capMb)<<20)
 		},
 		Cmd: buildVMCmd,
-		Stdin: func() ([]byte, error) {
+		Stdin: func(ctx context.Context) ([]byte, error) {
 			buildSlotAt.Store(req.TemplateID, time.Now()) // its VM's start is not the build's work (acquireBuildSlot)
 			return req.forGuest(ctx)
 		},
 		Log: follow.write,
 		Collect: func(ctx context.Context, jail string, result []byte) error {
 			said = result
-			return takeRootfs(filepath.Join(jail, out), rootfsPath)
+			return takeRootfs(ctx, filepath.Join(jail, out), rootfsPath)
 		},
 	})
 	var ended *buildVMExit
@@ -201,7 +203,7 @@ func newDisk(path string, size int64) error {
 // takeRootfs makes the disk a build wrote the template's rootfs at dst. What is on it
 // is the customer's: this host reads the size it claims, and lets e2fsck, in its jail,
 // say whether it is a whole file system. It never mounts it.
-func takeRootfs(disk, dst string) error {
+func takeRootfs(ctx context.Context, disk, dst string) error {
 	size, err := ext4Size(disk)
 	if err != nil {
 		return fmt.Errorf("the build left no template: %w", err)
@@ -209,8 +211,11 @@ func takeRootfs(disk, dst string) error {
 	if err := os.Truncate(disk, size); err != nil {
 		return err
 	}
-	if out, err := guestFS(disk, "e2fsck", "-fn", disk).readOnly().combinedOutput(); err != nil {
+	if out, err := guestFS(disk, "e2fsck", "-fn", disk).readOnly().until(ctx).combinedOutput(); err != nil {
 		return fmt.Errorf("the build left a broken template: %w: %s", err, lastLine(string(out)))
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
 	if err := errors.Join(os.Chown(disk, os.Geteuid(), os.Getegid()), os.Chmod(disk, 0o644), os.MkdirAll(filepath.Dir(dst), 0o755)); err != nil {
 		return err

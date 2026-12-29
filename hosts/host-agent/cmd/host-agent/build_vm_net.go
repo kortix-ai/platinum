@@ -31,13 +31,18 @@ func takeBuildVMIP() (int, error) {
 	ipMu.Lock()
 	defer ipMu.Unlock()
 	for n := buildVMFirstIP; n <= buildVMLastIP; n++ {
-		if !usedIPs[n] {
+		if !usedIPs[n] && !templateIPClaims[n] {
 			usedIPs[n] = true
 			return n, nil
 		}
 	}
 	return 0, errors.New("every address for build VMs is taken")
 }
+
+// isBuildVMAddress: pool position idx is in l2iso.BuildVMNet4. A sandbox on it would run
+// cut off from the host (pt_guest_in), so one whose memory holds such an address is
+// refused with a text instead. allocIP never gave one since its pool starts above.
+func isBuildVMAddress(idx int) bool { return idx >= buildVMFirstIP && idx <= buildVMLastIP+1 }
 
 func buildVMEgress() *egresspolicy.Wire {
 	return &egresspolicy.Wire{V: 2, Deny: []string{

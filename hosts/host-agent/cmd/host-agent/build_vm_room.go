@@ -10,7 +10,7 @@ package main
 //
 //	memory   off what the host registers, so no sandbox is placed on it
 //	slots    one build at a time, which is also what the host registers
-//	disk     looked at when a build starts, and all the while it runs: a build that
+//	disk     looked at before a build's VM and as long as it is there: a build that
 //	         brings the disk to the reserve of the running sandboxes ends
 //	CPU, IO  the weights of pt-builds.slice (build_vm.go)
 
@@ -138,8 +138,12 @@ func buildVMRoom(rootGb int, outBytes int64) error {
 	return nil
 }
 
-// buildVMDiskShort: sandboxes are about to run out of disk. A var for the tests.
-var buildVMDiskShort = dataReserve.insideLine
+// buildVMDiskShort: sandboxes are about to run out of disk. buildVMDiskLook is how often
+// a build is measured against that. Vars for the tests.
+var (
+	buildVMDiskShort = dataReserve.insideLine
+	buildVMDiskLook  = time.Second
+)
 
 var errBuildVMDiskFull = errors.New("the host ran short of disk space, so the build was ended")
 

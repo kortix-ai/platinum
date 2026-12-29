@@ -80,7 +80,7 @@ func TestTakeRootfs(t *testing.T) {
 	}
 	t.Run("whole", func(t *testing.T) {
 		disk, dst := mk(t)
-		if err := takeRootfs(disk, dst); err != nil {
+		if err := takeRootfs(context.Background(), disk, dst); err != nil {
 			t.Fatal(err)
 		}
 		if st, err := os.Stat(dst); err != nil || st.Size() != 16<<20 || st.Mode().Perm() != 0o644 {
@@ -97,8 +97,19 @@ func TestTakeRootfs(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.Close()
-		if err := takeRootfs(disk, dst); err == nil || !strings.HasPrefix(err.Error(), "the build left a broken template") {
+		if err := takeRootfs(context.Background(), disk, dst); err == nil || !strings.HasPrefix(err.Error(), "the build left a broken template") {
 			t.Errorf("err = %v", err)
+		}
+		if _, err := os.Stat(dst); err == nil {
+			t.Error("it is a template all the same")
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		disk, dst := mk(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := takeRootfs(ctx, disk, dst); err == nil {
+			t.Error("a cancelled build left a template")
 		}
 		if _, err := os.Stat(dst); err == nil {
 			t.Error("it is a template all the same")
