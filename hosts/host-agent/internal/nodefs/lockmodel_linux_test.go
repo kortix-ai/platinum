@@ -318,7 +318,7 @@ func (m *lockModel) next(w0 *world, do func(s stepOf, a []any, w *world)) {
 				step(false, gi, mine(func(_ *world, g *mGuest) { g.keep(b); g.due = false; g.send(-int8(q)) }), "%s is asked about %d", name, q)
 			}
 			if g0.askedQ != 0 && !g0.due && g0.askedOn == g0.conn {
-				step(false, gi, mine(func(_ *world, g *mGuest) { g.due = true }), "%s takes long", name)
+				step(true, gi, mine(func(_ *world, g *mGuest) { g.due = true }), "%s takes long", name)
 			}
 		}
 		if g0.nn > 0 {
