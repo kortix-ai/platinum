@@ -340,7 +340,7 @@ func (f *file) locked(ctx context.Context, lk *fuse.FileLock, op func() syscall.
 	if errno := op(); errno != 0 {
 		return errno
 	}
-	if now := f.sole(h); !f.n.lock.stay(asked, now) {
+	if now := f.sole(h); !f.n.lock.stay(now) {
 		f.n.NotifyContent(0, 0)
 		f.n.lock.dropped(asked, now)
 	}

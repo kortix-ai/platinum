@@ -228,16 +228,14 @@ type lockCache struct {
 	sole atomic.Uint64 // the lease the guest's pages are the file's under; 0 = none
 }
 
-// stay: the guest's pages may stay now that it holds a lock. asked and now are
-// the leases under which nobody else changes the file (file.sole), as the lock
-// was asked for and since it is granted.
-func (l *lockCache) stay(asked, now uint64) bool {
-	return now != 0 && now == asked && now == l.sole.Load()
-}
+// stay: the guest's pages may stay now that it holds a lock. now is the lease
+// under which nobody else changes the file (file.sole).
+func (l *lockCache) stay(now uint64) bool { return now != 0 && now == l.sole.Load() }
 
-// dropped: the pages from before that lock are gone. A lease's id never comes
-// again, so whatever another grant notes meanwhile costs one drop too many at
-// worst.
+// dropped: the pages from before that lock are gone. asked is the lease as the
+// lock was asked for. One that came later does not count: the bytes the host
+// had read before may be older than it. A lease's id never comes again, so
+// whatever another grant notes meanwhile costs one drop too many at worst.
 func (l *lockCache) dropped(asked, now uint64) {
 	if now != asked {
 		now = 0
