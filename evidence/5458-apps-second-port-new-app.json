@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-second-port-new-app",
+  "pr": 5458,
+  "commit": "03977a9c270631136229a632a82922fc99469b77",
+  "claim": "The form for a new app can give it a second port with its first deploy: 2 fields, where the branch below has none, 0.",
+  "metrics": [
+    {
+      "name": "fields for a second port in the form for a new app",
+      "unit": "fields",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "the form of this commit in a browser with sample data, where it shows the name, the port and the address, and the form of #5437 at b8eb4c0c80"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of #5437 at b8eb4c0c80: the dashboard lacks ['label:\"Extra port\",hint:']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the form of #5437: it has no such section, the test fails"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "03977a9c270631136229a632a82922fc99469b77",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 42.3 s with the build.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "creating an app with a second port from the browser against a real API",
+      "why": "the browser had sample data; the unit test covers what is sent, and apps.second_port of #5433 a create with ports on a real VM"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the port they have."
+}
