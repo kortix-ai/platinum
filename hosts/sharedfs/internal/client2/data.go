@@ -720,9 +720,12 @@ func (fd *fileData) fetch(idx []int) error {
 }
 
 // absent: piece i of the version is not in the cache, or may be one of an older
-// version (others).
+// version (others). One past the end of the file is not absent, it is zeros: a
+// truncate may have cut it off, and a write that makes the file longer again
+// must not bring its bytes back.
 func (fd *fileData) absent(i int) bool {
-	return i < len(fd.present) && !fd.dirty[i] && !fd.baseInline && (!fd.present[i] || fd.others && !fd.shasKnown)
+	return i < len(fd.present) && !fd.dirty[i] && !fd.baseInline && int64(i)*cs < fd.size &&
+		(!fd.present[i] || fd.others && !fd.shasKnown)
 }
 
 // read serves READ [off, off+len(dest)). fd.mu is released while it waits
