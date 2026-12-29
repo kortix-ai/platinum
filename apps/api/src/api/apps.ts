@@ -1019,7 +1019,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const rows = await db.select().from(gitConnections).where(and(orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`))
-      .orderBy(desc(gitConnections.createdAt)).limit(100);
+      .orderBy(desc(gitConnections.createdAt));
     // github_app tells the FE whether the zero-friction "Connect GitHub" button
     // is available (App registered) + where the install flow starts.
     return c.json({ connections: rows.map(maskConnection), github_app: { configured: githubAppConfigured(), slug: githubAppSlug(), install_path: '/v1/apps/github/install' } });
