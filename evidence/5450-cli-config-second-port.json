@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-config-second-port",
+  "pr": 5450,
+  "commit": "11abc8470d3b8a08b9140444f0f0a783e06f01bb",
+  "claim": "extra_port in a platinum.toml gives the app a second port that answers: 2 of 2 deploys on a real VM, where the CLI of the branch below refuses the file, 0.",
+  "metrics": [
+    {
+      "name": "deploys of a folder whose platinum.toml has a second port after which the app answered on it",
+      "unit": "deploys",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "apps_cli_config_port_deploys of apps.cli_config_port on a whole installation in a virtual machine with nested KVM, the app in a VM of its own: the first deploy and the same file again, which changes nothing. Before: the same check with the packages/cli of #5436, which refuses the file: unknown key"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_ports_cli.py::apps.cli_config_port",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_config_port",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the packages/cli of #5436: the first deploy is refused, platinum.toml line 3: unknown key extra_port"
+    },
+    {
+      "id": "packages/cli/test/app-config.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-config.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the CLI of #5436 refuses the key as unknown, so the tests that deploy with it fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "11abc8470d3b8a08b9140444f0f0a783e06f01bb",
+      "result": "pass",
+      "detail": "apps.cli_config_port passed once, in 112.2 s, of which 45 s is switching Apps on and off: 2 of 2 deploys. The control plane had #5433.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_config_port, in the installation named above"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the port they have; a file with the key is refused by name."
+}
