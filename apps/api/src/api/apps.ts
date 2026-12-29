@@ -1103,7 +1103,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (bad) return c.json(bad, 400);
     const merge = body.env_mode === 'merge';
     const specs = body.volumes !== undefined ? parseAppVolumes(body.volumes) : undefined;
-    const volumes = specs && (scopedApps(auth.scopes) ? await keepsVolumes(auth, found, specs) : await appVolumes(auth, specs));
+    const volumes = specs && (boundApp(auth.scopes) ? await keepsVolumes(auth, found, specs) : await appVolumes(auth, specs));
     const size = { ...(body.cpu !== undefined ? { cpu: body.cpu } : {}), ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}), ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}) };
     // Previews can be turned off in any region. GitHub is asked before the app is held, and not for one that is a preview itself: act() refuses that.
     if (body.previews && body.previews.enabled !== false && !previewsHere()) return c.json(NOT_HERE, 409);
