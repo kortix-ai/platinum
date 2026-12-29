@@ -55,6 +55,28 @@ test('a new app is given a password or a token with its create; one that will no
   });
 });
 
+test('a new app is given an extra port with its create; what will not do is said, and nothing is sent', async () => {
+  const sent: any[] = [];
+  const post = async (_: string, body: any) => { sent.push(body); throw { body: { code: 'slug_taken', error: "'shop--admin' is the name of an app already; give the port another name than 'admin'" } }; };
+  await mount({ get: async (p: string) => (p === '/v1/apps' ? [{ slug: 'docs', url: 'https://docs.apps.test/' }] : []), post }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    const box = [...node.querySelectorAll('details')].find((d: any) => /^Extra port/.test(d.textContent)), [name, port] = box.querySelectorAll('input');
+    const fill = (f: any, v: string) => act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(f), 'value')!.set!.call(f, v); f.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    await fill(name, 'admin'); await deploy();
+    assert.match(text(), /Enter the extra port, from 1 to 65535/);
+    await fill(port, '8080'); await deploy();
+    assert.match(text(), /8080 is the main port already/); assert.equal(sent.length, 0);
+    await fill(port, '9000');
+    assert.match(text(), /https:\/\/nginx--admin\.apps\.test\//); assert.match(box.querySelector('summary').textContent, /admin :9000$/);
+    await deploy();
+    // The address is another app's name: that is the port's, and not marked on the name of the app.
+    assert.deepEqual(sent[0].ports, { admin: 9000 }); assert.match(text(), /give the port another name than 'admin'/); assert.doesNotMatch(text(), /That name is taken/);
+    await fill(name, ''); await fill(port, ''); await deploy();
+    assert.ok(!('ports' in sent[1]));
+  });
+});
+
 test('a new app and an app\'s settings say that background jobs stop, only while sleep is on', async () => {
   const says = /Background jobs stop while your app sleeps\./;
   for (const ui of [<NewApp key="new" />, page('settings')]) await mount({ get: reads(() => APP) }, ui, async ({ text, press }) => {

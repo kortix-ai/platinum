@@ -617,7 +617,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(nextIndex(), now, {
       slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
-      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, ports: body.ports ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
     store().unshift(a);

@@ -681,10 +681,12 @@ export function alertLasted(from: string, to: string): string {
 }
 
 /** An API failure in words: the field problems when there are any, else its message. */
+/** The app's name is another app's. Not so when it is the address of an extra port: that has a "--", and the API says it in its own words. */
+export const nameTaken = (e: any): boolean => e?.body?.code === 'slug_taken' && !String(e.body.error).includes('--');
 export function errText(e: any): string {
   const issues = Array.isArray(e?.body?.issues) ? e.body.issues : [];
   if (issues.length) return issues.map((i: any) => [Array.isArray(i?.path) ? i.path.join('.') : i?.path, i?.message].filter(Boolean).join(': ')).join('. ');
-  if (e?.body?.code === 'slug_taken') return 'That name is taken. Pick another one.';
+  if (nameTaken(e)) return 'That name is taken. Pick another one.';
   if (e?.body?.code === 'volume_not_shared') return 'A writable mount needs a shared volume. Mount the block volume read-only, or choose a shared one.';
   return String(e?.body?.error || e?.message || e || 'Something went wrong.');
 }

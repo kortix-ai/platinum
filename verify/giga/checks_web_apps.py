@@ -14,6 +14,7 @@ MARKERS = (
     "Sleep when idle",
     '"aria-label":"Access"',  # an app's settings; the word alone is in many places
     'label:"Access",hint:',  # and the form for a new app
+    'label:"Extra port",hint:',  # an extra port in that form
     "The app stops answering on it.",
     "Folder in the volume",
     "Release command",
