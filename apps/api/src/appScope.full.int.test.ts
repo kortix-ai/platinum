@@ -125,6 +125,10 @@ dbTest('every route of the server is asked: only those of the list let such a ke
 dbTest('it sees its app and no other, and changes it only when it may', async () => {
   const ids = async (token: string) => ((await (await call(token, 'GET', '/v1/apps')).json()) as any[]).map((a) => a.id).sort();
   expect([await ids(write), await ids(read), await ids(full)]).toEqual([[A], [A], [A, B].sort()]);
+  // In pages too: the one page is its app, and there is no next one to learn of.
+  const page = async (token: string, query: string) => { const { apps, next_cursor } = (await (await call(token, 'GET', `/v1/apps?${query}`)).json()) as any; return [apps.map((a: any) => a.id), next_cursor]; };
+  expect(await page(full, 'limit=1')).toEqual([[expect.any(String)], expect.any(String)]);
+  for (const token of [write, read]) expect([await page(token, 'limit=1'), await page(token, 'limit=200')]).toEqual([[[A], null], [[A], null]]);
   for (const token of [write, read]) {
     expect((await call(token, 'GET', `/v1/apps/${A}`)).status).toBe(200);
     expect((await call(token, 'HEAD', `/v1/apps/${A}/deployments`)).status).toBe(200);
