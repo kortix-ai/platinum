@@ -1422,9 +1422,11 @@ func (fd *fileData) publishLocked() syscall.Errno {
 			fd.c.logf("publish ino=%d: fill: %v", fd.ino, err)
 			// the version they lie on may be gone by now, its chunks with it:
 			// a newer one does as well
-			r, errno := fd.c.call(wire2.Req{Op: wire2.OGetattr, Ino: fd.ino})
-			if errno == 0 && r.Inode.Ver > fd.ver && !fd.appendOnly && try < 100 && fd.rebase(r.Inode) == nil {
-				continue
+			if !fd.appendOnly && !fd.replaces() && try < 100 {
+				r, errno := fd.c.call(wire2.Req{Op: wire2.OGetattr, Ino: fd.ino})
+				if errno == 0 && r.Inode.Ver > fd.ver && fd.rebase(r.Inode) == nil {
+					continue
+				}
 			}
 			return syscall.EIO
 		}
