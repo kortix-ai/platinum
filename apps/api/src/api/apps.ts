@@ -1558,13 +1558,15 @@ async function appShell(c: any, named?: string): Promise<Response> {
   // Last: a client whose WebSocket tells it no more than that it failed asks with a plain GET first, and reads why.
   if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') return c.json({ error: 'use websocket upgrade', code: 'upgrade_required' }, 426);
   const { app, live, vm, others } = at;
-  await audit(auth, 'app.shell', app.id, c, { vm: vm.id, release: live?.seq ?? null });
   const shell: AppShell = { app: app.id, vm: vm.id, others, deployment: app.currentDeploymentId, release: live?.seq ?? null, opener: openerOf(auth, c.req.header('authorization')) };
   const ok = await upgradeUnderHold(vm.id, 'terminal', auth, (releaseHold) =>
     c.env.upgrade(serverRequest(c.req.raw), { data: { sandboxId: vm.id, authRole: auth.role, authOrgId: auth.orgId, releaseHold, shell } }));
   if (ok instanceof Response) return ok;
-  // Once it is upgraded the connection is the socket's, and what is returned here goes nowhere.
-  return ok ? new Response(null) : c.json({ error: 'invalid websocket handshake', code: 'bad_request' }, 400);
+  if (!ok) return c.json({ error: 'invalid websocket handshake', code: 'bad_request' }, 400);
+  // Only now is there a shell. A row that cannot be written is logged (audit.ts).
+  await audit(auth, 'app.shell', app.id, c, { vm: vm.id, release: live?.seq ?? null });
+  // The connection is the socket's, and what is returned here goes nowhere.
+  return new Response(null);
 }
 
 async function appExec(c: any, named?: string): Promise<Response> {
