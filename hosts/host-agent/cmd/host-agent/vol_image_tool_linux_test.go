@@ -21,7 +21,7 @@ func TestVolImageToolGrowsARealImage(t *testing.T) {
 		t.Skip("PT_SKIP_JAIL")
 	}
 	img := filepath.Join(t.TempDir(), "seed.img")
-	if out, err := exec.Command("mkfs.ext4", "-q", "-F", "-O", "^has_journal", img, "32M").CombinedOutput(); err != nil {
+	if out, err := exec.Command("mkfs.ext4", "-q", "-F", "-b", "4096", "-O", "^has_journal", img, "32M").CombinedOutput(); err != nil {
 		t.Skipf("mkfs.ext4: %v: %s", err, out)
 	}
 	if err := os.Truncate(img, 128<<20); err != nil {
@@ -37,7 +37,7 @@ func TestVolImageToolGrowsARealImage(t *testing.T) {
 	}
 	run("e2fsck", "-fy")
 	run("resize2fs")
-	if head := run("dumpe2fs", "-h"); strings.Contains(head, "has_journal") || !strings.Contains(head, "Block count:              131072") {
+	if head := run("dumpe2fs", "-h"); strings.Contains(head, "has_journal") || !strings.Contains(head, "Block count:              32768") {
 		t.Fatalf("after the grow:\n%s", head)
 	}
 	run("tune2fs", "-O", "has_journal")
