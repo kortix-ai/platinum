@@ -450,7 +450,9 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     message: b.state === 'gone' ? 'the build was deleted before it finished' : why ?? `the build failed ${NOT_SHOWN.trim()}`,
     hint: /^the (registry refused the )?login for /.test(why ?? '') ? LOGIN_HINT
       : why?.startsWith('the registry has no image ') ? 'Check the repository, the tag or digest, and that there is an image for linux/amd64.'
-        : 'The build log shows the command that failed.',
+        // The host's own words for any other pull with a login (host-agent registry_login.go): it passes nothing else on.
+        : /^the (image could not be pulled|registry [a-z ,]+): /.test(why ?? '') ? 'Check the image and its login, and that its registry can be reached from the internet. The build log says no more than this message.'
+          : 'The build log shows the command that failed.',
   }, close);
 }
 
