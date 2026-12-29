@@ -32,7 +32,7 @@ import type { AuthCtx } from '../auth';
 import { refuseOAuth, refuseScopedKey } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { resolveVolumeScopes } from '../volumeScope';
-import { scopedApps } from '../appScope';
+import { boundApp } from '../appScope';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
@@ -224,7 +224,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let providers: string[] = [];   // linked auth providers: 'google' / 'github' / 'credential'
     let hasPassword = false;         // true iff a credential (password) account exists
     // A key bound to an app says which organization it is of. Who made it, and what else they are in, is not its to tell.
-    const bound = !!scopedApps(auth.scopes), userId = bound ? null : auth.userId;
+    const bound = !!boundApp(auth.scopes), userId = bound ? null : auth.userId;
     if (userId) {
       const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, userId)).limit(1);
       if (u) user = { id: u.id, email: u.email, name: u.name, image: u.image, role: u.role, emailVerified: u.emailVerified };
