@@ -25,6 +25,7 @@ const CALLS: Record<string, [calls: number, ...places: string[]]> = {
   'api/providers.ts': [1, 'cloud_providers.secrets_enc'],
   'api/webhooks.ts': [1, 'webhooks.secret_enc'],
   'apps/env.ts': [1, 'apps.previews'],
+  'buildToken.ts': [1, 'host_commands.payload'],
   'browsers/captcha.ts': [1, 'browser_captcha_solves.solution_enc'],
   'browsers/credentials.ts': [1, 'browser_credentials.secret_enc'],
   'browsers/profileArchive.ts': [1, 'browser_profiles.archives'],

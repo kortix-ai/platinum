@@ -1,10 +1,11 @@
-// The token of a repository that an app has by itself, inside of its source. What an app builds from is compared with what
-// its release was made from by value (apps/env.ts sameSource), so to seal a token again is no edit.
+// The token of a repository that an app has by itself, or the password of its image's registry (apps/imageLogin.ts), inside of
+// its source. What an app is made from is compared with what its release was by value, and an image by its name alone
+// (apps/env.ts sameSource), so to seal either again is no edit.
 import { apps } from '../../apps/schema';
 import type { AppSource } from '../../apps/schema';
 import { type Again, kind } from '../rekey';
 
-/** The source with its token sealed again. Most have none: another kind of source, a public repository, or a connection. */
+/** The source with its token sealed again. Most have none: a public repository or image, a connection, or uploaded files. */
 export const sourceAgain = (s: AppSource, again: Again): AppSource =>
   (!s || typeof s !== 'object' ? again(s as any) : 'token_enc' in s ? { ...s, token_enc: again(s.token_enc) } : s);
 

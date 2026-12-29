@@ -38,6 +38,8 @@ export type Kind<R extends Record<string, unknown> = any> = {
   again(row: R, again: Again): Partial<R>;
   /** Those rows are read too, as `again` says which of them may be so. */
   all?: true;
+  /** Only these rows are read, of a table that has other things in it as well. */
+  only?: SQL;
 };
 export const kind = <R extends Record<string, unknown>>(k: Kind<R>): Kind => k;
 
@@ -54,7 +56,7 @@ export const SEALED: Record<string, string | null> = {
   'browser_signing_keys.private_key_enc': null, 'browser_recordings.key_enc': null, 'browsers.proxy_enc': null,
   'cloud_providers.secrets_enc': null,
   'webhooks.secret_enc': 'run scripts/backfill-webhook-enc.ts',
-  'browser_captcha_solves.solution_enc': null,
+  'browser_captcha_solves.solution_enc': null, 'host_commands.payload': null,
 };
 
 /** Rows: under PT_SECRETS_KEY, with something only the previous key opens, and with something that neither opens. */
@@ -86,7 +88,7 @@ async function walk(k: Kind, write: boolean, say: (line: string) => void, page: 
   const select = Object.fromEntries(columns.map(([c, col]) => [c, json(col) ? sql<string | null>`${col}::text` : col]));
   let rows: Record<string, any>[], after: string | null = null;
   do {
-    rows = await on.select({ __id: k.id, ...select }).from(k.table as any).where(and(some, after === null ? undefined : sql`${k.id} > ${after}`)).orderBy(asc(k.id)).limit(page) as Record<string, any>[];
+    rows = await on.select({ __id: k.id, ...select }).from(k.table as any).where(and(some, k.only, after === null ? undefined : sql`${k.id} > ${after}`)).orderBy(asc(k.id)).limit(page) as Record<string, any>[];
     for (const { __id: id, ...was } of rows) {
       after = id;
       const keys = new Set<string | null>();
