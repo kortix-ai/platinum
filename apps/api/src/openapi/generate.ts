@@ -172,6 +172,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/apps/{id}/deploy-hook':       'Make an app\'s deploy hook, or replace it',
   'DELETE /v1/apps/{id}/deploy-hook':     'Remove an app\'s deploy hook',
   'POST /v1/apps/{id}/deploy-hook/run':   'Deploy an app by its deploy hook (public)',
+  'POST /v1/apps/{id}/git-push':          'Tell an app of a push to its repository (public, signed)',
   'GET /v1/apps/{id}/previews':            'List an app\'s pull request previews, with what one costs and how many there can be',
   'POST /v1/apps/{id}/previews/{number}/deploy': 'Deploy a pull request\'s newest commit as a preview, whatever became of it before',
   'POST /v1/apps/{id}/exec':               'Run a command in one of an app\'s VMs',

@@ -21316,6 +21316,153 @@
         }
       }
     },
+    "/v1/apps/{id}/git-push": {
+      "post": {
+        "operationId": "postV1AppsIdGitpush",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "`sha256=` and the HMAC-SHA256 of the body in hex, with the secret in `git_webhook` of the app. It takes the place of an API key."
+          },
+          {
+            "name": "X-GitHub-Event",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "push"
+            },
+            "description": "`push` or `ping`. Any other is answered and ignored."
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The push was taken. `deploying`: a release was queued for it. `ignored`: why none was.",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "deploying": {
+                      "type": "boolean"
+                    },
+                    "ignored": {
+                      "type": "string"
+                    },
+                    "branch": {
+                      "type": "string"
+                    },
+                    "deployment": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "pong": {
+                      "type": "boolean",
+                      "description": "The answer to a ping."
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`repo_not_found` or `ref_not_found`: the repository cannot be read any more, or has no such branch."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "The signature is not one with the secret of `git_webhook`."
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`volumes_changed`: the app has other volumes now, and `git_webhook` another secret."
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`git_unreachable` or `push_not_found`: the repository did not say what the branch holds. Nothing was deployed. Send the push again."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/previews/{number}/deploy": {
       "post": {
         "operationId": "postV1AppsIdPreviewsNumberDeploy",
