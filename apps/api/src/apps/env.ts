@@ -122,8 +122,9 @@ export function sameEnv(a: StoredEnv, b: StoredEnv): boolean {
     return isSecret(v) && isSecret(w) ? sameSealed(v.secret, w.secret) : canonicalJson(v) === canonicalJson(w);
   });
 }
-/** Whether two sources are the same, with the same token. */
+/** Whether two sources are the same, with the same token. An image is the same with another login: that only fetches it. */
 export function sameSource(a: AppSource, b: AppSource): boolean {
+  if (a.kind === 'image' && b.kind === 'image') return a.image === b.image;
   if (a.kind !== 'git' || b.kind !== 'git' || !a.token_enc || !b.token_enc) return canonicalJson(a) === canonicalJson(b);
   const { token_enc: x, ...restA } = a, { token_enc: y, ...restB } = b;
   return canonicalJson(restA) === canonicalJson(restB) && sameSealed(x, y);
@@ -140,9 +141,9 @@ export const secretNames = (env: StoredEnv): string[] =>
 export const secretsOf = (...envs: StoredEnv[]): string[] =>
   envs.flatMap((env) => Object.values(normalized(env))).flatMap((v) => 'secret' in v ? [decrypt(v.secret)] : []);
 
-/** The token stored with a git source, the same way. A connection's is not here: a build is given that when it starts. */
+/** The token or password stored with a source, the same way. A connection's is not here: a build is given that when it starts. */
 export const sourceSecrets = (source: AppSource | null | undefined): string[] =>
-  source?.kind === 'git' && source.token_enc ? [decrypt(source.token_enc)] : [];
+  (source?.kind === 'git' || source?.kind === 'image') && source.token_enc ? [decrypt(source.token_enc)] : [];
 
 /** Every secret a release was given, for redact.ts, or null when one cannot be decrypted. Not a connection's token (see above). */
 export function releaseSecrets(d: Pick<typeof appDeployments.$inferSelect, 'buildEnv' | 'envSnapshot' | 'source'>): string[] | null {
