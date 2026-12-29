@@ -1302,7 +1302,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           AND COALESCE(build_logs, '') !~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'
           -- …and a build that needed more disk than its own store has (host-agent
           -- build_store.go; buildRetry.ts own_store_full), matched the same way.
-          AND COALESCE(build_logs, '') !~ '\\[build failed\\] the build ran out of disk space, of which it can use [0-9]+ GiB: [^\\n]*$'`],
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] the build ran out of disk space, of which it can use [0-9]+ GiB: [^\\n]*$'
+          -- …and a build that needed more memory than a build may use (host-agent
+          -- build_memory.go; buildRetry.ts build_memory).
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] the build needed more memory than the [0-9]+ GiB a build may use\\n*$'`],
     // A create that named a dedicated pool AND declined a fallback
     // (pool_fallback "none") is the caller's own choice, not a refusal of a
     // customer: Kortix CI probes its one-host `fast` pool that way and

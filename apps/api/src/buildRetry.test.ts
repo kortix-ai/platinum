@@ -792,6 +792,17 @@ test('a Railpack step that fails is the tenant\'s and is not retried; BuildKit o
 });
 
 // host-agent build_store.go: what its explain() puts before the cause.
+test('a build that needed more memory than a build may use is not retried, filed as theirs, and kept out of the build_failed page', () => {
+  const msg = 'the build needed more memory than the 32 GiB a build may use';
+  const alert = String.raw`\\[build failed\\] the build needed more memory than the [0-9]+ GiB a build may use\\n*$`;
+  expect(require('fs').readFileSync('scripts/alert-cron.ts', 'utf8')).toContain(`!~ '${alert}'`);
+  const pages = (said: string, logs = 'STEP 2/2: RUN make\n') => !new RegExp(alert.replaceAll('\\\\', '\\')).test(buildLogsForCompletion(false, logs, said)!);
+  expect([isTerminalBuildFailure(msg, null), isTenantBuildFault(msg, null), isDeterministicInputFailure(msg, null), pages(msg)]).toEqual([true, true, true, false]);
+  // Killed for any other reason, it is retried and pages. The build's own output cannot say it.
+  const killed = 'podman build: signal: killed';
+  expect([isTerminalBuildFailure(killed, null), isTenantBuildFault(killed, `#9 ${msg}`), pages(killed, `[build failed] ${msg}\n`)]).toEqual([false, false, true]);
+});
+
 describe('a build with a store of its own', () => {
   const OUTGROWN = [
     'podman build: writing blob: storing blob to file "/x": to file: io: read/write on closed pipe',

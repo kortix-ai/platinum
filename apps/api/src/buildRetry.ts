@@ -139,6 +139,9 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // whose source could not be planned. It keeps no layers, so another attempt
   // is the whole build again.
   { name: 'railpack_failed', re: /railpack build failed: /, sample: 'Railpack build failed: a step exited with status 1' },
+  // A build that needs more memory than a host lets one build use (host-agent
+  // build_memory.go): another attempt needs as much.
+  { name: 'build_memory', re: /the build needed more memory than the \d+ gib a build may use/, sample: 'the build needed more memory than the 32 GiB a build may use' },
   // A build with a store of its own (host-agent build_store.go) that needs more
   // disk than the store has, which is the same on every host. What follows can
   // say "no space left on device", which alone would be one host's full disk.
@@ -335,6 +338,9 @@ const RAILPACK_FAILED = /^Railpack build failed: /;
 // And for one that needs more disk than its own store has (own_store_full above).
 const OWN_STORE_FULL = /^the build ran out of disk space, of which it can use \d+ GiB: /;
 
+// And for one that needs more memory than a build may use (build_memory above).
+const BUILD_MEMORY = /^the build needed more memory than the \d+ GiB a build may use$/;
+
 /**
  * What a build says when its host cannot build an app without a Dockerfile: one that
  * was not rolled yet, or was rolled back. Put in place of the host's own words
@@ -390,10 +396,11 @@ export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: str
   // Their RUN step exited non-zero or hung past the active ceiling, their
   // image/repo reference was unusable, the build context they uploaded is not
   // a .tar.gz, the host refused their Containerfile before podman ran, or the
-  // build outgrew its own store, or the registry did not give the image.
+  // build outgrew its own store or the memory a build may use, or the registry
+  // did not give the image.
   return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
     || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '')
-    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '');
+    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '') || BUILD_MEMORY.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
