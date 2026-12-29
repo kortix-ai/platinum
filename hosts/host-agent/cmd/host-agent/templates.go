@@ -877,7 +877,7 @@ func missingDockerfile(dfPath, name, where string) error {
 // nixpacks (framework auto-detect → generated Dockerfile), or for an app to
 // Railpack (build_railpack.go). Everything from the podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile string, repoTok repoToken, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if railpack != nil && (dockerfile == railpackFence || dockerfile == railpackTrialFence) {
 		dockerfile = ""
 	}
@@ -892,6 +892,10 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		return err.Error(), err
 	}
 	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
+	}
+	token, err := repoTok.get()
+	if err != nil {
 		return err.Error(), err
 	}
 	work, err := store.workDir("aec-git-*")
