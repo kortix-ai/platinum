@@ -1,6 +1,7 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler } from '../util';
 import { render, paint } from '../output';
+import { signedInAs } from '../login-org';
 import { tokenSource } from '../auth';
 
 export const whoamiCommand = defineCommand({
@@ -10,7 +11,7 @@ export const whoamiCommand = defineCommand({
     const me = await ctx.client.get('/v1/auth/me');
     const features = Object.entries(me?.features ?? {}).filter(([, v]) => v).map(([k]) => k.replace(/Enabled$/, '')).join(', ');
     const row = {
-      user: me?.user?.email ?? me?.userId ?? '-',
+      user: signedInAs(me),
       org: me?.activeOrg?.name ?? me?.orgId ?? '-',
       role: me?.orgRole ?? me?.role ?? '-',
       profile: ctx.profile,

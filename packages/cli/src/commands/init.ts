@@ -7,6 +7,7 @@ import { getToken } from '../auth';
 import { refuseOtherKey } from '../context';
 import { performLogin } from './login';
 import { paint } from '../output';
+import { signedInAs } from '../login-org';
 
 function quickstart(): string {
   const cmd = (c: string, what: string) => `  ${paint.cyan(c.padEnd(30))} ${paint.dim(what)}`;
@@ -36,7 +37,7 @@ export const initCommand = defineCommand({
       ? await ctx.client.get('/v1/auth/me').catch(() => null)
       : null;
     if (me) {
-      note(ctx, paint.green('✓') + ` already logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`
+      note(ctx, paint.green('✓') + ` already logged in as ${signedInAs(me)} @ ${me?.activeOrg?.name ?? me?.orgId}`
         + paint.dim('  (use `pt login` to switch accounts)'));
     } else {
       await performLogin(ctx, args);

@@ -17,12 +17,15 @@ const list = defineCommand({
   run: handler(async (ctx) => render(await ctx.client.get('/v1/auth/api-keys'), ctx.output, COLS)),
 });
 
+/** What a key bound to an app can do that its scope does not say. The dashboard's key form says the same. */
+export const APP_KEY_CAN = 'it can read all variables of the app, secret ones too, as it can run commands in it; and it can raise the app\'s machine size and number of VMs, within the organization\'s limits';
+
 const create = defineCommand({
   meta: { name: 'create', description: 'Mint an API key (the secret is shown once).' },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'string', required: true, description: 'Key name' },
-    scope: { type: 'string', description: 'Comma-separated scopes (e.g. "sandboxes:read,templates:*"); default *' },
+    scope: { type: 'string', description: 'Comma-separated scopes (e.g. "sandboxes:read,templates:*"); default *. "app:<id or name>" binds the key to that app and nothing else: it deploys, edits and runs commands in it. "app:<id or name>:read" only reads it' },
     'expires-in': { type: 'string', description: 'Days until the key expires' },
   },
   run: handler(async (ctx, args) => {
@@ -33,6 +36,7 @@ const create = defineCommand({
     if (ctx.output !== 'table') return render(r, ctx.output);
     process.stdout.write(r.token + '\n');
     note(ctx, paint.dim(`  save it now — shown once · scopes: ${(r.scopes || []).join(',')}`));
+    if ((r.scopes || []).some((s: string) => /^app:[^:]+$/.test(s))) note(ctx, `  ${paint.yellow('•')} ${APP_KEY_CAN}`);
   }),
 });
 

@@ -82,6 +82,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   region_unsupported: 'apps cannot run in that region yet: leave region out',
   env_key_not_stored: 'a variable named to keep has no stored value',
   insufficient_scope: 'the key or sign-in lacks a scope this needs',
+  app_out_of_scope: 'the key is bound to another app',
   forbidden: 'the key or sign-in may not do this',
   unauthorized: 'the API key is missing, invalid or revoked',
   invalid_volume_mount: 'a volume mount is not valid: an app mount takes volume, read_only and subdir',

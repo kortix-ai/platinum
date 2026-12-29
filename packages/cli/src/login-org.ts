@@ -30,6 +30,9 @@ export function orgMatches(me: any, wanted: string): boolean {
   return !!name && name.toLowerCase() === q.toLowerCase();
 }
 
+/** How to name whoever is signed in. A key that nobody's account goes with is one: of an organization, or bound to an app. */
+export const signedInAs = (me: any): string => me?.user?.email ?? me?.userId ?? 'an API key';
+
 /** How to name the key's org in messages. */
 export function orgLabel(me: any): string {
   const name = me?.activeOrg?.name;
