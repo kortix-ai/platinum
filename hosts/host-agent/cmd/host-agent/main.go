@@ -2572,7 +2572,8 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]reportedVM) {
 		// A warm-capture builder is no sandbox of the control plane's, and the
 		// beat's per-sandbox guest probes must not reach it while it is frozen
 		// and paused for its capture (snapshot_warm.go).
-		if isWarmBuilder(id) {
+		// Nor is a build VM (build_vm.go).
+		if isWarmBuilder(id) || isBuildVM(id) {
 			continue
 		}
 		owned = append(owned, id)
@@ -6689,6 +6690,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if spec := scratchDiskSpec(sandboxID, blkQueues); spec != "" {
 		diskArgs = append(diskArgs, spec)
 	}
+	diskArgs = append(diskArgs, buildDiskSpecs(sandboxID, blkQueues)...) // build_vm_disks.go: a build VM's, else none
 	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
 	// above and the NIC below, never on the module disk or the vsock. All off
 	// leaves every spec exactly as built. The sandbox's org may have its own
@@ -7085,9 +7087,14 @@ func releaseDeadVM(sandboxID, who string, clean bool, epoch uint64) {
 	retrying := isBootRetrying(sandboxID)
 	// A warm-capture builder (snapshot_warm.go) is no sandbox of the control
 	// plane's: nothing to publish and nothing to page. Its TAP and address go
-	// back as below; its capture fails and removes its jail.
-	if isWarmBuilder(sandboxID) {
-		log.Printf("[snapshot-warm] builder %s: CH died (%s); its capture fails", sandboxID, who)
+	// back as below; its capture fails and removes its jail. The same for a build
+	// VM (build_vm.go) and its build.
+	if isWarmBuilder(sandboxID) || isBuildVM(sandboxID) {
+		if isBuildVM(sandboxID) {
+			log.Printf("[build-vm] %s: CH died (%s); its build fails", sandboxID, who)
+		} else {
+			log.Printf("[snapshot-warm] builder %s: CH died (%s); its capture fails", sandboxID, who)
+		}
 		if v != nil {
 			if v.tapName != "" {
 				teardownTAPBehindStarts(v.tapName)
@@ -8844,7 +8851,7 @@ func markBootReady(sandboxID string) {
 // generic 0-rows-finalized guard SILENTLY DROPS the state update and the row
 // only converges later via the slow reconciler — the ~30-60s lag we observed.
 func publishSandboxFailed(sandboxID, errMsg string) {
-	if isWarmBuilder(sandboxID) { // snapshot_warm.go: no control plane knows it
+	if isWarmBuilder(sandboxID) || isBuildVM(sandboxID) { // snapshot_warm.go, build_vm.go: no control plane knows it
 		return
 	}
 	body := map[string]any{

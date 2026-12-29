@@ -24,10 +24,22 @@ const COLS: Column[] = [
   { key: 'id' },
 ];
 
+/** Every app of the organization, newest first. An API from before the list had pages gives the newest 200 at most. */
+async function allApps(ctx: Ctx): Promise<any[]> {
+  const all: any[] = [];
+  for (let cursor = ''; ;) {
+    const page = await ctx.client.get(`/v1/apps?limit=200${cursor && `&cursor=${encodeURIComponent(cursor)}`}`);
+    if (Array.isArray(page)) return page;
+    all.push(...page.apps);
+    if (!page.next_cursor) return all;
+    cursor = page.next_cursor;
+  }
+}
+
 const list = defineCommand({
   meta: { name: 'list', description: 'List apps.' },
   args: { ...GLOBAL_ARGS },
-  run: handler(async (ctx) => render(await ctx.client.get('/v1/apps'), ctx.output, COLS)),
+  run: handler(async (ctx) => render(await allApps(ctx), ctx.output, COLS)),
 });
 const get = defineCommand({
   meta: { name: 'get', description: 'Show one app.' },
@@ -198,7 +210,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   // What it deploys from: all that will be sent of it but the upload's key.
   const from = args.static ? { kind: 'static', ...(args.spa ? { spa: true } : {}) } : { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
   let settings = settingsOf(args, file.env);
-  const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
+  const app = (await allApps(ctx)).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
   if (app) {
     settings = settingsOfExisting(args, file.env);
     // Left empty by a first deploy that was interrupted.
@@ -226,7 +238,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
   // All that will be sent; of an app that exists, what differs is.
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', source: 'dockerfile' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
@@ -267,7 +279,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
       + 'With --static its files are served as they are, with no VM. '
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },

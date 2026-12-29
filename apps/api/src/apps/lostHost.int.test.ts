@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout } f
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
-import { Rig } from './testRig';
+import { Rig, openAppSocket, serveAppSockets } from './testRig';
 
 // Volumes need object storage configured (config.ts volumesAvailable); nothing here reaches it.
 process.env.PT_S3_BUCKET ||= 'apps-volumes-test';
@@ -130,6 +130,21 @@ describe('an app on a host that is lost', () => {
     expect(await pg`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${a.vm} AND finalized_at IS NULL`).toHaveLength(0);
     expect(await billed()).toHaveLength(bill);
     expect((await rig.visit(a.slug)).body).toBe(`sandbox ${now.vm}`);
+  });
+
+  dbTest('a visitor with an open WebSocket to the old VM is let go once that is given up, and meets the new one', async () => {
+    const a = await live('x');
+    await open();
+    const cp = await serveAppSockets(), ws = await openAppSocket(cp.port!, a.slug);
+    await rig.loseHost(rig.host);
+    await ws.echo('cut off from the platform, it still answers this visitor');
+    await verdict(a.vm);
+    await monitorPass();
+    await rig.until('it to serve from the other host', async () => { const s = await serving(a.id); return s.length === 1 && s[0].host === other; });
+    await rig.until('the visitor to be let go', async () => ws.closed, 12_000);
+    expect(ws.closed).toEqual({ code: 1001, reason: 'the app runs elsewhere now' });
+    await (await openAppSocket(cp.port!, a.slug)).echo('the new one');
+    void cp.stop(true);
   });
 
   dbTest('of several VMs only the one on that host is made again: no release, and the other is not touched', async () => {

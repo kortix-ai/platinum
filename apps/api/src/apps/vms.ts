@@ -38,6 +38,7 @@ import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, ne, or, sql,
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { sandboxes } from '../db/schema';
 import { lockApp, pendingRelease, type Tx } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { Refused } from './platform';
@@ -243,10 +244,30 @@ export async function replaceVm(tx: Tx, v: VmRow, patch: VmPatch = {}): Promise<
 const stuckIn = (rows: VmRow[]): number => rows.filter((r) => r.deleteFailures > 0).length;
 
 /**
+ * The `n` of a release's VMs that go when its app wants fewer: those that are not healthy, then, one after the other, one
+ * on the host that has the most of those left, so that the ones kept are on as many hosts as can be. Of equals the newest.
+ */
+async function surplus(tx: Tx, rows: VmRow[], n: number): Promise<string[]> {
+  const hosts = new Map((await tx.select({ id: sandboxes.id, host: sandboxes.hostId }).from(sandboxes)
+    .where(inArray(sandboxes.id, rows.flatMap((r) => r.sandboxId ?? [])))).map((s) => [s.id, s.host]));
+  // One without a host shares it with none.
+  const hostOf = (r: VmRow) => hosts.get(r.sandboxId ?? '') ?? r.id;
+  const bad = (r: VmRow) => (r.state !== 'serving' || r.unhealthySince ? 1 : 0);
+  const left = [...rows].reverse(), go: string[] = [];
+  while (go.length < n) {
+    const beside = (r: VmRow) => left.filter((o) => hostOf(o) === hostOf(r)).length;
+    const next = left.reduce((a, b) => ((bad(b) - bad(a) || beside(b) - beside(a)) > 0 ? b : a));
+    left.splice(left.indexOf(next), 1);
+    go.push(next.id);
+  }
+  return go;
+}
+
+/**
  * As many rows for release `d` as the app wants VMs, `tx` holding its lock.
- * More are added; of too many, those that are not healthy go first, then the
- * newest. Only the live release is given fewer: one on its way gives them up
- * once it is live. The live release's second VM changes who decides (above),
+ * More are added; of too many, `surplus` says which go. Only the live release
+ * is given fewer: one on its way gives them up once it is live.
+ * The live release's second VM changes who decides (above),
  * and so does being down to one with no other row left; it waits for as long as a
  * control plane that cannot tell still runs. `d` as the caller holds it. Returns
  * the release's rows.
@@ -270,8 +291,7 @@ export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: num
   }
   if (!live) return mine;
   if (mine.length > want) {
-    const bad = (r: VmRow) => (r.state !== 'serving' || r.unhealthySince ? 1 : 0);
-    const go = [...mine].reverse().sort((a, b) => bad(b) - bad(a)).slice(0, mine.length - want).map((r) => r.id);
+    const go = await surplus(tx, mine, mine.length - want);
     await drain(tx, sql`${appVms.id} IN (${sql.join(go.map((id) => sql`${id}`), sql`, `)})`, drainMs);
   }
   // Until the others are deleted the columns could not say that they are there.

@@ -120,3 +120,16 @@ def mcp_start_cmd(ctx):
         if not err or "the program to run" not in text or _named(apps, slug):
             raise Fail(f"app_deploy with a start command that names no program answered {text[:300]}")
         ctx.metric("apps_mcp_start_cmd_steps", done + 1)
+
+
+@check("apps.mcp_replicas", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_replicas(ctx):
+    """Over MCP an app is given more VMs and one again, app_get shows how many, and nothing is deployed. The app has no source, so this needs no VM."""
+    with apps_on(ctx) as apps:
+        a = apps.call("POST", "", {"slug": _name(ctx), "port": 80})
+        apps.made.append(a["id"])
+        for n in (2, 1):
+            err, text, r = _mcp(ctx, "app_deploy", app_id=a["id"], replicas=n)
+            _, _, now = _mcp(ctx, "app_get", app_id=a["id"])
+            if err or r.get("deployment") or now.get("replicas") != n:
+                raise Fail(f"app_deploy with replicas {n}: {text[:300]}; app_get shows {now.get('replicas')}")

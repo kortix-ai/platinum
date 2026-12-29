@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -789,4 +789,47 @@ test('a Railpack step that fails is the tenant\'s and is not retried; BuildKit o
     expect([isTerminalBuildFailure(ours, null), isTenantBuildFault(ours, null)], ours).toEqual([false, false]);
   // The build's own output cannot say it.
   expect(isTenantBuildFault('railpack build: exit status 125', '#9 Railpack build failed: x')).toBe(false);
+});
+
+// host-agent build_store.go: what its explain() puts before the cause.
+describe('a build with a store of its own', () => {
+  const OUTGROWN = [
+    'podman build: writing blob: storing blob to file "/x": to file: io: read/write on closed pipe',
+    'rootfs build: exit status 1 — tar: x: Cannot write: No space left on device',
+    'rootfs build: exit status 3 — insufficient build-disk space',
+  ];
+  const full = (cause: string) => `the build ran out of disk space, of which it can use 64 GiB: ${cause}`;
+
+  test('that needs more disk than it has is not retried, filed as theirs, and kept out of the build_failed page', () => {
+    const alert = String.raw`\\[build failed\\] the build ran out of disk space, of which it can use [0-9]+ GiB: [^\\n]*$`;
+    expect(require('fs').readFileSync('scripts/alert-cron.ts', 'utf8')).toContain(`!~ '${alert}'`);
+    const pages = (msg: string, logs = 'STEP 2/2: RUN make\n') => !new RegExp(alert.replaceAll('\\\\', '\\')).test(buildLogsForCompletion(false, logs, msg)!);
+    for (const cause of OUTGROWN) {
+      const msg = full(cause);
+      expect([isTerminalBuildFailure(msg, null), isTenantBuildFault(msg, null), isDeterministicInputFailure(msg, null), pages(msg)], cause).toEqual([true, true, true, false]);
+      // Without a store of its own it is the host's disk that is full, or was for a moment.
+      expect([isTenantBuildFault(cause, null), isDeterministicInputFailure(cause, null), pages(cause)], cause).toEqual([false, false, true]);
+    }
+    // The build's own output cannot say it.
+    const ours = 'podman build: exit status 125';
+    expect([isTenantBuildFault(ours, `#9 ${full('x')}`), pages(ours, `[build failed] ${full('x')}\n`)]).toEqual([false, true]);
+  });
+
+  test('is refused by a host that has no room or no such stores, and only such a build is', () => {
+    const own = { store: 'own' }, app = { ...own, noDockerfile: true };
+    const room = 'no room on this host for a build with a store of its own: it and its template take up to 108 GiB, and of the 90 GiB free, 40 GiB are kept and up to 0 GiB are for the templates of other builds';
+    const none = 'this host cannot give a build a store of its own: it needs PT_BUILD_ROOTLESS=1, the build slice and /etc/pt-builder/own-store.conf';
+    // An older agent, of three paths: as it was sent, resolved from a subdir, and with Railpack's fence behind.
+    const escapes = ['../../this-host-agent-cannot-give-a-build-its-own-store/Dockerfile', '../../Dockerfile', '../../this-host-agent-cannot-build-every-app-with-railpack']
+      .map((path) => `dockerfile "${path}" escapes the build context`);
+    expect(hostRefusal(own, room)).toBe(NO_ROOM_HOST);
+    for (const said of [none, ...escapes]) expect([hostRefusal(own, said), hostRefusal(app, said)], said).toEqual([NO_OWN_STORE_HOST, NO_OWN_STORE_HOST]);
+    for (const said of [room, none, ...escapes]) expect(hostRefusal({}, said), said).toBeNull();
+    // What only an app without a Dockerfile is refused for stays that, and the rest is no refusal.
+    const lacks = 'Containerfile refused: there is no "Dockerfile" in the repository';
+    expect([hostRefusal(app, lacks), hostRefusal(own, lacks)]).toEqual([NO_RAILPACK_HOST, null]);
+    for (const said of [full(room), 'build store: mkfs.ext4: exit status 1', 'dockerfile "Dockerfile" resolves outside the build context (symlink)', null]) expect(hostRefusal(app, said), String(said)).toBeNull();
+    // Ours, wherever it is judged: retried where it can, never billed.
+    for (const ours of [NO_ROOM_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST]) expect([isTerminalBuildFailure(ours, ours), isTenantBuildFault(ours, ours)]).toEqual([false, false]);
+  });
 });

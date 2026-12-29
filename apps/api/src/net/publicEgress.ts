@@ -12,6 +12,7 @@
 //                   name), so DNS cannot answer differently between the check
 //                   and the connection. Redirects are never followed: a 3xx
 //                   to an internal address would bypass the check.
+//   firstBytes      the start of a reply, however long the server makes it.
 
 // Expand an IPv6 literal to its eight 16-bit hextets, or null if it isn't a
 // parseable v6 address. Handles `::` compression and an embedded dotted-quad
@@ -152,7 +153,24 @@ function neverConnected(e: any): boolean {
     || /Unable to connect|ConnectionRefused/i.test(String(e?.message ?? ''));
 }
 
-export type PinnedInit = Omit<RequestInit, 'redirect'> & { timeoutMs?: number };
+export type PinnedInit = Omit<RequestInit, 'redirect'> & {
+  /** For all of it: the name lookup, every address tried, and the reply's body. */
+  timeoutMs?: number;
+  /** The only port that may be dialed. */
+  port?: number;
+  /** An address that is public and still not to be dialed: one of our own. Asked about every answer, as isBlockedIp is. */
+  refuse?: (address: string) => boolean;
+};
+
+/** `p`, or what `signal` was aborted for if that comes first. A name lookup takes no signal: it runs on, unheard. */
+async function unless<T>(signal: AbortSignal | undefined, p: Promise<T>): Promise<T> {
+  if (!signal) return p;
+  let stop!: () => void;
+  const aborted = new Promise<never>((_, no) => { stop = () => no(signal.reason); });
+  signal.addEventListener('abort', stop, { once: true });
+  if (signal.aborted) stop();
+  try { return await Promise.race([p, aborted]); } finally { signal.removeEventListener('abort', stop); }
+}
 
 /**
  * fetch(), dialed at a vetted address of the URL's host. HTTPS only. The
@@ -164,13 +182,17 @@ export async function pinnedFetch(url: string, init: PinnedInit = {}, lookup: Lo
   try { u = new URL(url); } catch { throw new EgressRefused('bad_url', 'not a URL'); }
   if (u.protocol !== 'https:') throw new EgressRefused('bad_url', 'only https endpoints are allowed');
   if (u.username || u.password) throw new EgressRefused('bad_url', 'an endpoint must not carry credentials in its URL');
-  const addrs = await resolvePublic(u.hostname, lookup);
+  const { timeoutMs, port, refuse, ...rest } = init;
+  if (port && Number(u.port || 443) !== port) throw new EgressRefused('bad_url', `only port ${port} is allowed`);
+  const signals = [init.signal, timeoutMs ? AbortSignal.timeout(timeoutMs) : null].filter((s) => !!s);
+  const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+  const addrs = await unless(signal, resolvePublic(u.hostname, lookup));
+  if (refuse && addrs.some(refuse)) throw new EgressRefused('blocked_address', `${u.hostname} resolves to an address that is not called`);
   const host = u.host;
   const serverName = u.hostname.replace(/^\[|\]$/g, '');
   const headers = new Headers(init.headers);
   headers.set('host', host);
   const replayable = !(init.body instanceof ReadableStream);
-  const { timeoutMs, ...rest } = init;
   let last: unknown = null;
   for (const addr of addrs.slice(0, 4)) {
     const dial = new URL(u.toString());
@@ -178,7 +200,7 @@ export async function pinnedFetch(url: string, init: PinnedInit = {}, lookup: Lo
     try {
       return await fetch(dial.toString(), {
         ...rest, headers, redirect: 'manual',
-        ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+        ...(signal ? { signal } : {}),
         // Bun: verify the certificate against the name, not the address dialed.
         tls: { serverName },
         ...(init.body instanceof ReadableStream ? { duplex: 'half' } : {}),
@@ -189,4 +211,29 @@ export async function pinnedFetch(url: string, init: PinnedInit = {}, lookup: Lo
     }
   }
   throw last;
+}
+
+/**
+ * The first `max` bytes of a reply, or what came of them before it broke off.
+ * The rest is never read, and the connection ends with it.
+ */
+export async function firstBytes(res: Response, max: number): Promise<Uint8Array> {
+  const reader = res.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < max) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = value.subarray(0, max - total);
+      chunks.push(take);
+      total += take.byteLength;
+    }
+  } catch { /* reset or timed out: keep what arrived */ }
+  reader.cancel().catch(() => {});
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.byteLength; }
+  return out;
 }

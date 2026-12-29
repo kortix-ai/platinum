@@ -18,6 +18,7 @@
 - `--start-cmd "node worker.js"` on `pt app create`, `pt app deploy <folder>` and `pt app set` is what an app starts with, in place
   of its image's own command; `pt app set --clear-start-cmd` goes back to the image's. A server that cannot set it yet is
   told apart, and nothing is deployed there.
+- `start_cmd` and `release_cmd` in `platinum.toml` set the two commands of an app, as `--start-cmd` and `--release-cmd` do.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed
@@ -100,6 +101,8 @@
   create in. If a region does not answer, the error says that the search was incomplete and names the region.
 
 ### Fixed
+- `pt app list` shows all apps of an organization that has more than 200, and `pt app deploy FOLDER` finds the folder's app among
+  all of them. Both knew the newest 200, without saying so.
 - Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
   Commands that store a key, such as `pt login`, say so before they make one.
 - `--no-profile`, `--no-api-url` and `--no-output` are refused as unknown flags by the commands that use the profile's settings or key.
