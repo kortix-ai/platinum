@@ -100,6 +100,8 @@
   create in. If a region does not answer, the error says that the search was incomplete and names the region.
 
 ### Fixed
+- `pt app list` shows all apps of an organization that has more than 200, and `pt app deploy FOLDER` finds the folder's app among
+  all of them. Both knew the newest 200, without saying so.
 - Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
   Commands that store a key, such as `pt login`, say so before they make one.
 - `--no-profile`, `--no-api-url` and `--no-output` are refused as unknown flags by the commands that use the profile's settings or key.
