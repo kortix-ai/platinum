@@ -35,7 +35,6 @@ package main
 // remote-change events into vold's ShareChanged for the volume's root.
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -182,28 +181,7 @@ func sharedfsRoot(volumeID string) string {
 
 // sharedfsMounted: path is a FUSE mount right now (mountinfo, no syscall
 // into the mount itself, so a wedged client cannot hang the check).
-func sharedfsMounted(path string) bool {
-	f, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
-		// id parent major:minor root mountpoint opts... - fstype source superopts
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 5 || unescapeMountinfo(fields[4]) != path {
-			continue
-		}
-		for i, f := range fields {
-			if f == "-" && i+1 < len(fields) && strings.HasPrefix(fields[i+1], "fuse") {
-				return true
-			}
-		}
-	}
-	return false
-}
+func sharedfsMounted(path string) bool { return sharedfsMountAt(path).conn != "" }
 
 // unescapeMountinfo undoes mountinfo's octal escapes (\040 for a space).
 func unescapeMountinfo(s string) string {
@@ -297,7 +275,8 @@ const sharedfsMountRecheck = 100 * time.Millisecond
 // again by the supervisor after a growing delay (sharedfsBackoffDelay);
 // with now (an attach or a boot waiting on the mount) it starts at once. A
 // mount whose client died (killed, crashed) stays in mountinfo and answers
-// ENOTCONN: it is detached and the client restarts in the same slot (same id
+// ENOTCONN, or nothing at all (sharedfs_hang.go): it is detached and the
+// client restarts in the same slot (same id
 // and cache, so it replays the dead process's journal), then the hub's
 // sessions on that root are moved onto the new mount so guests see the
 // volume again without restarting.
@@ -315,12 +294,13 @@ func sharedfsStartCred(volumeID string, now, needCred bool) error {
 	defer sharedfsMu.Unlock()
 	slot := sharedfsCurrent(volumeID)
 	root := sharedfsSlotRoot(volumeID, slot)
-	if sharedfsSlotAlive(volumeID, slot) > 0 {
+	dying := sharedfsDying(volumeID, slot)
+	if dying == 0 && sharedfsSlotAlive(volumeID, slot) > 0 {
 		sharedfsNoteServing(volumeID)
 		return nil
 	}
 	mounted := sharedfsMounted(root)
-	if mounted && !sharedfsDeadMount(root) {
+	if mounted && dying == 0 && !sharedfsDeadMount(root) {
 		sharedfsNoteServing(volumeID)
 		delete(sharedfsBackoffs, volumeID) // it mounted
 		return nil
@@ -331,12 +311,12 @@ func sharedfsStartCred(volumeID string, now, needCred bool) error {
 		}
 	}
 	dead := false
-	if mounted {
-		log.Printf("[host-agent] sharedfs: the client of %s in slot %s is gone and its mount %s is dead (ENOTCONN): detaching it and restarting the client", volumeID, slot, root)
-		if out, err := exec.Command("umount", "-l", root).CombinedOutput(); err != nil {
-			return fmt.Errorf("detach the dead mount %s: %v %s", root, err, strings.TrimSpace(string(out)))
+	if mounted || dying > 0 {
+		log.Printf("[host-agent] sharedfs: the client of %s in slot %s died (still ending: pid %d) and nobody serves its mount %s: detaching it and restarting the client", volumeID, slot, dying, root)
+		if err := sharedfsTakeDown(volumeID, slot); err != nil {
+			return err
 		}
-		dead = true
+		dead = mounted
 	}
 	b := sharedfsBackoffs[volumeID]
 	if b != nil && dead {
@@ -401,21 +381,12 @@ func sharedfsBackoffDelay(fails int) time.Duration {
 	return d
 }
 
-// sharedfsDeadMount: path is a FUSE mount whose client is gone (a stat
-// answers ENOTCONN). A stat that hangs (a live but wedged client) or
-// succeeds is not dead.
+// sharedfsDeadMount: path is a FUSE mount whose client is gone (it answers
+// ENOTCONN, or ECONNABORTED to who waited as the client went). One that hangs
+// (a live but wedged client) or succeeds is not dead.
 func sharedfsDeadMount(path string) bool {
-	done := make(chan error, 1)
-	go func() {
-		var st syscall.Stat_t
-		done <- syscall.Stat(path, &st)
-	}()
-	select {
-	case err := <-done:
-		return errors.Is(err, syscall.ENOTCONN)
-	case <-time.After(2 * time.Second):
-		return false
-	}
+	err, answered, _ := sharedfsAsk(path, 2*time.Second)
+	return answered && (errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ECONNABORTED))
 }
 
 // sharedfsReattach moves the hub's sessions of a slot whose client died
@@ -566,7 +537,6 @@ func sharedfsStopIfUnwanted(volumeID string) bool {
 func sharedfsStopLocked(volumeID string) {
 	volShareEnd(vold.ShareCloseReq{Root: sharedfsRoot(volumeID)})
 	for _, slot := range []string{sharedfsSlotA, sharedfsSlotB} {
-		root := sharedfsSlotRoot(volumeID, slot)
 		if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
 			_ = syscall.Kill(pid, syscall.SIGTERM)
 			for i := 0; i < 50 && sharedfsSlotAlive(volumeID, slot) > 0; i++ {
@@ -576,9 +546,10 @@ func sharedfsStopLocked(volumeID string) {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 			}
 		}
-		if sharedfsMounted(root) {
-			// The client unmounts on SIGTERM; a killed one leaves the mount.
-			_ = exec.Command("umount", "-l", root).Run()
+		// The client unmounts on SIGTERM; a killed one leaves the mount.
+		if err := sharedfsTakeDown(volumeID, slot); err != nil {
+			log.Printf("[host-agent] sharedfs: stop the client of %s: %v (tried again at the next reconcile)", volumeID, err)
+			continue
 		}
 		_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
 	}

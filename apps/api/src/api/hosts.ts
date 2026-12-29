@@ -721,11 +721,12 @@ const HeartbeatBody = z.object({
   sharedfsV: z.number().int().min(0).max(1_000_000).optional(),
   // Shared-volume client health (host-agent sharedfs_health.go), read by
   // alert-cron (sharedfsHealth.ts): restarts in the last hour, volumes not
-  // mounted for over a minute, acknowledged ops lost in the last 24 h,
-  // metad reachable from this host.
+  // mounted or not answering for over a minute, acknowledged ops lost in the
+  // last 24 h, metad reachable from this host.
   sharedfsHealth: z.object({
     restarts: z.number().int().min(0).max(1_000_000),
     unmounted: z.number().int().min(0).max(1_000_000),
+    hung: z.number().int().min(0).max(1_000_000).optional(),
     serving: z.number().int().min(0).max(1_000_000).optional(),
     lost: z.number().int().min(0).max(1_000_000_000),
     metadUp: z.boolean(),

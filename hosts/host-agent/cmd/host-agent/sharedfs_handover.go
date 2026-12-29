@@ -35,7 +35,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -256,8 +255,9 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 		}
 		log.Printf("[host-agent] sharedfs: handover of %s: taking over with the client already mounted in slot %s (pid %d)", volumeID, next, newPid)
 	} else {
-		if sharedfsMounted(to) {
-			_ = exec.Command("umount", "-l", to).Run() // a dead client's leftover
+		if err := sharedfsTakeDown(volumeID, next); err != nil { // a dead client's leftover
+			sharedfsHandoverFail(volumeID, sum)
+			return err
 		}
 		if err := sharedfsStartSlot(volumeID, next); err != nil {
 			sharedfsHandoverFail(volumeID, sum)
@@ -357,8 +357,9 @@ func sharedfsAbandonSlot(volumeID, slot string) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}
-	if root := sharedfsSlotRoot(volumeID, slot); sharedfsMounted(root) {
-		_ = exec.Command("umount", "-l", root).Run()
+	if err := sharedfsTakeDown(volumeID, slot); err != nil {
+		log.Printf("[host-agent] sharedfs: abandon slot %s of %s: %v (tried again when the slot is used)", slot, volumeID, err)
+		return
 	}
 	_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
 }
@@ -380,10 +381,11 @@ func sharedfsWatchRetire(volumeID, slot string, pid int) {
 				volumeID, slot, pid, time.Since(t0).Round(time.Millisecond))
 			sharedfsMu.Lock()
 			if sharedfsSlotAlive(volumeID, slot) == 0 && sharedfsCurrent(volumeID) != slot {
-				if root := sharedfsSlotRoot(volumeID, slot); sharedfsMounted(root) {
-					_ = exec.Command("umount", "-l", root).Run()
+				if err := sharedfsTakeDown(volumeID, slot); err != nil {
+					log.Printf("[host-agent] sharedfs: the old client of %s: %v (tried again when the slot is used)", volumeID, err)
+				} else {
+					_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
 				}
-				_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
 			}
 			sharedfsMu.Unlock()
 			return

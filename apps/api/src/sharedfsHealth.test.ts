@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { parseHostHeartbeatBody } from './api/hosts';
 import {
   MAINTENANCE_MAX_MS, maintenanceUntil, metadStatsUrls, nextBaseline, parseMetadStats, sharedfsHealthCheck, sharedfsHostAlerts, sharedfsMetadAlerts,
   SHAREDFS_WINDOW_MS, type MetadSample,
@@ -19,6 +20,11 @@ describe('sharedfs host alerts', () => {
     const a = sharedfsHostAlerts([{ id: 'h1', health: { ...ok, lost: 3, restarts: 12, unmounted: 1 } }], 1000);
     expect(keys(a)).toEqual(['sharedfs_client_restart_loop:h1/critical', 'sharedfs_lost_ops:h1/critical', 'sharedfs_mount_down:h1/critical']);
     expect(a.find((x) => x.key.startsWith('sharedfs_lost_ops'))!.count).toBe(3);
+  });
+  test('a client that is mounted and does not answer pages; a host agent that does not say so does not', () => {
+    const beat = (health: object) => parseHostHeartbeatBody({ sharedfsHealth: health }).sharedfsHealth!;
+    const a = sharedfsHostAlerts([{ id: 'h1', health: beat({ ...ok, hung: 2 }) }, { id: 'h2', health: beat({ ...ok, hung: 0 }) }, { id: 'h3', health: beat(ok) }], 1000);
+    expect(a.map((x) => [x.key, x.severity, x.count])).toEqual([['sharedfs_mount_hung:h1', 'critical', 2]]);
   });
   test('metad unreachable: critical from every host, a warning from some', () => {
     const down = { ...ok, metadUp: false };
