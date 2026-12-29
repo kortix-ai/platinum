@@ -26,8 +26,8 @@ import (
 // rows that were never checkpointed. Such a job is dropped, the volume keeps
 // the whole version, and a later job meets that one as someone else's. So the
 // chain ends there, and nothing more of that database is folded into it. (One
-// that only removes the -journal is a commit, and is planned as that by
-// itself.)
+// that only removes the -journal can be a commit. It is planned by itself, and
+// that is where it is told from a cut-off transaction.)
 
 // foldVolume is the volume a chain is folded for, as the batch finds it.
 type foldVolume struct {
