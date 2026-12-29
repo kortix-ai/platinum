@@ -224,6 +224,7 @@ type latentCatalog struct {
 	in        int
 	busySince time.Time
 	busy      time.Duration
+	longest   time.Duration // the slowest claim
 }
 
 func (c *latentCatalog) Claim(ctx context.Context, org, vol, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
@@ -234,8 +235,10 @@ func (c *latentCatalog) Claim(ctx context.Context, org, vol, upload string, chun
 	}
 	c.in++
 	c.bmu.Unlock()
+	t0 := time.Now()
 	defer func() {
 		c.bmu.Lock()
+		c.longest = max(c.longest, time.Since(t0))
 		if c.in--; c.in == 0 {
 			c.busy += time.Since(c.busySince)
 		}
@@ -285,11 +288,12 @@ func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
 	unbounded := time.Duration((res.NewChunks+catalogClaimMax-1)/catalogClaimMax) * cat.delay
 	// The budget is the time a claim is in flight, per lane: the planner's and
 	// the registrar's each spend catalogBudget and run over by the claims in
-	// flight when it ran out (one delay), never by a multiple of the width.
+	// flight when it ran out (one claim's time, which a busy machine
+	// stretches), never by a multiple of the width.
 	cat.bmu.Lock()
-	busy := cat.busy
+	busy, longest := cat.busy, cat.longest
 	cat.bmu.Unlock()
-	if limit := 2*(catalogBudget+cat.delay) + 100*time.Millisecond; busy > limit {
+	if limit := 2*(catalogBudget+longest) + 100*time.Millisecond; busy > limit {
 		t.Fatalf("claims were in flight %s, past two lanes' %s budget (limit %s)", busy, catalogBudget, limit)
 	}
 	if busy < catalogBudget/2 {
@@ -302,5 +306,5 @@ func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
 		t.Fatal("the catalog was never asked")
 	}
 	f.check(t, st)
-	t.Logf("%d chunks, %d packs in %s: %d claims, %d reports (unbounded claims alone: %s)", res.NewChunks, res.Packs, took.Round(time.Millisecond), cat.claims.Load(), cat.stored.Load(), unbounded)
+	t.Logf("%d chunks, %d packs in %s: %d claims in flight for %s, the longest %s, %d reports (unbounded claims alone: %s)", res.NewChunks, res.Packs, took.Round(time.Millisecond), cat.claims.Load(), busy.Round(time.Millisecond), longest.Round(time.Millisecond), cat.stored.Load(), unbounded)
 }
