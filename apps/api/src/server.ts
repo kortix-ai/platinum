@@ -30,7 +30,7 @@ import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken
 import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { scopedVolumeIds, volumeOutOfScope } from './volumeScope';
-import { appKeyRefusal, scopedApps } from './appScope';
+import { appKeyRefusal, boundApp } from './appScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installBootHintDbWake, installHostDbWake, installSandboxEventsDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
@@ -2404,7 +2404,7 @@ app.use('/v1/*', async (c: any, next: any) => {
     }, 400);
   }
   // A key bound to an app is held to a list of routes of its own, and nothing below grades it (appScope.ts).
-  const boundTo = scopedApps(auth.scopes);
+  const boundTo = boundApp(auth.scopes);
   if (boundTo) {
     const no = appKeyRefusal(boundTo, method, path);
     return no ? c.json(no, 403) : next();

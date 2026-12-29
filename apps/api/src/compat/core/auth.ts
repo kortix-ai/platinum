@@ -8,6 +8,7 @@
 
 import { adminIpAllowedFor } from '../../adminGate';
 import { authenticate, type AuthCtx } from '../../auth';
+import { boundApp } from '../../appScope';
 
 type CompatVendor = 'e2b' | 'daytona';
 
@@ -52,6 +53,8 @@ export async function authenticateCompatToken(req: Request, token: string): Prom
   // legitimately appear on this surface. Denied here, at the resolver every
   // compat entry point shares, rather than in each router.
   if (auth?.role === 'host' || auth?.role === 'cache') return null;
+  // A key bound to an app is held to a list of /v1 routes (appScope.ts), and these surfaces have no app.
+  if (auth && boundApp(auth.scopes)) return null;
   // PT_ADMIN_IP_ALLOWLIST holds an admin credential here too (adminGate.ts).
   if (auth?.role === 'admin' && !adminIpAllowedFor(req.headers, new URL(req.url).pathname)) return null;
   return auth;

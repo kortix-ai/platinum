@@ -1,0 +1,65 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-key-for-one-app",
+  "pr": 5513,
+  "commit": "da5a4ccb7d3f22a7e5a3f985a519f66ac1a1770c",
+  "claim": "An API key can be made for one app: it lists, edits and deploys that app, is refused 13 of 13 requests for anything else, and gets 401 once the app is deleted.",
+  "metrics": [
+    {
+      "name": "POST /v1/auth/api-keys with the scope app: and the name of an app",
+      "unit": "HTTP status",
+      "before": 400,
+      "after": 201,
+      "n": 1,
+      "source": "apps.key_for_one_app against a control plane with a real Postgres and no VM host, on this head and on the head before it (unknown scope resource \"app\")",
+      "where": "local"
+    },
+    {
+      "name": "tests of making, holding and ending such a key and trust that pass, of 3",
+      "unit": "tests",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "source": "appScope.full.int.test.ts on the whole server with a real Postgres; before: the same file on the head before it",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_key.py::apps.key_for_one_app",
+      "without_change": "on the head before it: HTTP 400, unknown scope resource \"app\"",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.key_for_one_app",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "apps/api/src/appScope.full.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/appScope.full.int.test.ts",
+      "without_change": "on the head before it 3 of the 9 tests fail: the one that makes a key, the one that makes a trust, the one on the end of the key",
+      "result": "pass",
+      "fails_without_change": true
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "da5a4ccb7d3f22a7e5a3f985a519f66ac1a1770c",
+      "result": "pass",
+      "detail": "apps.key_for_one_app passed once, in 45.4 s, of which most is switching Apps on and off. 13 requests refused with 403; both keys got 401 after the app was deleted.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.key_for_one_app"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a deploy with such a key up to a live app",
+      "why": "the control plane of the check had no VM host, so the deploy was taken and listed and went no further; with hosts the same check deploys onto them"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The control plane before it refuses such a key everywhere but on GET /v1/auth/me; the keys stay in the list and can be revoked there. No migration."
+}
