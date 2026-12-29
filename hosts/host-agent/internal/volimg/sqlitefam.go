@@ -125,16 +125,22 @@ var ErrNotSQLite = errors.New("volimg: not a sqlite database")
 // and checkpoints or rolls back produces the other. Files that do not parse
 // as SQLite (or use a feature this does not model) are never the same.
 func SQLiteSame(a, b SQLiteFiles) (bool, error) {
-	va, err := sqliteView(a)
+	same, err := SQLiteCompare(a, b)
 	if errors.Is(err, ErrNotSQLite) {
 		return false, nil
-	} else if err != nil {
+	}
+	return same, err
+}
+
+// SQLiteCompare is SQLiteSame for a caller that must tell "not the same" from
+// "not known": files that do not parse as SQLite are ErrNotSQLite here.
+func SQLiteCompare(a, b SQLiteFiles) (bool, error) {
+	va, err := sqliteView(a)
+	if err != nil {
 		return false, err
 	}
 	vb, err := sqliteView(b)
-	if errors.Is(err, ErrNotSQLite) {
-		return false, nil
-	} else if err != nil {
+	if err != nil {
 		return false, err
 	}
 	if va.pageSize != vb.pageSize || va.nPages != vb.nPages {
@@ -155,6 +161,63 @@ func SQLiteSame(a, b SQLiteFiles) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// SQLiteUndoes reports whether a journal is all that keeps a finished
+// transaction from being committed: it is in use, the database has the commit's
+// last writes, and played back, as SQLite would, the journal leaves other
+// content than the file has. What shows those writes is the count of
+// transactions in page 1. A transaction may write other pages before its
+// commit, but SQLite keeps page 1 in memory until then. Where the count is the
+// one that the journal keeps, the answer is no: the transaction was cut off,
+// or it is one that did not count itself (a later one of a connection with
+// locking_mode=EXCLUSIVE). A journal that a commit ended by zeroing its header
+// undoes nothing, and one of a transaction that only set another journal mode
+// nothing that counts. It reads the journal and the pages the journal names,
+// however large the database is. ErrNotSQLite: the files do not read as a
+// database with its journal.
+func SQLiteUndoes(db, journal SQLiteFile) (bool, error) {
+	if db == nil || db.Size() == 0 || journal == nil {
+		return false, ErrNotSQLite
+	}
+	v, err := sqliteView(SQLiteFiles{DB: db, Journal: journal})
+	if err != nil {
+		return false, err
+	}
+	file := &sqlView{pageSize: v.pageSize, db: db}
+	now, was := make([]byte, v.pageSize), make([]byte, v.pageSize)
+	read := func(pg uint32) error {
+		if err := v.page(pg, was); err != nil {
+			return err
+		}
+		return file.page(pg, now)
+	}
+	if err := read(1); err != nil {
+		return false, err
+	}
+	// The first transaction of a new database has no page 1 to compare with.
+	if v.nPages > 0 && bytes.Equal(was[24:28], now[24:28]) {
+		return false, nil
+	}
+	if v.nPages*int64(v.pageSize) != db.Size() {
+		return true, nil
+	}
+	for pg := range v.over {
+		if err := read(pg); err != nil {
+			return false, err
+		}
+		if pg == 1 {
+			for _, p := range [][]byte{was, now} {
+				clear(p[18:20])  // the journal mode
+				clear(p[24:28])  // the number of transactions
+				clear(p[92:100]) // that number again, and SQLite's version
+			}
+		}
+		if !bytes.Equal(was, now) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // SQLiteImage is a database's committed content as one self-contained

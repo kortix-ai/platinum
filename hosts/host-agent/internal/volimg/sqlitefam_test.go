@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"testing"
 )
@@ -44,6 +45,62 @@ func TestSQLiteSame(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("SQLiteSame = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Only a journal that SQLite would play back, and that changes something then,
+// shows a transaction in flight.
+func TestSQLiteUndoes(t *testing.T) {
+	read := func(name string) []byte {
+		b, err := os.ReadFile("testdata/sqlite/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	with := func(b []byte, off int, v ...byte) []byte {
+		b = append([]byte(nil), b...)
+		copy(b[off:], v)
+		return b
+	}
+	// The transaction in rb.db has written pages, but it was not committed.
+	open, rolled, j := read("rb.db"), read("rb-rolled.db"), read("rb.db-journal")
+	db := with(open, 24, 9, 9, 9, 9)
+	page1 := bytes.Index(j, append([]byte{0, 0, 0, 1}, sqliteMagic...))
+	if page1 < 0 {
+		t.Fatal("the journal has no page 1")
+	}
+	for _, tc := range []struct {
+		name    string
+		db, j   []byte
+		want    bool
+		unknown bool
+	}{
+		{"a finished transaction", db, j, true, false},
+		{"one that was cut off after it wrote pages", open, j, false, false},
+		{"the first one of a new database", db, with(j[:512], 8, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0), true, false},
+		{"a transaction that has written nothing yet", rolled, j, false, false},
+		{"another journal mode", with(with(rolled, 18, 2, 2), 24, 9, 9, 9, 9), j, false, false},
+		{"another version of the schema", with(with(rolled, 40, 9), 24, 9, 9, 9, 9), j, true, false},
+		{"a journal without page 1", db, with(j, page1, 0, 0, 0, 2), false, false},
+		{"a journal ended by zeroing its header", db, with(j, 0, make([]byte, 28)...), false, false},
+		{"a journal of zeros", db, make([]byte, 4096), false, false},
+		{"a journal shorter than its header", db, j[:20], false, false},
+		{"a journal for more pages than there are", db, with(j, 16, 0x7f, 0xff, 0xff, 0xff), false, true},
+		{"a journal for another page size", db, with(j, 24, 0, 0, 0x10, 0), false, true},
+		{"a file that is no database", make([]byte, 512), j, false, true},
+		{"a database cut in a page", db[:len(db)-1], j, false, true},
+		{"an empty database", nil, j, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := SQLiteUndoes(&BytesFile{Data: tc.db}, &BytesFile{Data: tc.j})
+			if err != nil && !errors.Is(err, ErrNotSQLite) {
+				t.Fatal(err)
+			}
+			if got != tc.want || (err != nil) != tc.unknown {
+				t.Errorf("SQLiteUndoes = %v, %v; want %v, unknown %v", got, err, tc.want, tc.unknown)
 			}
 		})
 	}

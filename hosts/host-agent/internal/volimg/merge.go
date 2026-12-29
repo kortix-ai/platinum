@@ -283,6 +283,13 @@ type PlanOpts struct {
 	// journal, which head never took because that job made no transaction.
 	// nil: never.
 	SameSQLiteHead func(ctx context.Context, b, h SQLiteEntries) (bool, error)
+	// SQLiteCommit is asked about a job that only took a database's journal
+	// away (or emptied it), the database itself being B's still. It reports
+	// whether that is shown to have committed a transaction: B's journal is
+	// in use and undoes something in the database (SQLiteUndoes), and a sync
+	// did not bring the version. Whatever cannot be told is not shown. nil:
+	// never.
+	SQLiteCommit func(ctx context.Context, b, m SQLiteEntries) (bool, error)
 	// SameBytes (drive mode) reports whether two regular files of the same
 	// size hold the same bytes. Each is head's (as the batch has it now) or,
 	// with Side, this job's. A version equal to the one kept at the path, or
@@ -1065,6 +1072,9 @@ func sameVersion(a, b *Entry) bool {
 	return a.Type == b.Type && a.Vid == b.Vid
 }
 
+// noLog: a -wal or -journal that is not there, or is empty, holds nothing.
+func noLog(e *Entry) bool { return e == nil || e.Size == 0 }
+
 // same compares the database, -wal and -journal; -shm is never content.
 func (s sqliteSide) same(o sqliteSide) bool {
 	for i := 0; i < 3; i++ {
@@ -1179,8 +1189,9 @@ next:
 //   - A job whose members are copies of head's versions (a drive sync wrote
 //     them), deletions and empty sidecars only, or whose version is a
 //     checkpoint or rollback of the one it was given (o.SameSQLite), made no
-//     transaction: dropped. One that only takes away (or empties) a journal
-//     with something in it did: that is how SQLite commits.
+//     transaction: dropped. Only taking the journal away (or emptying it) is
+//     how SQLite commits, so that is a write where it is shown to have been
+//     a commit (o.SQLiteCommit).
 //   - Deleting the database loses to a newer remote change (R8).
 //   - Otherwise, when head changed it since the job's base (its committed
 //     content, o.SameSQLiteHead, not only its files), the later
@@ -1217,17 +1228,20 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 			own = true
 		}
 	}
-	if j := bs[2]; bs[0] != nil && sameVersion(bs[0], ms[0]) && j != nil && j.Size > 0 && (ms[2] == nil || ms[2].Size == 0) {
-		// SQLite's last step of a commit: the database is written already, in
-		// an earlier job that was dropped or kept with its journal, and the
-		// journal goes. (SameSQLite knows a rollback, and a sync's copy.)
-		own = true
+	// SQLite's last step of a commit: the database is written already, in an
+	// earlier job that was dropped or kept with its journal, and the journal
+	// goes. With rows in a -wal the journal says nothing.
+	commit := bs[0] != nil && sameVersion(bs[0], ms[0]) && noLog(bs[1]) && noLog(ms[1]) && !noLog(bs[2]) && noLog(ms[2])
+	if commit && o.SQLiteCommit != nil {
+		if own, err = o.SQLiteCommit(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{k, ms[0], ms[1], ms[2]}); err != nil {
+			return nil, err
+		}
 	}
 	deleted := ms.empty() && !bs.empty()
 	if !own && !deleted {
 		return nil, nil
 	}
-	if own && o.SameSQLite != nil {
+	if own && !commit && o.SameSQLite != nil {
 		same, err := o.SameSQLite(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{k, ms[0], ms[1], ms[2]})
 		if err != nil {
 			return nil, err
