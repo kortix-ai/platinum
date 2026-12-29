@@ -27,7 +27,9 @@ import (
 // the whole version, and a later job meets that one as someone else's. So the
 // chain ends there, and nothing more of that database is folded into it. (One
 // that only removes the -journal can be a commit. It is planned by itself, and
-// that is where it is told from a cut-off transaction.)
+// that is where it is told from a cut-off transaction. Where the journal is too
+// large to tell, the plan drops it, and here it counts as the write that it
+// most likely is.)
 
 // foldVolume is the volume a chain is folded for, as the batch finds it.
 type foldVolume struct {
@@ -65,7 +67,8 @@ func dbChanges(job MergeJob, in jobInput) map[string]*dbChange {
 		} else {
 			d.file = &in.changes[i]
 		}
-		d.wrote = d.wrote || c.M != nil && c.M.Vid == vid && !(log && noLog(c.M))
+		d.wrote = d.wrote || c.M != nil && c.M.Vid == vid && !(log && noLog(c.M)) ||
+			c.Path == db+"-journal" && noLog(c.M) && c.B != nil && int64(c.B.Size) > maxSQLiteCompare/2 // read twice (sqliteUndoes)
 	}
 	for _, r := range removedCopies(job.Removed) {
 		out[databaseOf(r.Path)] = &dbChange{} // no write
