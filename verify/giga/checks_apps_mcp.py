@@ -120,3 +120,27 @@ def mcp_start_cmd(ctx):
         if not err or "the program to run" not in text or _named(apps, slug):
             raise Fail(f"app_deploy with a start command that names no program answered {text[:300]}")
         ctx.metric("apps_mcp_start_cmd_steps", done + 1)
+
+
+@check("apps.mcp_time_limits", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_time_limits(ctx):
+    """Over MCP an app is made with the minutes it may take to start, and its release command to run, and shows them; one made without has the usual ones, and more than the most there is makes no app. The apps have no source: nothing is deployed, so this needs no VM."""
+    fields = ("start_timeout_minutes", "release_timeout_minutes")
+    with apps_on(ctx) as apps:
+        done = 0
+        for want in ({"start_timeout_minutes": 15, "release_timeout_minutes": 30}, dict.fromkeys(fields)):
+            slug = _name(ctx)
+            err, text, a = _mcp(ctx, "app_deploy", slug=slug, port=80, **{k: v for k, v in want.items() if v})
+            _named(apps, slug)
+            if err:
+                raise Fail(f"app_deploy of a new app with {want} answered {text[:300]}")
+            _, _, shown = _mcp(ctx, "app_get", app_id=a["app_id"])
+            kept = apps.call("GET", f"/{a['app_id']}")
+            if [{k: x.get(k, "not shown") for k in fields} for x in (shown, kept)] != [want, want]:
+                raise Fail(f"app_get shows {({k: shown.get(k, 'not shown') for k in fields})} and the API has {({k: kept.get(k) for k in fields})}, want {want}")
+            done += 1
+        slug = _name(ctx)
+        err, text, _ = _mcp(ctx, "app_deploy", slug=slug, port=80, start_timeout_minutes=16)
+        if not err or _named(apps, slug):
+            raise Fail(f"app_deploy with 16 minutes to start answered {text[:300]}")
+        ctx.metric("apps_mcp_time_limits_steps", done + 1)

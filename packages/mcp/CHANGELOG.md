@@ -19,6 +19,8 @@
   release that failed, say when its release command may have run.
 - `app_deploy` takes `start_cmd`, what an app starts with in place of its image's command, and `app_get` shows it. An API
   that cannot set it yet is told apart: the tool says so and changes nothing.
+- `app_deploy` takes `start_timeout_minutes` (1 to 15) and `release_timeout_minutes` (1 to 30), how long an app may take to start and
+  its release command to run, and `app_get` shows both. An API that cannot set them yet is told apart in the same way.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

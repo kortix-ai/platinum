@@ -467,16 +467,24 @@ const volumesSchema = firstIssue(z.record(
 const releaseCmdSchema = firstIssue(z.array(z.string().min(1).max(4096)).min(1).max(64).nullable());
 const startCmdSchema = firstIssue(z.array(z.string().max(4096)).min(1).max(64)
   .refine((cmd) => !/^(-|$)/.test(cmd[0] ?? ''), 'the first word is the program to run; it must not be empty or start with "-"').nullable());
-/** Only an API that can set it shows it in an app. One from before either refuses it or drops it without a word. */
-const NO_START_CMD = "start_cmd is not available yet on this API: the app starts with its image's own command";
-const refusesStartCmd = (e: unknown) => e instanceof PlatinumError && e.status === 400 && /^start_cmd: not available yet/.test(String((e.body as { error?: unknown } | null)?.error));
+const minutesSchema = (max: number) => z.number().int().min(1).max(max).nullable().optional();
+/** Settings that only an API that can set them shows in an app. One from before either refuses one or drops it without a word. */
+const NOT_YET = {
+  start_cmd: "start_cmd is not available yet on this API: the app starts with its image's own command",
+  start_timeout_minutes: 'start_timeout_minutes is not available yet on this API: the app has 3 minutes to start',
+  release_timeout_minutes: 'release_timeout_minutes is not available yet on this API: the release command has 5 minutes',
+} as const;
+type NotYet = keyof typeof NOT_YET;
+const LATER = Object.keys(NOT_YET) as NotYet[];
+const refusedYet = (e: unknown): NotYet | undefined => (e instanceof PlatinumError && e.status === 400
+  ? LATER.find((k) => String((e.body as { error?: unknown } | null)?.error).startsWith(`${k}: not available yet`)) : undefined);
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
 
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
   'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
-  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd',
+  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'start_timeout_minutes', 'release_timeout_minutes',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
 const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
@@ -543,6 +551,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   lines.push(`volumes: ${namesLine(mountNames(a))}`);
   lines.push(`release_cmd: ${a.release_cmd ? JSON.stringify(a.release_cmd) : 'none'}`);
   lines.push(`start_cmd: ${a.start_cmd ? JSON.stringify(a.start_cmd) : "the image's own"}`);
+  lines.push(`time to start: ${a.start_timeout_minutes ?? 3} min; for the release command: ${a.release_timeout_minutes ?? 5} min`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
@@ -582,7 +591,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command and its latest releases.",
+    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command, how long each may take, and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
@@ -601,7 +610,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
-        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, runtime_env: rt, build_env: bt, deployments,
+        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, start_timeout_minutes: a.start_timeout_minutes ?? null, release_timeout_minutes: a.release_timeout_minutes ?? null, runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
       return data?.volumes && Object.keys(data.volumes).length < mounts.length ? { ...r, structuredContent: { ...data, volumes_cut: true } } : r;
@@ -854,6 +863,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       start_cmd: startCmdSchema.optional().describe("What the app starts with in place of its image's command: the program and its arguments, "
         + 'word for word, not a shell line. Left out, an app keeps the one it has: app_get masks credentials in it, so do not send that back. '
         + "null: the image's own."),
+      start_timeout_minutes: minutesSchema(15).describe('Minutes the app may take to start before a release is given up (1-15). Left out, an app keeps what it has. null: the usual 3.'),
+      release_timeout_minutes: minutesSchema(30).describe('Minutes the release command may run (1-30). Left out, an app keeps what it has. null: the usual 5.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
@@ -868,17 +879,18 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
           if (a[k] !== undefined) (spec as unknown as Record<string, unknown>)[k] = a[k];
         }
         if (a.env) spec.runtime_env = a.env;
-        const r = await client.apps.create(spec, wait).catch((e) => { throw refusesStartCmd(e) ? refuse(`${NO_START_CMD}. Nothing was created: leave start_cmd out`) : e; });
+        const r = await client.apps.create(spec, wait).catch((e) => { const k = refusedYet(e); throw k ? refuse(`${NOT_YET[k]}. Nothing was created: leave ${k} out`) : e; });
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
         const deployment = refOf(r.deployment);
-        const ignored = !!a.start_cmd && r.start_cmd === undefined;
-        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...(ignored ? [`[${NO_START_CMD}]`] : [])],
-          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored ? { note: NO_START_CMD } : {}) }, ['env_keys']);
+        const ignored = LATER.filter((k) => a[k] != null && r[k] === undefined).map((k) => NOT_YET[k]);
+        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...ignored.map((note) => `[${note}]`)],
+          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored.length ? { note: ignored.join('; ') } : {}) }, ['env_keys']);
       }
       const app_id = a.app_id;
       if (a.slug !== undefined || a.region !== undefined) throw refuse('slug and region are set when an app is created; leave them out with app_id');
-      if (a.start_cmd !== undefined && (await client.apps.get(app_id)).start_cmd === undefined) throw refuse(`${NO_START_CMD}. Nothing was changed: leave start_cmd out`);
+      const later = LATER.filter((k) => a[k] !== undefined), now = later.length ? await client.apps.get(app_id) : null;
+      for (const k of later) if (now?.[k] === undefined) throw refuse(`${NOT_YET[k]}. Nothing was changed: leave ${k} out`);
       const patch: AppUpdateOptions = {};
       for (const k of ['port', ...SETTINGS] as const) {
         if (a[k] !== undefined) (patch as Record<string, unknown>)[k] = a[k];
