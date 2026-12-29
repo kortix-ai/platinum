@@ -6,7 +6,7 @@
   "claim": "One domain of an app sends its visitors to another with a 308 that keeps path and query, only while that one serves: 6 of 6 cases, where before every domain serves the app itself.",
   "metrics": [
     {
-      "name": "cases of a redirect: to the same address, before the app's password, target suspended, target removed, a loop, another app's target",
+      "name": "redirect: same address, before the password, target suspended, removed, in a loop, of another app",
       "unit": "cases",
       "before": 0,
       "after": 6,
@@ -26,7 +26,7 @@
     },
     {
       "id": "apps/api/src/apps/customDomainProxy.int.test.ts",
-      "kind": "int",
+      "kind": "integration",
       "command": "cd apps/api && bun test src/apps/customDomainProxy.int.test.ts",
       "without_change": "with main's proxy and route query 2 of the 3 new tests fail: status 200, want 308",
       "result": "pass",
