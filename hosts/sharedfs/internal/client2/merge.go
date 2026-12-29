@@ -332,7 +332,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	snap := map[string][]byte{}
 	pub := map[int][]span{}
 	full := map[int]bool{}
-	floor := fd.grown
+	floor := fd.grown // the size to ask for: what we wrote ends there (the file may be cut at metad)
 	f := fd.fh()
 	nfull := 0
 	var fresh []int
@@ -349,7 +349,6 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		if len(data) >= mergeMaxData || nfull >= mergeMaxChunks {
 			break
 		}
-		floor = max(floor, off+l)
 		if !fd.holes[i] && l == cs && fd.spanFull(i) { // a short last chunk goes as a delta: the file may be longer at metad
 			sha, ok := fd.wbTake(i)
 			switch {
@@ -368,6 +367,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 			ents = append(ents, wire2.PatchEnt{I: i, S: sha})
 			full[i] = true
+			floor = max(floor, off+l)
 		} else {
 			e := wire2.PatchEnt{I: i, M: true}
 			if !fd.holes[i] { // a chunk only zero-filled keeps the other writers' bytes
@@ -377,6 +377,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 						continue
 					}
 					e.R = append(e.R, a, b)
+					floor = max(floor, off+b)
 					p := len(data)
 					data = append(data, make([]byte, b-a)...)
 					if _, err := f.ReadAt(data[p:], off+a); err != nil && err != io.EOF {
@@ -390,6 +391,9 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	}
 	if len(ents) == 0 {
 		return 0
+	}
+	if i := ents[len(ents)-1].I; int64(i)*cs >= floor { // zeros before a write that the next publish carries
+		floor = int64(i)*cs + min(cs, fd.size-int64(i)*cs)
 	}
 	for i := range pub { // writes from here on start new ranges
 		delete(fd.spans, i)
