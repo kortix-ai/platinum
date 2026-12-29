@@ -667,6 +667,7 @@ func (fd *fileData) fetch(idx []int) error {
 		return nil
 	}
 	defer track("c:fetch").done()
+	listed := !fd.shasKnown
 	if err := fd.ensureShas(); err != nil {
 		return err
 	}
@@ -676,8 +677,8 @@ func (fd *fileData) fetch(idx []int) error {
 	var first error
 	sem := make(chan struct{}, 8)
 	for _, i := range idx {
-		if i >= len(fd.shas) || i < len(fd.present) && fd.present[i] {
-			continue // beyond the base version: hole (zeros), or it is the version's after all
+		if i >= len(fd.shas) || listed && i < len(fd.present) && fd.present[i] {
+			continue // beyond the base version: hole (zeros), or the list says that it is the version's
 		}
 		sem <- struct{}{}
 		wg.Add(1)
