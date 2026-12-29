@@ -27,7 +27,7 @@ beforeAll(() => {
         if (ws.data.app === 'app_revoked') { ws.send(JSON.stringify({ type: 'ended', reason: 'access' })); ws.close(1000); }
         if (ws.data.app === 'app_failed') ws.close(1011, 'no host');
         if (ws.data.app === 'app_restarts') ws.close(1012, 'server restarting');
-        if (ws.data.app === 'app_lost') ws.terminate();
+        if (ws.data.app === 'app_lost') setTimeout(() => ws.terminate(), 300);
         if (ws.data.app === 'app_later') { ws.send(JSON.stringify({ type: 'ended', reason: 'something new' })); ws.close(1000); }
       },
       message(ws, m) {
