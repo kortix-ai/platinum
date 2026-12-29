@@ -182,7 +182,7 @@ export type Acting = {
   unmake(): Promise<void>;
   /** Take the app's custom domains from it, and return them: they are written where its row is. */
   dropDomains(): Promise<string[]>;
-  /** Revoke the API keys that were for this app alone, once it is deleted (keys.ts). */
+  /** Revoke the API keys that are bound to this app, once it is deleted (keys.ts). */
   endKeys(): Promise<EndedKey[]>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;

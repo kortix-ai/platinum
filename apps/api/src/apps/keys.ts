@@ -11,10 +11,10 @@ import { apps } from './schema';
 /**
  * The scope set with every `app:<slug>` turned into `app:<id>` of a live app of `orgId`. An id is never given to another
  * app, a slug is. Throws for an app that the organization does not have, and for a preview: it follows its pull request,
- * and a key for its app reaches it through that one.
+ * and a key for its app reaches it through that one. And for more than one app: a key is bound to one, and ends with it.
  */
 export async function resolveAppScopes(orgId: string, scopes: string[]): Promise<string[]> {
-  const out = new Set<string>();
+  const out = new Set<string>(), bound = new Set<string>();
   for (const scope of scopes) {
     const [, ref, read = ''] = /^app:([^:]+)(:read)?$/.exec(scope) ?? [];
     if (!ref) { out.add(scope); continue; }
@@ -23,18 +23,20 @@ export async function resolveAppScopes(orgId: string, scopes: string[]): Promise
     if (!app) throw new Error(`app scope "${scope}" names no app of this organization`);
     if (app.previewOf) throw new Error(`app scope "${scope}" names the preview of a pull request; name its app instead`);
     out.add(`app:${app.id}${read}`);
+    bound.add(app.id);
   }
+  if (bound.size > 1) throw new Error(`an app scope binds a key to one app, and this names ${bound.size}: make a key for each`);
+  if (bound.size && out.size > 1) throw new Error('name the app once: app:<id> to change it, or app:<id>:read to only read it');
   return [...out];
 }
 
 export type EndedKey = { id: string; prefix: string };
 
-/** Revoke the keys that name this app, which `g` has just deleted, and no other app that is still there. */
+/** Revoke the keys that are bound to this app, which `g` has just deleted. */
 export async function endKeysOf(g: Tx, app: { id: string; orgId: string }): Promise<EndedKey[]> {
   const ended = await g.update(apiKeys).set({ revokedAt: new Date() }).where(and(
     eq(apiKeys.orgId, app.orgId), isNull(apiKeys.revokedAt),
     sql`(${apiKeys.scopes} @> ${JSON.stringify([`app:${app.id}`])}::jsonb OR ${apiKeys.scopes} @> ${JSON.stringify([`app:${app.id}:read`])}::jsonb)`,
-    sql`NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${apiKeys.scopes}) named JOIN ${apps} a ON a.id = split_part(named, ':', 2) WHERE a.org_id = ${app.orgId} AND a.deleted_at IS NULL)`,
   )).returning({ id: apiKeys.id, prefix: apiKeys.prefix });
   await recordAuthInvalidations(g, ended.map((k) => authCacheKey.apiKey(k.prefix)));
   return ended;

@@ -5,7 +5,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import type postgres from 'postgres';
 import { createHash, randomBytes } from 'node:crypto';
 import { ulid } from 'ulid';
-import { OPEN, appKeyRefusal, scopedApps, sourceOutOfScope } from './appScope';
+import { OPEN, appKeyRefusal, boundApp, sourceOutOfScope } from './appScope';
 import { K, patchOrgOverride, resetConfig, setConfig } from './config';
 import { terminalScopeAllowed } from './scopes';
 import { encrypt } from './secrets';
@@ -21,13 +21,16 @@ const restoreStorage = useFakeObjectStorage();
 let pg: ReturnType<typeof postgres>;
 let srv: { port: number; stop?: (force?: boolean) => void };
 let routes: { method: string; path: string }[] = [];
+const FLAGS = [K.APPS_ENABLED, K.AGENTS_ENABLED, K.BROWSERS_ENABLED, K.INFERENCE_ENABLED, K.RUNNERS_ENABLED, ...Object.entries(K).filter(([name]) => /^COMPAT_.*_ENABLED$/.test(name)).map(([, key]) => key)];
 let ORG = '', OTHER = '', write = '', read = '', full = '';
 /** A person of the organization, who made the keys. */
 const MAKER = { id: `usr_${ulid()}`, email: `maker-${ulid().toLowerCase()}@example.test` };
 const A = `app_${ulid()}`, B = `app_${ulid()}`, THEIRS = `app_${ulid()}`;
 
-const call = (token: string, method: string, path: string, body?: unknown) => fetch(`http://127.0.0.1:${srv.port}${path}`, {
-  method, redirect: 'manual', headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+/** What a compatible API reads its key from, in place of the Authorization header. */
+const KEY_HEADERS = ['x-api-key', 'x-pt-api-key', 'x-goog-api-key', 'x-bb-api-key', 'steel-api-key', 'x-browser-use-api-key', 'anchor-api-key', 'x-access-token'];
+const call = (token: string, method: string, path: string, body?: unknown, more: Record<string, string> = {}) => fetch(`http://127.0.0.1:${srv.port}${path}`, {
+  method, redirect: 'manual', headers: { authorization: `Bearer ${token}`, ...more, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
   body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20_000),
 });
 async function keyOf(scopes: string[]): Promise<string> {
@@ -46,12 +49,13 @@ beforeAll(async () => {
   await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at) VALUES (${MAKER.id}, 'Maker', ${MAKER.email}, true, now(), now())`;
   for (const org of [ORG, OTHER]) await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${`mem_${ulid()}`}, ${org}, ${MAKER.id}, 'owner', now())`;
   await appOf(ORG, A); await appOf(ORG, B); await appOf(OTHER, THEIRS);
-  await setConfig(K.APPS_ENABLED, true, 'app-key-test');
+  // What is off answers everybody alike, and shows nothing.
+  for (const flag of FLAGS) await setConfig(flag, true, 'app-key-test');
   await patchOrgOverride(ORG, { set: { apps: true } }, 'app-key-test');
   write = await keyOf([`app:${A}`]); read = await keyOf([`app:${A}:read`]); full = await keyOf(['*']);
   const server = await import('./server');
   srv = server.default as any;
-  routes = server.serverRoutes().filter((r) => r.method !== 'ALL' || !r.path.endsWith('*')).map(({ method, path }) => ({ method, path }));
+  routes = server.serverRoutes().map(({ method, path }) => ({ method, path }));
 }, 90_000);
 
 afterAll(async () => {
@@ -65,49 +69,67 @@ afterAll(async () => {
     await pg`DELETE FROM git_connections WHERE org_id = ${ORG}`;
     await pg`DELETE FROM bauth_user WHERE id = ${MAKER.id}`;
     await patchOrgOverride(ORG, { unset: ['apps'] }, 'app-key-test').catch(() => {});
-    await resetConfig(K.APPS_ENABLED, 'app-key-test').catch(() => {});
+    for (const flag of FLAGS) await resetConfig(flag, 'app-key-test').catch(() => {});
     await cleanupOrg(pg, ORG); await cleanupOrg(pg, OTHER);
   } finally { await pg.end(); }
 });
 
 /** A route's address with something in each of its parameters: the app under /v1/apps, and what is nowhere else. */
 const at = (path: string, id: string) => path.replace(/:([A-Za-z_]+)(\{[^}]*\})?\??/g, (_, name) => (name === 'id' && path.startsWith('/v1/apps/') ? id : 'x1')).replaceAll('*', 'x1');
-const OPENED = new Set(OPEN.map(([method, path]) => `${method} ${path}`));
+/** The open routes that name no app, each with what this key and the one that only reads are answered there, and why it may be open. */
+const NAMES_NO_APP: Record<string, [write: number, read: number, why: string]> = {
+  'GET /v1/auth/me': [200, 200, 'which organization the key is of'],
+  'GET /v1/apps': [200, 200, 'its own app alone: the next test'],
+  'POST /v1/apps/static/presign': [200, 403, 'where to upload a site to: a key of the organization\'s store, and no app'],
+  'POST /v1/templates/from-build/presign': [200, 403, 'where to upload a build to: the same'],
+};
+/** What is answered neither with a refusal nor as a key that nobody made is. */
+const SAYS_MORE: Record<string, string> = {
+  // The tools behind it call /v1 as the key, and get what it gets there.
+  'GET /mcp': '405 method_not_allowed', 'POST /mcp': '406 ', 'PUT /mcp': '405 method_not_allowed', 'PATCH /mcp': '405 method_not_allowed', 'DELETE /mcp': '405 method_not_allowed',
+};
 
-dbTest('of all routes of the server only those of the list let such a key in, and those only for its own app', async () => {
-  expect(routes.length).toBeGreaterThan(400);
-  // An entry of the list that names no route would open the next one of that name.
-  const there = new Set(routes.map((r) => `${r.method} ${r.path}`));
-  expect([...OPENED].filter((r) => !there.has(r))).toEqual([]);
+dbTest('every route of the server is asked: only those of the list let such a key in, and those only for its own app', async () => {
+  // A route that the router has for every method is asked with each of them; so is what stands before a group of routes.
+  const all = [...new Set(routes.flatMap((r) => (r.method === 'ALL' ? ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] : [r.method]).map((method) => `${method} ${r.path}`)))];
+  const open = OPEN.map(([method, path]) => `${method} ${path}`);
+  // An entry of the list that names no route would open the next one of that name. One that names no app says why it may.
+  expect(open.filter((r) => !all.includes(r))).toEqual([]);
+  expect(open.filter((r) => !r.includes('/:id')).sort()).toEqual(Object.keys(NAMES_NO_APP).sort());
 
-  const nobodys = `pt_live_nobody_${'0'.repeat(32)}`, wrong: Record<string, unknown> = {};
-  const asked = async (token: string, method: string, path: string) => {
-    const r = await call(token, method, path);
+  const nobodys = `pt_live_nobody_${'0'.repeat(32)}`, wrong: Record<string, unknown> = {}, asked = new Set<string>();
+  const ask = async (token: string, method: string, path: string) => {
+    const r = await call(token, method, path, undefined, Object.fromEntries(KEY_HEADERS.map((h) => [h, token])));
     return `${r.status} ${((await r.json().catch(() => null)) as any)?.code ?? ''}`;
   };
-  const todo = routes.flatMap((r) => (r.method === 'ALL' ? ['GET', 'POST'] : [r.method]).map((method) => [method, r.path] as const));
-  const ask = async ([method, path]: readonly [string, string]) => {
-    const name = `${method} ${path}`;
-    if (OPENED.has(name)) {
-      if (!path.includes(':id')) return;
+  const walk = async (name: string) => {
+    const [method, path] = name.split(' ') as [string, string];
+    asked.add(name);
+    if (NAMES_NO_APP[name]) {
+      const got = [await ask(write, method, path), await ask(read, method, path)].map((a) => Number(a.slice(0, 3)));
+      if (`${got}` !== `${NAMES_NO_APP[name]!.slice(0, 2)}`) wrong[name] = got;
+      return;
+    }
+    if (open.includes(name)) {
       for (const id of [B, THEIRS, `app_${ulid()}`]) {
-        const got = await asked(write, method, at(path, id));
+        const got = await ask(write, method, at(path, id));
         if (got !== '403 app_out_of_scope') wrong[name] = got;
       }
       return;
     }
     // Refused, or answered as a key that nobody made is: it says nothing there, and gets nothing for it.
     for (const token of [write, read]) {
-      const got = await asked(token, method, at(path, A));
+      const got = await ask(token, method, at(path, A));
       if (got.startsWith('403 ')) continue;
       // A public form that has had enough of this address says so to whoever asks next.
-      const theirs = await asked(nobodys, method, at(path, A));
+      const theirs = await ask(nobodys, method, at(path, A));
       if (got !== theirs && !theirs.startsWith('429 ')) wrong[name] = got;
     }
   };
-  await Promise.all(Array.from({ length: 8 }, async () => { for (let next = todo.shift(); next; next = todo.shift()) await ask(next); }));
-  // The tools behind /mcp call /v1 as the key, and get what it gets there.
-  expect(wrong).toEqual({ 'GET /mcp': '405 method_not_allowed', 'POST /mcp': '406 ' });
+  const todo = [...all];
+  await Promise.all(Array.from({ length: 8 }, async () => { for (let next = todo.shift(); next; next = todo.shift()) await walk(next); }));
+  expect(wrong).toEqual(SAYS_MORE);
+  expect(all.filter((r) => !asked.has(r))).toEqual([]);
 }, 300_000);
 
 dbTest('it sees its app and no other, and changes it only when it may', async () => {
@@ -145,10 +167,12 @@ async function previewOfA(): Promise<string> {
 }
 
 dbTest('who holds everything makes one, by id or by name, and it is for that app from then on', async () => {
-  const by = await made(full, [`app:${slugOf(A)}`, `app:${B}:read`]);
-  expect([by.status, by.scopes]).toEqual([200, [`app:${A}`, `app:${B}:read`]]);
-  expect((await call(by.token, 'GET', `/v1/apps/${A}`)).status).toBe(200);
-  expect((await call(by.token, 'PATCH', `/v1/apps/${B}`, { name: 'x' })).status).toBe(403);
+  const by = await made(full, [`app:${slugOf(A)}`]), reads = await made(full, [`app:${slugOf(B)}:read`]);
+  expect([by.status, by.scopes, reads.status, reads.scopes]).toEqual([200, [`app:${A}`], 200, [`app:${B}:read`]]);
+  expect((await call(by.token, 'PATCH', `/v1/apps/${A}`, { name: 'x' })).status).toBe(200);
+  expect([(await call(reads.token, 'GET', `/v1/apps/${B}`)).status, (await call(reads.token, 'PATCH', `/v1/apps/${B}`, { name: 'x' })).status]).toEqual([200, 403]);
+  // The app once by its name and once by its id is one app.
+  expect((await made(full, [`app:${slugOf(A)}`, `app:${A}`])).scopes).toEqual([`app:${A}`]);
   // The name goes to another app: the key does not go with it.
   await pg`UPDATE apps SET slug = ${`${slugOf(A)}-was`} WHERE id = ${A}`;
   await pg`UPDATE apps SET slug = ${slugOf(A)} WHERE id = ${B}`;
@@ -161,6 +185,7 @@ dbTest('who holds everything makes one, by id or by name, and it is for that app
   for (const [scopes, says] of [
     [[`app:${THEIRS}`], 'names no app'], [[`app:${slugOf(THEIRS)}`], 'names no app'], [['app:app_nowhere'], 'names no app'], [[`app:${preview}`], 'pull request'],
     [[`app:${A}`, 'apps:read'], 'cannot be combined'], [['*', `app:${A}`], 'cannot be combined'],
+    [[`app:${slugOf(A)}`, `app:${B}`], 'binds a key to one app, and this names 2'], [[`app:${A}`, `app:${B}:read`], 'binds a key to one app'], [[`app:${A}`, `app:${slugOf(A)}:read`], 'name the app once'],
   ] as const) {
     const no = await made(full, [...scopes]);
     expect([no.status, no.code, no.error]).toEqual([400, 'bad_scope', expect.stringContaining(says)]);
@@ -177,30 +202,28 @@ dbTest('a trust for a CI gives a key for one app, when who makes the trust holds
   const ok = await trust(full, [`app:${slugOf(A)}`]);
   expect([ok.status, (ok.trust ?? ok).scopes]).toEqual([expect.any(Number), [`app:${A}`]]);
   expect(ok.status).toBeLessThan(300);
-  expect((await trust(full, [`app:${THEIRS}`])).status).toBe(400);
+  for (const scopes of [[`app:${THEIRS}`], [`app:${A}`, `app:${B}`]]) expect((await trust(full, scopes)).status).toBe(400);
   for (const token of [write, await keyOf(['apps:write'])]) expect((await trust(token, [`app:${A}`])).status).toBe(403);
 }, 60_000);
 
-dbTest('the key ends with the last of its apps, and works for no other organization', async () => {
+dbTest('the key ends with its app, and works for no other organization', async () => {
   const [one, two] = [`app_${ulid()}`, `app_${ulid()}`];
   await appOf(ORG, one); await appOf(ORG, two);
-  const alone = await made(full, [`app:${one}`]), reads = await made(full, [`app:${one}:read`]), both = await made(full, [`app:${one}`, `app:${two}`]), others = await made(full, [`app:${two}`]);
+  const writes = await made(full, [`app:${one}`]), reads = await made(full, [`app:${one}:read`]), others = await made(full, [`app:${two}`]);
   const status = async (key: { token: string }, id = one) => (await call(key.token, 'GET', `/v1/apps/${id}`)).status;
-  expect([await status(alone), await status(reads), await status(both), await status(both, two)]).toEqual([200, 200, 200, 200]);
+  expect([await status(writes), await status(reads), await status(others, two)]).toEqual([200, 200, 200]);
   const gone = async () => new Set((await pg`SELECT id FROM api_keys WHERE org_id = ${ORG} AND revoked_at IS NOT NULL`).map((r) => r.id));
 
   expect((await call(full, 'DELETE', `/v1/apps/${one}`)).status).toBe(200);
   // At once, though they were just used: revoked, not only without an app.
-  expect([await status(alone), await status(reads), await status(both), await status(both, two), await status(others, two)]).toEqual([401, 401, 404, 200, 200]);
-  expect(await gone()).toEqual(new Set([alone.id, reads.id]));
-  expect((await pg`SELECT cache_key FROM auth_invalidations`).filter((r) => [alone, reads].some((k) => String(r.cache_key).includes(k.token.slice(0, 16)))).length).toBe(2);
+  expect([await status(writes), await status(reads), await status(others, two)]).toEqual([401, 401, 200]);
+  expect(await gone()).toEqual(new Set([writes.id, reads.id]));
+  expect((await pg`SELECT cache_key FROM auth_invalidations`).filter((r) => [writes, reads].some((k) => String(r.cache_key).includes(k.token.slice(0, 16)))).length).toBe(2);
 
   // An app that went to another organization is that one's.
   await pg`UPDATE apps SET org_id = ${OTHER} WHERE id = ${two}`;
-  expect([await status(both, two), await status(others, two)]).toEqual([404, 404]);
+  expect(await status(others, two)).toBe(404);
   await pg`UPDATE apps SET org_id = ${ORG} WHERE id = ${two}`;
-  expect((await call(full, 'DELETE', `/v1/apps/${two}`)).status).toBe(200);
-  expect(await gone()).toEqual(new Set([alone.id, reads.id, both.id, others.id]));
   expect((await made(full, [`app:${one}`])).error).toContain('names no app');
   expect((await pg`SELECT 1 FROM api_keys WHERE org_id = ${ORG} AND scopes @> '["*"]'::jsonb AND revoked_at IS NULL`).length).toBeGreaterThan(0);
 }, 60_000);
@@ -282,15 +305,14 @@ test('a stored connection is for the repository that the app has it for', () => 
 });
 
 test('what such a key holds is read from its tokens alone', () => {
-  const held = (...scopes: string[]) => { const a = scopedApps(scopes); return a && [...a]; };
-  expect(held('apps:write')).toBeNull();
-  expect(held('*')).toBeNull();
-  expect(held('app:app_1:read', 'app:app_1', 'app:app_2:read')).toEqual([['app_1', 'write'], ['app_2', 'read']]);
-  expect(held('app:app_1', 'app:app_1:read')).toEqual([['app_1', 'write']]);
-  // One that names nothing, or comes with what no such key is given, opens no more for it.
-  for (const bad of [['app:'], ['app:app_1:write'], ['app::read']]) expect(held(...bad)).toEqual([]);
-  expect(held('sandboxes:*', 'app:app_1')).toEqual([['app_1', 'write']]);
-  expect(appKeyRefusal(new Map(), 'GET', '/v1/apps')).toBeNull();
-  expect(appKeyRefusal(new Map(), 'GET', '/v1/apps/app_1')?.code).toBe('app_out_of_scope');
+  const held = (...scopes: string[]) => boundApp(scopes);
+  expect([held('apps:write'), held('*'), held(), boundApp(undefined)]).toEqual([null, null, null, null]);
+  expect([held('app:app_1'), held('app:app_1:read')]).toEqual([{ id: 'app_1', may: 'write' }, { id: 'app_1', may: 'read' }]);
+  // One that names no app, or more than one, is still such a key, and opens none.
+  for (const bad of [['app:'], ['app:app_1:write'], ['app::read'], ['app:app_1', 'app:app_2'], ['app:app_1:read', 'app:app_1']]) expect(held(...bad)).toEqual({ id: '', may: 'read' });
+  // What comes with it and no such key is given opens no more for it.
+  expect([held('sandboxes:*', 'app:app_1'), held('*', 'app:app_1:read')]).toEqual([{ id: 'app_1', may: 'write' }, { id: 'app_1', may: 'read' }]);
+  expect(appKeyRefusal(held('app:')!, 'GET', '/v1/apps')).toBeNull();
+  expect(appKeyRefusal(held('app:')!, 'GET', '/v1/apps/app_1')?.code).toBe('app_out_of_scope');
   expect(terminalScopeAllowed({ role: 'org', scopes: ['app:app_1'] })).toBe(false);
 });

@@ -10,7 +10,7 @@
 // Stored by volume id, never by name: a rename must not change what the next
 // release or a rollback mounts.
 import type { AuthCtx } from '../auth';
-import { mayChangeApp, scopedApps } from '../appScope';
+import { boundApp, mayChangeApp } from '../appScope';
 import { orgVolumesEnabled, volLimits } from '../config';
 import { canonicalJson } from '../idempotency';
 import { mountScopeAllowed, parseSandboxVolumes, privateMountRefusal, type MountSpec } from '../vol/mounts';
@@ -84,7 +84,7 @@ const insufficient = (required: string) =>
 export function volumeScopeRefusal(auth: AuthCtx, volumes: AppVolumesMap | null | undefined, app?: Mounting): AppVolumeRefusal | null {
   const required = volumeScopeNeeded(volumes);
   if (!required) return null;
-  if (scopedApps(auth.scopes)) return app && mayChangeApp(auth, app.id) && sameVolumes(volumes, app.volumes) ? null : notItsVolumes();
+  if (boundApp(auth.scopes)) return app && mayChangeApp(auth, app.id) && sameVolumes(volumes, app.volumes) ? null : notItsVolumes();
   if (!mountScopeAllowed(auth, specsOf(volumes))) return insufficient(required);
   // A key confined to some volumes holds no apps scope (scopes.ts
   // normalizeScopes); checked again here so an older key cannot mount around it.
@@ -99,7 +99,7 @@ const sameVolumes = (a: AppVolumesMap | null | undefined, b: AppVolumesMap | nul
 const notItsVolumes = () => new AppVolumeRefusal(403, { error: 'an API key bound to an app runs it with the volumes that it has now, and cannot change them', code: 'insufficient_scope', required: 'volumes:write' });
 /** The refusal of an action by such a key that would leave the app with other volumes than it has, or null. */
 export const volumesChangeRefusal = (auth: AuthCtx, app: Mounting, next: AppVolumesMap | null | undefined): AppVolumeRefusal | null =>
-  (scopedApps(auth.scopes) && !sameVolumes(app.volumes, next) ? notItsVolumes() : null);
+  (boundApp(auth.scopes) && !sameVolumes(app.volumes, next) ? notItsVolumes() : null);
 
 const notShared = (volume: string) => new AppVolumeRefusal(400, {
   error: 'writable mounts on apps require a shared (sharedfs) volume so blue-green deploys can mount both VMs during switchover; use a sharedfs volume or set read_only: true',
