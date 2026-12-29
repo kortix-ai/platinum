@@ -286,7 +286,9 @@ func (c *Client) startDeleg(t *dlockTable, ino uint64) {
 		c.vlogf("lock ino=%d: not served under lease dir=%d: errno %d %s", ino, l.dir, errno, detail(respOf(r)))
 		return
 	}
-	c.lockBarrier(ino) // as a grant at metad does
+	if c.lockBarrier(ino) != 0 { // as a grant at metad does
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.files[ino] != nil || l.dlEnded || !t.mayStart(ino, c) || c.leaseFor(c.parentOf(ino)) != l || !l.usableNow() {
