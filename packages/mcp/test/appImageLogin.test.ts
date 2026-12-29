@@ -1,0 +1,37 @@
+// App tools for the login of an image's registry, over the real MCP protocol against a route-table fetch.
+import { expect, it } from 'bun:test';
+import { Platinum } from '@platinum-dev/sdk';
+import { callTool, connectServer, routeMock } from './helpers.js';
+import { ALL_PERMISSIONS } from '../src/server.js';
+
+const image = 'r.example.com/acme/web:1', token = 'giga-mark';
+const app = {
+  id: 'app_1', orgId: 'org_1', slug: 'web', name: null, source: { kind: 'image', image, username: 'robot', has_token: true }, port: 3000, healthPath: '/', health_allow_auth: false,
+  cpu: null, ramMb: null, diskGb: null, region: null, currentDeploymentId: 'dpl_1', currentSandboxId: 'sbx_1', state: 'running', health: 'healthy',
+  url: 'https://web.apps.test/', runtime_env: {}, build_env: {}, buildEnv: {}, access_mode: 'public', has_access_secret: false, sleep_after_minutes: null,
+  auto_deploy: true, auto_deploy_paused_by: null, stopped_at: null, volumes: {}, release_cmd: null, start_cmd: null, deployments: [],
+  createdAt: '2026-12-21T00:00:00Z', createdBy: null, updatedAt: '2026-12-21T00:00:00Z', deletedAt: null,
+};
+
+it('app_deploy sends the login as given, app_get says who it is, and no answer or refusal says the token', async () => {
+  let refuse = false;
+  const change = () => (refuse ? { status: 400, json: { error: `bad ${token}`, code: 'bad_source' } } : { status: 200, json: { ...app, deployment: { id: 'dpl_3', seq: 3, status: 'queued' } } });
+  const m = routeMock([
+    { method: 'GET', path: '/v1/apps/app_1', respond: () => ({ json: app }) },
+    { method: 'PATCH', path: '/v1/apps/app_1', respond: change }, { method: 'POST', path: '/v1/apps/app_1/deploy', respond: change }, { method: 'POST', path: '/v1/apps', respond: change },
+  ]);
+  const { client, close } = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }), { permissions: [...ALL_PERMISSIONS], toolsets: ['apps'] });
+  const said: string[] = [], call = async (name: string, args: object) => { const r = await callTool(client, name, args as any); said.push(JSON.stringify(r)); return r; };
+  const source = { kind: 'image', image, username: 'robot', token };
+  expect((await call('app_deploy', { slug: 'web', port: 3000, source })).isError).toBeFalsy();
+  expect((await call('app_deploy', { app_id: 'app_1', source })).isError).toBeFalsy();
+  expect((await call('app_deploy', { app_id: 'app_1', source: { kind: 'image', image, token: null } })).isError).toBeFalsy();
+  const sent = m.calls.filter((c) => c.method !== 'GET').map((c) => (c.body as any).source);
+  expect(sent).toEqual([source, source, { kind: 'image', image, token: null }]);
+  expect((await call('app_get', { app_id: 'app_1' })).text).toContain(`image ${image} (signs in as robot, its password is stored)`);
+  refuse = true;
+  expect((await call('app_deploy', { app_id: 'app_1', source })).isError).toBe(true);
+  expect((await call('app_deploy', { app_id: 'app_1', source: { ...source, token: `${token}${'x'.repeat(5000)}` } })).isError).toBe(true);
+  expect(said.join('')).not.toContain(token);
+  await close();
+});

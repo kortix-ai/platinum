@@ -63,7 +63,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   release_not_live: 'the release did not go live',
   not_found: 'not found: the app, release or item was deleted, or the id is wrong (app_list)',
   bad_request: 'the request was refused: check the arguments',
-  bad_source: 'the source cannot be built: check the image, repository, branch or build context',
+  bad_source: 'the source cannot be built: check the image and its login, repository, branch or build context',
   floating_tag_rejected: 'the image must be pinned: a tag other than latest, or a digest',
   no_source: 'the app has nothing to deploy yet: pass source',
   no_release: 'the app has no live release yet: deploy it first',
@@ -448,7 +448,12 @@ const repoSchema = z.string().min(1).max(512).superRefine((v, ctx) => {
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
 });
 const sourceSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: z.string().min(1).max(512).describe('A pinned image: a tag other than latest, or a digest.') }),
+  z.object({
+    kind: z.literal('image'), image: z.string().min(1).max(512).describe('A pinned image: a tag other than latest, or a digest.'),
+    username: z.string().min(1).max(256).optional().describe('The user name for its registry, when that asks for a login. Goes with token.'),
+    token: z.string().min(1).max(4096).nullable().optional().describe('The password or access token of username. Never shown again. '
+      + 'Left out, an app keeps the login it has for the same repository. null: it has none any more.'),
+  }),
   z.object({
     kind: z.literal('git'),
     repo: repoSchema.describe('An http(s) git URL, without credentials: a private repository needs connection_id.'),
@@ -510,7 +515,7 @@ export function envDelta(set: Record<string, AppEnvEdit> = {}, unset: string[] =
 
 function sourceLine(s: AppInfo['source'] | undefined): string {
   if (!s) return 'no source';
-  if (s.kind === 'image') return s.image ? `image ${s.image}` : 'no source yet';
+  if (s.kind === 'image') return s.image ? `image ${s.image}${s.has_token ? ` (signs in as ${s.username}, its password is stored)` : ''}` : 'no source yet';
   if (s.kind === 'git') return `git ${scrubRepoUrl(s.repo)}${s.ref ? `@${s.ref}` : ''}${s.subdir ? ` (${s.subdir})` : ''}`;
   return 'uploaded build context';
 }
