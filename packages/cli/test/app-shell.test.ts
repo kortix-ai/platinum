@@ -33,9 +33,9 @@ beforeAll(() => {
       message(ws, m) {
         const text = typeof m === 'string' ? m : new TextDecoder().decode(m);
         typed += text;
-        // As a terminal does: a Ctrl-D that comes while a command runs is lost to the shell.
+        // As a terminal does: a Ctrl-D that comes while a command runs does not end the shell, nor does one in a line that holds something.
         if (text.includes('sleep')) { busy = true; setTimeout(() => { busy = false; ws.send(new TextEncoder().encode('finished\n$ ')); }, 3_500); }
-        else if (text === '\x04' && !busy && typed.includes('sleep')) ws.close(1000);
+        else if (text === '\x15\x04' && !busy && typed.includes('sleep')) ws.close(1000);
         if (typed.includes('exit')) { ws.send(new TextEncoder().encode('bye')); ws.close(1000); }
       },
     },
@@ -76,7 +76,7 @@ test('what is piped into it is waited for to its end, also when a command takes 
   const at = Date.now(), r = await pt(['app_a'], 'sleep 3; echo finished');
   expect([r.code, r.out, Date.now() - at >= 3_500]).toEqual([0, '$ finished\n$ ', true]);
   // The last line had no newline.
-  expect(typed.startsWith('sleep 3; echo finished\n\x04')).toBe(true);
+  expect(typed.startsWith('sleep 3; echo finished\n\x15\x04')).toBe(true);
 }, 30_000);
 
 test('a shell that did not end by itself is an error, and it says what happened', async () => {

@@ -1468,6 +1468,9 @@ export type TerminalSays = {
 };
 
 const CTRL_D = Buffer.from([0x04]);
+/** Ctrl-D at the start of a line. One that came while a command ran is in the line as a character with some shells, and
+ *  in a line that holds something it ends nothing: Ctrl-U empties it. */
+const END_OF_INPUT = Buffer.from([0x15, 0x04]);
 /** Why a socket closed that was not closed by the end of its shell. */
 const lostShell = (code: number, reason: string) => (code === 1012 ? 'the API restarted, and the shell ended with it'
   : code === 1006 || code === 1005 ? 'the connection was lost, and what ran in the shell may have been cut off'
@@ -1523,14 +1526,14 @@ export async function attachTerminal(ctx: Ctx, id: string, wsUrl: string, { befo
     const armIdle = () => {
       if (isTTY) return;
       clearTimeout(idle);
-      // An app's shell is waited for. A Ctrl-D that comes while a command runs is lost to the shell, so it is sent again
-      // when output pauses: the prompt after the command is output.
-      idle = notice ? setTimeout(() => send(CTRL_D), 300) : setTimeout(() => cleanup(0), 2500);
+      // An app's shell is waited for. A Ctrl-D that comes while a command runs does not end the shell, so it is sent
+      // again when output pauses: the prompt after the command is output.
+      idle = notice ? setTimeout(() => send(END_OF_INPUT), 300) : setTimeout(() => cleanup(0), 2500);
     };
     const onEnd = () => {
       // As in a script, a last line without its newline is a line.
       if (notice && lastByte !== 0x0a) send(Buffer.from('\n'));
-      send(CTRL_D); armIdle();
+      send(notice ? END_OF_INPUT : CTRL_D); armIdle();
     };
     let silence: ReturnType<typeof setTimeout> | undefined;
     const heard = () => { if (!notice) return; clearTimeout(silence); silence = setTimeout(() => close(1006, ''), NO_PING_MS); };
