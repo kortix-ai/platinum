@@ -12,6 +12,7 @@ import { Ago, AppsProvider, AppUrl, Blank, LinkButton, LoadError, SourceMark, St
 import { AppPage } from './app-page';
 import { AllDeployments, GithubAccounts } from './across';
 import { FirstRun } from './first-run';
+import { allApps } from './all-apps';
 import { NewApp } from './new-app';
 import './apps.css';
 
@@ -45,7 +46,7 @@ const NewAppButton = () => <LinkButton variant="accent" href={appsHref({ page: '
 function AppsList({ login }: { login: string }) {
   const { api, ui } = useApps();
   const [q, setQ] = useState('');
-  const { data, error, reload } = useLive<App[]>('apps', async () => { const r = await api.get('/v1/apps', { quiet: true }); return Array.isArray(r) ? r : []; },
+  const { data, error, reload } = useLive<App[]>('apps', () => allApps(api),
     (rows) => rows?.some((a) => a.state === 'deploying') ? 4000 : 20_000);
 
   if (!data && error) return <LoadError what="your apps" error={error} retry={reload} />;
