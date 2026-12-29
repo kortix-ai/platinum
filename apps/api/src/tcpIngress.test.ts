@@ -307,7 +307,9 @@ function sinkGuest(start: number | Promise<void> = 0) {
 
 const pattern = (n: number) => { const u = new Uint8Array(n); for (let i = 0; i < n; i++) u[i] = (i * 7 + (i >> 9)) & 0xff; return u; };
 const concat = (cs: Uint8Array[]) => { const n = cs.reduce((a, c) => a + c.byteLength, 0); const u = new Uint8Array(n); let o = 0; for (const c of cs) { u.set(c, o); o += c.byteLength; } return u; };
-async function until(cond: () => boolean, ms = 5000) { for (const end = Date.now() + ms; !cond() && Date.now() < end;) await Bun.sleep(5); }
+async function until(what: string, cond: () => boolean, ms = 5000) {
+  for (const end = Date.now() + ms; !cond(); await Bun.sleep(5)) if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
+}
 
 test('a guest that writes 8 MiB and closes at once: the client still receives every byte, then EOF', async () => {
   const body = pattern(8 << 20);
@@ -382,13 +384,13 @@ test('an upload that is cut off reaches the guest as a reset; only one the playe
     const player = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
       open: send, drain: send, data() {}, close(_s, err: any) { end = err ? err.code : 'normal end'; },
     } });
-    await until(() => (whileOpening ? opening : budget.diagnostics().heldBytes > 0));
+    await (whileOpening ? until('the tunnel is opening', () => opening) : until('the edge holds bytes', () => budget.diagnostics().heldBytes > 0));
     const queued = budget.diagnostics().heldBytes > 0;
     cut(player, () => { bindings.length = 0; return ing.refresh(); });
-    await until(() => ing.stats().connections === 0);   // the control plane has noticed
+    await until('the control plane has noticed', () => ing.stats().connections === 0);
     cutDone.resolve();
-    await until(() => got.closed && end !== '');
-    return { queued, guest: got.end, player: end };
+    await until('both ends have closed', () => got.closed && end !== '');
+    return { opening, queued, guest: got.end, player: end };
   };
   const reset = (player: any) => player.terminate();
   expect({
@@ -396,8 +398,8 @@ test('an upload that is cut off reaches the guest as a reset; only one the playe
     playerResetWhileTheTunnelOpens: await cutOff(reset, true),
     exposureRemoved: await cutOff((_player, unexpose) => unexpose()),
   }).toMatchObject({
-    playerReset: { queued: true, guest: 'ECONNRESET' },
-    playerResetWhileTheTunnelOpens: { queued: false, guest: 'ECONNRESET' },
+    playerReset: { opening: false, queued: true, guest: 'ECONNRESET' },
+    playerResetWhileTheTunnelOpens: { opening: true, queued: false, guest: 'ECONNRESET' },
     exposureRemoved: { queued: true, guest: 'ECONNRESET', player: 'ECONNRESET' },
   });
 }, 20_000);
