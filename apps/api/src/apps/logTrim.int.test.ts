@@ -77,9 +77,13 @@ beforeAll(async () => {
   // Every pass looks at every VM, however long `docker exec` took.
   Object.assign(LOG_TRIM, { rest: 0, maxBytes: 16 * MIB, keepBytes: 8 * MIB });
 });
-afterEach(async () => { for (const id of made.splice(0)) { await rig.call('DELETE', `/${id}`); await rig.settled(id); } });
-afterAll(async () => {
+afterEach(async () => {
+  // First, as their apps write some 45 MB a second until they are stopped.
   if (containers.size) await sh(['docker', 'rm', '-f', ...containers.values()]);
+  containers.clear();
+  for (const id of made.splice(0)) { await rig.call('DELETE', `/${id}`); await rig.settled(id); }
+});
+afterAll(async () => {
   if (DB_READY && !why) await rig.down();
   await pg.end();
 });
@@ -97,12 +101,16 @@ const live = async () => {
 const APP = `n=0; while :; do while [ -e /hold ]; do touch /held; sleep .05; done; rm -f /held
 awk -v s=$n 'BEGIN { for (i = s; i < s + 40000; i++) printf "%099d\\n", i }'; n=$((n + 40000)); sleep .05; done`;
 
+/** For when this process is killed and stops none: how long a container lives after its start, longer than a test may take, and how large a file in it gets, far more than a test needs. */
+const LIMIT = { seconds: 150, bytes: 1024 * MIB };
+let started = 0;
+
 class Vm {
   constructor(readonly app: string, readonly id: string, readonly c: string) {}
   static async live(image: string): Promise<Vm> {
-    const { app, id } = await live(), c = `log-trim-${process.pid}-${containers.size}`;
+    const { app, id } = await live(), c = `log-trim-${process.pid}-${started++}`;
     containers.set(id, c);
-    expect((await sh(['docker', 'run', '-d', '--name', c, '--network', 'none', image, 'sleep', '3600'])).exit_code).toBe(0);
+    expect((await sh(['docker', 'run', '-d', '--rm', '--name', c, '--network', 'none', '--ulimit', `fsize=${LIMIT.bytes}`, image, 'sleep', `${LIMIT.seconds}`])).exit_code).toBe(0);
     return new Vm(app, id, c);
   }
   async in(script: string): Promise<string> {
