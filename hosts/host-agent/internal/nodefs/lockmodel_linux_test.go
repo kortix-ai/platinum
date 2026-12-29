@@ -107,6 +107,7 @@ type mGuest struct {
 	lease uint8 // the lease of the directory it holds, 0: none
 	sole  uint8 // lockCache
 	used  int8  // places taken
+	read  bool  // the agent sent a READ on since it passed the last answer to a WRITE on
 }
 
 const (
@@ -145,8 +146,9 @@ type lockModel struct {
 	oneHost  bool // both guests are on the same host
 	alone    bool // guest B does nothing
 	// The sandbox's agent passes the answer to a write on only when the page
-	// holds what was written, or is gone. Not built yet: see
-	// TestLockModelOwnWriteIsStillOpen.
+	// holds what was written, or is gone. It looks only if it sent a READ on
+	// since the last such answer, and waits for those that are still out. Not
+	// part of these changes: see TestLockModelOwnWriteIsStillOpen.
 	agent             bool
 	tries             bool // locks are asked for without waiting (SETLK), again and again
 	places            int8
@@ -462,7 +464,8 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 				does("asks for the page", func(_ *world, p *mProg, g *mGuest) { g.page = filling; p.request(rRead) })
 			}
 		case pWrite:
-			if g0.page == noPage || g0.page == present {
+			// The kernel writes a file one write at a time.
+			if w0.p[i^1].r != rWrite && (g0.page == noPage || g0.page == present) {
 				does("writes", func(w *world, p *mProg, g *mGuest) {
 					w.want[p.cell]++
 					if g.page == present {
@@ -514,7 +517,7 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 				}
 			})
 		case rRead:
-			does("is read for", func(w *world, p *mProg, g *mGuest) { p.val = w.c[h].view(); answer(w, p, g, true) })
+			does("is read for", func(w *world, p *mProg, g *mGuest) { p.val = w.c[h].view(); g.read = m.agent; answer(w, p, g, true) })
 		case rWrite:
 			if other := 1 - gi; m.host(other) == h && w0.g[other].lease != 0 {
 				return // touch: that lease ends first
@@ -633,14 +636,14 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 		does("is answered", func(w *world, p *mProg, g *mGuest) { answer(w, p, g, true) })
 	case atSent:
 		if p0.r == rWrite && m.agent && !p0.looked {
-			switch {
-			case g0.page == filling:
-				// A read is out that may have been answered before this write
-				// was. Its answer does not wait for this one.
-			case g0.page == present && g0.val[p0.cell] != p0.v+1:
+			switch q := &w0.p[i^1]; { // the guest's other program
+			case g0.read && q.r == rRead && q.at != atGuest:
+				// That may have been answered before this write was. It does not
+				// wait for this one.
+			case g0.read && g0.page == present && g0.val[p0.cell] != p0.v+1:
 				does("has an older page dropped", func(_ *world, p *mProg, g *mGuest) { g.page = noPage; p.looked = true })
 			default:
-				does("finds its bytes in the page", func(_ *world, p *mProg, _ *mGuest) { p.looked = true })
+				does("finds no older page", func(_ *world, p *mProg, _ *mGuest) { p.looked = true })
 			}
 			return
 		}
@@ -667,6 +670,7 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 				if val[0] == 1 {
 					g.page = noPage
 				}
+				g.read = false
 				p.pc = pWrote
 			case rUnlock:
 				p.pc = pIdle
