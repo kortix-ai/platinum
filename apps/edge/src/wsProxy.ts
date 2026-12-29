@@ -212,7 +212,7 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
         if (u.bufferedAmount > WS_UPSTREAM_MAX_BUFFERED_BYTES) {
           log(`[edge-ws] guest is ${u.bufferedAmount} B behind (> ${WS_UPSTREAM_MAX_BUFFERED_BYTES}) — closing`);
           try { ws.close(1009, 'guest not reading'); } catch {}
-          try { u.close(1001, 'client backlog'); } catch {}
+          try { u.close(1009, 'guest not reading'); } catch {}   // a fault here too: it does not get the time of a client that just goes
           return;
         }
         try { u.send(message as any); }

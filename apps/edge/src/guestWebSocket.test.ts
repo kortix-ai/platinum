@@ -304,7 +304,7 @@ test('a client close reaches the guest with its code; a guest close reaches the 
 // `pour`: what it does whenever it can write from then on. `queues`: most of what it is sent stays in this process until it reads.
 // Its client is told of a close as by Bun: the close handler runs at once. `calls`: what was done to our socket.
 type Raw = import('bun').Socket<unknown>;
-async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw): void; data?(s: Raw, b: Buffer): void; close?(e?: Error & { code?: string }): void; allowHalfOpen?: boolean; queues?: boolean; sandbox?: string; nextSend?: number[] }) {
+async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw): void; data?(s: Raw, b: Buffer): void; close?(e?: Error & { code?: string }): void; allowHalfOpen?: boolean; queues?: boolean; sandbox?: string; perSandbox?: number; nextSend?: number[] }) {
   const dir = mkdtempSync(join(tmpdir(), 'pt-leg-')), id = tls ? loadOrMakeIdentity(dir) : undefined;
   rmSync(dir, { recursive: true });
   let head = '', up = false, awake = false;
@@ -326,7 +326,7 @@ async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw)
   const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({ ...o, socket: { ...o.socket,
     open(s) { if (then.queues) smallSendBuffer(s); leg.calls = callsTo(s, 'pause', 'resume', 'shutdown', 'end', 'terminate'); o.socket.open!(s); },
     data(s, b) { leg.read += b.byteLength; o.socket.data!(s, b); }, close(s, e) { leg.gone = true; o.socket.close!(s, e); } } })) as typeof Bun.connect;
-  const budget = watchedBudget(), client = fakeClient(), closed = client.close;
+  const budget = watchedBudget(then.perSandbox), client = fakeClient(), closed = client.close;
   client.nextSend = then.nextSend ?? [];
   client.close = (code, reason) => { closed(code, reason); p.close(code, reason); };
   const p = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: guest.port, pathAndQs: '/', headers: {}, ...(id && { tls: { ca: id.certPem, serverName: CP_TLS_NAME } }) },
@@ -456,6 +456,98 @@ test.skipIf(process.platform !== 'linux')('previews and TCP tunnels of a sandbox
     expect(endsWaiting()).toBe(ENDING_MAX_EACH);
   } finally { quiet.stop(true); }
 }, 20_000);
+
+/** A leg whose guest is a script: its socket takes what `takes` says at each write, then all. `got`: the bytes it took.
+ *  `early`: what it says before the client is there. */
+async function scripted(kind: 'preview' | 'tunnel', budget: WsBudget, early?: Uint8Array) {
+  const got: Uint8Array[] = [], calls: string[] = [], nothing = () => {};
+  let on!: Record<string, (...args: unknown[]) => void>, request = '';
+  const guest = {
+    fd: 1, takes: [] as number[], data: undefined as unknown as { queue: Uint8Array[] }, pause: nothing, resume: nothing, end: nothing,
+    write(b: Uint8Array | string) {
+      if (typeof b === 'string') { request += b; return b.length; }
+      const n = Math.min(guest.takes.shift() ?? Infinity, b.byteLength);
+      got.push(b.slice(0, n));
+      return n;
+    },
+    shutdown() { calls.push('shutdown'); },
+    terminate() { calls.push('terminate'); on.close!(guest); },
+  };
+  const connect = (async (o: any) => { guest.data = o.data; on = o.socket; on.open!(guest); return guest; }) as unknown as typeof Bun.connect;
+  const at = { hostname: 'guest', port: 1 }, opts = { log: () => {}, budget, sandboxKey: 's', connect };
+  const leg = kind === 'tunnel' ? prepareTcpTunnel(at, opts) : prepareGuestWebSocket({ ...at, pathAndQs: '/', headers: {} }, LIMITS, opts);
+  if (kind === 'preview') on.data!(guest, Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(/sec-websocket-key: (\S+)/i.exec(request)![1]!)}\r\n\r\n`));
+  if (early) on.data!(guest, Buffer.from(early));
+  const p = await leg, client = fakeClient(), closed = client.close;
+  client.close = (code, reason) => { closed(code, reason); p.close(code, reason); };   // as Bun does: the close handler runs at once
+  p.attach(client);
+  return { p, client, guest, calls, wire: () => Buffer.concat(got), send: (b: Uint8Array) => (client.data.upstream as WebSocket).send(b),
+    drain: () => on.drain!(guest), says: (b: Uint8Array) => on.data!(guest, Buffer.from(b)), closes: () => on.close!(guest) };
+}
+
+for (const kind of ['preview', 'tunnel'] as const) test(`what is held for a guest that takes little at a time is what is charged, with one large message and with many of a byte, ${kind}`, async () => {
+  for (const messages of [[8 * MiB, MiB], Array(20_000).fill(1)]) {
+    const budget = watchedBudget(), g = await scripted(kind, budget), all = crypto.getRandomValues(new Uint8Array(messages.reduce((a, b) => a + b))), step = Math.floor(all.byteLength / 100), some = messages.length / 100;
+    let over = 0, most = 0, looks = 0, at = 0;
+    const send = (n: number) => { for (const size of messages.splice(0, Math.ceil(n))) g.send(all.subarray(at, at += size)); };
+    const look = () => {
+      const { queue } = g.guest.data, buffers = new Set(queue.map((b) => b.buffer)), charged = budget.diagnostics().heldBytes;
+      over = Math.max(over, [...buffers].reduce((n, b) => n + b.byteLength, 0) - charged);
+      most = Math.max(most, queue.length); looks++;
+    };
+    g.guest.takes = [0]; send(messages.length / 2); look();
+    while (messages.length || budget.diagnostics().heldBytes) { g.guest.takes = [step, step, 0]; g.drain(); send(some); look(); }
+    expect([over < 128 * 1024, most < all.byteLength / 60_000 + 20, looks > 20]).toEqual([true, true, true]);
+    const wire = g.wire(), got = kind === 'tunnel' ? wire : Buffer.concat(clientFrames(wire).map((f) => f.payload));
+    expect(Bun.hash(got)).toBe(Bun.hash(all));
+    g.p.close(1000, ''); g.closes();
+  }
+});
+
+test('no room in the budget for the rest of a frame: nothing follows the part that went out, and the guest gets a reset. The close frame needs no room', async () => {
+  // A message, and the answer to a ping.
+  for (const cut of [(g: Awaited<ReturnType<typeof scripted>>) => g.send(new Uint8Array(100)), (g: Awaited<ReturnType<typeof scripted>>) => g.says(frame(9, new Uint8Array(100)))]) {
+    const budget = watchedBudget(10), g = await scripted('preview', budget);
+    const now = () => ({ told: g.client.closed, calls: g.calls, sent: g.wire().byteLength, held: budget.diagnostics().heldBytes }), end = { told: [1013, 'edge memory budget'], calls: ['terminate'], sent: 50, held: 0 };
+    g.guest.takes = [50];
+    cut(g);
+    expect(now()).toEqual(end);
+    g.send(new Uint8Array(1));
+    expect(now()).toEqual(end);
+  }
+  const budget = watchedBudget(10), g = await scripted('preview', budget);
+  budget.take('s', 8);   // another connection of the sandbox
+  g.guest.takes = [3, 2];
+  g.p.close(1000, 'bye');
+  g.drain();
+  expect([g.calls, g.wire().byteLength]).toEqual([[], 5]);
+  g.drain();
+  expect([g.calls, clientFrames(g.wire()), budget.diagnostics().heldBytes]).toEqual([['shutdown'], [{ opcode: 8, payload: closePayload(1000, 'bye') }], 8]);
+  g.closes();
+  // A message for which there is no room at all is not begun: the guest gets what was queued before it, and the close.
+  const full = watchedBudget(10), h = await scripted('preview', full), four = new Uint8Array(4);
+  h.guest.takes = [0];
+  h.send(four); h.send(four);
+  expect([h.client.closed, h.calls, full.diagnostics().heldBytes]).toEqual([[1013, 'edge memory budget'], [], 10]);
+  h.drain();
+  const told = { opcode: 8, payload: closePayload(1013, 'edge memory budget') };
+  expect([h.calls, clientFrames(h.wire()), full.diagnostics().heldBytes]).toEqual([['shutdown'], [{ opcode: 2, payload: four }, told], 0]);
+  h.closes();
+  // The guest itself says more than there is room for, before the client is there.
+  const early = await scripted('preview', watchedBudget(10), frame(2, new Uint8Array(100)));
+  expect([early.client.closed, early.calls, clientFrames(early.wire())]).toEqual([[1013, 'edge memory budget'], ['shutdown'], [told]]);
+  early.closes();
+});
+
+test('a guest that has only a part of a message, as the budget is used up, gets a reset and not a normal end', async () => {
+  let end = '';
+  const { guest, client } = await lateGuest(false, { queues: true, perSandbox: MiB, close(e) { end = e ? e.code ?? e.message : 'normal'; } });
+  try {
+    (client.data.upstream as WebSocket).send(new Uint8Array(8 * MiB));
+    await until(() => end !== '');
+    expect({ end, told: client.closed }).toEqual({ end: 'ECONNRESET', told: [1013, 'edge memory budget'] });
+  } finally { guest.stop(true); }
+});
 
 test('a guest gone without a close frame is a 1006 for relayClose to name', async () => {
   scripts.set('/vanish', { script: (_w, end) => setTimeout(end, 30) });

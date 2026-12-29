@@ -121,5 +121,25 @@ export function createWsBudget(limits: WsBudgetLimits, onRefused?: (r: WsBudgetR
   };
 }
 
+const PIECE_BYTES = 64 * 1024;
+/**
+ * Adds to what waits for a slow socket, so that what is held is what is charged:
+ * in buffers of 64 KiB, each filled up before the next. Queued as it came, an
+ * 8 MiB frame would be held whole until its last byte is written, with only that
+ * byte still charged, and a message of one byte costs a few hundred.
+ */
+export function enqueue(to: { queue: Uint8Array[]; queued: number }, bytes: Uint8Array): void {
+  const { queue } = to;
+  to.queued += bytes.byteLength;
+  while (bytes.byteLength) {
+    const last = queue.at(-1), end = last ? last.byteOffset + last.byteLength : PIECE_BYTES;
+    if (end === PIECE_BYTES) { queue.push(new Uint8Array(PIECE_BYTES).subarray(0, 0)); continue; }
+    const n = Math.min(bytes.byteLength, PIECE_BYTES - end);
+    new Uint8Array(last!.buffer, end, n).set(bytes.subarray(0, n));
+    queue[queue.length - 1] = new Uint8Array(last!.buffer, last!.byteOffset, last!.byteLength + n);
+    bytes = bytes.subarray(n);
+  }
+}
+
 const processBudget = createWsBudget(wsBudgetLimitsFromEnv(process.env), rateLimitedBudgetLog());
 export const edgeWsBudget: WsBudget = processBudget;

@@ -9,7 +9,7 @@
 import type { Socket } from 'bun';
 import { endAfterDelivery, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
-import type { WsBudget } from './wsBudget';
+import { enqueue, type WsBudget } from './wsBudget';
 
 // Client → guest bytes the edge holds while the guest is not reading. The guest
 // socket is paused while anything is queued for the client; a WebSocket cannot
@@ -277,8 +277,7 @@ export function prepareTcpTunnel(
               endClient(1013, 'edge memory budget'); guest.terminate();
               return;
             }
-            st.queue.push(bytes.slice());
-            st.queued += bytes.byteLength;
+            enqueue(st, bytes);
             if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); endClient(1011, 'guest not reading'); guest.terminate(); }
           };
           resolve({

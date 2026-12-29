@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Socket } from 'bun';
 import { loadOrMakeIdentity } from './cpTls';
-import { ALL_AT_ONCE, EACH_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, QUEUED_MAX, QUEUED_MAX_EACH, READ_MAX, STEP_MS, type Ending } from './endSocket';
+import { ALL_AT_ONCE, EACH_AT_ONCE, EARLY_MAX, EARLY_MAX_EACH, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, QUEUED_MAX, QUEUED_MAX_EACH, READ_MAX, STEP_MS, type Ending } from './endSocket';
 import { ciReceiveBuffer, smallSendBuffer } from './receiveBuffer.fixture';
 
 const SIZE = 4 * 1024 * 1024, WAIT = 300;
@@ -223,6 +223,31 @@ onLinux('a sandbox without a free place: its socket with a queue has the first s
   expect(await gone()).toEqual([false, true, false]);
   await forward(500);
   expect(await gone()).toEqual([true, true, false]);
+});
+
+test('so many sockets may be in their first seconds with a queue, of one sandbox and of all: one more is reset at once, and there is room again when others have written theirs', async () => {
+  const { by, warn, takes, endsWaiting } = await byHand(), nothing = () => {}, reset: string[] = [];
+  const end = (sandbox: string, queue = 1) => {
+    const q = { bytes: queue }, socket = { fd: 1, pause: nothing, resume: nothing, shutdown: nothing, end: nothing, terminate() { reset.push(sandbox); } };
+    return { q, ...by(socket as unknown as Socket<any>, sandbox, 'reader', { queued: () => q.bytes }) };
+  };
+  const all = (sandbox: string) => Array.from({ length: EARLY_MAX_EACH }, () => end(sandbox));
+  const [first] = all('a');
+  expect([reset, endsWaiting()]).toEqual([[], EARLY_MAX_EACH]);
+  end('a');
+  expect([reset, endsWaiting()]).toEqual([['a'], EARLY_MAX_EACH]);
+  first!.q.bytes = 0; first!.written();   // from now on it has a place
+  end('a');
+  expect([reset, endsWaiting()]).toEqual([['a'], EARLY_MAX_EACH + 1]);
+  for (const sandbox of ['b', 'c', 'd']) all(sandbox);
+  expect(EARLY_MAX).toBe(4 * EARLY_MAX_EACH);
+  takes(60_000);
+  end('e');
+  expect(reset).toEqual(['a', 'e']);
+  end('e', 0);   // this one needs none of that
+  expect([reset, endsWaiting()]).toEqual([['a', 'e'], EARLY_MAX + 2]);
+  expect(warn.mock.calls.map(String)).toEqual([`${EARLY_MAX_EACH} sockets of sandbox a`, `${EARLY_MAX} sockets`].map((who) =>
+    `[end-socket] ${who} with a queue in this process wait for their end: more are closed at once and can lose their last bytes`));
 });
 
 // Its kernel has the last 256 KiB long before it has read them. A socket closed by then answers its next write with a reset.

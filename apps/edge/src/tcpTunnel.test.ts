@@ -333,8 +333,8 @@ test.skipIf(process.platform !== 'linux')('a client that leaves a guest that sen
 test('bytes queued for a guest that is not reading are charged to the sandbox budget: past it the tunnel closes 1013, and the charge is released', async () => {
   const { createWsBudget } = await import('./wsBudget');
   const budget = createWsBudget({ maxBytes: 64 << 20, maxPerSandboxBytes: 1 << 20 });
-  // A guest that accepts and never reads.
-  const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { open(s) { s.pause(); }, data() {} } });
+  let end = '';   // a guest that accepts and never reads
+  const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { open(s) { s.pause(); }, data() {}, close(_s, e: any) { end = e ? e.code : 'normal end'; } } });
   try {
     const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { budget, sandboxKey: 'sbx_tcp_budget', log: () => {} });
     const closed: Array<[number, string]> = [];
@@ -346,6 +346,7 @@ test('bytes queued for a guest that is not reading are charged to the sandbox bu
     expect(budget.diagnostics().busiestSandboxBytes).toBeLessThanOrEqual(1 << 20);
     await Bun.sleep(200);
     expect(budget.diagnostics().heldBytes).toBe(0);
+    expect(end).toBe('ECONNRESET');   // it has a part of the stream only
   } finally { guest.stop(true); }
 });
 

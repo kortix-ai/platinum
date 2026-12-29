@@ -27,9 +27,12 @@ export const END_MAX_MS = 10 * 60_000;
 /** Sockets of this process that may wait at a time, and those of them of one sandbox. One past that is closed at once. */
 export const ENDING_MAX = 1_000, ENDING_MAX_EACH = ENDING_MAX / 4;
 /** What may still be queued for them in this process, and for those of one sandbox. Open connections need that memory too, so
- *  this is half of their budget on the control plane, and less on an edge (wsBudget.ts). Until `END_STALL_MS` are over only that
- *  budget bounds a queue, as most are written by then. After that a socket without room for its queue is reset. */
+ *  this is half of their budget on the control plane, and less on an edge (wsBudget.ts). A socket without room for its queue is reset. */
 export const QUEUED_MAX = 512 << 20, QUEUED_MAX_EACH = QUEUED_MAX / 4;
+/** Most queues are written in the first `END_STALL_MS`, so until then a socket with one needs no place and no room of these. Only
+ *  that budget bounds the queues then, and this the number of such sockets. All that one sandbox may have open on an edge
+ *  (transportAdmission.ts) can end at the same moment. One more is reset at once. */
+export const EARLY_MAX_EACH = 1_024, EARLY_MAX = 4 * EARLY_MAX_EACH;
 /** How often the kernel is asked, once for all sockets that wait: less often where its table is long, so that it takes a
  *  twentieth of the time at most. Most ends are over before the first time: then it is not asked. */
 const LOOK_MS = 500;
@@ -209,7 +212,12 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
   try {
     const { fd = -1 } = socket as Socket<any> & { fd?: number };   // not in Bun's types
     w.inode = String(fstatSync(fd).ino);
+    const each = of.waiting - of.places > EARLY_MAX_EACH;
     if (!queued()) written();
+    else if (each || waiting.size - all.places > EARLY_MAX) {
+      full(`${each ? `${EARLY_MAX_EACH} sockets of sandbox ${sandbox}` : `${EARLY_MAX} sockets`} with a queue in this process`);
+      close(socket);
+    }
     if (waiting.has(socket)) { if (pays(of)) hold(socket); else socket.resume(); }
   } catch { close(socket); }
   return {

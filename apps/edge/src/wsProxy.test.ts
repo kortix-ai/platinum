@@ -184,7 +184,7 @@ test('a guest that stops reading closes both legs once 32 MiB are queued for it,
   h.message(slow, 'one too many');
   expect(sent).toEqual(['fits']);
   expect(slow.closed?.[0]).toBe(1009);
-  expect(upstreamClosed.code).toBe(1001);
+  expect(upstreamClosed.code).toBe(1009);   // whichever leg is told first: with this code the guest does not get the time of a client that just goes
 });
 
 test('a guest message over 16 MiB closes both legs with 1009 instead of being queued to the client whole', async () => {
