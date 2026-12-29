@@ -261,3 +261,61 @@ func TestLockGrantHearsLateOfTheLeasesEnd(t *testing.T) {
 		}
 	}
 }
+
+// Pages stay under the lease they were dropped under and no other: one that
+// ended and one granted since say nothing about what others did in between.
+func TestLockCacheKeepsPagesUnderOneLeaseOnly(t *testing.T) {
+	for _, c := range []struct {
+		asked, now, next uint64
+		stay             bool
+	}{
+		{7, 7, 7, true},
+		{7, 7, 8, false}, // another lease since
+		{7, 7, 0, false}, // none any more
+		{0, 0, 0, false},
+		{0, 7, 7, false}, // it came only while the lock was waited for
+		{7, 8, 8, false},
+	} {
+		var l lockCache
+		l.dropped(c.asked, c.now)
+		if got := l.stay(c.next); got != c.stay {
+			t.Errorf("dropped(%d, %d), then under lease %d: stay = %v", c.asked, c.now, c.next, got)
+		}
+	}
+}
+
+// The lease is on a directory. A file with a name in another one can change
+// without its end.
+func TestLockGrantOfAFileWithTwoNames(t *testing.T) {
+	for _, first := range []string{"in", "outside"} {
+		t.Run("made "+first, func(t *testing.T) {
+			start := sharedfsRig(t)
+			ra, rb := start("a").mnt, start("b").mnt
+			g := mountGuest(t, newTestHub(), Options{Root: ra})
+			dir := leasedDir(t, g, "r")
+			rel, _ := filepath.Rel(g.mnt, dir)
+			names := []string{filepath.Join(dir, "n"), g.path("second")}
+			if first == "outside" {
+				names[0], names[1] = names[1], names[0]
+			}
+			if err := writeFile(names[0], make([]byte, 16), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(names[0], names[1]); err != nil {
+				t.Fatal(err)
+			}
+			fd := mustOpen(t, filepath.Join(dir, "n"), unix.O_RDWR)
+			defer unix.Close(fd)
+			addTo(t, fd, 0)
+			t.Logf("a lease before: %d", g.sess.soleLease(rel))
+			other := mustOpen(t, filepath.Join(rb, "second"), unix.O_RDWR)
+			defer unix.Close(other)
+			addTo(t, other, 1)
+			t.Logf("and after: %d", g.sess.soleLease(rel))
+			addTo(t, fd, 1)
+			if v := numbersIn(t, filepath.Join(ra, "second"), 2); v[0] != 1 || v[1] != 2 {
+				t.Errorf("the numbers are %d, want [1 2]", v)
+			}
+		})
+	}
+}
