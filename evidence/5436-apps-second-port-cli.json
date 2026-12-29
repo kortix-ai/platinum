@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-second-port-cli",
+  "pr": 5436,
+  "commit": "3820a112fe2d5a000801fceb234e6a73fb3325ca",
+  "claim": "pt app set gives an app a second port, prints its address and takes it off: 4 of 4 steps, where main's CLI has no such flag, 0 steps.",
+  "metrics": [
+    {
+      "name": "steps of an app's second port with pt app set: set, both flags at once refused, the main port refused, clear",
+      "unit": "steps",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "apps_cli_set_port_steps of apps.cli_set_port on a control plane with the change of #5433 on a build machine, with Postgres and no VM host; before: the same check with packages/cli of main 011ec326ce0a, which failed at the first step"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_ports_cli.py::apps.cli_set_port",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_port",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI: pt app set --extra-port admin=9000 exited 1, want 0"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI: 65 pass, 3 fail, the two of --extra-port and the one that a static site refuses it"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3820a112fe2d5a000801fceb234e6a73fb3325ca",
+      "result": "pass",
+      "detail": "apps.cli_set_port passed once, in 46.3 s. The address pt printed is the one the API gives.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_port, on a control plane with the change of #5433 on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app answering on a port set this way",
+      "why": "the build machine has no VM host; apps.second_port of #5433 visits one on a real VM"
+    },
+    {
+      "what": "the published CLI",
+      "why": "this is in the source; the next release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the port they have, and the API still takes one."
+}
