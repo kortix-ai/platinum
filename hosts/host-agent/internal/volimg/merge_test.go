@@ -322,6 +322,7 @@ func TestDriveMergeRules(t *testing.T) {
 		// HeadSame is what SameSQLiteHead says: head's database holds the
 		// base's committed content.
 		HeadSame bool
+		Commit   bool // what SQLiteCommit says
 	}
 	cases := []struct {
 		name      string
@@ -458,51 +459,64 @@ func TestDriveMergeRules(t *testing.T) {
 			overwrote: []string{"/rb (conflict).db conflict_copy"},
 		},
 		{
+			// What is shown is not asked a second time (Same).
 			name: "sqlite: a commit that only removed the journal is a write",
 			H:    spec{"rb.db": "f:P@10"},
-			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15"}, Side: "S", HeadSame: true}},
+			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15"}, Side: "S", Commit: true, Same: true, HeadSame: true}},
 			want: spec{"rb.db": "f:T"},
 		},
 		{
 			name: "sqlite: a commit that only emptied the journal is a write",
 			H:    spec{"rb.db": "f:P@10"},
-			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15", "rb.db-journal": "f:S@16:0"}, Side: "S", HeadSame: true}},
+			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15", "rb.db-journal": "f:S@16:0"}, Side: "S", Commit: true, HeadSame: true}},
 			want: spec{"rb.db": "f:T", "rb.db-journal": "f:S"},
 		},
 		{
-			name: "sqlite: a journal's removal that is a rollback, or a sync's, is no write",
+			name: "sqlite: a journal's removal that is not shown to be a commit is no write",
 			H:    spec{"rb.db": "f:H@20"},
-			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15"}, Side: "S", Same: true}},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{"rb.db": "f:P"}, Side: "S"}},
 			want: spec{"rb.db": "f:H"},
+		},
+		{
+			name: "sqlite: a journal that goes together with the rows in a -wal is no commit",
+			H:    spec{"exp.db": "f:P", "exp.db-wal": "f:P", "exp.db-journal": "f:P"},
+			jobs: []djob{{B: spec{"exp.db": "f:P", "exp.db-wal": "f:P", "exp.db-journal": "f:P"}, M: spec{"exp.db": "f:P"}, Side: "S", Commit: true}},
+			want: spec{"exp.db": "f:P", "exp.db-wal": "f:P", "exp.db-journal": "f:P"},
+		},
+		{
+			name: "sqlite: a journal that goes from beside the rows in a -wal is no commit",
+			H:    spec{"exp.db": "f:H@20"},
+			jobs: []djob{{B: spec{"exp.db": "f:P", "exp.db-journal": "f:P"}, M: spec{"exp.db": "f:P", "exp.db-wal": "f:G@16"}, Side: "S", Commit: true}},
+			want: spec{"exp.db": "f:H"},
 		},
 		{
 			name: "sqlite: a sync's copy without the journal is no write",
 			H:    spec{"rb.db": "f:H@20"},
-			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{"rb.db": "f:G@16"}, Side: "S"}},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{"rb.db": "f:G@16"}, Side: "S", Commit: true}},
 			want: spec{"rb.db": "f:H"},
 		},
 		{
 			name: "sqlite: the removal of an empty journal is no write",
 			H:    spec{"rb.db": "f:H@10"},
-			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15:0"}, M: spec{"rb.db": "f:P"}, Side: "S"}},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15:0"}, M: spec{"rb.db": "f:P"}, Side: "S", Commit: true}},
 			want: spec{"rb.db": "f:H"},
 		},
 		{
 			name: "sqlite: a database deleted during a transaction is gone",
 			H:    spec{"rb.db": "f:P"},
-			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{}, Side: "S", Same: true, HeadSame: true}},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{}, Side: "S", Commit: true, HeadSame: true}},
 			want: spec{},
 		},
 		{
 			name: "sqlite: a transaction that goes on is no commit",
 			H:    spec{"rb.db": "f:H@10"},
-			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15", "rb.db-wal": "f:S@20:0"}, Side: "S"}},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15", "rb.db-wal": "f:S@20:0"}, Side: "S", Commit: true}},
 			want: spec{"rb.db": "f:H"},
 		},
 		{
 			name: "sqlite: a journal that is left without its database is no commit",
 			H:    spec{"rb.db": "f:H@10"},
-			jobs: []djob{{B: spec{"rb.db-journal": "f:P@15"}, M: spec{"rb.db-wal": "f:S@20:0"}, Side: "S"}},
+			jobs: []djob{{B: spec{"rb.db-journal": "f:P@15"}, M: spec{"rb.db-wal": "f:S@20:0"}, Side: "S", Commit: true}},
 			want: spec{"rb.db": "f:H"},
 		},
 		{
@@ -622,7 +636,8 @@ func TestDriveMergeRules(t *testing.T) {
 					t.Fatal(err)
 				}
 				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil },
-					SameSQLiteHead: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.HeadSame, nil }}
+					SameSQLiteHead: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.HeadSame, nil },
+					SQLiteCommit:   func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Commit, nil }}
 				if j.Side != "" {
 					o.SideVid = vidOf(j.Side)
 				}
