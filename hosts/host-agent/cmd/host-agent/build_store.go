@@ -67,7 +67,10 @@ var ownStoreConf = "/etc/pt-builder/own-store.conf"
 
 // ownStoreCapability is ownStoreWireVersion on a host set up for it, else 0.
 func ownStoreCapability() int {
-	if buildInVM() || !buildRootless() || !useBuildSlice() {
+	if buildInVM() {
+		return min(buildVMCapability(), ownStoreWireVersion)
+	}
+	if !buildRootless() || !useBuildSlice() {
 		return 0
 	}
 	if _, err := os.Stat(ownStoreConf); err != nil {
@@ -93,6 +96,9 @@ func startBuildStore(store, dockerfile string, railpack *railpackBuild) (*buildS
 		return nil, "", fmt.Errorf("this host agent does not know the store %q", store)
 	}
 	path, fenced := strings.CutPrefix(dockerfile, ownStoreFence)
+	if buildInVM() { // where every build's store is its own
+		return nil, path, nil
+	}
 	if !fenced { // an older agent would have built it in the shared store
 		return nil, "", errors.New("a build with a store of its own must name its Dockerfile or image behind the fence older agents refuse")
 	}
@@ -238,6 +244,12 @@ func (s *buildStore) explain(err error, logs string) error {
 	if s == nil || err == nil {
 		return err
 	}
+	return buildDiskFull(err, logs, ownStoreBytes)
+}
+
+// buildDiskFull is err, with the size of the build's own disk if it was that which was
+// full.
+func buildDiskFull(err error, logs string, size int64) error {
 	said := strings.ToLower(logs + err.Error())
 	if !slices.ContainsFunc([]string{
 		"no space left on device",
@@ -246,7 +258,7 @@ func (s *buildStore) explain(err error, logs string) error {
 	}, func(full string) bool { return strings.Contains(said, full) }) {
 		return err
 	}
-	return fmt.Errorf("the build ran out of disk space, of which it can use %d GiB: %w", ownStoreBytes>>30, err)
+	return fmt.Errorf("the build ran out of disk space, of which it can use %d GiB: %w", size>>30, err)
 }
 
 // end removes the store. One it cannot remove is left to sweepBuildStores.

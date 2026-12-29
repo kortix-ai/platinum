@@ -416,6 +416,9 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 		roots = append(roots, pgid)
 	}
 	buildPGMu.Unlock()
+	if inBuildVM != nil {
+		roots = []int{1} // there is nothing but the build, and its containers are init's
+	}
 	var s buildResSample
 	seen := map[int]bool{}
 	trees := [][]int{railpackPIDs(templateID)}
@@ -1025,6 +1028,9 @@ func podmanCgroupParentArgs() []string {
 // inherits our environment, working dir, and wires stdout/stderr straight through.
 func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 	nicedArgv := append([]string{"nice", "-n", "10", "ionice", "-c", "3"}, argv...)
+	if inBuildVM != nil {
+		nicedArgv = append([]string{"choom", "-n", "0", "--"}, nicedArgv...)
+	}
 	var cmd *exec.Cmd
 	if !useBuildSlice() {
 		cmd = exec.Command(nicedArgv[0], nicedArgv[1:]...)

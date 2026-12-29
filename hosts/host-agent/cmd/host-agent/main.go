@@ -803,6 +803,11 @@ func main() {
 		runGuestFSJailChild()
 		return
 	}
+	// A template build, in the VM it was given (build_vm_guest.go).
+	if len(os.Args) > 1 && os.Args[1] == buildVMSubcommand {
+		runBuildVMGuest()
+		return
+	}
 	// One-shot CAS chunk GC. Runs WITHOUT the singleton lock / server so an
 	// operator can invoke it alongside the live agent:
 	//   host-agent --cas-gc-dryrun   (report orphaned chunks, delete nothing)
@@ -1813,6 +1818,12 @@ func register() (string, error) {
 			// A repository's token, asked for when the build starts (repo_token.go).
 			"repoTokenV": repoTokenWireVersion,
 		},
+	}
+	if buildInVM() {
+		// Its builds run in VMs (build_vm_room.go), or, at 0, would. The control plane
+		// drops the key at every register as well, and sends the builds of a region with
+		// such a host to no other (buildVmHosts.ts).
+		body["metadata"].(map[string]any)["vmBuildV"] = buildVMCapability()
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
 	// provider that booted this host. Empty for manually-deployed hosts, in
@@ -5616,23 +5627,25 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
 			break
 		}
-		res, err := buildTemplateFromSpec(p.TemplateID, p.CacheScope, p.TemplateName, p.BaseImage, p.Steps, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		build, done, err := startBuilder(ctx, p.TemplateID, "")
+		defer done()
+		var logs string
+		switch {
+		case err != nil:
+		case buildInVM():
+			logs, err = buildTemplateInVM(build.ctx, buildVMRequest{Op: c.Op, TemplateID: p.TemplateID, TemplateName: p.TemplateName,
+				BaseImage: p.BaseImage, Steps: p.Steps, Entrypoint: p.Entrypoint, SizeMb: p.SizeMb, MaxSizeMb: p.MaxSizeMb}, "", p.RootfsPath)
+		default:
+			logs, err = buildTemplateFromSpec(p.TemplateID, p.CacheScope, p.TemplateName, p.BaseImage, p.Steps, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		}
+		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
+		if err == nil {
+			built, err = finishBuild(ctx, build, p.TemplateID, p.RootfsPath, logs)
+		}
 		if err != nil {
 			errMsg = err.Error()
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
-		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
-			// Built but doesn't boot → fail the build so the CP never marks it ready
-			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
-			errMsg = failReason
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
-		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
-			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
-				for k, v := range extra {
-					result.(map[string]any)[k] = v
-				}
-			}
 		}
+		result = built
 		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_context":
@@ -5673,7 +5686,13 @@ func handle(ctx context.Context, c hostCommand) {
 			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
 		}
 		if err == nil {
-			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			env := buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}
+			if buildInVM() {
+				logs, err = buildTemplateInVM(railpack.ctx, buildVMRequest{Op: c.Op, TemplateID: p.TemplateID, TemplateName: p.TemplateName,
+					Builder: p.Builder, Dockerfile: p.Dockerfile, Entrypoint: p.Entrypoint, SizeMb: p.SizeMb, MaxSizeMb: p.MaxSizeMb, Env: env}, p.ContextS3Key, p.RootfsPath)
+			} else {
+				logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, store, env, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			}
 			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
@@ -5722,8 +5741,14 @@ func handle(ctx context.Context, c hostCommand) {
 		if err == nil {
 			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
 		}
-		if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, repoTokenOf(c.ID, p.Token, p.TokenSealed), railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		env := buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}
+		repoToken := repoTokenOf(c.ID, p.Token, p.TokenSealed)
+		if err == nil && buildInVM() {
+			logs, err = buildTemplateInVM(railpack.ctx, buildVMRequest{Op: c.Op, TemplateID: p.TemplateID, TemplateName: p.TemplateName,
+				Repo: p.Repo, Ref: p.Ref, Commit: p.Commit, Subdir: p.Subdir, RepoToken: repoToken, Builder: p.Builder, Dockerfile: p.Dockerfile,
+				SizeMb: p.SizeMb, MaxSizeMb: p.MaxSizeMb, Env: env}, "", p.RootfsPath)
+		} else if err == nil {
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, repoToken, railpack, store, env, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
@@ -5754,35 +5779,32 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
 			break
 		}
-		store, image, err := startBuildStore(p.Store, p.Image, nil)
+		build, done, err := startBuilder(ctx, p.TemplateID, "")
+		defer done()
+		var logs string
+		var store *buildStore
 		loginOf := ""
 		if p.Login {
 			loginOf = c.ID
 		}
-		var res string
 		if err == nil {
-			res, err = buildTemplateFromImage(ctx, p.TemplateID, p.TemplateName, image, p.Entrypoint, loginOf, store, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
-			err = store.explain(err, res)
+			store, p.Image, err = startBuildStore(p.Store, p.Image, nil)
+		}
+		if err == nil && buildInVM() {
+			logs, err = buildTemplateInVM(build.ctx, buildVMRequest{Op: c.Op, TemplateID: p.TemplateID, TemplateName: p.TemplateName,
+				Image: p.Image, LoginOf: loginOf, Entrypoint: p.Entrypoint, SizeMb: p.SizeMb, MaxSizeMb: p.MaxSizeMb}, "", p.RootfsPath)
+		} else if err == nil {
+			logs, err = buildTemplateFromImage(ctx, p.TemplateID, p.TemplateName, p.Image, p.Entrypoint, loginOf, store, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			err = store.explain(err, logs)
+		}
+		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
+		if err == nil {
+			built, err = finishBuild(ctx, build, p.TemplateID, p.RootfsPath, logs)
 		}
 		if err != nil {
 			errMsg = err.Error()
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
-		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
-			// Built but doesn't boot → fail the build so the CP never marks it ready
-			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
-			errMsg = failReason
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
-		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
-			// Optionally upload to S3 as chunked CAS so other hosts can spawn
-			// from this template without it being pinned here. Best-effort —
-			// if it fails the template still works on THIS host (legacy path).
-			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
-				for k, v := range extra {
-					result.(map[string]any)[k] = v
-				}
-			}
 		}
+		result = built
 		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_cancel":

@@ -10,8 +10,8 @@ package main
 //
 //	memory   off what the host registers, so no sandbox is placed on it
 //	slots    one build at a time, which is also what the host registers
-//	disk     looked at while a build runs: one that brings the disk to the reserve of
-//	         the running sandboxes ends
+//	disk     looked at when a build starts, and all the while it runs: a build that
+//	         brings the disk to the reserve of the running sandboxes ends
 //	CPU, IO  the weights of pt-builds.slice (build_vm.go)
 
 import (
@@ -37,13 +37,18 @@ const (
 	buildVMDiskMBps = 1000
 	buildVMDiskIOPS = 50_000
 
+	// buildVMWireVersion is the vmBuildV this agent registers:
+	//
+	//	1  its template builds run in VMs.
+	buildVMWireVersion = 1
+
 	buildVMSlots = 1
 	// What the VM takes beside its guest's memory: the hypervisor, and page tables.
 	buildVMOverheadMb = 512
 )
 
 // buildsBesideVMs refuses a build that would run on a host that builds in VMs. Every
-// build function asks it first.
+// build function asks it first; in a VM they all run (build_vm_guest.go).
 func buildsBesideVMs() error {
 	if buildInVM() {
 		return errors.New("this host builds in VMs, and cannot do this build in one yet")
@@ -77,6 +82,20 @@ func buildVMReserveMb() int {
 	return buildVMSlots * (buildVMRamGiB()<<10 + buildVMOverheadMb)
 }
 
+// buildVMCapability is buildVMWireVersion on a host that builds in VMs and has all
+// it takes, else 0. The control plane drops the key at every register, so it can
+// fall.
+func buildVMCapability() int {
+	if !buildInVM() {
+		return 0
+	}
+	if err := buildVMLacks(); err != nil {
+		log.Printf("[build-vm] this host cannot build in VMs, and builds no other way: %v", err)
+		return 0
+	}
+	return buildVMWireVersion
+}
+
 // buildVMLacks names what this host lacks to build in a VM, as far as can be seen
 // without starting one (checkBuildVM does).
 func buildVMLacks() error {
@@ -101,6 +120,22 @@ func buildVMRootGb(maxSizeMb int) int {
 		return 128
 	}
 	return min(max(4*maxSizeMb/1024+8, 64), 256)
+}
+
+// buildVMRoom refuses a build whose disks this host may not have the space for:
+// all that rootGb and a template of outBytes can take, and what is kept free. One
+// build runs at a time, so there is no other to count.
+func buildVMRoom(rootGb int, outBytes int64) error {
+	avail, total, ok := dataDiskStatfs()
+	if !ok {
+		return errors.New("the free space of the data disk is not known")
+	}
+	need, keep := int64(rootGb)<<30+outBytes, ownStoreKeep(total)
+	if avail-need <= keep {
+		return fmt.Errorf("no room on this host for a build: it and its template take up to %d GiB, and of the %d GiB free, %d GiB are kept",
+			need>>30, avail>>30, keep>>30)
+	}
+	return nil
 }
 
 // buildVMDiskShort: sandboxes are about to run out of disk. A var for the tests.

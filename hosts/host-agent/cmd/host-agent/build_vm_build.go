@@ -1,0 +1,348 @@
+package main
+
+// A template build in a VM of its own, the host's side.
+//
+// The guest runs this agent (build_vm_guest.go), which does there what the agent of
+// any other host does itself: the same functions, from the source to the finished
+// rootfs. The host only
+//
+//	gives    the request, on the command's stdin, and an uploaded source, as a disk
+//	follows  the log, which it sends on as it does any build's
+//	takes    the rootfs, a disk it reads but never mounts
+//
+// Then it goes on as for every build: the boot test and the upload (finishBuild).
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// buildVMRequest is what the guest gets to know of a build command. It holds the
+// app's own secrets, so it goes to the guest's memory and nowhere else.
+type buildVMRequest struct {
+	Op           string
+	TemplateID   string
+	TemplateName string
+	Dockerfile   string
+	Entrypoint   string
+	SizeMb       int
+	MaxSizeMb    int
+	Env          buildEnv
+	Builder      string // railpackBuilder, for an app without a Dockerfile
+	// A repository's.
+	Repo, Ref, Commit, Subdir string
+	RepoToken                 repoToken `json:"-"` // the host gets it, and the guest has it as Token
+	Token                     string
+	// A spec's.
+	BaseImage string
+	Steps     []map[string]any
+	// Of an image that is only pulled. LoginOf is the command whose login the pull
+	// needs, or "": the host asks for it and the guest gets the Login (registry_login.go).
+	Image   string
+	LoginOf string `json:"-"`
+	Login   *registryLogin
+	// An uploaded source: how much of the disk it is.
+	ContextBytes int64
+}
+
+// forGuest is what goes to the guest. The token of a repository and the login of an image
+// are asked for here, when a guest is there to use them: the control plane gives each once.
+func (req buildVMRequest) forGuest(ctx context.Context) ([]byte, error) {
+	var err error
+	if req.Token, err = req.RepoToken.get(ctx, req.TemplateID); err != nil {
+		return nil, err
+	}
+	if req.LoginOf != "" {
+		login, err := loginFor(ctx, req.TemplateID, req.LoginOf, req.Image)
+		if err != nil {
+			return nil, err
+		}
+		req.Login = &login
+	}
+	return json.Marshal(req)
+}
+
+// buildVMResult is the guest's last word: what a build function returns.
+type buildVMResult struct {
+	Logs, Error string
+	// It failed, and the guest had killed one of its processes for memory.
+	OutOfMemory bool
+}
+
+// buildVMSays is one line of the guest's output: some of the log, or that a build
+// that is quiet does work.
+type buildVMSays struct {
+	Log   string `json:"log,omitempty"`
+	Moves bool   `json:"moves,omitempty"`
+}
+
+// buildVMMaxTemplateMb is the largest template of a build with no cap of its own.
+const buildVMMaxTemplateMb = 64 << 10
+
+// buildVMCmd starts this agent from the tools disk.
+var buildVMCmd = []string{"sh", "-c", `set -e
+	d=""; for b in /sys/block/vd*; do [ "$(cat "$b/serial")" != pt-build-tools ] || d="/dev/${b##*/}"; done
+	mkdir -p ` + buildToolsMount + `
+	mount -t squashfs -o ro "$d" ` + buildToolsMount + ` >&2
+	exec ` + buildToolsMount + `/host-agent ` + buildVMSubcommand}
+
+// buildTemplateInVM makes req's template at rootfsPath. contextS3Key is the uploaded
+// source, if there is one. It returns what buildTemplateFromContext does.
+func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, rootfsPath string) (logs string, err error) {
+	if err := acquireBuildSlotFor(ctx, req.TemplateID); err != nil {
+		return "", errBuildCancelled
+	}
+	defer releaseBuildSlot()
+	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
+	}
+	if err := ensureBuildVMWorks(ctx); err != nil {
+		return err.Error(), err
+	}
+	capMb := cmp.Or(req.MaxSizeMb, buildVMMaxTemplateMb)
+	rootGb := buildVMRootGb(req.MaxSizeMb)
+	if err := buildVMRoom(rootGb, int64(capMb)<<20); err != nil {
+		return err.Error(), err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, buildWallCeiling)
+	defer cancel()
+	follow := followBuildVM(req.TemplateID)
+	defer follow.stop()
+	const out = "build-out.raw"
+	var said []byte
+	err = runBuildVM(ctx, buildVMJob{
+		RootDiskGb: rootGb,
+		Disks: func(ctx context.Context, jail string) error {
+			if err := putBuildTools(jail); err != nil {
+				return err
+			}
+			if contextS3Key != "" {
+				if req.ContextBytes, err = putBuildContext(ctx, contextS3Key, jail); err != nil {
+					return err
+				}
+			}
+			return newDisk(filepath.Join(jail, out), int64(capMb)<<20)
+		},
+		Cmd: buildVMCmd,
+		Stdin: func() ([]byte, error) {
+			buildSlotAt.Store(req.TemplateID, time.Now()) // its VM's start is not the build's work (acquireBuildSlot)
+			return req.forGuest(ctx)
+		},
+		Log: follow.write,
+		Collect: func(ctx context.Context, jail string, result []byte) error {
+			said = result
+			return takeRootfs(filepath.Join(jail, out), rootfsPath)
+		},
+	})
+	var ended *buildVMExit
+	switch {
+	case errors.As(err, &ended):
+		said = ended.Result
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		err = fmt.Errorf("build killed: exceeded wall-time ceiling %s", buildWallCeiling)
+	case ctx.Err() != nil:
+		err = errBuildCancelled
+	}
+	var res buildVMResult
+	if said == nil || json.Unmarshal(said, &res) != nil {
+		if ended != nil {
+			err = fmt.Errorf("build VM: %w: %.500s", err, bytes.TrimSpace(redacted(said)))
+		}
+		return follow.logs(), err
+	}
+	switch {
+	case ended == nil:
+	case res.OutOfMemory:
+		err = errBuildMemory{buildVMRamGiB()}
+	default:
+		err = buildDiskFull(errors.New(redactSecrets(cmp.Or(res.Error, err.Error()))), res.Logs, int64(rootGb)<<30)
+	}
+	return redactSecrets(res.Logs), err
+}
+
+func redacted(b []byte) []byte { return []byte(redactSecrets(string(b))) }
+
+// putBuildContext downloads the source into the jail and says how long it is: a disk
+// is a whole number of blocks.
+func putBuildContext(ctx context.Context, key, jail string) (int64, error) {
+	disk := filepath.Join(jail, "build-ctx.ro.raw")
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	if err := fetchBuildContext(ctx, key, disk); err != nil {
+		return 0, fmt.Errorf("download build context %s: %w", key, err)
+	}
+	st, err := os.Stat(disk)
+	if err != nil {
+		return 0, err
+	}
+	const block = 4096
+	return st.Size(), os.Truncate(disk, max((st.Size()+block-1)/block, 1)*block)
+}
+
+func newDisk(path string, size int64) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Truncate(size), f.Close())
+}
+
+// takeRootfs makes the disk a build wrote the template's rootfs at dst. What is on it
+// is the customer's: this host reads the size it claims, and lets e2fsck, in its jail,
+// say whether it is a whole file system. It never mounts it.
+func takeRootfs(disk, dst string) error {
+	size, err := ext4Size(disk)
+	if err != nil {
+		return fmt.Errorf("the build left no template: %w", err)
+	}
+	if err := os.Truncate(disk, size); err != nil {
+		return err
+	}
+	if out, err := guestFS(disk, "e2fsck", "-fn", disk).readOnly().combinedOutput(); err != nil {
+		return fmt.Errorf("the build left a broken template: %w: %s", err, lastLine(string(out)))
+	}
+	if err := errors.Join(os.Chown(disk, os.Geteuid(), os.Getegid()), os.Chmod(disk, 0o644), os.MkdirAll(filepath.Dir(dst), 0o755)); err != nil {
+		return err
+	}
+	return os.Rename(disk, dst)
+}
+
+// ext4Size is the length of the file system at the start of disk, by its superblock.
+func ext4Size(disk string) (int64, error) {
+	f, err := os.Open(disk)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	sb := make([]byte, 1024)
+	if _, err := f.ReadAt(sb, 1024); err != nil {
+		return 0, err
+	}
+	u32 := func(at int) uint64 { return uint64(binary.LittleEndian.Uint32(sb[at:])) }
+	const has64bit = 0x80
+	blocks, logBlock := u32(4), u32(24)
+	if u32(96)&has64bit != 0 {
+		blocks |= u32(336) << 32
+	}
+	if binary.LittleEndian.Uint16(sb[56:]) != 0xEF53 || logBlock > 6 {
+		return 0, errors.New("no ext4 file system on its disk")
+	}
+	block := uint64(1024) << logBlock
+	if blocks == 0 || blocks > uint64(st.Size())/block {
+		return 0, fmt.Errorf("a file system of %d blocks of %d on a disk of %d bytes", blocks, block, st.Size())
+	}
+	return int64(blocks * block), nil
+}
+
+// buildVMLog sends what a build VM says to the control plane, at the pace of every
+// other build's log (runLowPrioBuildTemplate).
+type buildVMLog struct {
+	mu    sync.Mutex
+	line  []byte // not ended yet
+	text  []byte // not sent yet
+	tail  []byte // the end of all of it
+	moves bool
+
+	done, sent chan struct{}
+}
+
+const (
+	buildVMTail    = 32 << 10
+	buildVMMaxLine = 1 << 20
+)
+
+func followBuildVM(templateID string) *buildVMLog {
+	l := &buildVMLog{done: make(chan struct{}), sent: make(chan struct{}), moves: true}
+	sink := buildLogSink(templateID)
+	go func() {
+		defer close(l.sent)
+		t := time.NewTicker(buildLogPollInterval)
+		defer t.Stop()
+		beat := time.Now()
+		for ended := false; !ended; {
+			select {
+			case <-l.done:
+				ended = true
+			case <-t.C:
+			}
+			l.mu.Lock()
+			text, moves := l.text, l.moves
+			quiet := len(text) == 0
+			if quiet && time.Since(beat) < buildHeartbeatInterval {
+				l.mu.Unlock()
+				continue
+			}
+			l.text, l.moves = nil, false
+			l.mu.Unlock()
+			beat = time.Now()
+			switch {
+			case sink == nil:
+			case !quiet:
+				sink(text)
+			case !ended:
+				postBuildLog(templateID, "", moves, "")
+			}
+		}
+	}()
+	return l
+}
+
+func (l *buildVMLog) stop() { close(l.done); <-l.sent }
+
+func (l *buildVMLog) logs() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return redactSecrets(string(l.tail))
+}
+
+// write takes the guest's output as it comes, in pieces of any size.
+func (l *buildVMLog) write(b []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.line = append(l.line, b...)
+	for {
+		line, rest, whole := bytes.Cut(l.line, []byte("\n"))
+		if !whole {
+			break
+		}
+		l.line = rest
+		if len(line) == 0 {
+			continue
+		}
+		said := buildVMSays{}
+		if line[0] != '{' {
+			said.Log = string(line) + "\n" // not the agent's: a shell's, or runInBuildVM's
+		} else if json.Unmarshal(line, &said) != nil {
+			continue // cut off, where output was dropped
+		}
+		l.moves = l.moves || said.Moves
+		l.text = lastBytes(append(l.text, said.Log...), buildVMMaxLine)
+		l.tail = lastBytes(append(l.tail, said.Log...), buildVMTail)
+	}
+	if len(l.line) > buildVMMaxLine {
+		log.Printf("[build-vm] a line of more than %d bytes was dropped", buildVMMaxLine)
+		l.line = nil
+	}
+}
+
+func lastBytes(b []byte, n int) []byte {
+	if len(b) <= n {
+		return b
+	}
+	return bytes.Clone(b[len(b)-n:])
+}

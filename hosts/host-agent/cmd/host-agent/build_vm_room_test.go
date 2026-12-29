@@ -14,8 +14,8 @@ import (
 
 func TestOnlyAHostThatBuildsInVMsKeepsRoomForThem(t *testing.T) {
 	t.Setenv("PT_BUILD_VM", "")
-	if buildVMReserveMb() != 0 || buildSlotCount() != 2 {
-		t.Errorf("without PT_BUILD_VM: %d MB, %d slots", buildVMReserveMb(), buildSlotCount())
+	if buildVMReserveMb() != 0 || buildSlotCount() != 2 || buildVMCapability() != 0 {
+		t.Errorf("without PT_BUILD_VM: %d MB, %d slots, vmBuildV %d", buildVMReserveMb(), buildSlotCount(), buildVMCapability())
 	}
 	t.Setenv("PT_BUILD_VM", "1")
 	old := buildMemoryGiB
@@ -27,7 +27,7 @@ func TestOnlyAHostThatBuildsInVMsKeepsRoomForThem(t *testing.T) {
 		}
 	}
 	reg := funcBody(t, srcOf(t, "main.go"), "func register() (string, error) {")
-	for _, want := range []string{"ram -= gpuScrubReserveMb() + buildVMReserveMb()", `"buildSlots": cap(buildGate)`} {
+	for _, want := range []string{"ram -= gpuScrubReserveMb() + buildVMReserveMb()", `"buildSlots": cap(buildGate)`, `["vmBuildV"] = buildVMCapability()`} {
 		if !strings.Contains(reg, want) {
 			t.Errorf("the host does not register %s", want)
 		}
@@ -72,23 +72,23 @@ func TestAHostThatBuildsInVMsBuildsNoOtherWay(t *testing.T) {
 	}
 }
 
-func TestAHostThatLacksAPartDoesNotBuildInVMs(t *testing.T) {
+func TestVMBuildsAreReportedOnlyWithAllTheyTake(t *testing.T) {
 	old, oldSlice := dataRoot, useBuildSliceV.Load()
 	t.Cleanup(func() { dataRoot = old; useBuildSliceV.Store(oldSlice) })
 	for _, c := range []struct {
-		name  string
-		lose  func()
-		lacks string
+		name string
+		lose func()
+		want int
 	}{
-		{"all of it", func() {}, ""},
-		{"no image", func() { os.Remove(buildVMImage()) }, "no builder image"},
-		{"no slice", func() { useBuildSliceV.Store(false) }, "no " + buildsSlice},
-		{"spoofing only counted", func() { t.Setenv("PT_L2_ISOLATION", string(l2iso.ModeAudit)) }, "must enforce"},
-		{"the way to the host only counted", func() { t.Setenv("PT_GUEST_INPUT", string(l2iso.ModeAudit)) }, "must enforce"},
+		{"all of it", func() {}, buildVMWireVersion},
+		{"no image", func() { os.Remove(buildVMImage()) }, 0},
+		{"no slice", func() { useBuildSliceV.Store(false) }, 0},
+		{"spoofing only counted", func() { t.Setenv("PT_L2_ISOLATION", string(l2iso.ModeAudit)) }, 0},
+		{"the way to the host only counted", func() { t.Setenv("PT_GUEST_INPUT", string(l2iso.ModeAudit)) }, 0},
 	} {
 		dataRoot = t.TempDir()
 		useBuildSliceV.Store(true)
-		for k, v := range map[string]string{"PT_L2_ISOLATION": "enforce", "PT_GUEST_INPUT": ""} {
+		for k, v := range map[string]string{"PT_BUILD_VM": "1", "PT_L2_ISOLATION": "enforce", "PT_GUEST_INPUT": ""} {
 			t.Setenv(k, v)
 		}
 		if err := os.MkdirAll(filepath.Dir(buildVMImage()), 0o755); err != nil {
@@ -98,8 +98,8 @@ func TestAHostThatLacksAPartDoesNotBuildInVMs(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.lose()
-		if err := buildVMLacks(); (err == nil) != (c.lacks == "") || err != nil && !strings.Contains(err.Error(), c.lacks) {
-			t.Errorf("%s: %v", c.name, err)
+		if got := buildVMCapability(); got != c.want {
+			t.Errorf("%s: vmBuildV %d, want %d", c.name, got, c.want)
 		}
 	}
 }
@@ -133,10 +133,26 @@ func TestABuildIsRefusedUntilAVMWorks(t *testing.T) {
 	}
 }
 
-func TestABuildVMsDiskFollowsTheTemplates(t *testing.T) {
+func TestABuildNeedsRoomForAllItMayTake(t *testing.T) {
 	for mb, gb := range map[int]int{0: 128, 1: 64, 14 << 10: 64, 20 << 10: 88, 1 << 20: 256} {
 		if got := buildVMRootGb(mb); got != gb {
 			t.Errorf("a template of up to %d MB: a disk of %d GiB, want %d", mb, got, gb)
+		}
+	}
+	old := dataRoot
+	t.Cleanup(func() { dataRoot = old })
+	dataRoot = t.TempDir()
+	avail, total, ok := dataDiskStatfs()
+	if !ok {
+		t.Skip("no statfs here")
+	}
+	free := avail - ownStoreKeep(total)
+	if err := buildVMRoom(0, free+1<<30); err == nil || !strings.Contains(err.Error(), "no room on this host") {
+		t.Errorf("err = %v", err)
+	}
+	if free > 2<<30 {
+		if err := buildVMRoom(0, free-1<<30); err != nil {
+			t.Error(err)
 		}
 	}
 }

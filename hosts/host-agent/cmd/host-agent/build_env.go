@@ -110,6 +110,9 @@ func (env buildEnv) apply(dfPath, workDir string, say func([]byte)) ([]string, e
 	}
 	// In a directory made here, so nothing the tenant shipped can already be at
 	// either name, and the Containerfile written back is never one of its links.
+	if inBuildVM != nil {
+		workDir = inBuildVM.memory
+	}
 	dir, err := os.MkdirTemp(workDir, "build-env-")
 	if err != nil {
 		return nil, fmt.Errorf("build variables: %w", err)

@@ -26,6 +26,9 @@ package main
 //     deleted with the build. There is no daemon to share and no cache to leak,
 //     at the price of a cold build every time.
 //
+// In a VM of its own (build_vm_guest.go) the VM is all of that: both containers are
+// root's there, and nothing is guarded, handed over or cleaned up.
+//
 // What comes back is an OCI archive written by a container that ran the
 // tenant's code. podman names an image as its archive says, in a store every
 // org's builds read their base images from, so checkRailpackArchive refuses one
@@ -108,6 +111,9 @@ const railpackWireVersion = 1
 // the guard's chains are in the kernel is asked by every build
 // (requireBuildEgressGuard): they may not be yet when the agent registers.
 func railpackCapability() int {
+	if buildInVM() {
+		return min(buildVMCapability(), railpackWireVersion)
+	}
 	if g, _ := buildGuardConfig(); !buildRootless() || !useBuildSlice() || g.Mode != l2iso.ModeEnforce {
 		return 0
 	}
@@ -273,7 +279,7 @@ func reviewRailpackPlan(planDir, app string, env buildEnv) (notes []string, err 
 // railpackBuild is an app's build, from before it waits for a slot to
 // after its rootfs is uploaded.
 type railpackBuild struct {
-	leaf string // cgroup, made by the first podman in it
+	leaf string // cgroup, made by the first podman in it; none for a build in a VM
 	// A cancel kills what runs when it comes. The build is also at times between
 	// two commands, or at work in this process, so it is remembered: no command of
 	// it starts, and none survives, once this is done (runLowPrioBuildTemplate).
@@ -300,17 +306,19 @@ var (
 
 var errBuildCancelled = errors.New("the build was cancelled")
 
-// startBuilder registers templateID's build if builder is Railpack; done
-// forgets it. b is nil for any other build, and its methods below take that.
+// startBuilder registers templateID's build if builder is Railpack, or if it gets a
+// VM; done forgets it. b is nil for any other build, and its methods below take that.
 func startBuilder(ctx context.Context, templateID, builder string) (b *railpackBuild, done func(), err error) {
-	switch builder {
-	case "":
-		return nil, func() {}, nil
-	case railpackBuilder:
-	default: // not one to replace with nixpacks
+	if builder != "" && builder != railpackBuilder { // not one to replace with nixpacks
 		return nil, func() {}, fmt.Errorf("this host agent does not know the builder %q", builder)
 	}
-	b = &railpackBuild{leaf: rootlessBuildCgroup()}
+	if builder == "" && !buildInVM() {
+		return nil, func() {}, nil
+	}
+	b = &railpackBuild{}
+	if !buildInVM() {
+		b.leaf = rootlessBuildCgroup()
+	}
 	b.ctx, b.cancel = context.WithCancel(ctx)
 	railpackBuilds.Store(templateID, b)
 	return b, func() {
@@ -364,7 +372,9 @@ func railpackCancelled(templateID string) bool {
 func cancelRailpack(templateID string) {
 	if b, ok := railpackBuilds.Load(templateID); ok {
 		b.(*railpackBuild).cancel()
-		_ = os.WriteFile(filepath.Join(b.(*railpackBuild).leaf, "cgroup.kill"), []byte("1"), 0)
+		if leaf := b.(*railpackBuild).leaf; leaf != "" {
+			_ = os.WriteFile(filepath.Join(leaf, "cgroup.kill"), []byte("1"), 0)
+		}
 	}
 }
 
@@ -433,6 +443,9 @@ type railpackRun struct {
 
 // podman is the launcher's argv for a podman command in the build's leaf.
 func (r railpackRun) podman(args ...string) []string {
+	if inBuildVM != nil {
+		return append([]string{"podman"}, args...)
+	}
 	where := []string{"--cgroup", r.leaf}
 	if r.store != nil {
 		where = r.store.args() // whose leaf it is
@@ -442,8 +455,10 @@ func (r railpackRun) podman(args ...string) []string {
 
 // run runs one of the two containers, which are on the host's network.
 func (r railpackRun) run(args ...string) ([]byte, error) {
-	if err := requireBuildEgressGuard(); err != nil {
-		return nil, err
+	if inBuildVM == nil { // whose network the host guards
+		if err := requireBuildEgressGuard(); err != nil {
+			return nil, err
+		}
 	}
 	return runLowPrioBuildTemplate(r.templateID, r.sink, lowPrioBuildCommand(r.podman(args...)...))
 }
@@ -519,15 +534,22 @@ func railpackPlanArgs(name, repoDir, planDir, envDir, app string, envFlags []str
 // mounts of its steps, in pt-builder's user namespace; the other capabilities
 // are those it hands a step. podman's seccomp profile stays on, and so does
 // BuildKit's own process sandbox.
+//
+// In a VM of its own it is root's, whose runc also sets a step's device rules, which
+// takes more than those. The VM is what holds it there.
 func railpackBuildArgs(name, repoDir, planDir, envDir, outDir, app string, vars []string) []string {
-	args := []string{
+	may := []string{"--cap-add=SYS_ADMIN,MKNOD,NET_RAW,AUDIT_WRITE", "--security-opt=unmask=ALL", "--security-opt=apparmor=unconfined"}
+	if inBuildVM != nil {
+		may = []string{"--privileged"}
+	}
+	args := append([]string{
 		"run", "--rm", "--name", name, "--label", railpackLabel,
 		"--network=host", "--cgroups=disabled", "--log-driver=none",
-		"--cap-add=SYS_ADMIN,MKNOD,NET_RAW,AUDIT_WRITE", "--security-opt=unmask=ALL", "--security-opt=apparmor=unconfined",
-		"-v", repoDir + ":/src:ro", "-v", planDir + ":/plan:ro", "-v", envDir + ":/env:ro", "-v", outDir + ":/out", "-v", name + ":/var/lib/buildkit",
-		"-e", "FRONTEND=" + railpackImage,
-		"--entrypoint", "sh", railpackBuildkitImage, "-c", railpackBuildScript, "sh", app,
-	}
+	}, may...)
+	args = append(args,
+		"-v", repoDir+":/src:ro", "-v", planDir+":/plan:ro", "-v", envDir+":/env:ro", "-v", outDir+":/out", "-v", name+":/var/lib/buildkit",
+		"-e", "FRONTEND="+railpackImage,
+		"--entrypoint", "sh", railpackBuildkitImage, "-c", railpackBuildScript, "sh", app)
 	for _, k := range vars {
 		args = append(args, "--secret", "id="+k+",src=/env/secrets/"+k)
 	}
@@ -540,14 +562,19 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	if why := railpackRefusal(filepath.Join(repoDir, subdir), env); why != "" {
 		return "", fmt.Errorf("%s: %s", railpackFailedPrefix, why)
 	}
-	if !buildRootless() || !useBuildSlice() {
-		return "", fmt.Errorf("railpack: this host does not build rootless in its own slice (%s=1); refusing to run BuildKit", buildRootlessEnv)
-	}
-	launcher, err := rootlessLauncher()
-	if err != nil {
-		return "", err
-	}
 	planDir, outDir, envDir := filepath.Join(work, "railpack-plan"), filepath.Join(work, "railpack-out"), filepath.Join(work, "railpack-env")
+	launcher, handOver := "", func(string) error { return nil }
+	if inBuildVM != nil {
+		envDir = filepath.Join(inBuildVM.memory, "railpack-env")
+	} else {
+		if !buildRootless() || !useBuildSlice() {
+			return "", fmt.Errorf("railpack: this host does not build rootless in its own slice (%s=1); refusing to run BuildKit", buildRootlessEnv)
+		}
+		if launcher, err = rootlessLauncher(); err != nil {
+			return "", err
+		}
+		handOver = chownForRootlessBuild
+	}
 	for _, d := range []string{planDir, outDir} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return "", err
@@ -562,7 +589,7 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 		return "", err
 	}
 	logs += sayNotes(sink, notes)
-	if err := chownForRootlessBuild(work); err != nil {
+	if err := handOver(work); err != nil {
 		return logs, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
 	}
 	r := railpackRun{b, templateID, launcher, railpackLabel + "-" + filepath.Base(b.leaf), store, sink}
@@ -579,7 +606,7 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 		return logs, fmt.Errorf("railpack: read the plan: %w", err)
 	}
 	logs += sayNotes(sink, notes)
-	if err := chownForRootlessBuild(planDir); err != nil {
+	if err := handOver(planDir); err != nil {
 		return logs, fmt.Errorf("railpack: %w", err)
 	}
 	if out, err = r.podmanQuiet("volume", "create", "--label", railpackLabel, r.name); err != nil {
@@ -653,6 +680,9 @@ var railpackKillWait = 10 * time.Second
 // launcher's shared leaf and outside the template's process groups, so the
 // cancel that ended the build does not end this.
 func (r railpackRun) end() {
+	if inBuildVM != nil {
+		return // all of it goes with the VM
+	}
 	if err := r.kill(); err != nil {
 		log.Printf("[host-agent] railpack: %v", err)
 	}

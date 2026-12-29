@@ -40,6 +40,11 @@ func TestMain(m *testing.M) {
 		runGuestFSJailChild()
 		return
 	}
+	// A build VM runs this binary too (build_vm_guest.go).
+	if len(os.Args) > 1 && os.Args[1] == buildVMSubcommand {
+		runBuildVMGuest()
+		return
+	}
 	// /proc/self is a file-backed directory: no component of this can be
 	// created, as root or otherwise.
 	cellS3HostSecretPath = "/proc/self/cell-s3-host-secret-must-be-redirected-in-tests"

@@ -28,6 +28,9 @@
 #                           and so is this script's scratch.
 #   --keep-free-mb N        fail before the template is written if that would leave
 #                           less than N MB on its filesystem.
+#   --out <disk>            write the template to this block device, from its start,
+#                           and not to a file. The rest of the device is left as it
+#                           is; all of it must be zeros.
 #
 # Examples:
 #   sudo template-from-docker.sh python:3.13-slim    aec-python --size-mb 768
@@ -54,6 +57,7 @@ USERNS=0; [ "${PT_BUILD_USERNS:-}" = 1 ] && USERNS=1
 ROOTLESS=0
 STORE=""
 KEEP_FREE_MB=0
+OUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
@@ -65,6 +69,7 @@ while [ $# -gt 0 ]; do
     --rootless)    ROOTLESS=1;    shift;;
     --store)       STORE="$2"; shift 2;;
     --keep-free-mb) KEEP_FREE_MB="$2"; shift 2;;
+    --out)         OUT="$2"; shift 2;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
@@ -78,8 +83,14 @@ esac
 
 INVM_AGENT="${INVM_AGENT:-/var/platinum/data/builds/invm-agent}"
 TEMPLATE_DIR="/var/platinum/data/templates/${NAME}"
-ROOTFS="${TEMPLATE_DIR}/rootfs.ext4"
+ROOTFS="${OUT:-$TEMPLATE_DIR/rootfs.ext4}"
 
+if [ -n "$OUT" ]; then
+  [ -b "$OUT" ] || { echo "--out: $OUT is not a block device"; exit 1; }
+  # What fits on it is a limit like any other.
+  _out_mb=$(( $(blockdev --getsize64 "$OUT") / 1048576 ))
+  if [ "$MAX_SIZE_MB" -eq 0 ] || [ "$MAX_SIZE_MB" -gt "$_out_mb" ]; then MAX_SIZE_MB="$_out_mb"; fi
+fi
 mkdir -p "$TEMPLATE_DIR"
 # Stage the build scratch (rootfs tar + extracted tree) on the DATA disk, not the
 # root filesystem. The default `mktemp -d` lands in /tmp on the OS root disk, which
@@ -512,6 +523,7 @@ EXT4_EST_MB=$(( TAR_MB * 14 / 10 + 256 ))
 GUARD_MARGIN_MB=2048          # fs metadata, chroot apt writes, pt-init/agent/modules
 WORK_FS=$(df -P "$WORK"          | awk 'NR==2{print $6}')
 TPL_FS=$(df -P "$TEMPLATE_DIR"   | awk 'NR==2{print $6}')
+[ -z "$OUT" ] || TPL_FS="$OUT" # its space is its own
 # NEED on the WORK fs: tar (already written) + extracted tree + margin, and the
 # ext4 too IFF the output lives on the same fs as WORK.
 NEED_WORK_MB=$(( TAR_MB + TAR_MB + GUARD_MARGIN_MB ))
@@ -1811,8 +1823,15 @@ if [ -d "$WORK/rfs/usr/lib/x86_64-linux-gnu" ] && [ ! -L "$WORK/rfs/lib" ] && [ 
 fi
 
 log "Building ${SIZE_MB} MB ext4 image"
-truncate -s "${SIZE_MB}M" "$ROOTFS"
-mkfs.ext4 -d "$WORK/rfs" -F -L "$NAME" -O ^has_journal "$ROOTFS" >/dev/null
+if [ -n "$OUT" ]; then
+  # A new file reads as zeros and mkfs knows it. Of a disk it has to be told, or
+  # every sandbox would write the inode tables in the background after its boot.
+  mkfs.ext4 -d "$WORK/rfs" -F -L "$NAME" -O ^has_journal -E nodiscard,assume_storage_prezeroed=1 "$ROOTFS" "${SIZE_MB}M" >/dev/null
+  sync "$ROOTFS"
+else
+  truncate -s "${SIZE_MB}M" "$ROOTFS"
+  mkfs.ext4 -d "$WORK/rfs" -F -L "$NAME" -O ^has_journal "$ROOTFS" >/dev/null
+fi
 
 ls -la "$ROOTFS"
 echo "✓ template ready at $ROOTFS"
