@@ -73,7 +73,7 @@ import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter, volume
 import { PROXY_HEADER } from './crossRegionProxy';
 import { RECORDING_FILE_PATH, readRecordingToken, recordingResponse } from './browsers/recordings';
 import { startRecordingKeeper } from './browsers/recordingCollect';
-import { terminalPreflight } from './terminalPreflight';
+import { terminalPreflight, terminalSize } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
 import { mergeSiblingRegions } from './regionFanout';
@@ -4568,6 +4568,8 @@ const server = Bun.serve(scopeServe({
           if (sealedRefused) return sealedRefused;
         }
       }
+      const size = terminalSize(url.searchParams);
+      if (size instanceof Response) return size;
       // The per-sandbox cap on long-held calls (sandboxHolds.ts). No Hono
       // limiter sees this branch, and each open costs two sandbox reads, a TLS
       // dial and a guest `bash -l`, so the cap is taken HERE, after ownership is
@@ -4575,7 +4577,7 @@ const server = Bun.serve(scopeServe({
       // socket that opens and dies. The slot rides on ws.data and is released
       // in websocket.close, which Bun runs for every upgraded socket.
       const ok = await upgradeUnderHold(sandboxId, 'terminal', auth, (releaseHold) =>
-        srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId, releaseHold } as any }));
+        srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId, size, releaseHold } as any }));
       if (ok instanceof Response) return ok;
       // The Upgrade header was checked above, so a refused upgrade is a malformed
       // handshake (no Sec-WebSocket-Key, wrong version): the caller's, not ours.
@@ -4744,7 +4746,7 @@ const server = Bun.serve(scopeServe({
             error(_s, err) { try { wsRef.close(1011, String(err)); } catch {} },
             open(s) {
               const req =
-                `GET /v1/vsock-rpc-pty/${encodeURIComponent(sandboxId)} HTTP/1.1\r\n` +
+                `GET /v1/vsock-rpc-pty/${encodeURIComponent(sandboxId)}${(wsRef.data as any)?.size ?? ''} HTTP/1.1\r\n` +
                 `Host: ${proxyHost}:${VSOCK_PROXY_PORT}\r\n` +
                 `Authorization: Bearer ${VSOCK_PROXY_TOKEN}\r\n` +
                 `Upgrade: aec-pty\r\n` +

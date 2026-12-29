@@ -12,7 +12,7 @@ package main
 //                                       streamed to the guest without ReadAll
 //   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
 //                                       (read_file: ack frame + raw bytes + EOF)
-//   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: aec-pty → bidi PTY pipe
+//   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: aec-pty → bidi PTY pipe, ?rows=&cols= is its size
 //
 // The function lives in its own file so main.go doesn't have to host ~400
 // lines of HTTP routing + auth + hijack logic.
@@ -30,7 +30,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -43,6 +45,26 @@ import (
 // schema and docs/exec.md advertise. If this drops below that, execs in the gap
 // are accepted by the API and then killed here mid-flight.
 const execVsockDeadline = 305 * time.Second
+
+// ptyRequest is the message that starts a terminal in the guest, in the size
+// that was asked for. A side that was not, or that no window has, is left out,
+// and the guest takes its own: 24 rows, 80 columns. So does a guest whose
+// agent does not read them.
+func ptyRequest(asked url.Values) []byte {
+	msg := struct {
+		Op   string `json:"op"`
+		Rows int    `json:"rows,omitempty"`
+		Cols int    `json:"cols,omitempty"`
+	}{Op: "pty"}
+	for side, n := range map[string]*int{"rows": &msg.Rows, "cols": &msg.Cols} {
+		if v, err := strconv.Atoi(asked.Get(side)); err == nil && v > 0 && v <= 1000 {
+			*n = v
+		}
+	}
+	b, _ := json.Marshal(msg)
+	return b
+}
+
 const maxWriteFileBytes = 128 * 1024 * 1024
 const maxWriteFileHeaderBytes = 64 * 1024
 
@@ -386,7 +408,7 @@ func startVsockRPCProxy(addr string) {
 		defer vsockConn.Close()
 
 		// Send the in-VM agent's `pty` handshake (4-byte BE length + JSON).
-		hb := []byte(`{"op":"pty"}`)
+		hb := ptyRequest(r.URL.Query())
 		hdr := make([]byte, 4)
 		binary.BigEndian.PutUint32(hdr, uint32(len(hb)))
 		if _, err := vsockConn.Write(hdr); err != nil {

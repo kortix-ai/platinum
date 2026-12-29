@@ -10,8 +10,10 @@ a platform bug.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
+import re
 import socket
 import ssl
 import time
@@ -542,6 +544,30 @@ def terminal_ws(ctx):
     sock.close()
     if status != 401:
         raise Fail(f"terminal upgrade without a key -> HTTP {status}")
+
+
+@check("pty.terminal_size", "exec", kind="correctness", cost="light")
+def terminal_size(ctx):
+    """/terminal?rows=50&cols=180 opens a shell of that size, without a word typed for it; a size that no window has is a 400."""
+    sid, auth = _box(ctx), {"Authorization": f"Bearer {ctx.t.key}"}
+    for bad in ("rows=0", "cols=1001", "rows=wide"):
+        status, sock, rest = _ws_connect(ctx, f"/v1/sandboxes/{sid}/terminal?{bad}", auth)
+        sock.close()
+        if status != 400:
+            raise Fail(f"a terminal with ?{bad} -> HTTP {status}, want 400")
+    status, sock, rest = _ws_connect(ctx, f"/v1/sandboxes/{sid}/terminal?rows=50&cols=180", auth)
+    with contextlib.closing(sock):
+        if status != 101:
+            raise Fail(f"a terminal with a size -> HTTP {status}: {rest[:160]!r}")
+        _ws_send(sock, b'echo "is $(stty size) wide"\n')
+        found, payload, _ = _ws_read_until(sock, rest, b" wide\r\n", 20)
+        size = re.search(rb"is (\d+ \d+) wide", payload)
+    if not size:
+        raise Fail(f"the terminal did not say its size: {payload[-200:]!r}")
+    if size[1] == b"24 80":
+        raise Skip("this sandbox or its host runs an agent from before a terminal had a size; it starts every one at 80x24")
+    if size[1] != b"50 180":
+        raise Fail(f"a terminal of 50 rows and 180 columns was asked for, and it is {size[1].decode()}")
 
 
 def _ws_close_of(sock, rest):

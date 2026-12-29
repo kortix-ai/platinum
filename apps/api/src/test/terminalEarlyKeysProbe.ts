@@ -86,10 +86,10 @@ const keepRunning = () => pg`UPDATE sandboxes SET state = 'running' WHERE id = $
 const srv = (await import('../server')).default as { port: number };
 await Bun.sleep(1500);
 
-async function probe(label: string, firstLine: string, opts: { delayMs: number; paste?: number }) {
+async function probe(label: string, firstLine: string, opts: { delayMs: number; paste?: number; size?: string }) {
   await keepRunning();
   const before = sessions.length;
-  const url = `ws://127.0.0.1:${srv.port}/v1/sandboxes/${VM}/terminal?token=${encodeURIComponent(process.env.ADMIN_TOKEN!)}`;
+  const url = `ws://127.0.0.1:${srv.port}/v1/sandboxes/${VM}/terminal?token=${encodeURIComponent(process.env.ADMIN_TOKEN!)}${opts.size ?? ''}`;
   const closed = await new Promise<{ code: number; reason: string; prompt: boolean }>((resolve) => {
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
@@ -134,6 +134,9 @@ await probe('same-tick-2', 'echo EARLY_SAME_TICK_2\n', { delayMs: 0 });
 await probe('late-client', 'echo EARLY_LATE_CLIENT\n', { delayMs: 300 });
 // A 1 MiB paste as soon as the shell is there: more than one socket write takes.
 await probe('paste', 'echo BEFORE_PASTE\n', { delayMs: 300, paste: 1024 * 1024 });
+// The size of the caller's window, and one that no window has.
+await probe('sized', 'echo SIZED\n', { delayMs: 0, size: '&rows=50&cols=180' });
+await probe('bad-size', 'echo SIZED\n', { delayMs: 0, size: '&rows=0&cols=180' });
 
 await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${VM}`;
 await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`;

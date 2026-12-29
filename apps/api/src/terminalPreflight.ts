@@ -16,6 +16,18 @@ export type TerminalRow = { orgId: string; state: string; runtime: string | null
 const json = (status: number, body: Record<string, unknown>) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
+/** The size a caller's window has, as `?rows=50&cols=180`, for the host to pass on. A guest that does not know it, and a side that is not named, starts at 80x24. */
+export function terminalSize(asked: URLSearchParams): string | Response {
+  const size = new URLSearchParams();
+  for (const side of ['rows', 'cols']) {
+    const n = asked.get(side);
+    if (n === null) continue;
+    if (!/^\d{1,4}$/.test(n) || +n < 1 || +n > 1000) return json(400, { error: `${side} must be a whole number from 1 to 1000`, code: 'bad_request' });
+    size.set(side, String(+n));
+  }
+  return size.size ? `?${size}` : '';
+}
+
 export function terminalPreflight(
   sandboxId: string,
   sbx: TerminalRow | undefined,
