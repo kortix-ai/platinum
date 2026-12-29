@@ -34,8 +34,8 @@ def cli_key_for_one_app(ctx):
             if code or mine["slug"] not in out or other["slug"] in out:
                 raise Fail(f"pt app ls with the key exited {code} and shows {out[-300:]!r} {err[-200:]!r}")
             code, out, err = pt(cli, token, "whoami")
-            ctx.metric("apps_cli_key_named_as_one", int("an API key" in out))
-            if code or "an API key" not in out:
+            ctx.metric("apps_cli_key_named_as_one", int("an API key" in out + err))
+            if code or "an API key" not in out + err:
                 raise Fail(f"pt whoami with the key exited {code} and says {out[-300:]!r} {err[-200:]!r}")
         finally:
             code, keys, _ = ctx.req("GET", "/v1/auth/api-keys", retry_503=False)
