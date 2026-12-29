@@ -508,6 +508,7 @@ function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns 
 }
 const DOMAIN_COLS: Column[] = [
   { key: 'hostname' }, stateCol('status'),
+  { key: 'redirect_to', header: 'redirects to', get: (d) => d.redirect_to ?? '-' },
   { key: 'reason', header: 'dns', get: (d) => d.reason?.code ?? '-' },
   { key: 'verified_at', header: 'verified', get: (d) => (d.verified_at ? String(d.verified_at).slice(0, 19).replace('T', ' ') : '-') }, { key: 'id' },
 ];
@@ -553,6 +554,17 @@ const domainVerify = defineCommand({
     }
   }),
 });
+const domainRedirect = defineCommand({
+  meta: { name: 'redirect', description: 'Send visitors of one of the app\'s domains to another, with the same path and query (308).' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID, to: { type: 'positional', required: false, description: 'A verified domain of the app, e.g. www.example.com' }, off: { type: 'boolean', description: 'Serve the app on it again' } },
+  run: handler(async (ctx, args) => {
+    const did = resourceIdSegment(args.domain, 'domain id');
+    if (!args.to === !args.off) throw new CliError(args.to ? '--off takes no hostname' : 'needs the hostname to redirect to', 'pt app domain redirect APP_ID DOMAIN_ID www.example.com, or --off');
+    const d = await ctx.client.patch(`/v1/apps/${args.id}/domains/${did}`, { redirect_to: args.off ? null : args.to });
+    note(ctx, paint.green('✓') + (d.redirect_to ? ` ${d.hostname} redirects to ${d.redirect_to}` : ` ${d.hostname} serves the app`));
+    render(d, ctx.output);
+  }),
+});
 const domainRm = defineCommand({
   meta: { name: 'rm', description: 'Remove a custom domain from the app.' },
   args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID },
@@ -565,7 +577,7 @@ const domainRm = defineCommand({
 });
 const domain = defineCommand({
   meta: { name: 'domain', description: 'Serve the app on your own domains.' },
-  subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, rm: domainRm, delete: domainRm },
+  subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, redirect: domainRedirect, rm: domainRm, delete: domainRm },
 });
 
 /* ── traces ─────────────────────────────────────────────────────────────── */
