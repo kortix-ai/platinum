@@ -323,6 +323,32 @@ func TestFailedGitBuildEndsItsStore(t *testing.T) {
 	}
 }
 
+// An image goes into the build's store too: the script is told of it, and the store goes with the build.
+func TestImageBuildHasItsStore(t *testing.T) {
+	free := int64(500)
+	ran := withStores(t, &free)
+	launcherDir(t)
+	script := filepath.Join(t.TempDir(), "script") // systemd-run or sudo is asked to run it, and only says so
+	if err := os.WriteFile(script, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PT_TEMPLATE_BUILDER", script)
+	s, image, err := startBuildStore(ownStore, ownStoreFence+"registry.test/acme/web:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildTemplateFromImage("tpl_img", "t", image, "", s, 0, 0, "/nowhere"); err == nil {
+		t.Fatal("built")
+	}
+	if _, live := buildStores.Load(s.name); live || left(s.name) != nil {
+		t.Errorf("left %q, in use: %v", left(s.name), live)
+	}
+	b, _ := os.ReadFile(ran)
+	if said := string(b); !strings.Contains(said, script+" registry.test/acme/web:1 t ") || !strings.Contains(said, "--rootless --store "+s.name+" ") || strings.Contains(said, "prune") {
+		t.Errorf("ran %s", said)
+	}
+}
+
 // The next agent finds what a dead one left, and touches nothing else.
 func TestSweepBuildStores(t *testing.T) {
 	free := int64(500)
@@ -408,27 +434,34 @@ func TestStoreInACommand(t *testing.T) {
 	cpURL, hostID = cp.URL, "host_synthetic"
 
 	for _, c := range []struct{ op, store, dockerfile, says string }{
+		{"template.build_from_image login", "own", ownStoreFence, "this host cannot pull an image with a login"},
+		{"template.build_from_image login", "", "", "this host cannot pull an image with a login"},
 		{"template.build_from_git", "own", ownStoreFence, "cannot give a build a store of its own"},
 		{"template.build_from_git", "own", "", "fence"},
 		{"template.build_from_git", "", ownStoreFence, "escapes the build context"},
-		{"template.build_from_image", "own", "", "only a git or a context build"},
-		{"template.build_from_spec", "own", "", "only a git or a context build"},
+		{"template.build_from_image", "own", "", "fence"},
+		{"template.build_from_image", "own", ownStoreFence, "cannot give a build a store of its own"},
+		{"template.build_from_spec", "own", "", "only a git, a context or an image build"},
 		{"template.build_from_git", "", "", "podman build: "},
 		{"template.build_from_spec", "", "", "podman build: "},
 	} {
 		_ = os.Remove(ran)
-		payload := map[string]any{"templateId": "tpl_store", "templateName": "store", "repo": repo, "image": "x:1", "baseImage": "x:1", "dockerfile": c.dockerfile}
+		payload := map[string]any{"templateId": "tpl_store", "templateName": "store", "repo": repo, "image": c.dockerfile + "x:1", "baseImage": "x:1", "dockerfile": c.dockerfile}
 		if c.store != "" {
 			payload["store"] = c.store
+		}
+		op, login := strings.CutSuffix(c.op, " login")
+		if login {
+			payload["login"] = true
 		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		handle(context.Background(), hostCommand{ID: "cmd_store", Op: c.op, Payload: raw})
+		handle(context.Background(), hostCommand{ID: "cmd_store", Op: op, Payload: raw})
 		said, _ := (<-completions)["errorMessage"].(string)
 		b, _ := os.ReadFile(ran)
-		if built := strings.Contains(string(b), "build "); !strings.Contains(said, c.says) || built != strings.HasPrefix(c.says, "podman") {
+		if built := strings.Contains(string(b), "build "); !strings.Contains(said, c.says) || built != strings.HasPrefix(c.says, "podman") || login && len(b) > 0 {
 			t.Errorf("%s, store %q, dockerfile %.20q: said %q, podman ran %q", c.op, c.store, c.dockerfile, said, b)
 		}
 	}

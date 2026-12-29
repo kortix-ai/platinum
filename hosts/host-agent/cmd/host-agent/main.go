@@ -1803,7 +1803,7 @@ func register() (string, error) {
 			// Builds of apps that have no Dockerfile (build_railpack.go). Dropped by
 			// the control plane at every register, as cpuBurstV.
 			"railpackV": railpackCapability(),
-			// A git or context build with a store of its own (build_store.go).
+			// A build with a store of its own (build_store.go).
 			"ownStoreV": ownStoreCapability(),
 		},
 	}
@@ -5735,15 +5735,23 @@ func handle(ctx context.Context, c hostCommand) {
 			SizeMb       int    `json:"sizeMb"`
 			MaxSizeMb    int    `json:"maxSizeMb"`
 			RootfsPath   string `json:"rootfsPath"`
-			Store        string `json:"store"`
+			Store        string `json:"store"` // "own" for a store of its own (build_store.go)
+			Login        bool   `json:"login"` // the image is pulled with a login
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if err := refuseOwnStore(p.Store); err != nil {
-			errMsg = err.Error()
+		if p.Login {
+			// Said before anything is pulled: without the login the registry would refuse,
+			// and the owner would read that the login is wrong.
+			errMsg = noRegistryLogin
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
 			break
 		}
-		res, err := buildTemplateFromImage(p.TemplateID, p.TemplateName, p.Image, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		store, image, err := startBuildStore(p.Store, p.Image, nil)
+		var res string
+		if err == nil {
+			res, err = buildTemplateFromImage(p.TemplateID, p.TemplateName, image, p.Entrypoint, store, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			err = store.explain(err, res)
+		}
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
