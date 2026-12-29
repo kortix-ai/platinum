@@ -152,7 +152,7 @@ export function given(of: AppRow, number: number) {
     source: { kind: 'git' as const, repo: on.address, connection_id: on.connection_id, subdir: source.subdir, dockerfile: source.dockerfile },
     // One that was chosen under the same name wins, as with PORT.
     runtimeEnv: { ...about, ...on.runtime_env }, buildEnv: { ...about, ...on.build_env },
-    port: of.port, healthPath: of.healthPath, healthAllowAuth: of.healthAllowAuth, startCmd: of.startCmd, healthCmd: of.healthCmd, ports: of.ports,
+    port: of.port, portTaken: of.portTaken, healthPath: of.healthPath, healthAllowAuth: of.healthAllowAuth, startCmd: of.startCmd, healthCmd: of.healthCmd, ports: of.ports,
     cpu: of.cpu, ramMb: of.ramMb, diskGb: of.diskGb, region: of.region, accessMode: of.accessMode, accessSecretEnc: of.accessSecretEnc,
     sleepAfterMinutes: sleepsAfter(of),
     replicas: 1, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null,

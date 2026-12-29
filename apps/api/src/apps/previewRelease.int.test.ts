@@ -55,7 +55,7 @@ const source = (): AppSource => ({ kind: 'git', repo: 'https://github.com/acme/s
 const chosen = (): AppPreviews => ({ on_since: '2026-12-01T00:00:00Z', on_by: 'user_who', repo: REPO, address: 'https://github.com/acme/shop', connection_id: connection,
   runtime_env: { DATABASE_URL: { value: 'for previews' }, KEY: { secret: encrypt('a key for previews') } }, build_env: { STAGE: { value: 'preview' } } });
 const everything = () => ({
-  name: 'mark-name', source: source(), port: 3000, healthPath: '/ok', healthAllowAuth: true, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par',
+  name: 'mark-name', source: source(), port: 3000, portTaken: 3000, healthPath: '/ok', healthAllowAuth: true, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par',
   runtimeEnv: { DATABASE_URL: { value: 'mark-database' }, OWN: { value: 'mark-plain' }, SEALED: { secret: sealed } }, buildEnv: { OWN: 'mark-build', SEALED: { secret: sealed } },
   volumes: { '/data': { volume: 'vol_mark' } }, releaseCmd: ['mark-migrate'], startCmd: ['node', 'server.js'], healthCmd: ['ask'], ports: { admin: 9000 }, replicas: 3, sleepAfterMinutes: 60, autoDeploy: true, autoDeployHold: 'rollback',
   accessMode: 'password' as const, accessSecretEnc: encrypt('let me in'), alerts: { app_down: { on: true } }, previews: chosen(), createdBy: 'mark-user', projectId: 'prj_mark',
@@ -73,7 +73,7 @@ dbTest('a preview has this of its app, and nothing else', async () => {
   expect(row).toEqual({
     id: `${of.id}_preview`, orgId: rig.org, slug, previewOf: of.id, previewRepository: 700, previewNumber: 12, createdBy: 'user_who',
     source: { kind: 'git', repo: 'https://github.com/acme/shop', connection_id: connection, subdir: 'web', dockerfile: 'Dockerfile.web' },
-    port: 3000, healthPath: '/ok', healthAllowAuth: true, startCmd: ['node', 'server.js'], healthCmd: ['ask'], ports: { admin: 9000 }, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par', accessMode: 'password', accessSecretEnc: of.accessSecretEnc,
+    port: 3000, portTaken: 3000, healthPath: '/ok', healthAllowAuth: true, startCmd: ['node', 'server.js'], healthCmd: ['ask'], ports: { admin: 9000 }, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par', accessMode: 'password', accessSecretEnc: of.accessSecretEnc,
     runtimeEnv: { ...about, ...of.previews!.runtime_env }, buildEnv: { ...about, ...of.previews!.build_env }, sleepAfterMinutes: 15, replicas: 1,
     name: null, projectId: null, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null, previews: null, alerts: {},
     state: 'created', currentDeploymentId: null, currentSandboxId: null, currentSeq: null, stoppedAt: null, deletedAt: null, createdAt: expect.any(Date), updatedAt: expect.any(Date),

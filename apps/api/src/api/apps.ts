@@ -251,7 +251,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, ports: _ports, alerts: _alerts, projectId: _project,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, ports: _ports, alerts: _alerts, projectId: _project, portTaken: _portTaken,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -694,6 +694,8 @@ const NoHealthCmdYetZ = z.null({ message: 'not available yet; the app is asked f
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
+/** Where an app from a repository answers when its owner gives no port and its Dockerfile exposes none (apps/expose.ts). */
+const GIT_PORT = 3000;
 /** Upload URLs for static sites, per org: well above any deploy pipeline. */
 const STATIC_PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 10, burst: 30 });
 const STATIC_PRESIGN_S = 900;
@@ -711,7 +713,7 @@ const CreateBody = z.object({
     .refine((slug) => !slug.includes('--'), 'no two hyphens in a row: "--" is kept for the other ports of an app'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
-  // Required unless the source is static.
+  // Required unless the source is static, or a repository: its Dockerfile can say it (apps/expose.ts).
   port: z.number().int().min(1).max(65535).optional(),
   health_path: z.string().min(1).max(512).default('/'),
   health_allow_auth: z.boolean().optional(),
@@ -735,7 +737,7 @@ const CreateBody = z.object({
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
   volumes: z.unknown().optional(),
 }).superRefine((b, ctx) => {
-  if (b.port === undefined && b.source?.kind !== 'static') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+  if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
 });
 
 /** What a deploy of a template takes. Everything else is the template's, and the app's own to change afterwards. */
@@ -943,7 +945,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
       source: source ?? { kind: 'image', image: '' },
       buildEnv: sealEnv(body.build_env),
       runtimeEnv: sealEnv(body.runtime_env),
-      port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+      port: body.port ?? (source?.kind === 'git' ? GIT_PORT : STATIC_PORT), portTaken: body.port === undefined && source?.kind === 'git' ? GIT_PORT : null, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
       releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
       autoDeploy: body.auto_deploy ?? true,
       cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
@@ -1185,7 +1187,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await x.save({
         ...(body.name !== undefined ? { name: body.name } : {}),
         ...(source ? { source } : {}),
-        ...(body.port !== undefined ? { port: body.port } : {}),
+        ...(body.port !== undefined ? { port: body.port, portTaken: null } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),

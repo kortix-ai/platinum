@@ -42,13 +42,14 @@ import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
 import { ASK } from './askToEnd';
 import { recheckDomains } from './domainChecks';
-import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
+import { AppGone, DRAIN_MS, RestoreRefused, act, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { LOGIN_HINT } from './imageLogin';
 import { healthOf, type Health } from './health';
+import { exposedPort, takesPort } from './expose';
 import { platformLine, type Why } from './platformLines';
-import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
+import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
@@ -357,7 +358,11 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const steps = withSteps(c.d.steps, site ? { build: c.d.siteId ? 'skipped' : 'running', release: 'skipped', boot: 'skipped', health: 'skipped' }
       : warm ? { build: 'skipped', release: 'skipped', boot: 'skipped', health: 'running' }
       : ready ? { build: 'skipped', ...afterBuild(c.d, app) } : { build: 'running' });
-    const [row] = await tx.update(appDeployments).set({ status, steps, startedAt: new Date(), templateId: ready })
+    const [row] = await tx.update(appDeployments).set({
+      status, steps, startedAt: new Date(), templateId: ready,
+      // Queued while the build of another found the port.
+      ...(takesPort(app) && !c.d.restoreOf ? { config: { ...releaseConfig(c.d, app), port: app.port } } : {}),
+    })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued'))).returning();
     if (!row) throw new NotOurs();
     c.d = row;
@@ -434,8 +439,15 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   const secrets = await buildSecrets(c.d, templateId);
   const close = closeBuild(c.d, templateId, b.logs, secrets);
   if (b.state === 'ready') {
-    await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', ...afterBuild(c.d, app) }) },
-      { also: async (tx) => { await close(tx); if (c.d.restoreOf) await appendLog(tx, c.d.id, BUILT_AGAIN); } });
+    const found = c.d.restoreOf ? null : await portFound(c.d, app, b.logs);
+    await c.write({
+      status: 'booting', steps: withSteps(c.d.steps, { build: 'done', ...afterBuild(c.d, app) }),
+      ...(found ? { config: { ...releaseConfig(c.d, app), port: found.port } } : {}),
+    }, { also: async (tx) => {
+      await close(tx);
+      if (c.d.restoreOf) await appendLog(tx, c.d.id, BUILT_AGAIN);
+      if (found) await appendLog(tx, c.d.id, found.said);
+    } });
     return 0;
   }
   if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(maxMs / 60_000)} minutes` }, close);
@@ -457,6 +469,24 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
         : /^the (image could not be pulled|registry [a-z ,]+): /.test(why ?? '') ? 'Check the image and its login, and that its registry can be reached from the internet. The build log says no more than this message.'
           : 'The build log shows the command that failed.',
   }, close);
+}
+
+/**
+ * The port the Dockerfile of this build exposes, given to the app, when its owner set none. Under the app's lock: one
+ * set while this built stays, and is the next release's.
+ */
+async function portFound(d: DeploymentRow, app: AppRow, logs: string): Promise<ReturnType<typeof exposedPort>> {
+  if (!takesPort(app)) return null;
+  // The stream is a window: an EXPOSE before a long step has left it, and is in what was kept.
+  const found = exposedPort(`${(await readLog(d.id)).build}\n${logs}`);
+  if (!found) return null;
+  try {
+    return await act(app.id, async (x) => {
+      if (!takesPort(x.app)) return null;
+      if (x.app.port !== found.port) await x.save({ port: found.port, portTaken: found.port });
+      return found;
+    }, { preview: true });
+  } catch (e) { if (e instanceof AppGone) return null; throw e; }
 }
 
 /** Why going back to a release took a build, as its log has it (deploys.ts queue). */

@@ -70,6 +70,8 @@ rig.answer = (id, req) => {
 };
 // An image that no registry has.
 rig.builds.set('docker.io/library/nginx:giga-no-such-tag', { fail: 'manifest unknown' });
+// What podman prints for verify/giga/fixtures/expose.
+rig.builds.set('https://github.com/kortix-ai/platinum', { log: 'STEP 1/2: FROM nginx:1.27-alpine\nSTEP 2/2: EXPOSE 80\n' });
 await rig.upHost(org, Number(process.env.PT_EDGE_PORT));
 setInterval(async () => {
   const rows = await pg`SELECT s.id, s.state, s.deleted_at, (SELECT payload->>'discardMemory' FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop' ORDER BY c.created_at DESC LIMIT 1) AS cold FROM sandboxes s WHERE s.host_id = ${rig.host}`;

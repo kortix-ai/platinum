@@ -183,6 +183,8 @@ export const apps = pgTable('apps', {
   // Runtime env (→ /etc/pt-env). Secret values encrypted at rest.
   runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
   port: integer('port').notNull(),                // the app's HTTP port (health + URL front)
+  // The port that was given to the app because its owner set none (apps/expose.ts takesPort). Null = they did.
+  portTaken: integer('port_taken'),
   // Null = not asked over HTTP: by `health_cmd`, or else well while its program runs (apps/health.ts).
   healthPath: text('health_path').default('/'),
   // The health path may answer 401 or 403 and still pass: for an app whose every
