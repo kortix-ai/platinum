@@ -528,6 +528,13 @@ func (c *Client) leasedPublish(req wire2.Req, base uint64, upload chan error, ne
 		// journaled without c.mu (leasedNew): l.mu orders it against every
 		// other leased change of this inode, fd.mu against its publishes
 		req.BaseVer = 0 // sole writer under the lease
+		if was.Ver >= 2 {
+			// A create that carries its content (coalesce) makes version 2,
+			// whether one publish was folded into it or two. A third is an op
+			// of its own: folded too, it would count here and not at metad,
+			// and the next version another mount publishes would pass for ours.
+			delete(l.created, req.Ino)
+		}
 		if errno := l.enqueue(req, req.Ino); errno != 0 {
 			return errno
 		}
