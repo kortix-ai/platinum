@@ -1,0 +1,56 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "apps-image-login-web",
+ "pr": 5493,
+ "commit": "5324170e1d36ebe78e5f1254e498922dbabeb48a",
+ "claim": "The owner of an app can give the login of its image's registry in the dashboard: 2 fields, where the page had none, and the password is in the page 0 times after it is saved.",
+ "metrics": [
+  {
+   "name": "fields for the login of an image in the form of an app",
+   "unit": "fields",
+   "before": 0,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "apps/web/app/dashboard/_apps/source-fields.tsx in a browser with sample data, and web.apps_pages on production builds of this commit and of the API's change, whose page lacks them"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with apps/web of the API's change: the dashboard lacks ['Stored encrypted and used only to pull the image.']"
+  },
+  {
+   "id": "apps/web/test/apps-pages.test.tsx",
+   "kind": "unit",
+   "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "there is no button Private image"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "5324170e1d36ebe78e5f1254e498922dbabeb48a",
+   "result": "pass",
+   "detail": "web.apps_pages passed on a production build of this commit, in 60.6 s.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages, run 20261229T145605-86b438"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "saving a login from the browser against a real API",
+   "why": "the browser had sample data; the unit tests cover what is sent, and the API's own tests what it does with it"
+  },
+  {
+   "what": "the pre-prod gate",
+   "why": "it runs on the release, not on this branch"
+  }
+ ],
+ "rollback": "Revert the commit. Apps keep the login they have, and the API still takes one."
+}
