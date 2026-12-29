@@ -62,7 +62,7 @@ test('the PROXY line comes first, then client bytes, and a client close still de
 test.skipIf(process.platform !== 'linux')('tunnels to two ports of a sandbox share its places among those that wait for their end', async () => {
   const quiet = [0, 1].map(() => Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { data() {}, end() {} } }));
   cleanups.push(...quiet.map((l) => () => l.stop(true)));
-  await Promise.all(Array.from({ length: ENDING_MAX_EACH + 20 }, async (_, i) => (await prepareTcpTunnel({ hostname: '127.0.0.1', port: quiet[i % 2]!.port }, { sandboxKey: 'two-ports' })).close()));
+  await Promise.all(Array.from({ length: ENDING_MAX_EACH + 20 }, async (_, i) => (await prepareTcpTunnel({ hostname: '127.0.0.1', port: quiet[i % 2]!.port }, { sandboxKey: 'two-ports' })).close(1000, 'client closed')));
   expect(endsWaiting()).toBe(ENDING_MAX_EACH);
 });
 
