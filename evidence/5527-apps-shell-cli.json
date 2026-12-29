@@ -1,0 +1,53 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-shell-cli",
+  "pr": 5527,
+  "commit": "ab009c7ec8db37cb6ea5e526759e54bcdebacb04",
+  "claim": "pt app shell opens a shell in a running app, says its release and VM, and of a stopped app says why there is none.",
+  "metrics": [
+    {
+      "name": "pt app shell on a running app, with echo and exit typed",
+      "unit": "exit code",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "source": "apps.cli_shell; after: on this head; before: with packages/cli/src of the head before it, against the same control plane (unknown command \"shell\")",
+      "where": "local"
+    },
+    {
+      "name": "command line tests of the shell that pass, of 3",
+      "unit": "tests",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "source": "bun test test/app-shell.test.ts in packages/cli; before: the command does not exist",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_shell_cli.py::apps.cli_shell",
+      "without_change": "with the command line of the head before it: pt app shell exited 1, unknown command \"shell\"",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_shell",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ab009c7ec8db37cb6ea5e526759e54bcdebacb04",
+      "result": "pass",
+      "detail": "apps.cli_shell passed once on a control plane with one VM host, in 87.3 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_shell"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. pt app exec still runs one command."
+}
