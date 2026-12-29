@@ -16,6 +16,8 @@
   [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
 - `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
   `pt app preview deploy ID NUMBER` deploys one.
+- `--access none` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `access = "none"` in `platinum.toml`, give an app no
+  address, for a worker, a bot or a database. `pt app open` says so instead of asking for a deploy.
 - `--start-cmd "node worker.js"` on `pt app create`, `pt app deploy <folder>` and `pt app set` is what an app starts with, in place
   of its image's own command; `pt app set --clear-start-cmd` goes back to the image's. A server that cannot set it yet is
   told apart, and nothing is deployed there.

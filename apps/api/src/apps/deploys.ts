@@ -346,6 +346,7 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<
 
 /** Where the app answers: at the first of its custom domains that serves, else at its own address. */
 async function addressOf(g: Pick<Tx, 'select'>, app: AppRow): Promise<string | undefined> {
+  if (app.accessMode === 'none') return undefined;   // nobody reaches it, at its own hostname either
   const [own] = await g.select({ hostname: appCustomDomains.hostname }).from(appCustomDomains)
     .where(and(eq(appCustomDomains.appId, app.id), inArray(appCustomDomains.status, SERVING))).orderBy(appCustomDomains.createdAt, appCustomDomains.id).limit(1);
   return own ? `https://${own.hostname}` : appsDomain() ? `${appScheme()}://${appAuthority(app.slug)}` : undefined;

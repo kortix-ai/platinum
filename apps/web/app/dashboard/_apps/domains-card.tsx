@@ -66,7 +66,7 @@ export function Domains({ app, domains }: { app: App; domains: DomainsState }) {
         {data?.map((d) => <DomainRow key={d.id} d={d} domains={domains} fresh={d.id === newest} />)}
       </ul>
       {error && <StaleNote error={error} retry={reload} />}
-      {(data?.length ?? 0) < DOMAINS_MAX ? <AddDomain domains={domains} /> : <p className="ap-sub ap-domain-max">An app can have {DOMAINS_MAX} domains. Remove one to add another.</p>}
+      {app.access_mode === 'none' ? <p className="ap-sub ap-domain-max">This app has no address, so a domain leads nowhere.</p> : (data?.length ?? 0) < DOMAINS_MAX ? <AddDomain domains={domains} /> : <p className="ap-sub ap-domain-max">An app can have {DOMAINS_MAX} domains. Remove one to add another.</p>}
     </section>
   );
 }

@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- `access_mode: 'none'` on `apps.create` and `apps.update`: the app has no address, for a worker, a bot or a database. Its `url`
+  is then an empty string.
 - `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.
   The default stays `control`.
 - `apps.logs` answers `truncated`: the app printed more than the lines returned.

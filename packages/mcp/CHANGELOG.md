@@ -17,6 +17,7 @@
   (manage). One that is pending, suspended or failing shows the DNS records it needs.
 - `app_deploy` takes `volumes` and `release_cmd`, and `app_get` shows an app's. An answer that ended a release, and a
   release that failed, say when its release command may have run.
+- `app_deploy` takes `access_mode: 'none'`, an app with no address, and what shows an app's URL says that it has none.
 - `app_deploy` takes `start_cmd`, what an app starts with in place of its image's command, and `app_get` shows it. An API
   that cannot set it yet is told apart: the tool says so and changes nothing.
 - `app_deploy` takes `replicas`, how many VMs run an app, and `app_get` shows it. Alone it deploys nothing.

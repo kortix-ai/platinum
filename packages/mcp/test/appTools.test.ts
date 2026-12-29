@@ -469,6 +469,18 @@ describe('app tools: deploy', () => {
     await close();
   });
 
+  it('an app with no address is made, and what would show its URL says that it has none', async () => {
+    const none = { access_mode: 'none', url: '' };
+    const { m, client, close } = await connect([
+      { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ ...none, redeploy_queued: false }) }) },
+      { method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: detail(none) }) },
+    ]);
+    expect((await callTool(client, 'app_deploy', { app_id: AID, access_mode: 'none' })).isError).toBeFalsy();
+    expect(m.calls[0]!.body).toEqual({ access_mode: 'none' });
+    expect((await callTool(client, 'app_get', { app_id: AID })).text).toContain('url: (none: the app has no address)');
+    await close();
+  });
+
   it('a name, sleep, access or deploy-on-push setting alone is an edit: nothing is deployed, waited or not', async () => {
     const edits: Array<Record<string, unknown>> = [
       { name: 'New' }, { sleep_after_minutes: 5 }, { access_mode: 'password', access_secret: SECRET }, { auto_deploy: true },

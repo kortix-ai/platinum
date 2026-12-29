@@ -120,11 +120,12 @@ describe('who can open it', () => {
     assert.deepEqual(patch(app, { mode: 'password', secret: '' }).body, {}, 'left blank: the stored one stays');
     assert.deepEqual(patch(app, { mode: 'password', secret: 'swordfish' }).body, { access_secret: 'swordfish' });
     assert.deepEqual(patch(app, { mode: 'public', secret: 'swordfish' }).body, { access_mode: 'public' });
+    assert.deepEqual(patch(app, { mode: 'none', secret: 'swordfish' }).body, { access_mode: 'none' });
     assert.deepEqual(patch({ ...app, access_mode: undefined }, { mode: 'token', secret: 'swordfish' }).body, {}, 'an API that does not know it');
   });
   test('a secret is needed once, is 8 to 512 characters, and a token must fit in a header', () => {
     const says = (mode: AccessForm['mode'], secret: string | null, stored = false) => accessProblem({ mode, secret }, stored);
-    assert.equal(says('public', ''), null); assert.equal(says('password', '', true), null); assert.match(says('token', '')!, /Enter a token/);
+    assert.equal(says('public', ''), null); assert.equal(says('none', null), null); assert.equal(says('password', '', true), null); assert.match(says('token', '')!, /Enter a token/);
     assert.match(says('password', '1234567')!, /8 to 512/); assert.match(says('password', 'x'.repeat(513))!, /8 to 512/);
     assert.equal(says('password', ' pass wörd '), null); assert.equal(says('token', 'to ken~42'), null);
     for (const t of [' token-42', 'token-42 ', 'tökentöken', 'token\t4242']) assert.ok(says('token', t), t);
@@ -283,6 +284,8 @@ describe('the dev tools mock', () => {
     assert.deepEqual([open.access_mode, open.has_access_secret, open.redeploy_queued], ['public', false, false]);
     assert.equal(patch({ access_mode: 'token' }).body.code, 'access_secret_required');
     assert.equal(patch({ access_mode: 'token', access_secret: 'long-enough' }).has_access_secret, true);
+    const none = patch({ access_mode: 'none' });
+    assert.deepEqual([none.access_mode, none.has_access_secret, none.url], ['none', false, '']);
   });
   test('a release command runs before the start, stops a deploy that it fails, and a cancel says it may have run', () => {
     const real = Date.now; let now = real(); Date.now = () => now;

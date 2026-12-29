@@ -150,7 +150,7 @@ export async function cancelDeploy({ api, ui }: Pick<Ctx, 'api' | 'ui'>, id: str
 
 /** Deploy, roll back, cancel, start, stop, restart. Each says what it will do first when that is not obvious, and a
  *  deploy opens the page that shows it happening. `busy` names the one in flight. */
-export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_deploy' | 'preview_of'> | undefined, change: Change<App>) {
+export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_deploy' | 'preview_of' | 'access_mode'> | undefined, change: Change<App>) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState('');
   const base = `/v1/apps/${app?.id}`;
@@ -192,7 +192,7 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
       return r;
     }),
     stop: async () => {
-      if (!await ui.confirm({ title: `Stop ${app?.slug}?`, body: 'The URL stops answering until you start the app again.', confirmLabel: 'Stop' })) return;
+      if (!await ui.confirm({ title: `Stop ${app?.slug}?`, body: app?.access_mode === 'none' ? 'It does not run until you start it again.' : 'The URL stops answering until you start the app again.', confirmLabel: 'Stop' })) return;
       await run('stop', () => api.post(`${base}/stop`, {}, { quiet: true }));
     },
     restart: async () => {
@@ -268,6 +268,7 @@ export function Copy({ value, what }: { value: string; what: string }) {
 }
 /** The app's address: a link while it answers, plain text when nothing is behind it. A lock says it is not public. */
 export function AppUrl({ app, className }: { app: App; className: string }) {
+  if (app.access_mode === 'none') return <span className={className}>No address</span>;
   if (!app.url) return null;
   const lock = app.access_mode && app.access_mode !== 'public' && <><Lock size={14} aria-hidden /><span className="sr-only">Needs a {app.access_mode}: </span></>;
   if (!app.currentDeploymentId || app.state === 'stopped') return <span className={className}>{lock}<span className="truncate">{hostOf(app.url)}</span></span>;

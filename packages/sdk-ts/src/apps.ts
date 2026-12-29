@@ -49,8 +49,8 @@ export type AppEnvEdit = AppEnvValue | { keep: true } | null;
 /** One environment value as the API shows it: a secret's value never comes back. */
 export interface AppEnvView { secret: boolean; value?: string }
 
-/** Who may open the app's URL: anyone, or whoever sends the app's password or token (`access_secret`). */
-export const APP_ACCESS_MODES = ['public', 'password', 'token'] as const;
+/** Who may open the app's URL: anyone, whoever sends the app's password or token (`access_secret`), or nobody (`none`): the app has no address then, and `url` is empty. */
+export const APP_ACCESS_MODES = ['public', 'password', 'token', 'none'] as const;
 export type AppAccessMode = typeof APP_ACCESS_MODES[number];
 
 /** A volume to mount in the app at the key's path: its name or id, or one with options. */

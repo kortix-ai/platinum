@@ -114,16 +114,18 @@ beforeAll(() => {
     if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
     if (req.method === 'PATCH' && body && 'start_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, start_cmd: body.start_cmd });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
+    if (req.method === 'GET' && noAddress) return Response.json({ id: 'app_1', slug: 'shop', url: '', access_mode: 'none' });
     if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null, deploy_hook: hooked }) });
     if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd)) {
-      return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
+      return Response.json({ id: 'app_1', slug: 'shop', url: body.access_mode === 'none' ? '' : 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
     if (req.method === 'DELETE' || u.pathname.endsWith('/stop')) return Response.json({ id: 'app_1', ...ran });
     return Response.json({ id: 'app_1', slug: 'shop', deployment: d, ...(body?.watch_paths && !old ? { watch_paths: body.watch_paths } : {}) }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; });
+let noAddress = false;
+beforeEach(() => { noAddress = false; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -292,6 +294,15 @@ describe('pt app', () => {
     expect((await pt('set', 'app_1', '--sleep-after', '0')).err).not.toContain(says);
   });
 
+  test('an app with no address: none is printed as it is made or taken away, and open says why there is none', async () => {
+    const made = await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--access', 'none');
+    expect(calls[0]!.body).toMatchObject({ access_mode: 'none' });
+    expect([made.code, `${made.out}${made.err}`.includes('shop.apps.test')]).toEqual([0, false]);
+    noAddress = true;
+    const open = await pt('open', 'app_1');
+    expect([open.code, open.err.includes('the app has no address'), open.err.includes('--access public')]).toEqual([1, true, true]);
+  });
+
   test('set --access changes who can open the app; the secret comes from its flag or the variable', async () => {
     const secret = 'open-sesame', env = { PT_APP_ACCESS_SECRET: secret };
     const r = await pt('set', 'app_1', '--access', 'password', '--access-secret', secret);
@@ -302,6 +313,9 @@ describe('pt app', () => {
     // The variable is not for an app made public, nor for a change of something else.
     await ptWith(env, 'set', 'app_1', '--access', 'public');
     expect(last('PATCH').body).toEqual({ access_mode: 'public' });
+    // Nor for one that loses its address.
+    const none = await ptWith(env, 'set', 'app_1', '--access', 'none');
+    expect([last('PATCH').body, none.code]).toEqual([{ access_mode: 'none' }, 0]);
     await ptWith(env, 'set', 'app_1', '--name', 'Shop');
     expect(last('PATCH').body).toEqual({ name: 'Shop' });
     old = true;
@@ -310,7 +324,7 @@ describe('pt app', () => {
     calls = [];
     for (const [flags, says] of [
       [['--access-secret', secret], 'needs --access password or --access token'], [['--access', 'public', '--access-secret', secret], 'needs --access password or --access token'],
-      [['--access', 'password'], '--access password needs the password'], [['--access', 'pasword', '--access-secret', secret], '--access is public, password or token'],
+      [['--access', 'password'], '--access password needs the password'], [['--access', 'pasword', '--access-secret', secret], '--access is public, password, token or none'],
       [['--access', 'password', '--access-secret', 'open'], 'the password must be 8 to 512 characters'], [['--access', 'token', '--access-secret', `${secret} `], 'no space at either end'],
     ] as const) {
       const bad = await pt('set', 'app_1', ...flags);
@@ -876,7 +890,7 @@ describe('pt app deploy <folder>', () => {
       [['--access-secret', secret], 'needs --access password or --access token'],
       [['--access', 'public', '--access-secret', secret], 'needs --access password or --access token'],
       [['--access', 'password'], '--access password needs the password'],
-      [['--access', 'pasword', '--access-secret', secret], '--access is public, password or token'],
+      [['--access', 'pasword', '--access-secret', secret], '--access is public, password, token or none'],
       [['--access', 'password', '--access-secret', 'open'], 'the password must be 8 to 512 characters'],
       [['--access', 'token', '--access-secret', `${secret} `], 'no space at either end'],
       [['--access', 'password', '--access-secret', secret, '--access-secret', `${secret}2`], '--access-secret was given more than once'],
