@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-domain-redirect",
+  "pr": 5479,
+  "commit": "17f1501b6caf74bcb75277d7c8820726d9af622a",
+  "claim": "One domain of an app sends its visitors to another with a 308 that keeps path and query, only while that one serves: 6 of 6 cases, where before every domain serves the app itself.",
+  "metrics": [
+    {
+      "name": "redirect: same address, before the password, target suspended, removed, in a loop, of another app",
+      "unit": "cases",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "source": "customDomainProxy.int.test.ts on a build machine, with a real Postgres, the real API routes and proxy, and DNS answered by the test; before: the same tests with main's sandboxProxy.ts and routeSql.ts",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.domain_redirect",
+      "without_change": "on a control plane without this change: a new domain has no redirect_to of null",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.domain_redirect",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "apps/api/src/apps/customDomainProxy.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/customDomainProxy.int.test.ts",
+      "without_change": "with main's proxy and route query 2 of the 3 new tests fail: status 200, want 308",
+      "result": "pass",
+      "fails_without_change": true
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "17f1501b6caf74bcb75277d7c8820726d9af622a",
+      "result": "pass",
+      "detail": "apps.domain_redirect passed once, in 45.5 s, of which most is switching Apps on and off. It holds the refusals: to itself, to a domain that is not verified, to one that is not the app's, and to no hostname.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.domain_redirect"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of a redirect between two real domains",
+      "why": "no target of the checks can prove a public hostname, so a domain there stays unverified; the int test drives the API and the proxy with DNS of its own"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit: every domain serves the app itself again. The column can stay."
+}

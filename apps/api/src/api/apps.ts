@@ -30,7 +30,7 @@ import {
   AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
-import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
+import { NOT_SHOWN, logPage, logText, readLog, type Tx } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
 import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
 import { redact } from '../apps/redact';
@@ -1424,8 +1424,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const to = body?.redirect_to === null ? null : normalizeCustomDomain(body?.redirect_to);
     if (to && !to.ok) return c.json({ error: `redirect_to: ${to.error}`, code: 'invalid_redirect' }, 400);
     const out = await dbGlobal.transaction(async (tx) => {
-      // The app's row, so that two of these cannot each point a domain at the other's.
-      await tx.select({ id: apps.id }).from(apps).where(eq(apps.id, app.id)).for('update').limit(1);
+      // Two of these cannot each point a domain at the other's, and neither goes away meanwhile.
+      await lockDomains(tx, app.id);
       const all = await tx.select().from(appCustomDomains).where(and(eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId))).limit(MAX_CUSTOM_DOMAINS_PER_APP * 2);
       const d = all.find((x) => x.id === c.req.param('did'));
       if (!d) return null;
@@ -1433,7 +1433,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const no = to && redirectRefusal(d, to.hostname, t || undefined, all);
       if (no) return no;
       const [row] = await tx.update(appCustomDomains).set({ redirectTo: t?.id ?? null }).where(eq(appCustomDomains.id, d.id)).returning();
-      return { row: row!, to: t?.hostname };
+      // Gone since it was read: another app proved its name.
+      return row ? { row, to: t?.hostname } : null;
     });
     if (!out) return c.json({ error: 'domain not found' }, 404);
     if ('error' in out) return c.json(out, 409);
@@ -1445,9 +1446,12 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const [row] = await dbGlobal.delete(appCustomDomains).where(and(
-      eq(appCustomDomains.id, c.req.param('did')), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId),
-    )).returning();
+    const row = await dbGlobal.transaction(async (tx) => {
+      await lockDomains(tx, app.id);
+      return (await tx.delete(appCustomDomains).where(and(
+        eq(appCustomDomains.id, c.req.param('did')), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId),
+      )).returning())[0];
+    });
     if (!row) return c.json({ error: 'domain not found' }, 404);
     evictDomainRoute(row.hostname, app.id);
     await domainAudit(c, 'app.domain.delete', app.id, row);
@@ -1618,6 +1622,8 @@ async function loadDomain(app: AppRow, did: string): Promise<DomainRow | undefin
   return d;
 }
 /** The hostname a domain sends its visitors to. */
+/** Holds the app's row, for whoever sets a redirect between its domains or removes one. */
+const lockDomains = (tx: Tx, appId: string) => tx.select({ id: apps.id }).from(apps).where(eq(apps.id, appId)).for('update').limit(1);
 const targetOf = async (d: DomainRow): Promise<string | undefined> => d.redirectTo
   ? (await dbGlobal.select({ hostname: appCustomDomains.hostname }).from(appCustomDomains).where(eq(appCustomDomains.id, d.redirectTo)).limit(1))[0]?.hostname : undefined;
 /** Why `d` cannot send its visitors to `hostname`: only to a domain of the same app that serves, and in one step. */
