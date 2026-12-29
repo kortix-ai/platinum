@@ -55,7 +55,7 @@ import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
-import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, restorable, served, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, replicasOf, restorable, served, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
@@ -72,6 +72,8 @@ export const TUNING = {
   overdueMs: 10 * 60_000,
   pollMs: 1500,
   drainMs: DRAIN_MS,
+  /** How many more VMs than it wants may run for an app that loses one after the other while no host answers (tend). */
+  maxExtra: 2,
   /** The host gives a build 90 minutes of wall time; past this it is not coming back. A preview's has less (previews.ts PREVIEWS). */
   buildMaxMs: 100 * 60_000,
   bootMaxMs: 10 * 60_000,
@@ -885,6 +887,11 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
  * A VM that cannot be made is tried again as often as a recovery is
  * (apps/monitor.ts) and no more; the others serve on. While another release is
  * on its way nothing is added: that one brings its own.
+ *
+ * One that is given up, or one too many, holds its place from then until it has
+ * ended, for as long as that is waited for (platform.ts endOf): no more of them
+ * run than the app wants. Only while none serves is one more let on its way, and
+ * that too waits once there may be TUNING.maxExtra more than it wants.
  */
 async function tend(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
@@ -911,19 +918,28 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   const now = Date.now();
   const wait: number[] = told ? [5 * 60_000] : [];
   const going = rows.filter((v) => v.state === 'draining');
+  let held = 0, idle = 0;
   await Promise.all(going.map(async (v) => {
-    const left = (v.drainUntil?.getTime() ?? 0) - now;
+    // One left of another release holds none: a deploy brings its VMs beside those that serve.
+    const { left, holds } = v.sandboxId && v.drainUntil && v.deploymentId === c.d.id ? await on.endOf(v.sandboxId, v.drainUntil) : { left: (v.drainUntil?.getTime() ?? 0) - now, holds: false };
+    if (holds) held++;
     if (left > 0) return void wait.push(left);
-    const gone = await discard(c, v);
+    const gone = await discard(c, v, holds);
     if (gone === 'asked') wait.push(ASK.againMs);
     else if (!gone) wait.push(backoffMs(v.deleteFailures) / 4);
+    // Its host answers at once, or not for long: looked at less and less often.
+    else if (holds) { idle++; wait.push(Math.min(Math.max(TUNING.pollMs, -left / 4), 10 * TUNING.pollMs)); }
     // It may have been the last the rows had to decide about (vms.ts layOut).
     else if (v.perVm) wait.push(0);
   }));
   let came = false;
-  const looks = await Promise.allSettled(rows.filter((v) => v.deploymentId === c.d.id && (v.state === 'starting' || v.state === 'checking' || v.state === 'ready')).map(async (v) => {
+  const own = rows.filter((v) => v.deploymentId === c.d.id && v.state !== 'draining'), none = !own.some((v) => v.state === 'serving' && !v.unhealthySince);
+  // How many can be made now: one for each free place. While none serves, one more than that is let on its way.
+  let free = Math.min(Math.max(0, own.length - held) + (none ? 1 : 0), own.length + TUNING.maxExtra - held) - own.filter((v) => v.sandboxId).length;
+  const looks = await Promise.allSettled(own.filter((v) => v.state !== 'serving').map(async (v) => {
     if (v.restarts >= HEALTH.maxRecoveries && !v.sandboxId) return; // given up on until its owner acts
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
+    if (!v.sandboxId && free-- < 1) return; // the ones that hold a place are looked at again
     let look: Look;
     try { look = await advance(c, app, cfg, v); }
     catch (e) {
@@ -938,7 +954,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   }));
   const broke = looks.find((l) => l.status === 'rejected');
   if (broke) throw broke.reason;
-  if (came || going.length) await refreshAppState(app.id);
+  if (came || going.length > idle) await refreshAppState(app.id);
   return wait.length ? Math.max(0, Math.min(...wait)) : null;
 }
 
@@ -947,7 +963,9 @@ async function serve(c: Claim, v: VmRow): Promise<boolean> {
   const serves = !!await withVms(v.appId, async (tx, a) => {
     await c.hold(tx);
     if (a.currentDeploymentId !== v.deploymentId || a.stoppedAt) return false;
-    if (!await setVm(v, { state: 'serving', health: 'healthy', healthySince: new Date(), checkedAt: new Date(), unhealthySince: null, detail: null, error: null }, tx)) return false;
+    // Fewer may be wanted than when its check began. Then as many serve without it, and it is one too many for the next look.
+    const wanted = sql`(SELECT count(*) FROM app_vms o WHERE o.deployment_id = ${v.deploymentId} AND o.state = 'serving' AND o.unhealthy_since IS NULL) < ${replicasOf(a, c.d)}`;
+    if (!await setVm(v, { state: 'serving', health: 'healthy', healthySince: new Date(), checkedAt: new Date(), unhealthySince: null, detail: null, error: null }, tx, wanted)) return false;
     await repoint(tx, a);
     return true;
   });
@@ -976,23 +994,24 @@ async function again(c: Claim, v: VmRow, failed: Failure): Promise<number> {
 }
 
 /**
- * Delete a draining row's VM, then the row. False = not yet: the row stays, and says why and how often. 'asked' = its
- * program is still ending. That of a release that never served is not asked: it did not start, or nobody has used it.
+ * Delete a draining row's VM, then the row, unless that is to `stay`. False = not yet: the row stays, and says why and
+ * how often. 'asked' = its program is still ending. That of a release that never served is not asked: it did not start,
+ * or nobody has used it.
  */
-async function discard(c: Claim, v: VmRow): Promise<boolean | 'asked'> {
+async function discard(c: Claim, v: VmRow, stay = false): Promise<boolean | 'asked'> {
   await db.transaction((tx) => c.hold(tx));
   if (v.sandboxId && served(c.d)) {
     if (!await on.askToEnd(v.sandboxId)) return 'asked';
     await db.transaction((tx) => c.hold(tx));
   }
   // What a failed release printed last says why it failed: worth a wait, once.
-  try { if (v.sandboxId) await on.deleteVm(c.d, v.sandboxId, c.d.status === 'failed' && !v.deleteFailures); }
+  try { if (v.sandboxId && (await on.vmState(v.sandboxId)).state !== 'gone') await on.deleteVm(c.d, v.sandboxId, c.d.status === 'failed' && !v.deleteFailures); }
   catch (e: any) {
     await setVm(v, { deleteFailures: v.deleteFailures + 1, error: storable(String(e?.message ?? e).slice(0, 500), c.d) });
     console.warn(`[apps] ${v.appId}: ${e?.message ?? e}`);
     return false;
   }
-  await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining')));
+  if (!stay) await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining')));
   return true;
 }
 

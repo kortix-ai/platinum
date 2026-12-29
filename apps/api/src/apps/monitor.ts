@@ -170,7 +170,9 @@ export async function checkApp(app: AppRow, clock = () => new Date()): Promise<v
     let { rows, sampledAt } = await vmsAndSample(app.id);
     // What a control plane from before app_vms did to it.
     if (!agree(rows, app)) rows = await withVms(app.id, vmsOf) ?? [];
-    if (await unsettled(app, d, rows, HEALTH.maxRecoveries)) await makeDue(d.id);
+    // Not one the deploy worker looks at again by itself within two passes: it does so less and less often while it only waits.
+    const next = (d.runAt?.getTime() ?? 0) - Date.now();
+    if (!(next > 0 && next < 2 * HEALTH.everyMs) && await unsettled(app, d, rows, HEALTH.maxRecoveries)) await makeDue(d.id);
     return { d, rows, sampledAt };
   });
   if (!read) return;
@@ -305,8 +307,9 @@ const refusal = (r: LoopbackResult, d: DeploymentRow): string => storable(refusa
 /**
  * Another VM for the one row `v` lost, if the app should still run it. An app
  * with one VM is deployed again as it was. Of several, only this one is made
- * again, by the deploy worker, which deletes what is left of it: the others
- * serve on. At once: the wait before the next recovery is for the VM this makes.
+ * again, by the deploy worker, which deletes what is left of it and has that end
+ * first (worker.ts tend): the others serve on. No other wait: the one before the
+ * next recovery is for the VM this makes.
  * `away`: its host was lost, which says nothing about the app: the new one has every try a first one has.
  */
 export async function replace(app: AppRow, d: DeploymentRow, v: Vm, away = false): Promise<boolean> {
