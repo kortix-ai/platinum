@@ -193,13 +193,21 @@ onLinux('a program that sent on and on and has closed now is done with after the
 });
 
 onLinux('one sandbox has used all that may be read at once: the other one is not paused for it, and none of its sockets closed', async () => {
-  const { by } = await byHand(), a = await ended(128, { by }), b = await ended(65, { by, sandbox: 'b' });
+  const { by, forward } = await byHand(), a = await ended(128, { by }), b = await ended(65, { by, sandbox: 'b' });
   const saw = async () => { await Bun.sleep(50); return [a, b].map((all) => ({ paused: all.filter((x) => x.log).length, closed: all.filter((x) => x.gone).length })); };
   for (const x of a) x.e.drop(mib(10));   // 1.25 GiB, and none of them is past what a socket may take
   for (const x of b) x.e.drop({ byteLength: 2 } as Uint8Array);
   expect(await saw()).toEqual([{ paused: 0, closed: 0 }, { paused: 0, closed: 0 }]);
   for (const x of a) x.e.drop(mib(1));
   expect(await saw()).toEqual([{ paused: 128, closed: 128 - PAUSED_MAX }, { paused: 0, closed: 0 }]);
+  // With time there is room again: 128 MiB after 2 s, whatever A has sent beyond its part.
+  const left = a.filter((x) => !x.gone);
+  for (const x of left) x.e.drop(mib(10));
+  await forward(2000);
+  for (const x of left) { x.log = ''; x.e.drop(mib(10)); }
+  const free = left.filter((x) => !x.log).length;
+  expect(free).toBeGreaterThanOrEqual(12);
+  expect(free).toBeLessThanOrEqual(14);
 });
 
 onLinux('two sandboxes for some seconds, the reads in any order: one floods and gets what is left, the other gets all it sends and keeps its sockets', async () => {
