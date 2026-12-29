@@ -2,12 +2,15 @@ package client2
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 // away is a client's way to the chunk store. While on, it answers that a chunk
@@ -181,5 +184,68 @@ func TestAppendAfterAFailedRebaseIsNotDropped(t *testing.T) {
 				waitFor(t, func() bool { return bytes.Equal(readAll(t, c, "f"), want) })
 			}
 		})
+	}
+}
+
+// A write or a truncate after an append whose answer was lost: once the append
+// is known to be in the file, only what came after it is pending, and that is
+// not to be taken for a part of it.
+func TestChangeAfterAnUnansweredAppendIsNotDropped(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		for _, then := range []string{"write", "truncate up", "truncate down"} {
+			t.Run(fmt.Sprintf("%s, committed %v", then, committed), func(t *testing.T) {
+				a, _, mk := realPair(t, nil)
+				b, _ := mkAway(t, mk, "appender")
+				ino := create(t, a, "f")
+				base := rnd(5000)
+				writeAll(t, a, ino, 0, base)
+				waitFor(t, func() bool { return bytes.Equal(readAll(t, b, "f"), base) })
+				fb, _ := b.file(ino)
+				ours := rnd(100)
+				if _, err := fb.appendWrite(ours); err != nil {
+					t.Fatal(err)
+				}
+				want := append(append([]byte(nil), base...), ours...)
+				if committed {
+					b.testDropPublish.Store(true)
+					if errno := fb.publish(); errno == 0 {
+						t.Fatal("the append's answer was not lost")
+					}
+				}
+				fb.mu.Lock()
+				if !committed { // it never reached the service
+					fb.unk = &wire2.Req{Op: wire2.OAppend, Ino: ino, Size: 100, Mtime: fb.mtime, Data: ours, ID: b.k.nextID.Add(1)}
+					fb.unkLen = 100
+				}
+				if fb.unk == nil {
+					t.Error("no append without an answer")
+				}
+				fb.mu.Unlock()
+				switch then {
+				case "write":
+					p := rnd(10)
+					copy(want[7:], p)
+					if _, err := fb.write(p, 7); err != nil {
+						t.Fatal(err)
+					}
+				case "truncate up":
+					want = append(want, make([]byte, 50)...)
+					if err := fb.truncate(int64(len(want))); err != nil {
+						t.Fatal(err)
+					}
+				case "truncate down":
+					want = want[:4000]
+					if err := fb.truncate(4000); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if errno := fb.publish(); errno != 0 {
+					t.Fatal(errno)
+				}
+				if got := readAll(t, mk("c"), "f"); !bytes.Equal(got, want) {
+					t.Fatalf("the file has %d bytes, want %d, or others than were written", len(got), len(want))
+				}
+			})
+		}
 	}
 }
