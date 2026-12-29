@@ -104,7 +104,7 @@ const BAD_BUILD_CONTEXT =
  */
 export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string; host?: true }> = [
   { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test', host: true },
-  { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|repository name must be lowercase/, sample: 'invalid reference format' },
+  { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|(unauthorized|reading manifest \S+ in \S+): authentication required|requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|repository name must be lowercase/, sample: 'invalid reference format' },
   { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted', host: true },
   { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device', host: true },
   { name: 'rootfs_size_cap', re: /built image needs \d+ mb[^\n]*template size cap is \d+ mb/, sample: 'ERROR: built image needs 27620 MB (image 19546 MB + headroom) but the template size cap is 20480 MB. Shrink the image or raise the cap.' },
@@ -146,6 +146,9 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // The same registry, image and login on every host (IMAGE_NOT_GIVEN below).
   { name: 'image_not_given', re: /the registry refused the login for |the registry has no image |the login for \S+ was removed from the app/, sample: 'the registry refused the login for registry.example.com/acme/web:1' },
 ];
+
+/** What a pull says when the registry wants a login first. Some say it of an image that does not exist, too. */
+export const LOGIN_WANTED = /(unauthorized|reading manifest \S+ in \S+): authentication required|requested access to the resource is denied|requesting bearer token: invalid status code from registry 40[13]/i;
 
 /**
  * Did the build fail because the TENANT'S OWN command failed, rather than
@@ -279,7 +282,7 @@ export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
  * reference and their credentials; we own the host's registry configuration.
  */
 const TENANT_INPUT_UNUSABLE =
-  /requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
+  /requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|(unauthorized|reading manifest \S+ in \S+): authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
 
 /**
  * The host killed the tenant's `podman build` because it ran past the
