@@ -1322,9 +1322,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 	case errno != 0:
 		return errno // not applied: the bytes stay pending
 	}
-	if errno := fd.appended(r, alen); errno != 0 {
-		return errno
-	}
+	fd.appended(r, alen)
 	c.stats.publishes.Add(1)
 	c.stats.publishLat.add(time.Since(t0))
 	return 0
@@ -1334,7 +1332,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 // (r: its answer). The file is now metad's version (others' appends may sit
 // before and after ours); bytes appended since stay pending at its end.
 // fd.mu held.
-func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
+func (fd *fileData) appended(r *wire2.Resp, alen int) {
 	c := fd.c
 	rest := append([]byte(nil), fd.appendBuf[min(alen, len(fd.appendBuf)):]...)
 	// our ranges were placed by metad, maybe elsewhere: none is ours now
@@ -1349,7 +1347,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 		c.logf("append ino=%d: committed; adopting the new version: %v", fd.ino, err)
 		fd.have = false
 		fd.keepPending(rest)
-		return 0
+		return
 	}
 	if err := fd.ensureShas(); err != nil {
 		fd.have = false
@@ -1361,7 +1359,6 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 	if kn := c.knode(fd.ino); kn != nil {
 		kn.pageVer.Store(r.Inode.Ver)
 	}
-	return 0
 }
 
 // layPending lays rest, the bytes appended since a round that committed, at
@@ -2244,23 +2241,9 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	r, errno := c.call(*fd.unk)
 	done()
 	switch errno {
-	case 0:
-		rest := append([]byte(nil), fd.appendBuf[min(fd.unkLen, len(fd.appendBuf)):]...)
+	case 0: // committed, then or now
 		fd.unk = nil
-		fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
-		if err := fd.adopt(r.Inode); err != nil {
-			// committed (then or now): only what was appended since is
-			// pending; the old buffer would send the committed bytes again
-			c.logf("append ino=%d: resend committed; adopting the new version: %v", fd.ino, err)
-			fd.have = false
-			fd.keepPending(rest)
-			return 0
-		}
-		if err := fd.ensureShas(); err != nil {
-			fd.have = false
-		}
-		fd.appendOnly, fd.appendBuf = false, nil
-		fd.layPending(rest, false)
+		fd.appended(r, fd.unkLen)
 		c.settle(r.Stamp)
 		return 0
 	case syscall.ESTALE, syscall.EFBIG:
