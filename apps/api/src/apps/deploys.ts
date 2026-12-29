@@ -12,6 +12,7 @@ import { appRouteChanged, forgetAppRoute } from '../previewRouteCache';
 import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
+import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
@@ -44,6 +45,7 @@ export const onEnqueued = (fn: () => void): void => { wake = fn; };
 
 /** A source without its credentials: what decides what gets built. */
 function buildSource(source: AppSource): unknown {
+  if (source.kind === 'image') return { kind: 'image', image: source.image };
   if (source.kind !== 'git') return source;
   const { repo, subdir, dockerfile } = source;
   return { kind: 'git', repo, subdir: subdir ?? null, dockerfile: dockerfile ?? null };
@@ -106,7 +108,7 @@ export const hasVolumes = (d: DeploymentRow, a: AppRow): boolean => Object.keys(
 /** Everything a release is made from. */
 type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
 /** The app as it is now. */
-const madeOfApp = (a: AppRow): Made => ({ source: a.source, envSnapshot: a.runtimeEnv, buildEnv: a.buildEnv, config: configOf(a) });
+const madeOfApp = (a: AppRow): Made => ({ source: withoutPassword(a.source), envSnapshot: a.runtimeEnv, buildEnv: a.buildEnv, config: configOf(a) });
 /** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
 const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
   // Not that it was itself a rollback: that took effect when it went live.
@@ -505,8 +507,9 @@ const baseRelease = async (a: AppRow, ex: Tx): Promise<DeploymentRow | null> =>
 
 /** Strip a source's stored token before returning it (has_token says there is one). */
 export function maskSource(source: AppSource): unknown {
-  if (source?.kind !== 'git') return source;
+  if (source?.kind !== 'git' && source?.kind !== 'image') return source;
   const { token_enc, ...rest } = source;
+  if (rest.kind === 'image') return token_enc ? { ...rest, has_token: true } : rest;
   // Only a plain address is accepted (api/apps.ts repoRefusal); no response shows more of any other.
   return { ...rest, repo: plainRepoUrl(rest.repo), has_token: !!token_enc };
 }

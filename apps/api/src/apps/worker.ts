@@ -35,7 +35,7 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
-import { NO_RAILPACK_HOST } from '../buildRetry';
+import { NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -439,6 +439,10 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   const why = secrets && b.state !== 'gone' ? buildFailure(endedLog(b.logs, secrets)) : null;
   if (why?.startsWith(NO_RAILPACK_HOST)) {
     return end(c, 'failed', { code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: 'Add a Dockerfile to deploy now, or deploy again later.' }, close);
+  }
+  const noHost = why?.startsWith(NO_ROOM_HOST) ? 'has room for' : why?.startsWith(NO_OWN_STORE_HOST) ? 'can take' : null;
+  if (noHost) {
+    return end(c, 'failed', { code: 'build_failed', message: `no host ${noHost} this build right now`, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' }, close);
   }
   return end(c, 'failed', {
     code: 'build_failed',

@@ -23,6 +23,7 @@ import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
 import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sameSource, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
+import { keepLogin } from '../apps/imageLogin';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
@@ -120,9 +121,11 @@ type SourceIn = z.infer<typeof SourceZ>;
  * A source as it is stored: its inline token encrypted, never in plaintext. The
  * token is write-only, so a client editing the branch cannot send it back; for
  * the same repository the stored one is kept (`token: null` removes it). For
- * another repository it is dropped: it was given for that one.
+ * another repository it is dropped: it was given for that one. An image's login is kept the
+ * same way.
  */
 export function sealSource(input: SourceIn, stored?: AppSource): AppSource {
+  if (input.kind === 'image') return keepLogin(input, stored);
   if (input.kind !== 'git') return input;
   const { token, ...rest } = input;
   if (token) return { ...rest, token_enc: encrypt(token) };
@@ -1283,7 +1286,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
       const cfg = releaseConfig(target, app);
       await x.save({
-        source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
+        source: keepLogin(target.source, app.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
         port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, ports: cfg.ports ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
