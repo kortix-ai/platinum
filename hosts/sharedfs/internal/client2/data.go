@@ -457,6 +457,9 @@ func (fd *fileData) ensureCurrent() error {
 		fd.c.vlogf("ino %d: remote ver %d while dirty on ver %d (local publish will win)", fd.ino, t.Ver, fd.ver)
 		return nil
 	}
+	if !fd.have && fd.appendOnly && len(fd.appendBuf) > 0 { // pending from a failed round (keepPending)
+		return fd.rebaseAppendTo(t)
+	}
 	if err := fd.adopt(t); err != nil {
 		return err
 	}
@@ -832,7 +835,7 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	fd.waitAppend()
-	if !fd.isDirty() {
+	if !fd.isDirty() || !fd.have {
 		if err := fd.ensureCurrent(); err != nil {
 			return 0, err
 		}
@@ -1008,7 +1011,7 @@ func (fd *fileData) truncate(n int64) error {
 	defer fd.mu.Unlock()
 	fd.waitAppend()
 	fd.waitMerge()
-	if !fd.isDirty() {
+	if !fd.isDirty() || !fd.have {
 		if err := fd.ensureCurrent(); err != nil {
 			return err
 		}
@@ -1347,12 +1350,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 	if err := fd.ensureShas(); err != nil {
 		fd.have = false
 	}
-	if len(rest) > 0 {
-		if _, err := fd.writeLockedL(rest, fd.size, false, fd.lazyOK() && len(rest) <= appendChunkMax); err != nil {
-			return syscall.EIO
-		}
-		fd.appendOnly, fd.appendBuf = true, rest
-	}
+	fd.layPending(rest, fd.lazyOK() && len(rest) <= appendChunkMax)
 	if r.Stamp > fd.pubStamp {
 		fd.pubStamp, fd.pubIn = r.Stamp, r.Inode // settled by the closers (settleRound)
 	}
@@ -1362,11 +1360,27 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 	return 0
 }
 
-// keepPending: after a committed append whose new version could not be
-// adopted, rest (bytes appended since) is all that is pending; the local
-// copy is not current (fd.have = false), so the next round sends rest by
-// OAppend, or rebases it on the current version (fallback publish).
-// fd.mu held.
+// layPending lays rest, the bytes appended since a round that committed, at
+// the end of the version just adopted. If it cannot, the round is committed
+// all the same, and rest stays pending. fd.mu held.
+func (fd *fileData) layPending(rest []byte, lazy bool) {
+	if len(rest) == 0 {
+		return
+	}
+	if _, err := fd.writeLockedL(rest, fd.size, false, lazy); err != nil {
+		fd.c.logf("append ino=%d: committed; %d bytes appended since stay pending: %v", fd.ino, len(rest), err)
+		fd.have = false
+		fd.keepPending(rest)
+		return
+	}
+	fd.appendOnly, fd.appendBuf = true, rest
+}
+
+// keepPending: rest is all that is pending, and the local copy is not the
+// version it goes behind (the caller clears fd.have): that one could not be
+// adopted, or rest not laid on it. The next round sends rest by OAppend, and
+// whoever needs the file before (ensureCurrent) lays it on the current
+// version first. fd.mu held.
 func (fd *fileData) keepPending(rest []byte) {
 	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
@@ -1389,6 +1403,12 @@ func (fd *fileData) publishLocked() syscall.Errno {
 	}
 	if fd.isDirty() && fd.mergeOK() {
 		return fd.publishMerge()
+	}
+	if fd.appendOnly && !fd.have { // the cache holds no version to publish them on (keepPending)
+		if err := fd.ensureCurrent(); err != nil {
+			fd.c.logf("publish ino=%d: rebase: %v", fd.ino, err)
+			return syscall.EIO
+		}
 	}
 	// the classic publish hashes whole chunks: complete the unfilled ones
 	if err := fd.fillAll(); err != nil {
@@ -1672,7 +1692,8 @@ func (fd *fileData) rebaseAppend(r *wire2.Resp) error {
 }
 
 // rebaseAppendTo: rebaseAppend onto in (the current inode an ESTALE or
-// EFBIG answer carried), or onto a fresh getattr when in is nil.
+// EFBIG answer carried), or onto a fresh getattr when in is nil. After an
+// error the bytes are still pending (keepPending). fd.mu held.
 func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 	buf := fd.appendBuf
 	if in == nil {
@@ -1684,13 +1705,16 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 	}
 	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
 	fd.sizeDirty, fd.grown = false, 0
-	if err := fd.adopt(in); err != nil {
-		return err
+	err := fd.adopt(in)
+	if err == nil {
+		err = fd.ensureShas()
 	}
-	if err := fd.ensureShas(); err != nil {
-		return err
+	if err == nil {
+		_, err = fd.writeLockedQ(buf, fd.size, false)
 	}
-	if _, err := fd.writeLockedQ(buf, fd.size, false); err != nil {
+	if err != nil {
+		fd.have = false
+		fd.keepPending(buf)
 		return err
 	}
 	fd.appendOnly, fd.appendBuf = true, buf
@@ -2229,12 +2253,7 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 			fd.have = false
 		}
 		fd.appendOnly, fd.appendBuf = false, nil
-		if len(rest) > 0 {
-			if _, err := fd.writeLockedQ(rest, fd.size, false); err != nil {
-				return syscall.EIO
-			}
-			fd.appendOnly, fd.appendBuf = true, rest
-		}
+		fd.layPending(rest, false)
 		c.settle(r.Stamp)
 		return 0
 	case syscall.ESTALE, syscall.EFBIG:
