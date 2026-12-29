@@ -57,7 +57,8 @@ var redactionPatterns = []*regexp.Regexp{
 	// GitHub tokens. An App's installation token is ghs_<app id>_<JWT>, so dots,
 	// dashes and underscores are part of it.
 	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9._-]{30,}`),
-	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`), // Slack tokens
+	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`),                                  // Slack tokens
+	regexp.MustCompile(`(` + regexp.QuoteMeta(stepScopeLabel) + `"?[=:]"?)[a-f0-9]+`), // build_step_scope.go
 }
 
 func redactSecrets(s string) string {
@@ -583,7 +584,7 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 	if perr != nil {
 		return dockerfile, perr
 	}
-	args := maybeSudo(append(bprefix, "-t", localTag, "--no-cache=false", work))
+	args := maybeSudo(append(bprefix, "-t", localTag, work))
 	sink := buildLogSink(templateID)
 	bcmd := lowPrioBuildCommand(args...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)

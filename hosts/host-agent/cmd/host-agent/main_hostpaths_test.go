@@ -21,6 +21,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -50,5 +51,14 @@ func TestMain(m *testing.M) {
 	rootfulBuildCacheBase = func() string { return "/proc/self/build-cache-must-be-redirected-in-tests" }
 	rootlessHome = "/proc/self/pt-builder-home-must-be-redirected-in-tests"
 	legacyRootfulBuildCaches = func() []string { return []string{"/proc/self/legacy-build-cache-must-be-redirected-in-tests"} }
-	os.Exit(m.Run())
+	// No podman to ask about a base image (build_step_scope.go).
+	inspectBase = func([]string, string) bool { return true }
+	key, err := os.MkdirTemp("", "build-step-key-")
+	if err != nil {
+		panic(err)
+	}
+	stepScopeKeyFile = func() string { return filepath.Join(key, "host/key") }
+	code := m.Run()
+	_ = os.RemoveAll(key)
+	os.Exit(code)
 }

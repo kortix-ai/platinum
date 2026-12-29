@@ -43,6 +43,7 @@ import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
 import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
+import { APPS_PAGE_MAX, appsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -63,6 +64,7 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, gitHubName, repoAccess, type RepoAccess, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
+import { finiteInt } from './queryInt';
 import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
@@ -942,10 +944,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
-    const auth = c.get('auth');
-    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt), isNull(apps.previewOf)))
-      .orderBy(desc(apps.createdAt)).limit(200);
-    return c.json(await viewsOf(rows));
+    const auth = c.get('auth'), limit = c.req.query('limit'), cursor = c.req.query('cursor');
+    // Asked for a page, it says where the next one begins. A client from before asks for none and gets a list, the newest.
+    const paged = limit !== undefined || cursor !== undefined, after = cursor ? parseCursor(cursor) : null;
+    if (cursor && !after) return c.json({ error: 'cursor: pass next_cursor from an earlier page unchanged', code: 'bad_request' }, 400);
+    const { rows, next } = await appsPage(orgScope(auth, apps), finiteInt(limit, { min: 1, max: APPS_PAGE_MAX, fallback: APPS_PAGE_MAX })!, after);
+    const views = await viewsOf(rows);
+    return c.json(paged ? { apps: views, next_cursor: next } : views);
   })
 
   // An upload URL for a static site's .tar.gz (apps/siteUpload.ts). The key names

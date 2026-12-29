@@ -72,7 +72,7 @@ func TestPodmanBuildArgvOffIsRootfulPodman(t *testing.T) {
 			if slice {
 				want = append(want, "--cgroup-manager=cgroupfs", "--cgroup-parent=")
 			}
-			want = append(want, "-f", cf)
+			want = append(want, "-f", scopedCopy(t, got, cf, testCacheScope))
 			if len(got) != len(want) {
 				t.Fatalf("%s=%q slice=%v: argv %q, want the shape %q", buildRootlessEnv, v, slice, got, want)
 			}
@@ -111,7 +111,7 @@ func TestPodmanBuildArgvOnRunsTheLauncherInTheGuardCgroup(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(got) != 10 || got[0] != "bash" || got[1] != launcher || got[2] != "--cgroup" || got[4] != "--cache-scope" || got[5] != testCacheScope ||
-			got[6] != "build" || got[7] != "--network=host" || got[8] != "-f" || got[9] != cf {
+			got[6] != "build" || got[7] != "--network=host" || got[8] != "-f" || got[9] != scopedCopy(t, got, cf, testCacheScope) {
 			t.Fatalf("slice on: argv %q, want [bash %s --cgroup <leaf> --cache-scope %s build --network=host -f %s]", got, launcher, testCacheScope, cf)
 		}
 		leaf := got[3]
@@ -146,7 +146,7 @@ func TestPodmanBuildArgvOnRunsTheLauncherInTheGuardCgroup(t *testing.T) {
 	withBuildSlice(t, false)
 	got, done, _ := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), cf)
 	done()
-	if !reflect.DeepEqual(got, []string{"bash", launcher, "--cache-scope", testCacheScope, "build", "--network=host", "-f", cf}) {
+	if !reflect.DeepEqual(got, []string{"bash", launcher, "--cache-scope", testCacheScope, "build", "--network=host", "-f", scopedCopy(t, got, cf, testCacheScope)}) {
 		t.Fatalf("slice off: argv %q, want no --cgroup", got)
 	}
 	if got := builderRootlessArgs(); !reflect.DeepEqual(got, []string{"--rootless"}) {
@@ -210,6 +210,9 @@ func TestChownForRootlessBuildNeverFollowsLinks(t *testing.T) {
 			t.Fatalf("followed the context's symlink to %s", p)
 		}
 		r, _ := filepath.Rel(work, p)
+		if strings.HasPrefix(r, "scoped-") { // what podmanBuildArgv adds for podman
+			continue
+		}
 		rel = append(rel, r)
 	}
 	sort.Strings(rel)
