@@ -1,7 +1,8 @@
 // API keys bound to an app, so that a CI job holds one that can deploy one app and do nothing else.
 //
 // The scope token is `app:<id>` (singular, like `sandbox:<id>`): read the app and change it. `app:<id>:read` only reads
-// it. A key may name several apps, and holds no other token.
+// it. A key may name several apps, and holds no other token (scopes.ts normalizeScopes). apps/keys.ts turns a slug into
+// the id, and revokes the key when its last app is deleted.
 //
 // Such a key is held to OPEN below and to nothing else: the /v1 scope gate (server.ts) asks this file instead of grading
 // the route, and scopeAllows (scopes.ts) knows no such token, so what else asks it refuses the key. A new route is

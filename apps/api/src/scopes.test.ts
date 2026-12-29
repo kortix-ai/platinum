@@ -502,3 +502,16 @@ describe('placement metadata routes', () => {
     expect(requiredScope('GET', '/v1/regions')).toEqual({ resource: null, action: 'read' });
   });
 });
+
+describe('a scope that binds a key to an app stands alone', () => {
+  test('the app is kept as it is written, and :read is all that may follow it', () => {
+    expect(normalizeScopes([' app:app_01KYCGAB '])).toEqual(['app:app_01KYCGAB']);
+    expect(normalizeScopes(['APP:my-app:READ', 'app:app_1', 'app:app_1', ''])).toEqual(['app:my-app:read', 'app:app_1']);
+    for (const bad of ['app:', 'app:*', 'app::read', 'app:a:write', 'app:a:read:x', 'app:a b', 'app:../x', 'app:a%2f']) expect(() => normalizeScopes([bad])).toThrow(/invalid app scope/);
+  });
+  test('it is refused beside any other, whichever comes first', () => {
+    for (const other of ['*', 'apps:read', 'apps:*', 'sandboxes:write', 'sandbox:sbx_1', 'volume:vol_1', 'host', 'nonsense']) {
+      for (const both of [['app:app_1', other], [other, 'app:app_1']]) expect(() => normalizeScopes(both)).toThrow(/cannot be combined with/);
+    }
+  });
+});

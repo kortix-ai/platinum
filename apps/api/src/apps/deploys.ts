@@ -13,6 +13,7 @@ import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
+import { endKeysOf, type EndedKey } from './keys';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
@@ -181,6 +182,8 @@ export type Acting = {
   unmake(): Promise<void>;
   /** Take the app's custom domains from it, and return them: they are written where its row is. */
   dropDomains(): Promise<string[]>;
+  /** Revoke the API keys that were for this app alone, once it is deleted (keys.ts). */
+  endKeys(): Promise<EndedKey[]>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;
   /**
@@ -234,6 +237,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
             },
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
             dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
+            endKeys: async () => (app.previewOf ? [] : endKeysOf(g, app)),
             commitOf: async (source) => {
               if (source.kind !== 'git') return null;
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);

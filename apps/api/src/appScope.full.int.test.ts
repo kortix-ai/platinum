@@ -60,6 +60,7 @@ afterAll(async () => {
   try { srv?.stop?.(true); } catch { /* it is over */ }
   try {
     await pg`DELETE FROM api_keys WHERE org_id = ${ORG}`;
+    await pg`DELETE FROM oidc_trusts WHERE org_id = ${ORG}`;
     await pg`DELETE FROM apps WHERE org_id IN (${ORG}, ${OTHER})`;
     await pg`DELETE FROM git_connections WHERE org_id = ${ORG}`;
     await pg`DELETE FROM bauth_user WHERE id = ${MAKER.id}`;
@@ -128,6 +129,80 @@ dbTest('it sees its app and no other, and changes it only when it may', async ()
   for (const path of [`/v1/apps/${A}/`, `/v1/apps//${A}`, `/v1/apps/${A}/%64omains`, '/v1/apps/deployments', '/v1/apps/connections']) {
     expect([400, 403]).toContain((await call(write, 'GET', path)).status);
   }
+}, 60_000);
+
+const made = async (token: string, scopes: string[]) => {
+  const r = await call(token, 'POST', '/v1/auth/api-keys', { name: 'ci', scopes });
+  return { status: r.status, ...((await r.json()) as { id: string; token: string; scopes?: string[]; code?: string; error?: string }) };
+};
+const slugOf = (id: string) => id.replace('_', '-').toLowerCase();
+/** A preview of app A. */
+async function previewOfA(): Promise<string> {
+  const id = `app_${ulid()}`;
+  await appOf(ORG, id);
+  await pg`UPDATE apps SET preview_of = ${A}, preview_repository = 1, preview_number = 7 WHERE id = ${id}`;
+  return id;
+}
+
+dbTest('who holds everything makes one, by id or by name, and it is for that app from then on', async () => {
+  const by = await made(full, [`app:${slugOf(A)}`, `app:${B}:read`]);
+  expect([by.status, by.scopes]).toEqual([200, [`app:${A}`, `app:${B}:read`]]);
+  expect((await call(by.token, 'GET', `/v1/apps/${A}`)).status).toBe(200);
+  expect((await call(by.token, 'PATCH', `/v1/apps/${B}`, { name: 'x' })).status).toBe(403);
+  // The name goes to another app: the key does not go with it.
+  await pg`UPDATE apps SET slug = ${`${slugOf(A)}-was`} WHERE id = ${A}`;
+  await pg`UPDATE apps SET slug = ${slugOf(A)} WHERE id = ${B}`;
+  expect((await call(by.token, 'PATCH', `/v1/apps/${B}`, { name: 'x' })).status).toBe(403);
+  await pg`UPDATE apps SET slug = ${slugOf(B)} WHERE id = ${B}`;
+  await pg`UPDATE apps SET slug = ${slugOf(A)} WHERE id = ${A}`;
+
+  const preview = await previewOfA();
+  // Another organization's app reads as one that nobody has.
+  for (const [scopes, says] of [
+    [[`app:${THEIRS}`], 'names no app'], [[`app:${slugOf(THEIRS)}`], 'names no app'], [['app:app_nowhere'], 'names no app'], [[`app:${preview}`], 'pull request'],
+    [[`app:${A}`, 'apps:read'], 'cannot be combined'], [['*', `app:${A}`], 'cannot be combined'],
+  ] as const) {
+    const no = await made(full, [...scopes]);
+    expect([no.status, no.code, no.error]).toEqual([400, 'bad_scope', expect.stringContaining(says)]);
+  }
+  // A key makes a key only with full access, so neither one that may change every app, nor one for this app.
+  for (const token of [by.token, write, await keyOf(['apps:write'])]) expect((await made(token, [`app:${A}`])).status).toBe(403);
+}, 60_000);
+
+dbTest('a trust for a CI gives a key for one app, when who makes the trust holds everything', async () => {
+  const trust = async (token: string, scopes: string[]) => {
+    const r = await call(token, 'POST', '/v1/auth/oidc/trusts', { name: 'ci', issuer: 'https://token.actions.githubusercontent.com', audience: 'aud', subject_pattern: 'repo:acme/web:ref:refs/heads/main', scopes });
+    return { status: r.status, ...((await r.json()) as any) };
+  };
+  const ok = await trust(full, [`app:${slugOf(A)}`]);
+  expect([ok.status, (ok.trust ?? ok).scopes]).toEqual([expect.any(Number), [`app:${A}`]]);
+  expect(ok.status).toBeLessThan(300);
+  expect((await trust(full, [`app:${THEIRS}`])).status).toBe(400);
+  for (const token of [write, await keyOf(['apps:write'])]) expect((await trust(token, [`app:${A}`])).status).toBe(403);
+}, 60_000);
+
+dbTest('the key ends with the last of its apps, and works for no other organization', async () => {
+  const [one, two] = [`app_${ulid()}`, `app_${ulid()}`];
+  await appOf(ORG, one); await appOf(ORG, two);
+  const alone = await made(full, [`app:${one}`]), reads = await made(full, [`app:${one}:read`]), both = await made(full, [`app:${one}`, `app:${two}`]), others = await made(full, [`app:${two}`]);
+  const status = async (key: { token: string }, id = one) => (await call(key.token, 'GET', `/v1/apps/${id}`)).status;
+  expect([await status(alone), await status(reads), await status(both), await status(both, two)]).toEqual([200, 200, 200, 200]);
+  const gone = async () => new Set((await pg`SELECT id FROM api_keys WHERE org_id = ${ORG} AND revoked_at IS NOT NULL`).map((r) => r.id));
+
+  expect((await call(full, 'DELETE', `/v1/apps/${one}`)).status).toBe(200);
+  // At once, though they were just used: revoked, not only without an app.
+  expect([await status(alone), await status(reads), await status(both), await status(both, two), await status(others, two)]).toEqual([401, 401, 404, 200, 200]);
+  expect(await gone()).toEqual(new Set([alone.id, reads.id]));
+  expect((await pg`SELECT cache_key FROM auth_invalidations`).filter((r) => [alone, reads].some((k) => String(r.cache_key).includes(k.token.slice(0, 16)))).length).toBe(2);
+
+  // An app that went to another organization is that one's.
+  await pg`UPDATE apps SET org_id = ${OTHER} WHERE id = ${two}`;
+  expect([await status(both, two), await status(others, two)]).toEqual([404, 404]);
+  await pg`UPDATE apps SET org_id = ${ORG} WHERE id = ${two}`;
+  expect((await call(full, 'DELETE', `/v1/apps/${two}`)).status).toBe(200);
+  expect(await gone()).toEqual(new Set([alone.id, reads.id, both.id, others.id]));
+  expect((await made(full, [`app:${one}`])).error).toContain('names no app');
+  expect((await pg`SELECT 1 FROM api_keys WHERE org_id = ${ORG} AND scopes @> '["*"]'::jsonb AND revoked_at IS NULL`).length).toBeGreaterThan(0);
 }, 60_000);
 
 const REPO = 'https://github.com/acme/web';
