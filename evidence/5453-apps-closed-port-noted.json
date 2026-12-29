@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-closed-port-noted",
+  "pr": 5453,
+  "commit": "498746149b21e1c76cfae6f80d2e229aa4d20911",
+  "claim": "A live release whose app does not listen on its second port says so in its log: 1 of 1 on a real VM, where the branch below says nothing, 0.",
+  "metrics": [
+    {
+      "name": "live releases with a closed second port whose log says so",
+      "unit": "releases",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps_closed_port_noted of apps.closed_port_noted on a whole installation in a virtual machine with nested KVM, the app in a VM of its own: one app with nginx on 80 alone and the port 9000; the next release, whose port is open, says nothing. Before: the same with #5433 and #5257 merged and without this change"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_listening.py::apps.closed_port_noted",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.closed_port_noted",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with #5433 and #5257 and without this change: the log of the live release says nothing about port 9000 within 60 s"
+    },
+    {
+      "id": "apps/api/src/apps/listening.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/listening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the worker.ts of #5257: 2 pass, 1 fail; the log has no note"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "498746149b21e1c76cfae6f80d2e229aa4d20911",
+      "result": "pass",
+      "detail": "this commit with #5433 merged in: apps.closed_port_noted passed twice, in 145.2 s and 145.4 s, of which 45 s is switching Apps on and off and 45 s is waiting for a note that must not come. This commit alone: the check says that it does not apply, as the API takes no second port.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.closed_port_noted, in the installation named above"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the live check with this branch alone",
+      "why": "the API takes no second port before #5433, and the check then says that it does not apply. It ran with #5433 merged in, as a commit of its own that is not pushed"
+    },
+    {
+      "what": "how often the note is written for a program that opens the port later than 30 s",
+      "why": "no app in production can have a second port yet"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Lines that are in a log stay there. No migration."
+}
