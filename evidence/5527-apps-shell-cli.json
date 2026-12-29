@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-shell-cli",
   "pr": 5527,
-  "commit": "7ae03b09d0e978e11d8e60420eb47a03f8451f64",
-  "claim": "pt app shell opens a shell in a running app, says its release and VM, and of a stopped app says why there is none.",
+  "commit": "4bc823f917cdcc71235928485dac4c0e7d0354c6",
+  "claim": "pt app shell opens a shell in a running app, says its release and VM, runs what is piped into it to its end, and of a stopped app says why there is none.",
   "metrics": [
     {
       "name": "pt app shell on a running app, with echo and exit typed",
@@ -15,11 +15,11 @@
       "where": "local"
     },
     {
-      "name": "command line tests of the shell that pass, of 3",
+      "name": "command line tests of the shell that pass, of 6",
       "unit": "tests",
       "before": 0,
-      "after": 3,
-      "n": 3,
+      "after": 6,
+      "n": 6,
       "source": "bun test test/app-shell.test.ts in packages/cli; before: the command does not exist",
       "where": "local"
     }
@@ -37,9 +37,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "7ae03b09d0e978e11d8e60420eb47a03f8451f64",
+      "commit": "4bc823f917cdcc71235928485dac4c0e7d0354c6",
       "result": "pass",
-      "detail": "apps.cli_shell passed once on a control plane with one VM host, in 91.9 s.",
+      "detail": "apps.cli_shell passed once on a control plane with one VM host, in 89.8 s, with a piped command that is quiet for 4 s and more after it.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_shell"
     }
   ],
