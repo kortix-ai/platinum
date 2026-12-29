@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-time-limits-web",
+  "pr": 5478,
+  "commit": "77f3275baf2249787edf5ccf6c8b7a02ab0568e7",
+  "claim": "An app's Settings have two fields for how long it may take to start and its release command to run, and the save bar says when they count. The dashboard before has none.",
+  "metrics": [
+    {
+      "name": "the sentence of the save bar in the scripts that the dashboard serves",
+      "unit": "sentences",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "web.apps_pages on a production build of this branch on a build machine; before: the same check with the code of the commit before"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the dashboard from before: the dashboard lacks ['A new time limit counts from the next deploy.']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "1 fails: no field Minutes to start"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "77f3275baf2249787edf5ccf6c8b7a02ab0568e7",
+      "result": "pass",
+      "detail": "Passed once, in 49.7 s with the production build of this branch, served on the build machine.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a release on a real VM that these fields let run longer",
+      "why": "the build machine has no VM host; apps.time_limits (#5474) drives both limits on real VMs"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Limits that were set stay on their apps."
+}
