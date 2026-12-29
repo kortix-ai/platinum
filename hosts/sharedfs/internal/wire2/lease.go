@@ -72,6 +72,8 @@ type ReqL struct {
 	LockWait   bool   `json:"lkw,omitempty"`
 	LockWaitMs int64  `json:"lkms,omitempty"` // blocking wait cap (default 30 s)
 	LockTest   bool   `json:"lkx,omitempty"`  // F_GETLK: report a conflicting lock, take nothing
+	LockOf     uint64 `json:"lkof,omitempty"` // OLockEnd: the id of the OLock
+	LockDrop   bool   `json:"lkdr,omitempty"` // OLockEnd: release what it took
 	// LockDeleg (with LockTest, Lease, Gen): may this client serve the
 	// file's locks itself under its lease Lease (generation Gen)? Yes when
 	// that lease is the sender's, live, and covers the file, and no lock

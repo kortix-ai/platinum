@@ -40,6 +40,13 @@ import (
 // written by its client's renew and when a generation starts; it and the
 // sums go with the client's last unlock, the renew that finds nothing
 // live, or TrimLocks (the GC pass) once it has expired.
+//
+// Late requests. A client sends a request again after a reconnect, and gives
+// up at its deadline without an answer, so a copy of a lock or an unlock may
+// run here long after its caller went on. Each acts only as of its place in
+// the caller's order, which is its id: an unlock leaves what the same owner
+// took with a later request (Acq); a lock is not granted after its deadline
+// (Dl), nor after its client declared it over (OLockEnd, lockEnd).
 
 type lockEnt struct {
 	Kind  string `json:"k"`
@@ -54,6 +61,9 @@ type lockEnt struct {
 	// for an entry written before lock leases (its own Exp only, until its
 	// client's next renew or lock moves it onto a lease)
 	Gen int64 `json:"g,omitempty"`
+	// Acq: the id of the request that took it (of its client's epoch, where
+	// ids only grow); 0 for an entry written before there was one
+	Acq uint64 `json:"a,omitempty"`
 }
 
 // maxLockEnts bounds the entries of one inode's lock row. The row is one
@@ -213,6 +223,19 @@ func (v *Volume) liveLocks(tx Tx, raw []byte, now int64, known map[lockHolder]lo
 	return out
 }
 
+// before: the entries of ls that me's owner did not take after request id
+// (id 0: a caller that has none, all of them), and the others.
+func before(ls []lockEnt, me *lockEnt, id uint64) (old, later []lockEnt) {
+	for _, l := range ls {
+		if id != 0 && l.Acq > id && l.sameOwner(me) {
+			later = append(later, l)
+		} else {
+			old = append(old, l)
+		}
+	}
+	return old, later
+}
+
 // carve removes owner's coverage of [s, e) from ls (POSIX split semantics).
 func carve(ls []lockEnt, me *lockEnt) []lockEnt {
 	var out []lockEnt
@@ -297,7 +320,7 @@ func (v *Volume) lockReq(cid, ep string, r *wire2.ReqL) *lockEnt {
 	if kind == wire2.LockFlock {
 		start, end = 0, math.MaxInt64
 	}
-	return &lockEnt{Kind: kind, Type: r.LockType, Start: start, End: end, Cid: cid, Ep: ep, Owner: r.LockOwner}
+	return &lockEnt{Kind: kind, Type: r.LockType, Start: start, End: end, Cid: cid, Ep: ep, Owner: r.LockOwner, Acq: r.ID}
 }
 
 func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
@@ -333,6 +356,10 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 				return v.delegCheck(tc, r)
 			}
 			rowF, dlF := tx.Get(v.k.lk(r.Ino)), tx.Get(v.k.lkd(r.Ino))
+			var endF Future
+			if !r.LockTest && r.ID != 0 {
+				endF = tx.Get(v.k.op(cid, ep, r.ID)) // lockEnd's mark
+			}
 			var byF, leaseF Future
 			var heldF RangeFuture
 			var cntF func() lockCount
@@ -342,6 +369,12 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 				leaseF = tx.SnapGet(v.k.lkl(cid, ep))
 				cntF = readCount(tx, v.k, cid, ep)
 				heldF = tx.SnapGetRange(byB, byE, 2) // other files held: only a new generation needs it
+			}
+			if endF != nil && must(endF) != nil {
+				return nil, fail(wire2.ETIMEDOUT, "its client declared it over: not granted")
+			}
+			if !r.LockTest && r.Dl != 0 && now > r.Dl {
+				return nil, fail(wire2.ETIMEDOUT, "client deadline passed: not granted")
 			}
 			// a lease holder may serve the locks of a file under its lease
 			// itself (client2 dlocks.go) once delegCheck marked the file:
@@ -567,26 +600,76 @@ func (v *Volume) unlock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		leaseF, cntF := tx.SnapGet(v.k.lkl(cid, ep)), readCount(tx, v.k, cid, ep)
 		raw := must(rowF)
 		ls := v.liveLocks(tx, raw, time.Now().UnixNano(), map[lockHolder]lockLease{{cid, ep}: decLockLease(must(leaseF))})
-		d := v.writeLocks(tx, r.Ino, carve(ls, me), me, lkbyCount(must(byF)))
-		if d == (lockCount{}) {
-			return nil, nil
-		}
-		if c := cntF(); d.files < 0 && c.files+d.files <= 0 {
-			// the client's last locked file: its lease and sums go. A lock
-			// of the client racing this one adds to the sums, so one of
-			// the two retries.
-			tx.AddReadConflictKey(v.k.lknFiles(cid, ep))
-			tx.Clear(v.k.lkl(cid, ep))
-			setCount(tx, v.k, cid, ep, lockCount{})
-			return nil, nil
-		}
-		addCount(tx, v.k, cid, ep, d)
+		ls, later := before(ls, me, r.ID)
+		v.writeReleased(tx, r.Ino, append(carve(ls, me), later...), me, lkbyCount(must(byF)), cntF)
 		return nil, nil
 	})
 	if err != nil {
 		return resultL(nil, err), n
 	}
 	return &wire2.RespL{}, n
+}
+
+// writeReleased stores ino's lock row after a release by me's client, which
+// had entries on it before, and moves the client's sums.
+func (v *Volume) writeReleased(tx Tx, ino uint64, ls []lockEnt, me *lockEnt, had int, cntF func() lockCount) {
+	d := v.writeLocks(tx, ino, ls, me, had)
+	if d == (lockCount{}) {
+		return
+	}
+	if c := cntF(); d.files < 0 && c.files+d.files <= 0 {
+		// the client's last locked file: its lease and sums go. A lock
+		// of the client racing this one adds to the sums, so one of
+		// the two retries.
+		tx.AddReadConflictKey(v.k.lknFiles(me.Cid, me.Ep))
+		tx.Clear(v.k.lkl(me.Cid, me.Ep))
+		setCount(tx, v.k, me.Cid, me.Ep, lockCount{})
+		return
+	}
+	addCount(tx, v.k, me.Cid, me.Ep, d)
+}
+
+// lockEnd: the client's lock request r.LockOf is over (OLockEnd). The mark
+// that keeps a late copy of it from being granted is an idempotency record
+// under its id, which nothing else is stored under, and goes with those
+// (TrimOps): a copy that comes after that is past its deadline.
+func (v *Volume) lockEnd(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
+	me := v.lockReq(cid, ep, r)
+	if r.LockOf == 0 {
+		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "no request named"}}, 0
+	}
+	rr, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
+		rowF, byF := tx.Get(v.k.lk(r.Ino)), tx.SnapGet(v.k.lkby(cid, ep, r.Ino))
+		leaseF, cntF := tx.SnapGet(v.k.lkl(cid, ep)), readCount(tx, v.k, cid, ep)
+		opKey := v.k.op(cid, ep, r.LockOf)
+		endF := tx.Get(opKey)
+		ls := v.liveLocks(tx, must(rowF), time.Now().UnixNano(), map[lockHolder]lockLease{{cid, ep}: decLockLease(must(leaseF))})
+		out := &wire2.RespL{}
+		var rest []lockEnt
+		for i := range ls {
+			l := &ls[i]
+			if l.sameOwner(me) && l.Acq == 0 {
+				return nil, fail(wire2.EINVAL, "ino %d has entries of owner %d taken by an unnamed request", r.Ino, r.LockOwner)
+			}
+			if l.sameOwner(me) && l.Acq == r.LockOf {
+				out.Lock, out.LockGen, out.LockTTL = l.info(), l.Gen, int64(v.ttl())
+				continue
+			}
+			rest = append(rest, *l)
+		}
+		if must(endF) == nil {
+			b, _ := json.Marshal(wire2.Resp{Errno: wire2.ETIMEDOUT, Detail: "declared over"})
+			tx.SetVersionstampedValue(opKey, cat(make([]byte, stampLen), b), 0)
+		}
+		if out.Lock != nil && r.LockDrop {
+			v.writeReleased(tx, r.Ino, rest, me, lkbyCount(must(byF)), cntF)
+		}
+		return out, nil
+	})
+	if err != nil {
+		return resultL(nil, err), n
+	}
+	return rr.(*wire2.RespL), n
 }
 
 // holdsLocks: (cid, ep) has a lock entry, by a read without the volume's

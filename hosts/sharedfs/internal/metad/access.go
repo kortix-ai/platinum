@@ -285,7 +285,7 @@ func (c *conn) refuseSession(scid string) (int, string) {
 func readOnlyOp(op string) bool {
 	switch op {
 	case wire2.OLookup, wire2.OGetattr, wire2.OReaddir, wire2.OGetChunks, wire2.OStatfs, wire2.OGetxattrs,
-		wire2.OPing, wire2.OVersions, wire2.OSnapshots, wire2.ORenew, wire2.OUnlease, wire2.OLock, wire2.OUnlock:
+		wire2.OPing, wire2.OVersions, wire2.OSnapshots, wire2.ORenew, wire2.OUnlease, wire2.OLock, wire2.OUnlock, wire2.OLockEnd:
 		return true
 	}
 	return false
