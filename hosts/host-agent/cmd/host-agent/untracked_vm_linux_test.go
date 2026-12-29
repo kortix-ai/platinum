@@ -1499,6 +1499,61 @@ func TestDetachAdoptsAHeldVMThatAnswers(t *testing.T) {
 	}
 }
 
+// A detach is done once the disk is out of the VM, not once that was asked for.
+func TestDetachIsDoneOnceTheDiskIsOut(t *testing.T) {
+	const with, without = `{"config":{"disks":[{"id":"root"},{"id":"vol-1"}]}}`, `{"config":{"disks":[{"id":"root"}]}}`
+	for name, c := range map[string]struct {
+		info               string // its hypervisor's list, "" if it does not answer
+		commitFails, ended bool
+		code               any
+	}{
+		"it stays":                             {info: with, code: "volume_unavailable"},
+		"it stays, and the commit failed":      {info: with, commitFails: true, code: "volume_unavailable"},
+		"the hypervisor does not answer":       {code: "volume_unavailable"},
+		"it is out already":                    {info: without},
+		"it is out already, the commit failed": {info: without, commitFails: true, code: "commit_failed"},
+		"its VM has ended":                     {ended: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newUntrackedVM(t, "sbx_untrackeddisk", false)
+			v.track(t)
+			reports := recordVolReports(t)
+			bin := t.TempDir()
+			info := filepath.Join(bin, "info")
+			for file, content := range map[string]string{info: c.info, // it refuses to remove any disk
+				filepath.Join(bin, "ch-remote"): "#!/bin/sh\n[ \"$3\" = info ] && [ -s " + info + " ] && exec cat " + info + "\nexit 1\n"} {
+				if err := os.WriteFile(file, []byte(content), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			if c.ended {
+				v.endByItself(t)
+			}
+			voldCommitFails.Store(c.commitFails)
+			code, why := detachAnswer(v)
+			if code != c.code {
+				t.Fatalf("code %v, %q", code, why)
+			}
+			if code == "volume_unavailable" {
+				if got := strings.Join(v.calls(), ","); got != "commit" || len(reports()) != 0 {
+					t.Fatalf("volume calls %q, reported %v, with the disk in the VM", got, reports())
+				}
+				voldCommitFails.Store(false)
+				if err := os.WriteFile(info, []byte(without), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if code, why := detachAnswer(v); code != nil { // the control plane sends it again
+					t.Fatalf("sent again: code %v, %q", code, why)
+				}
+			}
+			if got := strings.Join(v.calls(), ","); !strings.HasSuffix(got, "commit,close") || len(reports()) != 1 {
+				t.Fatalf("volume calls %q, reported %v", got, reports())
+			}
+		})
+	}
+}
+
 // Its guest answers, so a share is taken out of it as out of any other.
 func TestShareDetachFromAVMThatIsNotTrackedAsksItsGuest(t *testing.T) {
 	volShareTestEnv(t)

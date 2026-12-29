@@ -1517,6 +1517,33 @@ func volRemoveDisk(apiSock, chID string) error {
 	return nil
 }
 
+// volTakeDiskOut is volRemoveDisk that answers nil only once the VM does not
+// have the disk. A remove that failed can be one too many: a detach sent again
+// finds it out already, and a VM that ended meanwhile has none.
+func volTakeDiskOut(sandboxID, apiSock, chID string) error {
+	err := volRemoveDisk(apiSock, chID)
+	if err == nil || !jailMayHaveCH(jailDirFor(sandboxID)) {
+		return nil
+	}
+	var info struct {
+		Config struct {
+			Disks []struct {
+				ID string `json:"id"`
+			} `json:"disks"`
+		} `json:"config"`
+	}
+	out, ierr := chRemoteCtx(apiSock, 10*time.Second, "info")
+	if ierr != nil || json.Unmarshal(out, &info) != nil {
+		return err
+	}
+	for _, d := range info.Config.Disks {
+		if d.ID == chID {
+			return err
+		}
+	}
+	return nil
+}
+
 func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	var p struct {
 		SandboxID string        `json:"sandboxId"`
@@ -1623,6 +1650,15 @@ var errDetachDaemonUnavailable = &vold.CodedError{Code: "volume_unavailable", Ms
 // final commit missed what the guest had not written back, and its programs lost
 // the disk under them. The control plane sends the detach again.
 var errDetachVMNotTracked = &vold.CodedError{Code: errDetachDaemonUnavailable.Code, Msg: "this host cannot reach the sandbox's VM yet; the detach changed nothing", Retryable: true}
+
+// errDetachDiskStays: the guest has unmounted the volume, and its disk is still
+// in the VM, or may be. Closed now, the disk would go from under the hypervisor,
+// and the next reboot of the guest would not find it. The mount stays open, and
+// the control plane sends the detach again, each time a whole one. A discarding
+// detach keeps its hold on the commits for that (vold.MaxHold ends it).
+func errDetachDiskStays(err error) error {
+	return &vold.CodedError{Code: errDetachDaemonUnavailable.Code, Msg: err.Error() + "; the volume's disk is still in the VM, the detach is not finished", Retryable: true}
+}
 
 func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err error) {
 	var p struct {
@@ -1748,8 +1784,8 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 			// host and keeps retrying its commit (contract: any state ->
 			// unflushed on a failed final commit).
 			if running {
-				if rerr := volRemoveDisk(apiSock, mi.Device.CHID); rerr != nil {
-					log.Printf("[host-agent] %s: %v", p.SandboxID, rerr)
+				if rerr := volTakeDiskOut(p.SandboxID, apiSock, mi.Device.CHID); rerr != nil {
+					return nil, errDetachDiskStays(rerr)
 				}
 			}
 			cr, cerr := c.CloseFull(ctx, p.MountID, mi.Generation, false, false, false)
@@ -1773,8 +1809,8 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 		final = &res
 	}
 	if running {
-		if err := volRemoveDisk(apiSock, mi.Device.CHID); err != nil {
-			log.Printf("[host-agent] %s: %v", p.SandboxID, err)
+		if err := volTakeDiskOut(p.SandboxID, apiSock, mi.Device.CHID); err != nil {
+			return nil, errDetachDiskStays(err)
 		}
 	}
 	if _, err := c.Close(ctx, p.MountID, mi.Generation, discard, false); err != nil {
