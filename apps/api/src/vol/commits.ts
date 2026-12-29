@@ -964,7 +964,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // (its own folders' times), and the side commit it made fenced every
     // later commit. An exclusive mount's is refused below instead.
     const rootDisk = !!root && root.mountPath === '/' && !!args.mountId && root.id === args.mountId;
-    foreignOnly = args.foreignOnly === true && !rootDisk && !ended && removedCopiesOf(args.stats).length === 0;
+    foreignOnly = args.foreignOnly === true && !rootDisk && !ended && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
     foldersOnly = foreignOnly && args.foldersOnly === true;
     // A commit that carries removed copies has a change its image cannot show.
     unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
