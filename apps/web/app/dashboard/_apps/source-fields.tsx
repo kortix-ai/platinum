@@ -69,17 +69,17 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
 
   if (form.kind === 'image') {
     const bad = imageProblem(form.image);
-    const login = showErrors ? loginProblem(form) : null;
+    const login = showErrors ? loginProblem(form) : null, kept = !!form.stored && form.stored === form.user.trim();
     return (
       <>
         <Field label="Image" error={(showErrors || form.image.length > 3) && bad ? bad : showErrors && !form.image.trim() ? 'Enter an image.' : undefined}>
           <Input value={form.image} placeholder="ghcr.io/owner/app:1.2.3" spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ image: e.target.value })} /></Field>
         {priv ? (
-          <div className="ap-two">
+          <div className="ap-two ap-two-login">
             <Field label="User name" error={login && !login.startsWith('Enter the password') ? login : undefined}>
               <Input value={form.user} spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ user: e.target.value })} /></Field>
-            <Field label="Password or access token" help="Stored encrypted and used only to pull the image." error={login?.startsWith('Enter the password') ? login : undefined}>
-              <Input type="password" value={form.password} placeholder={form.stored && form.stored === form.user.trim() ? 'Stored. Leave empty to keep it.' : undefined} autoComplete="new-password" onChange={(e) => onChange({ password: e.target.value })} /></Field>
+            <Field label="Password or access token" help={kept ? undefined : 'Stored encrypted and used only to pull the image.'} error={login?.startsWith('Enter the password') ? login : undefined}>
+              <Input type="password" value={form.password} placeholder={kept ? 'Stored. Leave empty to keep it.' : undefined} autoComplete="new-password" onChange={(e) => onChange({ password: e.target.value })} /></Field>
           </div>
         ) : <div><Button size="sm" onClick={() => setPriv(true)}><Lock aria-hidden />Private image</Button></div>}
       </>
