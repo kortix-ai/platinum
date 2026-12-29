@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-env-file-cli",
+  "pr": 5465,
+  "commit": "59a8af9cc73eeac8b8e7f6554d0295a8647caed7",
+  "claim": "pt app env --env-file sets the variables of a .env file on an app, each a secret but those named with --plain, and refuses a file with a broken line by its number: 2 of 2 steps on a running control plane, where main's pt has no such flag.",
+  "metrics": [
+    {
+      "name": "steps with a .env file on an app: a good file is set, a file with a broken line is refused and changes nothing",
+      "unit": "steps",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "apps.cli_env_file on a control plane of main 011ec326ce on a build machine, with Postgres and no VM host; before: the same check with main's packages/cli, which failed at the first step"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_env_file_cli.py::apps.cli_env_file",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_env_file",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI: pt app env --env-file good.env exited 1, want 0, and the app has only the variable it had"
+    },
+    {
+      "id": "packages/cli/test/app-env-file.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-env-file.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main has no appEnvFile.ts: the file does not load, and pt says that --env-file is an unknown flag"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "59a8af9cc73eeac8b8e7f6554d0295a8647caed7",
+      "result": "pass",
+      "detail": "apps.cli_env_file passed once, in 45.7 s, of which most is switching Apps on and off. The API then had API_KEY as a secret, LOG_LEVEL in plain and the variable the file does not name as it was; no output had a value of the file.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_env_file"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app started on a VM with variables set this way",
+      "why": "the build machine has no VM host; the request is the one that --secret and --set send, which apps.cli drives on real VMs"
+    },
+    {
+      "what": "pt app create and pt app deploy with --env-file against a real API",
+      "why": "both queue a build, which the build machine cannot run; the unit tests cover what is sent and that the file is not in the upload"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Variables that were set stay on their apps."
+}
