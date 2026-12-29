@@ -313,7 +313,7 @@ func TestRehydrationPostsTheAgreedShape(t *testing.T) {
 // closed from the moment it is tracked and get its policy re-applied.
 func TestLateAdoptionFailsClosedAndRehydrates(t *testing.T) {
 	for _, c := range []struct{ file, fn string }{
-		{"recovery_pending.go", "func adoptPending(id string, v *vmEntry) bool {"},
+		{"recovery_pending.go", "func adoptPending(id string, v *vmEntry, was *pendingVM) bool {"},
 		{"main.go", "func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {"},
 	} {
 		body := funcBody(t, srcOf(t, c.file), c.fn)

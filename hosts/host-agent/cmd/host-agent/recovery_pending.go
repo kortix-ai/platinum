@@ -148,11 +148,14 @@ func (p *pendingVM) release() {
 	_ = os.Remove(p.apiSock)
 }
 
-func isPendingRecovery(sandboxID string) bool {
+func isPendingRecovery(sandboxID string) bool { return pendingEntry(sandboxID) != nil }
+
+// pendingEntry is the held entry itself (nil when absent), for a caller that
+// must know the same one again after a probe (adoptPending).
+func pendingEntry(sandboxID string) *pendingVM {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
-	_, ok := pendingVMs[sandboxID]
-	return ok
+	return pendingVMs[sandboxID]
 }
 
 // pendingIDs is a snapshot for the heartbeat's owned set.
@@ -293,6 +296,17 @@ func vmMayRun(sandboxID string) bool {
 	return tracked || jailMayHaveCH(jailDirFor(sandboxID))
 }
 
+// vmRunsUntracked reports whether a VM of this sandbox runs here that is not in
+// vms[]: one that is held, or a hypervisor on its jail. No other may start beside
+// it. Unlike vmMayRun it wants proof: one process that cannot be read must not
+// keep every stopped sandbox of this host from starting.
+func vmRunsUntracked(sandboxID string) bool {
+	pids, _ := liveCHPidsForJail(jailDirFor(sandboxID))
+	return len(pids) > 0 || isPendingRecovery(sandboxID)
+}
+
+var errEarlierVMRuns = errors.New("an earlier VM of this sandbox still runs on this host, or may; no other is started beside it")
+
 // endUntrackedVM is teardownVM for a sandbox that is not in vms[]; held is the
 // entry it had here. nil says that no hypervisor of it is left.
 func endUntrackedVM(sandboxID string, held *pendingVM) error {
@@ -315,6 +329,39 @@ func endUntrackedVM(sandboxID string, held *pendingVM) error {
 // 10.42.x.y (duplicate address on the bridge, ARP flap, and the wrong per-TAP
 // egress chain).
 func newHeldVM(sandboxID string, pid int) *pendingVM {
+	p := heldVMOf(sandboxID, pid)
+	if p.ipOct != 0 {
+		ipMu.Lock()
+		usedIPs[p.ipOct] = true
+		ipMu.Unlock()
+	}
+	return p
+}
+
+// unheldVM is newHeldVM for a hypervisor that this agent did not know until now.
+// Its address is its own to give back if nobody has it, or if it is reserved for
+// it: by the look at the running hypervisors at this agent's start (liveHeldIP),
+// or for this sandbox's resume. Otherwise another sandbox may have been given it
+// since, and a TAP of the same name with it: then ending this one gives back
+// neither, and sweepOrphanTaps collects the TAP. Nor is there anything to give
+// back of one that does not name them itself: a stop-meta in the jail says what an
+// earlier stop left behind.
+func unheldVM(sandboxID string, pid int) *pendingVM {
+	p := heldVMOf(sandboxID, pid)
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	_, live := liveHeldIP[p.ipOct]
+	_, mine := stoppedIPOwner[p.ipOct][sandboxID]
+	if p.ipOct == 0 || usedIPs[p.ipOct] && !live && !mine {
+		p.tap, p.ipOct = "", 0
+	} else {
+		usedIPs[p.ipOct] = true
+	}
+	return p
+}
+
+// heldVMOf reads a hypervisor's TAP and guest address off the process itself.
+func heldVMOf(sandboxID string, pid int) *pendingVM {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	p := &pendingVM{apiSock: filepath.Join(jailDir, "api.sock"), jailDir: jailDir, firstSeen: time.Now()}
 	if pid > 0 {
@@ -331,9 +378,6 @@ func newHeldVM(sandboxID string, pid int) *pendingVM {
 	if oct, ok := recovery.IPOct(p.ip); ok {
 		p.ipOct = oct
 		p.mac = guestMAC(oct)
-		ipMu.Lock()
-		usedIPs[oct] = true
-		ipMu.Unlock()
 	}
 	return p
 }
@@ -412,9 +456,7 @@ func handleRecoveryFailure(sandboxID string, probeErr error, sockIdx map[string]
 
 	if recovery.FailureAction(pidAlive) == recovery.RemoveSock {
 		// No hypervisor owns this socket: the VM really is gone. Remove the
-		// stale sock exactly as before. This is load-bearing for pauseAndSave,
-		// which reads api.sock ABSENCE as "already stopped" and PRESENCE as
-		// "wedged VMM, force-kill".
+		// stale sock exactly as before: a later stop then has nothing to end.
 		_ = os.Remove(apiSock)
 		// It was registered as held before the probe, while its hypervisor was
 		// still alive; it has exited since.
@@ -476,14 +518,15 @@ func killIfGhost(sandboxID string, v *vmEntry) (ghost bool, err error) {
 	return true, err
 }
 
-// adoptPending commits a probed, held VM to vms[] unless another path adopted
-// it first. trackVM goes FIRST: between dropPending and trackVM the sandbox
-// would be in neither vms[] nor pendingVMs, and a sweep landing in that gap
-// would kill it.
-func adoptPending(id string, v *vmEntry) bool {
+// adoptPending commits the probed VM of the held entry was to vms[]. Not when
+// that very entry is gone by now: another path adopted the VM, or is ending it,
+// and an answer from before says nothing about what is held since. trackVM goes
+// FIRST: between dropPending and trackVM the sandbox would be in neither vms[]
+// nor pendingVMs, and a sweep landing in that gap would kill it.
+func adoptPending(id string, v *vmEntry, was *pendingVM) bool {
 	adoptMu.Lock()
 	defer adoptMu.Unlock()
-	if !isPendingRecovery(id) {
+	if now := pendingEntry(id); now == nil || now != was || now.ending {
 		return false
 	}
 	vmsMu.Lock()
@@ -527,14 +570,12 @@ func pendingRetryOnce(budget time.Duration) {
 	// One /proc walk for the whole pass, not one per held VM.
 	sockIdx, lookupOK := scanCHProcs()
 	retryOne := func(id string) {
-		// Another path (a handler's recover-on-demand) may have adopted it
-		// already. Then it is a normal tracked VM and nothing here applies:
-		// left held, it would eventually be force-killed while healthy.
+		// Another path may have adopted it already. Then it is a normal tracked
+		// VM and nothing here applies.
 		vmsMu.Lock()
 		now := reportedVMLocked(id)
 		vmsMu.Unlock()
 		if now.vm != nil {
-			dropPending(id)
 			return
 		}
 		p := pendingCopy(id)
@@ -563,8 +604,8 @@ func pendingRetryOnce(budget time.Duration) {
 			if ghost, _ := killIfGhost(id, v); ghost {
 				return
 			}
-			if !adoptPending(id, v) {
-				return // a stop adopted it inline meanwhile
+			if !adoptPending(id, v, now.pending) {
+				return // a stop adopted it inline meanwhile, or somebody is ending it
 			}
 			if pid > 0 {
 				go watchCHByPid(id, pid, v.epoch)

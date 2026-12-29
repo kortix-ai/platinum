@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -40,8 +39,8 @@ func TestStopIdempotentNotRunning(t *testing.T) {
 }
 
 // TestStopWedgedForceKillsAndTerminalizes proves the wedged-CH branch: a jaildir
-// with an api.sock present but an unresponsive CH (ch-remote can't talk to it,
-// even after retries) is a GENUINELY wedged VM. The old behavior returned a hard
+// whose hypervisor runs but does not answer (ch-remote can't talk to it, even
+// after retries) is a GENUINELY wedged VM. The old behavior returned a hard
 // error and left the box stuck-unstoppable (relying on a CP backstop that just
 // re-enqueued the same failing stop — the observed sbx_01KX3PPS wedge). The new
 // behavior FORCE-TERMINATES: SIGKILL the CH, release its tap/ip, keep the disk,
@@ -49,34 +48,26 @@ func TestStopIdempotentNotRunning(t *testing.T) {
 // The end state is NOT stuck-unstoppable and NOT the already-stopped sentinel,
 // and the box's leaked IP slot is reclaimed.
 func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
-	prev := dataRoot
-	dataRoot = t.TempDir()
-	defer func() { dataRoot = prev }()
-
+	withPool(t, t.TempDir())
 	id := "sbx_wedged_test"
 	jail := filepath.Join(dataRoot, "vms", id)
-	if err := os.MkdirAll(filepath.Join(jail, "stop-snap"), 0o755); err != nil {
+	if err := os.MkdirAll(jail, 0o755); err != nil {
 		t.Fatalf("mkdir jail: %v", err)
 	}
-	// Create a bare api.sock FILE (not a live listening socket) so os.Stat finds
-	// it but ch-remote fails on every retry → the wedged-CH force-kill branch.
+	// A bare api.sock FILE (not a live listening socket): os.Stat finds it, and
+	// ch-remote fails on every retry → the wedged-CH force-kill branch.
 	if err := os.WriteFile(filepath.Join(jail, "api.sock"), []byte{}, 0o600); err != nil {
 		t.Fatalf("write api.sock: %v", err)
 	}
-	// A prior stop-meta records the tap+ip this wedged CH holds. findCHPidForSock
-	// finds no real CH (the socket is a plain file), so the force-kill helper falls
-	// back to this meta to reclaim the network slot — the exact leak we must avoid.
+	// The address it holds stands in its own argv; the look at the agent's start
+	// reserved it.
 	const ip = "10.42.7.9"
 	ipIdx := (7 << 8) | 9
-	mb, _ := json.Marshal(stopSnapMeta{IP: ip, Tap: "pt-tap-777", Mac: "02:42:00:00:07:09"})
-	if err := os.WriteFile(filepath.Join(jail, "stop-snap", "stop-meta.json"), mb, 0o644); err != nil {
-		t.Fatalf("write stop-meta: %v", err)
-	}
-	// Simulate the leaked IP slot the wedged box is holding.
+	pid := startJailCH(t, jail, ip)
 	ipMu.Lock()
 	usedIPs[ipIdx] = true
+	liveHeldIP[ipIdx] = struct{}{}
 	ipMu.Unlock()
-	defer func() { ipMu.Lock(); delete(usedIPs, ipIdx); ipMu.Unlock() }()
 
 	err := pauseAndSave(id)
 	if err != nil {
@@ -86,6 +77,9 @@ func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
 	// case; a wedged VM took a real force-kill.
 	if errors.Is(err, errAlreadyStopped) {
 		t.Fatalf("a wedged VM (api.sock present) must not resolve via the already-stopped sentinel")
+	}
+	if !decoyKilledByOthers(pid) {
+		t.Fatalf("the wedged hypervisor still runs")
 	}
 	// The leaked IP slot must be reclaimed — no stuck resources.
 	ipMu.Lock()
