@@ -23,8 +23,9 @@ import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { redactError } from '../apps/redact';
+import { NOT_SHOWN } from '../apps/log';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
-import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, ENDED_PAYLOAD_SQL } from '../buildOps';
 import { buildToken, tokenOf } from '../buildToken';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
@@ -4730,8 +4731,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // can take it out of those later. What stays in the build's own rows is masked
     // when its log is closed, and only of secrets, as the log is (apps/platform.ts).
     const { appId, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; buildEnv?: Record<string, string> };
+    const token = appId ? tokenOf(origCmd?.payload) : '';
     const toldError = body.errorMessage && appId
-      ? redactError(body.errorMessage, [tokenOf(origCmd?.payload), ...Object.values(buildEnv ?? {})]) : body.errorMessage;
+      ? token === null ? NOT_SHOWN.trim() : redactError(body.errorMessage, [token, ...Object.values(buildEnv ?? {})]) : body.errorMessage;
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
@@ -5038,6 +5040,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       errorMessage: body.errorMessage,
       finishedAt,
       attempts: attemptsAfter,
+      ...(isBuild ? { payload: ENDED_PAYLOAD_SQL } : {}),
     }).where(and(
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),

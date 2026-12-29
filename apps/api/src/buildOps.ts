@@ -118,6 +118,13 @@ export const HOST_BUILD_SLOTS_SQL = sql`(CASE WHEN hosts.metadata->>'buildSlots'
 // is an app's build variables, which can be secrets.
 export const BUILD_SECRET_PAYLOAD_FIELDS = ['token', 'tokenSealed', 'buildEnv'] as const;
 
+/**
+ * A command's payload once it has ended, for the UPDATE that ends it: a build's without those fields. An app's keeps
+ * them a moment longer, until its log is masked by them (apps/platform.ts forgetBuildSecrets).
+ */
+export const ENDED_PAYLOAD_SQL = sql`CASE WHEN op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND NOT payload ? 'appId'
+  THEN payload${sql.join(BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql.raw(` - '${f}'`)), sql``)} ELSE payload END`;
+
 // Parse an integer env var SAFELY: reject NaN / non-finite / out-of-range and
 // fall back to the default with a warning, instead of silently propagating a NaN
 // into a SQL interval (`NaN seconds`) or a negative retry budget.

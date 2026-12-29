@@ -27,7 +27,7 @@ import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { COUNTS_IN_TEMPLATE_LIMIT, REBUILD_BACKOFF_MS, markRebuilt, rebuildOf, rebuildRefused, rebuildWaits, type Rebuild } from '../contractRebuild';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, ENDED_PAYLOAD_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { SANDBOX_PINS_TEMPLATE_AGAINST_DELETE } from '../templatePins';
@@ -1118,7 +1118,7 @@ export const railpackRetry = (op: string, payload: { store?: unknown }): Record<
 export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 'id' | 'hostId' | 'orgId' | 'createdBy'>): Promise<number> {
   const ended = await db.execute(sqlExpr`
     UPDATE host_commands
-       SET status = 'failed', finished_at = NOW(),
+       SET status = 'failed', finished_at = NOW(), payload = ${ENDED_PAYLOAD_SQL},
            error_message = 'cancelled by user'
      WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
        AND payload->>'templateId' = ${tpl.id}

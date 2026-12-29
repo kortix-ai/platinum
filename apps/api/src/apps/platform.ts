@@ -297,9 +297,10 @@ export const platform = {
    */
   async buildTokens(templateId: string): Promise<string[] | null> {
     const rows = await db.execute(sql`
-      SELECT jsonb_build_object('token', payload->'token', 'tokenSealed', payload->'tokenSealed') AS given, payload ? 'token' AS known FROM host_commands
+      SELECT jsonb_build_object('token', payload->'token', 'tokenSealed', payload->'tokenSealed', 'tokenGiven', payload->'tokenGiven') AS given, payload ? 'token' AS known FROM host_commands
        WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId}`) as any[];
-    return rows.length && rows.every((r) => r.known) ? rows.map((r) => tokenOf(r.given)).filter(Boolean) : null;
+    const tokens = rows.map((r) => (r.known ? tokenOf(r.given) : null));
+    return tokens.length && !tokens.includes(null) ? tokens.filter((t): t is string => !!t) : null;
   },
 
   /** Stop a build that still runs. After this its output no longer grows. */

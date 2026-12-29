@@ -1,4 +1,5 @@
 import { sql, type SQL } from 'drizzle-orm';
+import { ENDED_PAYLOAD_SQL } from './buildOps';
 import { dbControl as db } from './db/client';
 import { hostCommands } from './db/schema';
 import { GPU_BOOT_OPS } from './gpu';
@@ -23,7 +24,7 @@ export async function reapExpiredHostCommands() {
   `);
   const expired = await db.execute(sql`
     UPDATE ${hostCommands}
-       SET status = 'failed',
+       SET status = 'failed', payload = ${ENDED_PAYLOAD_SQL},
            error_message = COALESCE(error_message, '') || ' [reconcile: in_progress past visibility_timeout, host-agent crash?]',
            finished_at = NOW(), attempts = attempts + 1
      WHERE status = 'in_progress'
