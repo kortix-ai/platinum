@@ -3,6 +3,7 @@ import { APP_DELETED } from './access';
 import { accessChanged } from './accessChange';
 import { act, pendingIds, releaseDeletedApp, type Acting } from './deploys';
 import { evictDomainRoute } from './domains';
+import { withoutPassword } from './imageLogin';
 import { keysEnded } from './keys';
 
 /**
@@ -17,7 +18,7 @@ export async function deleteApp(id: string, first?: (x: Acting) => Promise<void>
   // by an app that no longer exists.
   const { app, pending, hostnames, keys } = await act(id, async (x) => {
     await first?.(x);
-    const app = await x.save({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null });
+    const app = await x.save({ deletedAt: new Date(), source: withoutPassword(x.app.source), state: 'stopped', currentSandboxId: null });
     return { app, hostnames: await x.dropDomains(), keys: await x.endKeys(), pending: await pendingIds(id, x.tx) };
   }, first && { preview: true });
   // The proxy is told once it is committed.

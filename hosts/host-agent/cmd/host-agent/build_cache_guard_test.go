@@ -172,7 +172,7 @@ func TestPodmanBuildArgvRemovesLinksOnTheBuildsCachePaths(t *testing.T) {
 		withBuildSlice(t, false)
 		link := filepath.Join(c.parent, "root/.cache")
 		mkLink(t, outside, link)
-		argv, done, err := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), df)
+		argv, done, err := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), df, nil)
 		done()
 		if err != nil || argv == nil {
 			t.Fatalf("rootless=%q: %v", c.rootless, err)
@@ -221,7 +221,7 @@ func TestPodmanBuildArgvKeepsNestingBuildsOfAScopeApart(t *testing.T) {
 	other := write("RUN --mount=type=cache,id=pip,target=/p true\n")
 	none := write("RUN true\n")
 	build := func(scope, df string) func() {
-		_, done, err := podmanBuildArgv("tpl_test", scope, t.TempDir(), df)
+		_, done, err := podmanBuildArgv("tpl_test", scope, t.TempDir(), df, nil)
 		if err != nil {
 			t.Error(err)
 		}
