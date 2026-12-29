@@ -35,21 +35,24 @@ import (
 //
 // An empty answer to a READ of one page may be what a program waits for, so
 // it stays as it is, and only waits, here: until the READs of the file that
-// begin before it and are out are answered, and endWait more. Each of those
-// is answered, across a reconnect too, if only with an error (its program
-// was killed), or the mount ends. A worker or a program that does not run
-// for longer than endWait can still lose this one.
+// begin before it and are out are answered, and endWait more; then once more
+// for those that are out by then. Each of them is answered, across a
+// reconnect too, if only with an error (its program was killed), or the
+// mount ends. A worker or a program that does not run for longer than
+// endWait can still lose this one.
 type readEnds struct {
-	mu   sync.Mutex
-	out  map[uint64]*readSent // READs whose answer the kernel does not have, by unique
-	held []*readSent          // those of them whose answer waits for others
-	send func([]byte)         // gives the kernel an answer that waited
+	ahead uint64 // the smallest READ that is certainly read-ahead (aheadSize)
+	mu    sync.Mutex
+	out   map[uint64]*readSent // READs whose answer the kernel does not have, by unique
+	held  []*readSent          // those of them whose answer waits for others
+	send  func([]byte)         // gives the kernel an answer that waited
 }
 
 type readSent struct {
 	unique, node, off, size uint64
 	answer                  []byte
 	before                  []*readSent // what the answer waits for
+	looked                  bool        // it waited for the second time, or need not
 }
 
 const (
@@ -58,9 +61,11 @@ const (
 	endWait       = 10 * time.Millisecond
 )
 
-// aheadSize is the smallest READ that is certainly read-ahead: a page that a
-// program waits for is read alone. From Linux 7 on it can be several.
-var aheadSize = func() uint64 {
+// aheadSize is the smallest READ that is certainly read-ahead: our guests'
+// kernel, 6.8, reads a page that a program waits for alone, and so do the
+// stock ones looked at, up to 7.3. The one after that can read several, so
+// from 7 on no READ counts as such.
+func aheadSize() uint64 {
 	var u unix.Utsname
 	if unix.Uname(&u) == nil {
 		major, _, _ := strings.Cut(unix.ByteSliceToString(u.Release[:]), ".")
@@ -69,7 +74,7 @@ var aheadSize = func() uint64 {
 		}
 	}
 	return ^uint64(0)
-}()
+}
 
 // note records request msg if it is a READ for the page cache, before it is
 // sent. Direct I/O names its lock owner; its answers set no size.
@@ -105,21 +110,21 @@ func (o *readEnds) take(p []byte) []byte {
 	if h == nil {
 		return p
 	}
-	if h.size >= aheadSize {
+	if h.size >= o.ahead {
 		return eioReply(p)
 	}
 	h.answer = slices.Clone(p)
-	if !o.waits(h, ^uint64(0)) {
+	if !o.waits(h) {
 		o.release(h)
 	}
 	return nil
 }
 
-// waits lets h wait for the READs of its file that are out, begin before it
-// and were asked for before number unique, if there are any.
-func (o *readEnds) waits(h *readSent, unique uint64) bool {
+// waits lets h wait for the READs of its file that are out and begin before
+// it, if there are any.
+func (o *readEnds) waits(h *readSent) bool {
 	for _, q := range o.out {
-		if q.node == h.node && q.off < h.off && q.unique < unique {
+		if q.node == h.node && q.off < h.off {
 			h.before = append(h.before, q)
 		}
 	}
@@ -130,14 +135,21 @@ func (o *readEnds) waits(h *readSent, unique uint64) bool {
 	return true
 }
 
-// release gives the kernel h's answer after endWait, unless a worker had an
-// earlier READ in hand until now.
+// release gives the kernel h's answer after endWait, or lets it wait again
+// for READs that came up meanwhile. That once only, or a program that reads
+// the file over and over could keep it here.
 func (o *readEnds) release(h *readSent) {
 	time.AfterFunc(endWait, func() {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		if o.out[h.unique] != h || o.waits(h, h.unique) {
+		if o.out[h.unique] != h {
 			return
+		}
+		if !h.looked {
+			h.looked = true
+			if o.waits(h) {
+				return
+			}
 		}
 		o.send(h.answer) // under mu: after drop the device may be closed
 		o.done(h)
@@ -155,6 +167,15 @@ func (o *readEnds) answered(p []byte) {
 
 func (o *readEnds) done(r *readSent) {
 	delete(o.out, r.unique)
+	if r.answer != nil {
+		// The kernel knows that the file ends at r or before: the empty
+		// answers behind r set no size now, in whatever order they go.
+		for _, h := range o.out {
+			if h.node == r.node && h.off > r.off {
+				h.before, h.looked = nil, true
+			}
+		}
+	}
 	o.held = slices.DeleteFunc(o.held, func(h *readSent) bool {
 		h.before = slices.DeleteFunc(h.before, func(q *readSent) bool { return q == r })
 		if len(h.before) > 0 {

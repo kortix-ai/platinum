@@ -237,6 +237,7 @@ func Mount(opts Options) (*Relay, error) {
 		return nil, fmt.Errorf("nodefsrelay: mount %s: %w", r.target, err)
 	}
 	r.dev = dev
+	r.reads.ahead = aheadSize()
 	r.reads.send = func(p []byte) { r.toKernel(p) }
 	// The fusectl id is needed to abort. stat(target) would give it, but
 	// the kernel answers that only after INIT, which nobody relays yet;

@@ -3,6 +3,7 @@ package nodefsrelay
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
@@ -222,7 +223,7 @@ func TestShorterFileHasNoZerosAfterItsEnd(t *testing.T) {
 // that reads the file through another open, does not wait for that.
 func TestShorterFileReadByPageAndAhead(t *testing.T) {
 	needFuse(t)
-	const page = 4096
+	page := os.Getpagesize()
 	for range 20 {
 		f := newShorter(1<<20, 200_000)
 		_, _, mnt := mountOn(t, f.stub, time.Minute)
@@ -356,6 +357,11 @@ func TestHeldAnswerEndsWithAKilledProgram(t *testing.T) {
 }
 
 func TestEmptyAnswers(t *testing.T) {
+	t.Run("a page that is waited for is read alone", func(t *testing.T) { testEmptyAnswers(t, true) })
+	t.Run("or it is not", func(t *testing.T) { testEmptyAnswers(t, false) })
+}
+
+func testEmptyAnswers(t *testing.T, alone bool) {
 	const page, direct = 4096, readLockOwner
 	const f, other = 2, 3
 	type answer struct {
@@ -363,7 +369,10 @@ func TestEmptyAnswers(t *testing.T) {
 		errno  syscall.Errno
 	}
 	gave := make(chan answer, 256) // what the kernel got
-	o := readEnds{}
+	o := readEnds{ahead: page + 1}
+	if !alone {
+		o.ahead = ^uint64(0)
+	}
 	o.send = func(p []byte) {
 		gave <- answer{binary.LittleEndian.Uint64(p[8:]), syscall.Errno(-int32(binary.LittleEndian.Uint32(p[4:])))}
 	}
@@ -415,31 +424,58 @@ func TestEmptyAnswers(t *testing.T) {
 	reply(14, 0, 0) // waits for 10 and 12
 	reply(12, 0, 0) // waits for 10, and 14 for it
 	quiet("one page past the end")
-	ask(18, f, 0, page, 0) // asked for later: nothing waits for it
 	reply(10, 100, 0)
 	want("one page past the end", answer{10, 0}, answer{12, 0}, answer{14, 0})
-	reply(18, 0, syscall.EINTR)
-	want("a killed program", answer{18, syscall.EINTR})
 
 	ask(20, f, 0, page, 0)
 	ask(22, f, page, page, 0)
 	reply(22, 0, 0)
-	reply(20, 0, syscall.EIO) // an error is an answer
-	want("after an error", answer{20, syscall.EIO}, answer{22, 0})
+	reply(20, 0, syscall.EINTR) // of a killed program: an error is an answer
+	want("after an error", answer{20, syscall.EINTR}, answer{22, 0})
 
-	ask(26, f, page, page, 0)
-	reply(26, 0, 0)
-	ask(24, f, 0, page, 0) // a worker had it in hand
-	quiet("a READ noted late")
-	reply(24, 5, 0)
-	want("a READ noted late", answer{24, 0}, answer{26, 0})
+	for _, late := range []uint64{24, 28} { // a worker had it in hand, or it was asked for meanwhile
+		ask(26, f, page, page, 0)
+		reply(26, 0, 0)
+		ask(late, f, 0, page, 0)
+		quiet("a READ that comes up while the answer waits")
+		reply(late, 5, 0)
+		want("a READ that comes up while the answer waits", answer{late, 0})
+		ask(30, f, 0, page, 0) // the next one: the answer does not wait for ever
+		want("a file read over and over", answer{26, 0})
+		reply(30, 5, 0)
+		want("a file read over and over", answer{30, 0})
+	}
 
-	ask(30, f, 32*page, 32*page, 0)
-	reply(30, 0, 0)
-	want("read-ahead past the end", answer{30, syscall.EIO}) // at once
-	ask(28, f, 0, 32*page, 0)                                // however late this one is noted
-	reply(28, 5, 0)
-	want("the READ with the end", answer{28, 0})
+	ask(40, f, 32*page, 32*page, 0)
+	reply(40, 0, 0)
+	if alone {
+		want("read-ahead past the end", answer{40, syscall.EIO}) // at once
+	}
+	ask(38, f, 0, 32*page, 0)
+	if !alone {
+		quiet("several pages past the end")
+	}
+	reply(38, 5, 0)
+	want("the READ with the end", answer{38, 0})
+	if !alone {
+		want("several pages past the end", answer{40, 0})
+	}
+
+	const many = 100
+	start := time.Now()
+	for i := range uint64(many) {
+		ask(200+i, f, (1+i)*page, page, 0)
+	}
+	for i := range uint64(many) {
+		reply(200+many-1-i, 0, 0)
+	}
+	want("many pages past the end", answer{200, 0}) // the first of the file, then all others
+	for range many - 1 {
+		<-gave
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Errorf("%d pages past the end took %v", many, took)
+	}
 
 	ask(32, f, 0, page, 0)
 	ask(34, f, page, 32*page, direct)
@@ -454,7 +490,7 @@ func TestEmptyAnswers(t *testing.T) {
 	// The answers come one after the other for all files: none holds up the
 	// next, also when the kernel took back requests (of killed programs) that
 	// no worker had read.
-	start := time.Now()
+	start = time.Now()
 	for i := range uint64(200) {
 		ask(1000+100*i, f, i*page, page, 0)
 		reply(1000+100*i, 0, 0)
