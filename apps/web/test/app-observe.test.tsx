@@ -971,7 +971,7 @@ test('Enter on a sample picks its own time, not all the time until the app was u
 
 test('CPU, memory and disk over the page\'s range, read at the moment the other charts are; Overview has them no more', async () => {
   await observe(() => page([line(1)]), async ({ node, asked, press, show }) => {
-    assert.deepEqual(resources(node), ['CPU21%Now', 'Memory512 MiB of 2 GiBNow', 'Disk3 GiB of 10 GiBNow']);
+    assert.deepEqual(resources(node), ['CPU21%Now', 'VM memory512 MiB of 2 GiB, with file cacheNow', 'Disk3 GiB of 10 GiBNow']);
     await send(node.querySelectorAll('.ob-requests .ap-plot')[1], 'keydown', { key: 'Home' });
     assert.match(resources(node)[0], /^CPU23%\d\d:\d\d$/);
     assert.equal(node.querySelectorAll('.ob-usage .ap-mark').length, 3, 'a release is on these too');
@@ -984,7 +984,7 @@ test('CPU, memory and disk over the page\'s range, read at the moment the other 
 });
 
 test('the last sample of an app that sleeps is not of now; one with nothing in the range says so; an API that gives no disk has two charts', async () => {
-  await observe(() => page([]), async ({ node }) => { assert.match(resources(node).join('|'), /^CPU50%Last at .*\d\d:\d\d\|Memory512 MiB of 2 GiBLast at .*\d\d:\d\d\|Disk3 GiB of 10 GiBLast at .*\d\d:\d\d$/); }, { metrics: () => used([sample(32), sample(31), sample(30)]) });
+  await observe(() => page([]), async ({ node }) => { assert.match(resources(node).join('|'), /^CPU50%Last at .*\d\d:\d\d\|VM memory512 MiB of 2 GiB, with file cacheLast at .*\d\d:\d\d\|Disk3 GiB of 10 GiBLast at .*\d\d:\d\d$/); }, { metrics: () => used([sample(32), sample(31), sample(30)]) });
   await observe(() => page([]), async ({ text }) => { assert.match(text(), /No samples in this time\./); }, { metrics: () => used([]) });
   await observe(() => page([]), async ({ node }) => { assert.equal(resources(node).length, 2); }, { metrics: () => used([sample(2, { disk_used_mb: undefined }), sample(1, { disk_limit_mb: undefined })]) });
 });
@@ -1007,7 +1007,7 @@ test('while the API does not answer, what was read ages: "Now" becomes the time 
       assert.match(resources(node)[0], /Now$/);
       down = true; Date.now = () => real() + 20 * 60_000;
       await act(async () => { polls.splice(0).forEach((f) => f()); await new Promise((r) => setTimeout(r, 20)); });
-      assert.match(resources(node).join('|'), /^CPU21%Last at .*\d\d:\d\d\|.*GiBLast at .*\d\d:\d\d\|.*GiBLast at .*\d\d:\d\d$/); assert.equal(axis(), was); assert.match(text(), /Not available right now/);
+      assert.match(resources(node).join('|'), /^CPU21%Last at .*\d\d:\d\d\|.*file cacheLast at .*\d\d:\d\d\|.*GiBLast at .*\d\d:\d\d$/); assert.equal(axis(), was); assert.match(text(), /Not available right now/);
     }, { metrics: () => { if (down) throw refused(503); return used([sample(3), sample(2), sample(1)]); } });
   } finally { Date.now = real; }
 });
@@ -1019,7 +1019,7 @@ test('a disk that could not be read is asked for again soon, and only then the p
     await act(async () => { polls.splice(0).forEach((f) => f()); await new Promise((r) => setTimeout(r, 20)); });
     assert.equal(n, 2); assert.doesNotMatch(text(), /Disk could not/);
     await wait(3100); assert.equal(n, 3); assert.match(text(), /Disk could not be read right now/);
-    assert.deepEqual(resources(node).slice(1), ['Memory512 MiB of 2 GiBNow', 'Disk3 GiB of 10 GiBNow']);
+    assert.deepEqual(resources(node).slice(1), ['VM memory512 MiB of 2 GiB, with file cacheNow', 'Disk3 GiB of 10 GiBNow']);
   }, { metrics: () => (n++ ? used([sample(2, bare), sample(1, bare), sample(0, bare)], off) : used([sample(2), sample(1)])) });
   n = 0;
   await observe(() => page([]), async ({ node, text }) => {

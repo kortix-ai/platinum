@@ -353,6 +353,8 @@ function metrics(a: MockApp, q: URLSearchParams, now: number) {
     const x = t / step, wave = (Math.sin(x / 5) + Math.sin(x / 2.3 + a.slug.length)) / 2, hot = a.health === 'unhealthy';
     points.push({
       t: iso(t), cpu_pct: Math.round((hot ? 78 + wave * 14 : 18 + wave * 9 + (x % 17 < 1 ? 31 : 0)) * 10) / 10, mem_mb: Math.round(limit * (hot ? 0.91 + wave * 0.03 : 0.42 + wave * 0.04)), mem_limit_mb: limit,
+      // Kept for the last day only.
+      ...((range === '1h' || range === '24h') && !q.get('vm') ? { mem_own_mb: Math.round(limit * (hot ? 0.86 + wave * 0.03 : 0.21 + wave * 0.04)), mem_own_limit_mb: Math.round(limit * 0.96) } : {}),
       disk_used_mb: Math.round(disk * (0.34 + 0.0004 * ((t - (now - span)) / HOUR))), disk_limit_mb: disk,
     });
   }
