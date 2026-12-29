@@ -9,6 +9,7 @@
 //   {"type":"opened","vm":…,"other_vms":0,"deployment":…,"release":12}   before all else
 //   {"type":"ended","reason":"replaced","release":13}                    after all else, unless the shell itself ended
 import { eq } from 'drizzle-orm';
+import { appsEnabled } from '../config';
 import { dbGlobal } from '../db/global';
 import { apps } from './schema';
 import { servingVms } from './serving';
@@ -26,7 +27,8 @@ const LAST_LOOK_MS = 3_000;
 export async function shellEnd(s: AppShell): Promise<ShellEnd | null> {
   const [app] = await dbGlobal.select().from(apps).where(eq(apps.id, s.app)).limit(1);
   if (!app || app.deletedAt) return { reason: 'deleted' };
-  if (!await mayStillOpen(s.opener, app.orgId)) return { reason: 'access' };
+  // Without Apps the organization opens no other either: /v1/apps is a 404 to it.
+  if (!appsEnabled(app.orgId) || !await mayStillOpen(s.opener, app.orgId)) return { reason: 'access' };
   if (app.stoppedAt) return { reason: 'stopped' };
   if (app.currentDeploymentId !== s.deployment) return { reason: 'replaced', ...(app.currentSeq === null ? {} : { release: app.currentSeq }) };
   const vm = (await servingVms(app)).find((v) => v.id === s.vm);

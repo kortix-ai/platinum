@@ -57,6 +57,8 @@ dbTest('and when whoever opened it may not any more', () => {
   // However its path is written.
   const no = { status: 403, code: 'organization_suspended', state: null };
   expect(of('suspended')).toEqual([ended, no, no]);
+  // Its organization has Apps no more, or nobody has.
+  expect(of('withoutApps')).toEqual([ended, { status: 404, code: 'not_found', state: null }, ended]);
   expect(of('noAnswer')).toEqual(['opened']);
 });
 

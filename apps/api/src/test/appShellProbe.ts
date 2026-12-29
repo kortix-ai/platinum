@@ -193,6 +193,11 @@ const full32 = await refused(at, full); taken.forEach((release) => release());
 const malformed = await refused(at, full, { 'sec-websocket-key': 'none' }), rows = async () => { await flushAudit(); return Number((await pg`SELECT count(*) AS n FROM audit_events WHERE action = 'app.shell' AND resource_id = ${h.id}`)[0]!.n); };
 const none = await rows(); await shell(at, full, () => lastTunnel().end()); await Bun.sleep(300);
 say('onRecord', [taken.length, full32.status, malformed.status, none, await rows()]);
+// Apps is taken from the organization, and then switched off for everyone.
+const without = [await access(full, () => patchOrgOverride(ORG, { set: { apps: false } }, 'app-shell-test')), await refused(`/v1/apps/${g.id}/shell`, full)];
+await patchOrgOverride(ORG, { set: { apps: true } }, 'app-shell-test');
+say('withoutApps', [...without, await access(full, () => setConfig(K.APPS_ENABLED, false, 'app-shell-test'))]);
+await setConfig(K.APPS_ENABLED, true, 'app-shell-test');
 // An organization that is suspended: as with a command, no new one, and an open one ends.
 say('suspended', [await access(full, () => pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${ORG}, 'test', now() + interval '1 hour')`.execute()), await refused(`/v1/apps/${g.id}/shell`, full), await refused(`/v1/apps/${g.id}/%73hell`, full)]);
 await pg`DELETE FROM org_suspensions WHERE org_id = ${ORG}`;
