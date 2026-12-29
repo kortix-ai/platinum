@@ -1,6 +1,6 @@
 // `pt app deploy .`: what of a folder is sent, and what its Dockerfile says about it.
 import { spawn } from 'node:child_process';
-import { constants, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { constants, lstatSync, readFileSync, statSync } from 'node:fs';
 import { mkdtemp, open, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
@@ -93,7 +93,9 @@ export async function filesOf(dir: string, envFile?: string): Promise<{ files: s
   }
   // git still lists a tracked file that was deleted.
   const there = all.filter((f) => lstatSync(join(dir, f), { throwIfNoEntry: false })).sort();
-  const same = (f: string) => { try { return envFile !== undefined && realpathSync(join(dir, f)) === realpathSync(envFile); } catch { return false; } };
+  // The file itself, under whatever name: a link to it, or a hard link, which is as much the file as the other.
+  const idOf = (f: string) => { try { const s = statSync(f, { bigint: true }); return `${s.dev} ${s.ino}`; } catch { return null; } };
+  const secret = envFile === undefined ? null : idOf(envFile), same = (f: string) => secret !== null && idOf(join(dir, f)) === secret;
   const left = there.filter((f) => isEnvFile(f) || same(f));
   return { files: there.filter((f) => !left.includes(f)), left };
 }

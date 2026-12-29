@@ -1,6 +1,6 @@
 // `--env-file`: what a .env file sets on an app, and what is refused, by its line and never with a word of it.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseDotenv } from '../../../apps/web/lib/dotenv';
@@ -13,6 +13,15 @@ test('a file reads as the same text pasted into the dashboard', () => {
   const read = parseEnvFile(text, '.env');
   expect(read).toEqual({ A: '1', B: 'x y', C: '$HOME #1', D: 'a=b', E: '1', F: 'say "hi"\nbye', G: 'spaced', H: 'hello world', I: '#5', J: '', K: 'A=1 B=2' });
   expect(Object.fromEntries(parseDotenv(text.slice(1))!.map((p) => [p.key, p.value]))).toEqual(read);
+});
+
+test('in double quotes \\n, \\" and \\\\ stand for a line break, a quote and a backslash, each read once; nothing else does', () => {
+  const B = '\\';
+  for (const [written, value] of [
+    [`C:${B}${B}new`, `C:${B}new`], [`a${B}nb`, 'a\nb'], [`a${B}${B}${B}nb`, `a${B}\nb`], [`a${B}${B}${B}${B}nb`, `a${B}${B}nb`],
+    [`say ${B}"hi${B}"`, 'say "hi"'], [`end${B}${B}`, `end${B}`], [`${B}${B}${B}"`, `${B}"`], [`${B}t${B}d${B}$`, `${B}t${B}d${B}$`],
+  ] as const) expect([written, parseEnvFile(`A="${written}"\nB=1`, '.env')]).toEqual([written, { A: value, B: '1' }]);
+  expect(parseEnvFile(`A='C:${B}${B}new${B}n'\nB=C:${B}${B}new${B}n`, '.env')).toEqual({ A: `C:${B}${B}new${B}n`, B: `C:${B}${B}new${B}n` });
 });
 
 test('a value in quotes goes on over lines, as they are, and the lines after it keep their numbers', () => {
@@ -87,14 +96,15 @@ test('create and a folder deploy take it too, over platinum.toml, and the file s
   expect(calls[0]!.body.runtime_env).toEqual({ DATABASE_URL: secret('postgres://u:HUNTER2@db/shop'), LOG_LEVEL: secret('info'), MAILER: secret('HUNTER2') });
   const app = join(dir, 'shop');
   mkdirSync(app, { recursive: true });
-  writeFileSync(join(app, 'Dockerfile'), 'FROM scratch\nEXPOSE 80\n'); writeFileSync(join(app, 'prod.env'), FILE); writeFileSync(join(app, 'platinum.toml'), '[env]\nLOG_LEVEL = "debug"\nMODE = "a"\n');
+  // The same file under two more names: a hard link, and a link.
+  writeFileSync(join(app, 'Dockerfile'), 'FROM scratch\nEXPOSE 80\n'); writeFileSync(join(app, 'prod.env'), FILE); linkSync(join(app, 'prod.env'), join(app, 'notes.txt')); symlinkSync('prod.env', join(app, 'vars')); writeFileSync(join(app, 'platinum.toml'), '[env]\nLOG_LEVEL = "debug"\nMODE = "a"\n');
   for (const there of [[], [{ id: 'app_1', slug: 'shop', source: { kind: 'source' }, runtime_env: { LOG_LEVEL: { secret: false, value: 'debug' }, MODE: { secret: false, value: 'a' } } }]]) {
     calls = []; mine = there;
     const r = await pt('deploy', './shop', '--env-file', 'shop/prod.env');
     expect([r.code, r.all.includes('HUNTER2')]).toEqual([0, false]);
     expect(calls.find((c) => c.body?.runtime_env)!.body.runtime_env).toEqual({ MODE: there.length ? { keep: true } : { value: 'a' }, DATABASE_URL: secret('postgres://u:HUNTER2@db/shop'), LOG_LEVEL: secret('info'), MAILER: secret('HUNTER2') });
     expect(r.err).toContain('set from shop/prod.env: DATABASE_URL, LOG_LEVEL, MAILER (secret)');
-    expect(r.err).toContain('left out prod.env');
+    expect(r.err).toContain('left out notes.txt, prod.env, vars');
     const files = new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(uploaded)));
     expect([files.includes('./Dockerfile'), files.includes('HUNTER2')]).toEqual([true, false]);
   }

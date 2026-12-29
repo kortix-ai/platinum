@@ -41,7 +41,7 @@ export function parseEnvFile(text: string, file: string): Record<string, string>
       if (after && !after.startsWith('#')) throw no('something follows the quote that closes its value', 'a double quote inside double quotes is written \\"');
       value = value.slice(1, end);
       n += value.split('\n').length - 1;
-      if (double) value = value.replace(/\\n/g, '\n').replace(/\\"/g, '"');
+      if (double) value = value.replace(/\\([\\n"])/g, (_, c) => (c === 'n' ? '\n' : c));
     } else {
       value = line.slice(eq + 1).replace(/\s#.*/, '').trimEnd();
       // `A=1 B=2` is two variables to a shell and one to most programs.
