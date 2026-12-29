@@ -44,10 +44,10 @@ const claimants = (from: string, named: string, also = ''): string => `
    WHERE c.serves OR (c.current_deployment_id IS NOT NULL AND c.stopped_at IS NULL AND NOT ${ARCHIVED})
    ORDER BY c.serves DESC, c.id LIMIT 2`;
 const BY_SLUG = claimants('apps c', 'lower(c.slug) = lower($name)');
-const BY_HOSTNAME = claimants('app_custom_domains cd JOIN apps c ON c.id = cd.app_id AND c.org_id = cd.org_id', "cd.hostname = $name AND cd.status IN ('verified', 'active')", `,
-           -- Where the domain sends its visitors: a domain of the same app that serves, and sends them no further.
-           (SELECT t.hostname FROM app_custom_domains t WHERE t.id = cd.redirect_to AND t.app_id = cd.app_id AND t.id <> cd.id
-              AND t.status IN ('verified', 'active') AND t.redirect_to IS NULL) AS redirect_to`);
+// With where the domain sends its visitors: a domain of the same app that serves, and sends them no further.
+const BY_HOSTNAME = claimants(`app_custom_domains cd JOIN apps c ON c.id = cd.app_id AND c.org_id = cd.org_id
+      LEFT JOIN app_custom_domains t ON t.id = cd.redirect_to AND t.id <> cd.id AND t.app_id = cd.app_id AND t.status IN ('verified', 'active') AND t.redirect_to IS NULL`,
+  "cd.hostname = $name AND cd.status IN ('verified', 'active')", ', t.hostname AS redirect_to');
 
 /** One row for each VM of them that serves, or for the static site; without either, sbx_id and site_id are null. */
 const vmsOf = (apps: string, also = ''): TemplateStringsArray => template(`
