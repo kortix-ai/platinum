@@ -430,8 +430,22 @@ for (const [label, field] of [['Release command', 'release_cmd'], ['Start comman
   assert.deepEqual(sent, [{ [field]: ['npm', 'run', 'migrate'] }]);
 });
 
+test('time limits are saved from Settings, empty as the usual one, with no redeploy, and are not there with an API that has none', async () => {
+  let app: App = { ...APP, start_timeout_minutes: null, release_timeout_minutes: 20 }; const sent: any[] = [];
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, redeploy_queued: false }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Start (minutes)', '16'); assert.match(text(), /Enter whole minutes from 1 to 15, or nothing for 3\./);
+    await press(/^Save/); assert.deepEqual(sent, []);
+    await type('Start (minutes)', '10'); await type('Release command (minutes)', '');
+    assert.match(text(), /A new time limit counts from the next deploy\./);
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ start_timeout_minutes: 10, release_timeout_minutes: null }]);
+  await mount({ get: reads(() => APP) }, page('settings'), async ({ text }) => assert.doesNotMatch(text(), /Time limits/));
+});
+
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
-  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, start_timeout_minutes: null, release_timeout_minutes: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text, type }) => {
     assert.match(text(), /Deployed from a folder with pt app deploy/);

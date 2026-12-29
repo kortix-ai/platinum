@@ -48,6 +48,9 @@ export type App = {
   release_cmd?: string[] | null;
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
+  /** Minutes the app may take to start, and its release command to run. null: the usual time. An API that cannot set them leaves them out. */
+  start_timeout_minutes?: number | null;
+  release_timeout_minutes?: number | null;
   /** The VMs that serve it now. An older API leaves it out. */
   vms?: Array<{ id: string; state: string }>;
   /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
@@ -364,6 +367,14 @@ export function cmdWords(line: string): string[] | null {
   return words.length <= 64 && !words[0].includes('=') && words.every((w) => PLAIN_WORD.test(w)) ? words : ['sh', '-c', text];
 }
 export const cmdProblem = (what: string, line: string): string | null => (line.trim().length > 4096 ? `Keep the ${what} command under 4,096 characters.` : null);
+/** Each time limit in minutes: its field in the API, the usual one and the most there is (LIMITS in the API's apps/limits.ts). */
+export const TIME_LIMITS = [
+  { field: 'start_timeout_minutes', label: 'Start', usual: 3, max: 15 },
+  { field: 'release_timeout_minutes', label: 'Release command', usual: 5, max: 30 },
+] as const;
+export type TimeLimit = (typeof TIME_LIMITS)[number];
+/** Held as typed; empty is the usual one. */
+export const limitProblem = (v: string, { usual, max }: TimeLimit): string | null => (v === '' || (/^\d+$/.test(v) && +v >= 1 && +v <= max) ? null : `Enter whole minutes from 1 to ${max}, or nothing for ${usual}.`);
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
 export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
 

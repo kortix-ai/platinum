@@ -18,6 +18,7 @@ MARKERS = (
     "Folder in the volume",
     "Release command",
     "Start command",
+    "A new time limit counts from the next deploy.",
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",
