@@ -310,6 +310,13 @@ type Session struct {
 	events  chan event
 	evSeq   atomic.Uint64 // the last number enqueue gave an event
 	dropped atomic.Uint64
+	// notes counts the notifications sent to the guest's relay queue,
+	// notesDone those known to be in its kernel (confirm_linux.go).
+	notes, notesDone atomic.Uint64
+	// silent counts the connections cut since the guest last answered a
+	// question about them; silentConn is the last one.
+	silent     atomic.Int32
+	silentConn atomic.Uint64
 
 	byPath  sync.Map // cancel channel of a GETATTR sent without a handle
 	dirOpen sync.Map // cancel channel of an OPENDIR -> *uint32 open flags

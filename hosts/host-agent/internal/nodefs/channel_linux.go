@@ -46,9 +46,10 @@ import (
 // go-fuse at once, the rest wait in the session's queue (up to MaxQueued
 // bytes, after which the guest's connection is not read). One guest cannot
 // occupy every server thread of a root other guests share. Requests for a
-// lock wait as long as another has it, and if that is the same guest's
-// program, what it does until it unlocks must not queue behind them: once
-// they have taken the places, a few more are open to the rest. FORGETs and
+// lock may wait, for the lock or for the guest to drop its pages
+// (confirm_linux.go), and what ends the wait is another request of the same
+// guest, which must not queue behind them: once they have taken the places, a
+// few more are open to the rest. FORGETs and
 // INTERRUPTs skip the queue; an INTERRUPT of a request still queued
 // answers that request EINTR on the spot.
 type channel struct {
@@ -62,6 +63,7 @@ type channel struct {
 	conn        net.Conn
 	gen         uint64 // +1 per attach: the session epoch
 	attachedGen atomic.Uint64
+	attached    chan struct{} // closed at the next attach (nextConn)
 	readerDone  chan struct{}
 	closed      bool
 	linger      *time.Timer
@@ -290,10 +292,25 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 	c.conn = conn
 	c.readerDone = done
 	c.attachedGen.Store(gen)
+	if c.attached != nil {
+		close(c.attached)
+		c.attached = nil
+	}
 	c.cmu.Unlock()
 	c.wmu.Unlock()
 	go c.reader(conn, gen, done)
 	return nil
+}
+
+// nextConn is closed once the guest has connected again. now is the generation
+// of the current connection, 0 if there is none.
+func (c *channel) nextConn() (next <-chan struct{}, now uint64) {
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	if c.attached == nil {
+		c.attached = make(chan struct{})
+	}
+	return c.attached, c.attachedGen.Load()
 }
 
 // startLinger arms the dormancy timer of a detached session. cmu is held.
@@ -510,7 +527,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 	if op < uint32(len(c.ops)) {
 		c.ops[op].Add(1)
 	}
-	if unique == 0 {
+	if unique == 0 && op != nodefswire.OpNotifyReply { // go-fuse numbers its own from 0
 		putBuf(p)
 		return false, "FUSE request without unique"
 	}

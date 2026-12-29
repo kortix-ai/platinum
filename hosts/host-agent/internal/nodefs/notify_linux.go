@@ -111,7 +111,7 @@ func (s *Session) notifier() {
 				if n, ok := in.Operations().(*node); ok && n.coveredByOpen(ev.seq) {
 					continue
 				}
-				in.NotifyContent(0, 0)
+				s.dropNote(in)
 			case evEntry:
 				// The guest kernel acts on FUSE_NOTIFY_INVAL_ENTRY only for
 				// a name it holds a dentry for, and every dentry it holds
@@ -122,7 +122,7 @@ func (s *Session) notifier() {
 				if in.GetChild(ev.name) == nil {
 					continue
 				}
-				in.NotifyEntry(ev.name)
+				s.note(func() { in.NotifyEntry(ev.name) })
 			}
 		}
 	}

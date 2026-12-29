@@ -205,8 +205,8 @@ func (h *cacheHold) release() {
 // above never runs, and the FUSE_NOTIFY_INVAL_INODE of another writer's
 // change may come late or, for a change made on another host, not at all.
 // So the host drops the guest's pages before it answers a grant, unless they
-// are known to be the file's. The relay delivers that invalidation before the
-// reply (nodefsrelay lockReply). They are known to be if
+// are known to be the file's, and holds the answer until the guest's kernel
+// has done so (confirm_linux.go). They are known to be if
 //
 //   - nobody but the guest can have changed the file since: it holds the same
 //     lease on the directory as at the last grant (soleLease). Its own changes
@@ -246,8 +246,9 @@ func (l *lockCache) asking(sole uint64) lockAsk { return lockAsk{sole, l.nth.Loa
 // granted calls drop if the guest's pages may be stale now that it holds the
 // lock asked for at a. sole is the lease held now, read before the file is
 // looked at. A second grant waits here meanwhile: it finds the new stamp only
-// once the pages from before it are on their way out.
-func (l *lockCache) granted(a lockAsk, sole uint64, f lockedFile, drop func()) {
+// once the pages from before it are gone. It returns what drop did: false if
+// the guest did not say that they are.
+func (l *lockCache) granted(a lockAsk, sole uint64, f lockedFile, drop func() bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if sole != a.sole {
@@ -255,7 +256,7 @@ func (l *lockCache) granted(a lockAsk, sole uint64, f lockedFile, drop func()) {
 	}
 	if sole != 0 && sole == l.sole {
 		if st, errno := f.stat(); errno == 0 && st.Nlink == 1 {
-			return
+			return true
 		}
 	}
 	st, errno := f.statNow()
@@ -265,7 +266,10 @@ func (l *lockCache) granted(a lockAsk, sole uint64, f lockedFile, drop func()) {
 	now := stampOf(&st)
 	same := errno == 0 && l.stamp == now && f.isVolume()
 	if !same || !l.kept {
-		drop()
+		if !drop() {
+			l.kept, l.sole = false, 0
+			return false
+		}
 		l.kept = same && a.nth == l.nth.Load()
 	}
 	if !same {
@@ -273,6 +277,7 @@ func (l *lockCache) granted(a lockAsk, sole uint64, f lockedFile, drop func()) {
 		l.nth.Add(1)
 	}
 	l.sole = sole
+	return true
 }
 
 // lockedFile is the host's file, as lockCache looks at it.

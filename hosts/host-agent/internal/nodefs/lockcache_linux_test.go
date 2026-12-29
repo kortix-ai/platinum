@@ -263,7 +263,7 @@ func TestLockGrantKeepsNoPagesOfALateChange(t *testing.T) {
 				asks = append(asks[:i], asks[i+1:]...)
 				v.times, v.bytes = max(v.times, a.made), max(v.bytes, a.made)
 				had := pages >= 0
-				l.granted(a.lockAsk, lease, &v, func() { pages = -1 })
+				l.granted(a.lockAsk, lease, &v, func() bool { pages = -1; return true })
 				if pages >= 0 && pages < a.made {
 					t.Fatalf("a grant kept pages with %d changes of the %d made before it was asked for", pages, a.made)
 				}
