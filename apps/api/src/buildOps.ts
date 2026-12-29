@@ -113,9 +113,10 @@ export const HOST_BUILD_SLOTS_SQL = sql`(CASE WHEN hosts.metadata->>'buildSlots'
 // replacement host on recovery, or (b) left sitting in a terminalized command's
 // payload as durable "terminal command history". Scrubbed by the reconciler when
 // it claims/terminalizes a build command, and stripped from any re-enqueued copy.
-// `token` is the private-repo access token (templates.ts /from-git); `buildEnv`
+// `token` is the private-repo access token (templates.ts /from-git), `tokenSealed`
+// the same for a host that asks for it (buildToken.ts); `buildEnv`
 // is an app's build variables, which can be secrets.
-export const BUILD_SECRET_PAYLOAD_FIELDS = ['token', 'buildEnv'] as const;
+export const BUILD_SECRET_PAYLOAD_FIELDS = ['token', 'tokenSealed', 'buildEnv'] as const;
 
 // Parse an integer env var SAFELY: reject NaN / non-finite / out-of-range and
 // fall back to the default with a warning, instead of silently propagating a NaN

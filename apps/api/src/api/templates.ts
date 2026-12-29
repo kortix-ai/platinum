@@ -49,6 +49,7 @@ export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey, mintBuildContextKey } from '../buildContextKey';
 import { gitTokenField } from '../gitToken';
+import { tokenPayload } from '../buildToken';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 import { finiteInt } from './queryInt';
@@ -153,6 +154,8 @@ const HOST_HAS_RAILPACK_SQL = hostHas('railpackV');
 const HOST_HAS_OWN_STORE_SQL = hostHas('ownStoreV');
 /** It can pull an image with a login (host-agent registry_login.go). */
 const HOST_HAS_LOGIN_SQL = hostHas('registryLoginV');
+/** It asks for a repository's token when the build starts (host-agent repo_token.go). */
+const HOST_ASKS_TOKEN_SQL = hostHas('repoTokenV');
 
 export async function pickHealthyBuildHost(
   region?: string | null,
@@ -169,9 +172,10 @@ export async function pickHealthyBuildHost(
   // says Railpack already: it runs on no other host.
   // `ownStore`: a build that must have a store of its own. A host without such
   // stores is never the answer, not at the first pick either. `login`, an image
-  // that is pulled with one, is the same.
-  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean } = {},
-): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; stale: boolean } | null> {
+  // that is pulled with one, is the same, and so is `asksToken`: a queued build whose
+  // command does not say its token.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean; asksToken?: boolean } = {},
+): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; asksToken: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
@@ -236,7 +240,7 @@ export async function pickHealthyBuildHost(
     const rows = await db.execute(sqlExpr`
       SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
              (COALESCE(hosts.metadata->>'cordoned','') = 'true') AS cordoned,
-             ${HOST_HAS_RAILPACK_SQL} AS railpack
+             ${HOST_HAS_RAILPACK_SQL} AS railpack, ${HOST_ASKS_TOKEN_SQL} AS "asksToken"
         FROM hosts
         CROSS JOIN LATERAL (
           SELECT count(*)::int AS open FROM host_commands hc
@@ -251,6 +255,7 @@ export async function pickHealthyBuildHost(
          ${opts.railpack === 'require' ? sqlExpr`AND ${HOST_HAS_RAILPACK_SQL}` : sqlExpr``}
          ${opts.ownStore ? sqlExpr`AND ${HOST_HAS_OWN_STORE_SQL}` : sqlExpr``}
          ${opts.login ? sqlExpr`AND ${HOST_HAS_LOGIN_SQL}` : sqlExpr``}
+         ${opts.asksToken ? sqlExpr`AND ${HOST_ASKS_TOKEN_SQL}` : sqlExpr``}
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${opts.railpack ? sqlExpr`${HOST_HAS_RAILPACK_SQL} DESC,` : sqlExpr``}
@@ -363,7 +368,7 @@ async function pickBuildHost(
   auth: AuthCtx,
   args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean; ownStore?: boolean; login?: boolean },
   c?: Context,
-): Promise<{ id: string; region: string | null; railpack: boolean } | Response> {
+): Promise<{ id: string; region: string | null; railpack: boolean; asksToken: boolean } | Response> {
   if (c) {
     const regional = await regionalCreate(c, args.region, true);
     if (regional) return regional;
@@ -1842,7 +1847,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       payload: inOwnStore(c.get('appBuild'), {
         templateId: tplId, templateName: tplDirName,
         repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
-        token: body.token ?? '',
+        ...tokenPayload(body.token, host.asksToken),
         sizeMb: body.size_mb ?? 0,
         maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
         rootfsPath: expectedRootfs,

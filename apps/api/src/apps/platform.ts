@@ -9,6 +9,7 @@
 import { createHmac } from 'node:crypto';
 import { and, desc, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { namedImage } from '../imageRef';
+import { tokenOf } from '../buildToken';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { buildLogsForCompletion } from '../buildRetry';
 import { canonicalJson } from '../idempotency';
@@ -296,9 +297,9 @@ export const platform = {
    */
   async buildTokens(templateId: string): Promise<string[] | null> {
     const rows = await db.execute(sql`
-      SELECT payload->>'token' AS token, payload ? 'token' AS known FROM host_commands
+      SELECT jsonb_build_object('token', payload->'token', 'tokenSealed', payload->'tokenSealed') AS given, payload ? 'token' AS known FROM host_commands
        WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId}`) as any[];
-    return rows.length && rows.every((r) => r.known) ? rows.flatMap((r) => r.token ? [r.token as string] : []) : null;
+    return rows.length && rows.every((r) => r.known) ? rows.map((r) => tokenOf(r.given)).filter(Boolean) : null;
   },
 
   /** Stop a build that still runs. After this its output no longer grows. */
