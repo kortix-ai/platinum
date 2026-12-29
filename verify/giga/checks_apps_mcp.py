@@ -120,3 +120,27 @@ def mcp_start_cmd(ctx):
         if not err or "the program to run" not in text or _named(apps, slug):
             raise Fail(f"app_deploy with a start command that names no program answered {text[:300]}")
         ctx.metric("apps_mcp_start_cmd_steps", done + 1)
+
+
+@check("apps.mcp_ports", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_ports(ctx):
+    """Over MCP an app is made with a port beside its main one and shows its address; one made without shows none, and one whose other port is the main one is not made. The apps have no source: nothing is deployed, so this needs no VM."""
+    with apps_on(ctx) as apps:
+        done = 0
+        for given, want in (({"ports": {"admin": 9000}}, {"admin": 9000}), ({}, {})):
+            slug = _name(ctx)
+            err, text, a = _mcp(ctx, "app_deploy", slug=slug, port=80, **given)
+            _named(apps, slug)
+            if err:
+                raise Fail(f"app_deploy of a new app with {given} answered {text[:300]}")
+            _, _, shown = _mcp(ctx, "app_get", app_id=a["app_id"])
+            urls = {name: a["url"].replace(".", f"--{name}.", 1) for name in want}
+            kept = apps.call("GET", f"/{a['app_id']}")["ports"]
+            if (shown.get("ports"), shown.get("port_urls"), kept) != (want, urls, want):
+                raise Fail(f"app_get shows {shown.get('ports')} at {shown.get('port_urls')} and the API has {kept}, want {want} at {urls}")
+            done += 1
+        slug = _name(ctx)
+        err, text, _ = _mcp(ctx, "app_deploy", slug=slug, port=80, ports={"admin": 80})
+        if not err or _named(apps, slug):
+            raise Fail(f"app_deploy with the main port as the other one answered {text[:300]}")
+        ctx.metric("apps_mcp_ports_steps", done + 1)
