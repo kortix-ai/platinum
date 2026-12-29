@@ -312,9 +312,9 @@ func (c *Client) locksRenewed(seq0 uint64, t0 time.Time, r *wire2.RespL) {
 	if r.LockRep {
 		for k, gen := range t.stray {
 			switch {
-			case live && gen == r.LockGen:
+			case live && (gen == r.LockGen || gen == 0): // 0: its grant was never heard of
 				strays = append(strays, k)
-			case gen != 0 && gen != r.LockGen:
+			case gen != r.LockGen:
 				delete(t.stray, k) // its lease lapsed: nothing left to unlock
 			}
 		}
@@ -592,8 +592,9 @@ func (c *Client) lockTurn(ctx context.Context, k lockKey) (asked func(), errno s
 // askLock sends metad the request q for a lock of k. metad may hold it for
 // LockWaitMs and cannot be told that the program waits no more. If ctx is done
 // first, left is true and the rest happens without the program: a grant that
-// still comes is given back, then done is called. Not if the owner has, or asks
-// for, another lock of the file, which giving this one back could take along.
+// still comes is given back, also one this mount never hears of (no answer by
+// the deadline), then done is called. Not if the owner has, or asks for,
+// another lock of the file, which giving this one back could take along.
 func (c *Client) askLock(ctx context.Context, k lockKey, q wire2.ReqL, deadline time.Time, done func()) (r *wire2.RespL, errno syscall.Errno, left bool) {
 	if !q.LockWait {
 		r, errno = c.callLD(q, deadline)
@@ -625,14 +626,18 @@ func (c *Client) askLock(ctx context.Context, k lockKey, q wire2.ReqL, deadline 
 		return a.r, a.errno, false
 	}
 	go func() {
-		if a := <-answered; a.errno == 0 {
+		if a := <-answered; a.errno == 0 || a.r == nil {
+			var gen int64
+			if a.r != nil {
+				gen = a.r.LockGen
+			}
 			q.Op, q.LockWait, q.LockWaitMs = wire2.OUnlock, false, 0
 			if errno := c.unlockRetry(q); errno != 0 && errno != syscall.ENOENT {
 				t.mu.Lock()
 				if t.stray == nil {
 					t.stray = map[lockKey]int64{}
 				}
-				t.stray[k] = a.r.LockGen // the next renew tries again
+				t.stray[k] = gen // the next renew tries again
 				t.mu.Unlock()
 			}
 		}
