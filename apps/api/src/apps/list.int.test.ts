@@ -1,0 +1,82 @@
+// An organization with more apps than one answer of GET /v1/apps holds sees all of them, a page at a time.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { Hono } from 'hono';
+import { ulid } from 'ulid';
+import { K, patchOrgOverride, resetConfig, setConfig } from '../config';
+import { cleanupOrg, makeOrg } from '../test/factories';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { APPS_PAGE_MAX } from './list';
+
+const pg = intPg(2), api = new Hono<{ Variables: { auth: any } }>();
+const APPS = APPS_PAGE_MAX + 60;
+let ORG = '', OTHER = '', made: string[] = [];
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  ORG = await makeOrg(pg); OTHER = await makeOrg(pg);
+  await setConfig(K.APPS_ENABLED, true, 'apps-list-test');
+  for (const org of [ORG, OTHER]) await patchOrgOverride(org, { set: { apps: true } }, 'apps-list-test');
+  api.use('*', async (c, next) => { c.set('auth', { orgId: c.req.header('x-org') ?? ORG, role: 'org', apiKeyId: null }); await next(); });
+  api.route('/v1/apps', (await import('../api/apps')).appsRoute);
+  /** Apps made `us` microseconds after ten: said in SQL, since a date on its way through the driver has milliseconds. */
+  const put = async (org: string, us: number[], more = {}) => {
+    const rows = us.map(() => { const id = `app_${ulid()}`; return { id, org_id: org, slug: id.replace('_', '-').toLowerCase(), source: pg.json({ kind: 'image', image: 'web:1' }) as any, port: 80, ...more }; });
+    await pg`INSERT INTO apps ${pg(rows)}`;
+    await pg`UPDATE apps SET created_at = '2026-12-01T10:00:00Z'::timestamptz + v.us * interval '1 microsecond'
+      FROM unnest(${rows.map((r) => r.id)}::text[], ${us}::int[]) v(id, us) WHERE apps.id = v.id`;
+    return rows.map((r) => r.id);
+  };
+  // Three to a microsecond, and all of them within one millisecond.
+  made = await put(ORG, Array.from({ length: APPS }, (_, i) => 500_000 + Math.floor(i / 3)));
+  // None of these is one of its apps: another organization's, a deleted one, a preview.
+  await put(OTHER, [500_001]);
+  await put(ORG, [500_001], { deleted_at: new Date() });
+  await put(ORG, [500_001], { preview_of: made[0], preview_repository: 1, preview_number: 7 });
+});
+afterAll(async () => {
+  if (DB_READY) {
+    await pg`DELETE FROM apps WHERE org_id IN (${ORG}, ${OTHER})`;
+    for (const org of [ORG, OTHER]) await patchOrgOverride(org, { unset: ['apps'] }, 'apps-list-test').catch(() => {});
+    await resetConfig(K.APPS_ENABLED, 'apps-list-test').catch(() => {});
+    for (const org of [ORG, OTHER]) await cleanupOrg(pg, org);
+  }
+  await pg.end();
+});
+const get = async (query: string, org = ORG) => { const r = await api.request(`/v1/apps${query}`, { headers: { 'x-org': org } }); return { status: r.status, body: (await r.json()) as any }; };
+async function walk(limit: number): Promise<{ ids: string[]; pages: number }> {
+  const ids: string[] = [];
+  for (let pages = 1, cursor = ''; ; pages++) {
+    const { body } = await get(`?limit=${limit}${cursor && `&cursor=${encodeURIComponent(cursor)}`}`);
+    ids.push(...body.apps.map((a: any) => a.id));
+    if (!body.next_cursor) return { ids, pages };
+    cursor = body.next_cursor;
+  }
+}
+
+dbTest('every app is on one page, newest first, also of those made in the same microsecond', async () => {
+  expect((await pg`SELECT count(DISTINCT created_at)::int AS n FROM apps WHERE id IN ${pg(made)}`)[0]!.n).toBe(Math.ceil(APPS / 3));
+  const all = (await pg`SELECT id FROM apps WHERE id IN ${pg(made)} ORDER BY created_at DESC, id DESC`).map((r) => r.id);
+  expect(await walk(APPS_PAGE_MAX)).toEqual({ ids: all, pages: 2 });
+  expect(await walk(7)).toEqual({ ids: all, pages: Math.ceil(APPS / 7) });
+  // A last page that is full says that it is the last.
+  expect(await walk(APPS / 2)).toEqual({ ids: all, pages: 2 });
+});
+
+dbTest('an app that comes or goes meanwhile moves no other over the edge of a page', async () => {
+  const first = await get('?limit=10'), [gone] = first.body.apps.slice(-1), id = `app_${ulid()}`;
+  await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${id}, ${ORG}, ${id.replace('_', '-').toLowerCase()}, '{"kind": "image", "image": "web:1"}', 80)`;
+  await pg`UPDATE apps SET org_id = ${OTHER} WHERE id = ${gone.id}`;
+  const second = await get(`?limit=10&cursor=${first.body.next_cursor}`), all = (await pg`SELECT id FROM apps WHERE id IN ${pg(made)} ORDER BY created_at DESC, id DESC`).map((r) => r.id);
+  expect(second.body.apps.map((a: any) => a.id)).toEqual(all.slice(10, 20));
+  await pg`UPDATE apps SET org_id = ${ORG} WHERE id = ${gone.id}`;
+  await pg`DELETE FROM apps WHERE id = ${id}`;
+});
+
+dbTest('who asks for no page gets a list as before; a page is of the caller\'s organization alone; a made-up cursor is refused', async () => {
+  const plain = (await get('')).body;
+  expect([Array.isArray(plain), plain.length]).toEqual([true, APPS_PAGE_MAX]);
+  expect((await get(`?limit=${APPS_PAGE_MAX * 5}`)).body.apps.length).toBe(APPS_PAGE_MAX);
+  const { next_cursor: cursor } = (await get('?limit=1')).body;
+  expect((await get(`?cursor=${cursor}`, OTHER)).body).toEqual({ apps: [expect.objectContaining({ id: expect.any(String) })], next_cursor: null });
+  for (const bad of ['x', '2026-12-01~app_1', `2026-13-45T10:00:00.000000Z~app_1`, `${cursor}'`]) expect([bad, (await get(`?cursor=${encodeURIComponent(bad)}`)).status]).toEqual([bad, 400]);
+});
