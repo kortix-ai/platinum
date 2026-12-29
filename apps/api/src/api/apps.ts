@@ -25,6 +25,10 @@ import { appAuthority, appScheme, appsDomain } from '../appDomain';
 import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
+import type { AppShell } from '../apps/shell';
+import { isPreviewTerminalHijack } from '../auth/previewCsrf';
+import { serverRequest } from '../responseStream';
+import { upgradeUnderHold } from '../sandboxHolds';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
   AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
@@ -1447,9 +1451,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.
   .post('/:id/exec', (c) => appExec(c))
-  .post('/:id/vms/:vm/exec', (c) => appExec(c, c.req.param('vm')));
+  .post('/:id/vms/:vm/exec', (c) => appExec(c, c.req.param('vm')))
+  .get('/:id/shell', (c) => appShell(c))
+  .get('/:id/vms/:vm/shell', (c) => appShell(c, c.req.param('vm')));
 
-const ASK_THE_VM = { error: 'to choose a VM, ask it: /v1/apps/{id}/vms/{vm}/exec or /v1/apps/{id}/vms/{vm}/logs', code: 'bad_request' };
+const ASK_THE_VM = { error: 'to choose a VM, ask it: /v1/apps/{id}/vms/{vm}/exec, /shell or /logs', code: 'bad_request' };
 
 type Chosen = { app: AppRow; live: DeploymentRow | null; vm: ServingVm; others: number };
 /**
@@ -1499,21 +1505,16 @@ async function appLogs(c: any, named?: string): Promise<Response> {
   }
 }
 
-async function appExec(c: any, named?: string): Promise<Response> {
-  const g = gate(c); if (g) return g;
-  const { app: found, auth } = await loadApp(c);
-  if (!found) return c.json({ error: 'app not found' }, 404);
-  if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'apps', 'write')) {
-    return c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403);
-  }
-  const body = ExecBody.parse(await c.req.json());
-  if (body.vm !== undefined || c.req.query('vm') !== undefined) return c.json(ASK_THE_VM, 400);
-  let at: Chosen;
+/** Whether this caller may run something in an app: the answer when not. */
+const mayRun = (c: any, auth: AuthCtx): Response | null => (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'apps', 'write')
+  ? c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403) : null);
+
+/** The VM to run something in, which is awake now, serves the app's live release, and may be entered by this caller. */
+async function vmToRunIn(c: any, auth: AuthCtx, appId: string, named?: string): Promise<Chosen | Response> {
   for (let tries = 5; ; tries--) {
     if (!tries) return c.json({ error: 'the app was given one release after another meanwhile, and nothing was run; try again', code: 'app_moving' }, 409);
-    const chosen = await vmNow(c, found.id, named);
-    if (chosen instanceof Response) return chosen;
-    at = chosen;
+    const at = await vmNow(c, appId, named);
+    if (at instanceof Response) return at;
     const { app, live, vm } = at;
     // A command reaches the files of what the live release mounts.
     if (Array.isArray(auth.scopes)) {
@@ -1527,16 +1528,53 @@ async function appExec(c: any, named?: string): Promise<Response> {
     const [awake] = await db.update(sandboxes).set({ lastActivityAt: sqlExpr`now()` })
       .where(and(eq(sandboxes.id, vm.id), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt),
         GLOBAL_DB_IS_SEPARATE ? undefined : sqlExpr`EXISTS (SELECT 1 FROM ${apps} WHERE ${and(eq(apps.id, app.id), isNull(apps.deletedAt), isNull(apps.stoppedAt), sqlExpr`${apps.currentDeploymentId} IS NOT DISTINCT FROM ${app.currentDeploymentId}`, servesApp(sqlExpr`${vm.id}`))})`)).returning({ id: sandboxes.id });
-    if (awake && !GLOBAL_DB_IS_SEPARATE) break;
+    if (awake && !GLOBAL_DB_IS_SEPARATE) return at;
     if (awake) {
-      const still = await vmNow(c, found.id, vm.id);
-      if (!(still instanceof Response) && still.app.currentDeploymentId === app.currentDeploymentId) break;
+      const still = await vmNow(c, appId, vm.id);
+      if (!(still instanceof Response) && still.app.currentDeploymentId === app.currentDeploymentId) return at;
       continue;
     }
     const state = await liveVmState(vm.id);
     if (state !== 'running') return notRunning(c, app, state);
     // It runs, and is this app's no more: look again at what is.
   }
+}
+
+/**
+ * A shell in the app: what POST /exec needs to run one command there, and the socket of a sandbox's terminal (server.ts),
+ * which says which VM it is in and ends with the release (apps/shell.ts).
+ */
+async function appShell(c: any, named?: string): Promise<Response> {
+  const g = gate(c); if (g) return g;
+  const { app: found, auth } = await loadApp(c);
+  if (!found) return c.json({ error: 'app not found' }, 404);
+  // A WebSocket is outside CORS, and a GET outside the check for writes: a page that somebody else wrote opens none with a visitor's session.
+  if (isPreviewTerminalHijack(c.req.raw.headers)) return c.json({ error: 'a sandbox preview cannot open a shell with your session', code: 'forbidden' }, 403);
+  const no = mayRun(c, auth); if (no) return no;
+  if (c.req.query('vm') !== undefined) return c.json(ASK_THE_VM, 400);
+  const at = await vmToRunIn(c, auth, found.id, named);
+  if (at instanceof Response) return at;
+  // Last: a client whose WebSocket tells it no more than that it failed asks with a plain GET first, and reads why.
+  if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') return c.json({ error: 'use websocket upgrade', code: 'upgrade_required' }, 426);
+  const { app, live, vm, others } = at;
+  await audit(auth, 'app.shell', app.id, c, { vm: vm.id, release: live?.seq ?? null });
+  const shell: AppShell = { app: app.id, vm: vm.id, others, deployment: app.currentDeploymentId, release: live?.seq ?? null };
+  const ok = await upgradeUnderHold(vm.id, 'terminal', auth, (releaseHold) =>
+    c.env.upgrade(serverRequest(c.req.raw), { data: { sandboxId: vm.id, authRole: auth.role, authOrgId: auth.orgId, releaseHold, shell } }));
+  if (ok instanceof Response) return ok;
+  // Once it is upgraded the connection is the socket's, and what is returned here goes nowhere.
+  return ok ? new Response(null) : c.json({ error: 'invalid websocket handshake', code: 'bad_request' }, 400);
+}
+
+async function appExec(c: any, named?: string): Promise<Response> {
+  const g = gate(c); if (g) return g;
+  const { app: found, auth } = await loadApp(c);
+  if (!found) return c.json({ error: 'app not found' }, 404);
+  const no = mayRun(c, auth); if (no) return no;
+  const body = ExecBody.parse(await c.req.json());
+  if (body.vm !== undefined || c.req.query('vm') !== undefined) return c.json(ASK_THE_VM, 400);
+  const at = await vmToRunIn(c, auth, found.id, named);
+  if (at instanceof Response) return at;
   const { app, vm, others } = at;
   await audit(auth, 'app.exec', app.id, c);
   const { execInvm } = await import('../invmAgent');

@@ -177,6 +177,9 @@ export function bindServerRequest(forwarded: Request, original: Request): void {
   if (forwarded !== original) originals.set(forwarded, original);
 }
 
+/** The Request that Bun.serve gave for this one: the only one that `server.upgrade` takes. */
+export const serverRequest = (request: Request): Request => originals.get(request) ?? request;
+
 /**
  * Set the idle timeout of the connection carrying `request` to `seconds`,
  * clamped to Bun's 1..255 (0 would disable it, and a client that stops reading
@@ -186,7 +189,7 @@ export function setServerRequestTimeout(server: unknown, request: Request, secon
   const timeout = (server as Partial<TimeoutServer> | null | undefined)?.timeout;
   if (typeof timeout !== 'function') return;
   const s = Math.max(1, Math.min(DRAIN_IDLE_TIMEOUT_S, Math.ceil(seconds)));
-  try { timeout.call(server, originals.get(request) ?? request, s); } catch {}
+  try { timeout.call(server, serverRequest(request), s); } catch {}
 }
 
 /**

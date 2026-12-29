@@ -34,6 +34,7 @@ import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installBootHintDbWake, installHostDbWake, installSandboxEventsDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
 import { installAccessChangeWake } from './apps/accessChange';
+import { shellClosed, shellCutOff, shellOpened } from './apps/shell';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
@@ -4621,6 +4622,7 @@ const server = Bun.serve(scopeServe({
       // after the connect was not enough. Created before the first await, because
       // message() can run while open() is still awaiting.
       (ws.data as any).upstream = new TerminalUpstream();
+      shellOpened(ws);
       try {
         const { db } = await import('./db/client');
         const { sandboxes } = await import('./db/schema');
@@ -4739,7 +4741,8 @@ const server = Bun.serve(scopeServe({
                 wsRef.send(data);
               } catch {}
             },
-            close() { try { wsRef.close(1000, 'remote closed'); } catch {} },
+            // A shell of an app says first why its VM went, if it did (apps/shell.ts).
+            async close() { if (!await shellCutOff(wsRef)) try { wsRef.close(1000, 'remote closed'); } catch {} },
             drain() { (wsRef.data as any)?.upstream?.drain(); },
             error(_s, err) { try { wsRef.close(1011, String(err)); } catch {} },
             open(s) {
@@ -4798,6 +4801,7 @@ const server = Bun.serve(scopeServe({
       // The terminal's long-held slot (upgradeUnderHold). Idempotent, and a
       // no-op on every other kind of socket.
       releaseSocketHold(ws.data);
+      shellClosed(ws.data);
       // Paired with the keepalive interval started in open(). Must run for EVERY
       // kind (including the early-return sandbox-proxy path) — a surviving timer
       // pins its ws forever and leaks one interval per closed connection.
