@@ -466,6 +466,7 @@ async function scripted(kind: 'preview' | 'tunnel', budget: WsBudget, early?: Ui
     fd: 1, takes: [] as number[], data: undefined as unknown as { queue: Uint8Array[] }, pause: nothing, resume: nothing, end: nothing,
     write(b: Uint8Array | string) {
       if (typeof b === 'string') { request += b; return b.length; }
+      if (calls.length) return -1;   // it has our end
       const n = Math.min(guest.takes.shift() ?? Infinity, b.byteLength);
       got.push(b.slice(0, n));
       return n;
@@ -508,12 +509,11 @@ test('no room in the budget for the rest of a frame: nothing follows the part th
   // A message, and the answer to a ping.
   for (const cut of [(g: Awaited<ReturnType<typeof scripted>>) => g.send(new Uint8Array(100)), (g: Awaited<ReturnType<typeof scripted>>) => g.says(frame(9, new Uint8Array(100)))]) {
     const budget = watchedBudget(10), g = await scripted('preview', budget);
-    const now = () => ({ told: g.client.closed, calls: g.calls, sent: g.wire().byteLength, held: budget.diagnostics().heldBytes }), end = { told: [1013, 'edge memory budget'], calls: ['terminate'], sent: 50, held: 0 };
     g.guest.takes = [50];
-    cut(g);
-    expect(now()).toEqual(end);
-    g.send(new Uint8Array(1));
-    expect(now()).toEqual(end);
+    for (const next of [cut, () => g.send(new Uint8Array(1))]) {
+      next(g);
+      expect({ told: g.client.closed, calls: g.calls, sent: g.wire().byteLength, held: budget.diagnostics().heldBytes }).toEqual({ told: [1013, 'edge memory budget'], calls: ['terminate'], sent: 50, held: 0 });
+    }
   }
   const budget = watchedBudget(10), g = await scripted('preview', budget);
   budget.take('s', 8);   // another connection of the sandbox
@@ -537,6 +537,22 @@ test('no room in the budget for the rest of a frame: nothing follows the part th
   const early = await scripted('preview', watchedBudget(10), frame(2, new Uint8Array(100)));
   expect([early.client.closed, early.calls, clientFrames(early.wire())]).toEqual([[1013, 'edge memory budget'], ['shutdown'], [told]]);
   early.closes();
+});
+
+test('once a client that was behind has left, only what is queued for its guest is held, and nothing it left unread is answered', async () => {
+  const budget = watchedBudget(), g = await scripted('preview', budget), held = () => budget.diagnostics().heldBytes;
+  g.client.nextSend = [-1];
+  g.says(Buffer.concat([frame(2, new Uint8Array(1000)), frame(9, new Uint8Array(5))]));   // it does not come to the ping
+  g.guest.takes = [0];
+  g.send(new Uint8Array(100));
+  g.p.close(1000, '');
+  const queued = 106 + 8;   // the message and the close
+  expect(held()).toBe(queued);
+  g.p.drain!();
+  expect(held()).toBe(queued);
+  g.drain();
+  expect([held(), clientFrames(g.wire()).map((f) => f.opcode), g.calls]).toEqual([0, [2, 8], ['shutdown']]);
+  g.closes();
 });
 
 test('a guest that has only a part of a message, as the budget is used up, gets a reset and not a normal end', async () => {
