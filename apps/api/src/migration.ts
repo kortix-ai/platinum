@@ -27,6 +27,8 @@ import { cpuFeaturesCompatReason } from './cpuFeatures';
 
 type MigrateOpts = {
   targetHostId: string; keepStopped?: boolean;
+  /** Drain, rebalance: a box that its owner started since the pass listed it is left alone. */
+  onlyStopped?: boolean;
   /**
    * The start claim the caller holds on the stopped box (/resume). The move
    * takes the row over from it in one statement, so nobody can start the box
@@ -426,7 +428,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
   if (sbx.gpus) throw new Error("a sandbox with a GPU cannot be migrated: a GPU's state cannot be saved or copied");
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
-  if (!(opts.claim ? [opts.claim.state] : ['running', 'stopped']).includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
+  const from = opts.claim ? [opts.claim.state] : opts.onlyStopped ? ['stopped'] : ['running', 'stopped'];
+  if (!from.includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
 
   const [src] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);

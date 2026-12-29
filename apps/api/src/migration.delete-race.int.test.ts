@@ -29,6 +29,7 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test
 import { sandboxesRoute } from './api/sandboxes';
 import { db } from './db/client';
 import { migrateSandbox } from './migration';
+import { rebalanceFleet, reconcileDrainingHosts } from './reconciler';
 import * as scheduler from './scheduler';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -353,6 +354,38 @@ describe('a start beside the move of a stopped sandbox', () => {
       expect([await ops(id, src), await ops(id, tgt)]).toEqual([[], []]);
     } finally { await stopAgent(); read.mockRestore(); }
   }, 15000);
+
+  // A pass lists the stopped boxes once and moves them one after another, each
+  // for as long as its copy takes. A start stays on a full host and leaves a
+  // draining one.
+  for (const pass of ['drain', 'rebalance'] as const) {
+    dbTest(`started after a ${pass} listed it, while that moved another: it goes on running where it is`, async () => {
+      const fam = family();
+      const src = await host(fam), tgt = await host(fam), other = await host(fam);
+      const full = (id: string, pct: number) => pg!`
+        UPDATE hosts SET last_heartbeat = now(), metadata = metadata || jsonb_build_object('diskUsage',
+          jsonb_build_object('fsTotalBytes', 100, 'fsAvailBytes', ${100 - pct}::int)) WHERE id = ${id}`;
+      await full(src, 80); await full(tgt, 10); await full(other, 40);
+      if (pass === 'drain') await pg!`UPDATE hosts SET state = 'draining' WHERE id = ${src}`;
+      const runsOn = pass === 'drain' ? other : src;
+      const boxes = [await sandbox(src, 'stopped'), await sandbox(src, 'stopped')];
+      let started = '';
+      const agents = boxes.map((id, i) => agent(id, { onFetch: async () => {
+        if (started) return;
+        started = boxes[1 - i]!;
+        await pg!`UPDATE sandboxes SET state = 'running', started_at = now(), host_id = ${runsOn} WHERE id = ${started}`;
+      } }));
+      try {
+        await (pass === 'drain' ? reconcileDrainingHosts() : rebalanceFleet({ force: true }));
+        expect(await row(started)).toMatchObject({ state: 'running', host_id: runsOn });
+        expect([await ops(started, runsOn), await ops(started, tgt)]).toEqual([[], []]);
+        expect(await row(boxes.find((id) => id !== started)!)).toMatchObject({ state: 'stopped', host_id: tgt });
+      } finally {
+        for (const stop of agents) await stop();
+        await pg!`UPDATE hosts SET state = 'lost' WHERE id IN (${src}, ${tgt}, ${other})`;
+      }
+    }, 20000);
+  }
 
   // The reconciler puts a move of more than 15 minutes back on 'stopped' (it
   // cannot tell a slow one from one whose control plane died).
