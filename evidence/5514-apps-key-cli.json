@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-key-cli",
   "pr": 5514,
-  "commit": "4e4d58d52b5f96324288136e2fe1aed1786fba6c",
+  "commit": "51529663d76c5ab8445d856d86f8dd55ab023c24",
   "claim": "pt key create --scope app:my-app makes a key for one app and says on stderr what it can do besides, and pt whoami names a key that has no person.",
   "metrics": [
     {
@@ -28,7 +28,7 @@
       "id": "packages/cli/test/app-key.test.ts",
       "kind": "integration",
       "command": "cd packages/cli && bun test test/app-key.test.ts",
-      "without_change": "with the CLI before it both tests fail: the line is not there, and whoami says no name",
+      "without_change": "with the CLI before it all three tests fail: the line is not there, whoami says no name, and init shows how to make a sandbox",
       "result": "pass",
       "fails_without_change": true
     }
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "4e4d58d52b5f96324288136e2fe1aed1786fba6c",
+      "commit": "51529663d76c5ab8445d856d86f8dd55ab023c24",
       "result": "pass",
-      "detail": "apps.cli_key_for_one_app passed once, in 45.9 s: a key made by the app's name, and pt app list with it shows that app alone.",
+      "detail": "apps.cli_key_for_one_app passed once, in 46.1 s: a key made by the app's name, and pt app list with it shows that app alone.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_key_for_one_app"
     }
   ],
