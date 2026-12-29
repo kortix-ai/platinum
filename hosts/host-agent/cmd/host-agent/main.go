@@ -2617,10 +2617,12 @@ func jailDirsNotInVMs(inMap map[string]reportedVM) []string {
 // goes (reportedVM), and not under a boot or teardown; false means the sandbox
 // has moved on from it. The caller holds the sandbox's staleReapFence.
 func reapStaleVM(sandboxID string, reported reportedVM) bool {
+	adoptMu.Lock() // one look at both maps, as in teardownVM
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if !stillStaleLocked(sandboxID, reported) {
 		vmsMu.Unlock()
+		adoptMu.Unlock()
 		return false
 	}
 	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
@@ -2629,39 +2631,26 @@ func reapStaleVM(sandboxID string, reported reportedVM) bool {
 		untrackVM(sandboxID)
 	}
 	vmsMu.Unlock()
+	held := dropPending(sandboxID)
+	adoptMu.Unlock()
 	if !ok {
 		// Held for re-adoption and the control plane says it is gone (the row
 		// was deleted while this agent was down). The CP is the authority on
 		// deletion, so take it down now instead of waiting out the retry
 		// budget. forceKillWedgedCHFromDisk kills every CH on the jail, tears
 		// down the TAP and releases the IP.
-		if p := dropPending(sandboxID); p != nil {
-			log.Printf("[host-agent] reapStaleVM: %s was held for recovery retry; force-killing", sandboxID)
-			// forceKillWedgedCHFromDisk owns the address: it releases it when the
-			// VM is confirmed dead and HOLDS it when the VM outlived SIGKILL.
-			// The unconditional releaseIP that used to follow undid the hold and
-			// double-released the ordinary case.
-			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
-				log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
-			}
-			return true
-		}
-		// A stopped/deleted sandbox has no vmEntry.  Do not infer that from a
-		// missing map entry alone: if a CH still owns its api socket, make the
-		// verified wedge killer prove death first.
-		jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-		if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
-			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
-				log.Printf("[host-agent] reapStaleVM: %s live untracked CH not reclaimed: %v", sandboxID, err)
-			}
-			return true
+		//
+		// A stopped/deleted sandbox has no vmEntry either. Do not infer that from
+		// a missing map entry alone: endUntrackedVM asks for its hypervisor.
+		if err := endUntrackedVM(sandboxID, held); err != nil {
+			log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
 		}
 		return true
 	}
 	// Use the verified jail-scoped killer rather than an unbounded pgrep loop.
-	if survivors := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 {
+	if survivors, alive := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 || alive != nil {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "stale reap")
-		log.Printf("[host-agent] reapStaleVM: %s CH pid(s) %v survived; retained for retry", sandboxID, survivors)
+		log.Printf("[host-agent] reapStaleVM: %s CH pid(s) %v survived; retained for retry (%v)", sandboxID, survivors, alive)
 		return true
 	}
 	// Full TAP teardown, not a bare `ip link del`: teardownTAP also drops the
@@ -8155,9 +8144,9 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 		endExecPriority(sandboxID, "teardown")
 	}
 	tKill := time.Now()
-	survivors := killCHAndWait(v.cmd, v.jailDir)
+	survivors, alive := killCHAndWait(v.cmd, v.jailDir)
 	t.kill = time.Since(tKill)
-	if len(survivors) == 0 {
+	if len(survivors) == 0 && alive == nil {
 		chUIDJailReleased(sandboxID) // ch_pervm_uid.go: a per-VM uid's jail is root's again
 	}
 	chUIDKick() // ch_pervm_uid.go: the uid itself goes back once nothing runs as it
@@ -8165,7 +8154,7 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 	if tapGone != nil {
 		<-tapGone
 	}
-	if len(survivors) > 0 {
+	if len(survivors) > 0 || alive != nil {
 		// A hypervisor on this jail outlived SIGKILL, so the VM is still
 		// running. For a tracked child the Wait inside killCHAndWait is proof of
 		// death and this never fires; it is the recovery-rebuilt entries
@@ -8178,10 +8167,10 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 		// start, reclaims it once the process is actually dead.
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		t.net = time.Since(tNet)
-		if vmMayRun(sandboxID) { // not one stuck in its own exit: no vCPU of it runs
-			return fmt.Errorf("sandbox %s: its hypervisor (pid %v) outlived the kill", sandboxID, survivors)
+		if alive != nil {
+			return fmt.Errorf("sandbox %s: %w", sandboxID, alive)
 		}
-		return nil
+		return nil // one stuck in its own exit: no vCPU of it runs
 	}
 	if deferNet {
 		// The TAP is dead (its hypervisor is reaped) and stays on the bridge with
