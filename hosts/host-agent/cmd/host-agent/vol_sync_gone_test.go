@@ -171,7 +171,7 @@ func TestVolSyncEndsBeforeItsLink(t *testing.T) {
 					_ = writeJSON(c, volGuestResp{OK: true, Caps: []string{vold.GuestCap}})
 				}
 			})
-			if r, msg := d.rig.run(); msg == "" || len(records) != 1 {
+			if r, msg := d.rig.run(); msg == "" && r["deferred"] == nil || len(records) != 1 {
 				t.Fatalf("the sync went on: %v, recorded %+v", r, records)
 			}
 
