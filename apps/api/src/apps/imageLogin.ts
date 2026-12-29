@@ -6,7 +6,7 @@
 import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { namedImage } from '../imageRef';
+import { IMAGE_REF_MAX, namedImage } from '../imageRef';
 import { decrypt, encrypt } from '../secrets';
 import { apps, type AppSource } from './schema';
 
@@ -45,14 +45,20 @@ export class LoginRefused extends Error {
  */
 export function sealLogin({ token, username, ...source }: ImageIn, had?: AppSource): AppSource {
   if (token === null) return source;
+  const named = namedImage(source.image);
+  // The build is sent the name written out, which can be longer than what was typed.
+  const fits = <T extends AppSource>(sealed: T): T => {
+    if (named && named.image.length > IMAGE_REF_MAX) throw new LoginRefused(`the image is ${named.image.length} characters written out as ${named.repository.split('/')[0]}/…, and at most ${IMAGE_REF_MAX} are taken`, 'Use a shorter tag, or remove the login.');
+    return sealed;
+  };
   if (token === undefined) {
-    const kept = keepLogin(source, had);
-    if (username === undefined || (kept.kind === 'image' && kept.token_enc && kept.username === username)) return kept;
+    const kept = keepLogin(source, had), signsIn = kept.kind === 'image' && !!kept.token_enc;
+    if (username === undefined || (signsIn && kept.username === username)) return signsIn ? fits(kept) : kept;
     throw new LoginRefused('source.username needs source.token, the password or access token that goes with it', 'A login is kept only for the repository and the user name it was given for.');
   }
   if (username === undefined) throw new LoginRefused('source.token needs source.username', 'Some registries take any user name with an access token; send the one they document.');
-  if (!namedImage(source.image)) throw new LoginRefused(`"${source.image}" does not say for certain which repository it is in, so no login is stored for it`, 'Write the image out as registry/name:tag, in lower case.');
-  return { ...source, username, token_enc: encrypt(token) };
+  if (!named) throw new LoginRefused(`"${source.image}" does not say for certain which repository it is in, so no login is stored for it`, 'Write the image out as registry/name:tag, in lower case.');
+  return fits({ ...source, username, token_enc: encrypt(token) });
 }
 
 /** The source without the password: what a release and a deleted app keep. */
