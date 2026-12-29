@@ -278,14 +278,12 @@ test('a client that leaves a guest that never reads: the guest leg is cut after 
     const ws: any = { data: {}, send() { return 1; }, close() {} };
     prepared.attach(ws);
     const chunk = new Uint8Array(1 << 20);
-    for (let i = 0; i < 48 && budget.diagnostics().heldBytes === 0; i++) { ws.data.upstream.send(chunk); await Bun.sleep(1); }
-    expect(budget.diagnostics().heldBytes).toBeGreaterThan(0);   // the guest's kernel buffers are full; the rest is queued
+    for (let i = 0; i < 48 && budget.diagnostics().heldBytes < 12 << 20; i++) { ws.data.upstream.send(chunk); await Bun.sleep(1); }
+    expect(budget.diagnostics().heldBytes).toBeGreaterThanOrEqual(12 << 20);   // the kernels are full, and this is more than they can still take
     const leftAt = Date.now();
     prepared.close(1000, 'client closed');   // the client left (wsProxy close)
-    // Whether the guest leg is still open inside the window depends on the
-    // platform (an empty edge queue ends it at once; Linux then closes sooner
-    // than macOS); the tail a reading guest still takes is the slow-guest test
-    // above. What this pins: it is gone by the linger, and its charge with it.
+    // The tail a reading guest still takes is the slow-guest test above. What
+    // this pins: the leg is gone by the linger, and its charge with it.
     for (let i = 0; i < 100 && !(edgeGuestClosedAt && budget.diagnostics().heldBytes === 0); i++) await Bun.sleep(20);
     expect(budget.diagnostics().heldBytes).toBe(0);
     expect(edgeGuestClosedAt).toBeGreaterThan(0);
