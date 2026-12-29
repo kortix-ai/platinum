@@ -251,7 +251,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts, projectId: _project,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, ports: _ports, alerts: _alerts, projectId: _project,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -686,6 +686,12 @@ const NoPortsYetZ = z.null({ message: 'not available yet; the app answers on its
 /** A control plane from before projects would take one and forget it. */
 const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
 
+/**
+ * A release can be asked by a command whether it is well, but not every control plane does that yet, and one that does
+ * not would ask over HTTP, and restart an app that is well. Null asks for none, so it is taken.
+ */
+const NoHealthCmdYetZ = z.null({ message: 'not available yet; the app is asked for its health path' }).optional();
+
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
 /** Upload URLs for static sites, per org: well above any deploy pipeline. */
@@ -713,6 +719,7 @@ const CreateBody = z.object({
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
   project_id: NoProjectYetZ,
+  health_cmd: NoHealthCmdYetZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -756,6 +763,7 @@ const PatchBody = z.object({
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
   project_id: NoProjectYetZ,
+  health_cmd: NoHealthCmdYetZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
@@ -1245,7 +1253,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({
-      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'), ports: NoPortsYetZ,
+      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'), ports: NoPortsYetZ, health_cmd: NoHealthCmdYetZ,
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
@@ -1337,7 +1345,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const cfg = releaseConfig(target, app);
       await x.save({
         source: keepLogin(target.source, app.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
-        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, ports: cfg.ports ?? null,
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, healthCmd: cfg.health_cmd ?? null, ports: cfg.ports ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
       return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };

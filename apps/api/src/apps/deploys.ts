@@ -67,9 +67,9 @@ export const sameBuild = (a: Build, b: Build): boolean => sameAs(builtFrom(a.sou
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
- * volumes, of the start command or of ports boots the template already built, and
- * a release command runs on it. None of one is no field, so a release from before
- * apps had them still equals the app it ran.
+ * volumes, of the start or health command or of ports boots the template already
+ * built, and a release command runs on it. None of one is no field, so a release
+ * from before apps had them still equals the app it ran.
  */
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
@@ -78,6 +78,7 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
   ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
   ...(a.releaseCmd?.length ? { release_cmd: a.releaseCmd } : {}),
   ...(a.startCmd?.length ? { start_cmd: a.startCmd } : {}),
+  ...(a.healthCmd?.length ? { health_cmd: a.healthCmd } : {}),
   ...(a.ports && Object.keys(a.ports).length ? { ports: a.ports } : {}),
 });
 
@@ -96,10 +97,10 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
 
 /**
  * A release's own shape; one from before it was recorded ran as the app is now,
- * except that it never slept and had no volumes, no command of its own and no second
- * port: it is older than all of them.
+ * except that it never slept, had no volumes, no command of its own and no second
+ * port, and was asked over HTTP: it is older than all of them.
  */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null, ports: null }));
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null, healthPath: a.healthPath ?? '/', healthCmd: null, ports: null }));
 /**
  * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
  * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.

@@ -59,7 +59,8 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 export type AppVolumesMap = Record<string, AppVolumeMount>;
 /** The app's shape as a release runs it: editing the app changes the next release, never the live one. */
 export type ReleaseConfig = {
-  port: number; health_path: string; health_allow_auth: boolean;
+  /** `health_path` null, and no `health_cmd`: well while its program runs (apps/health.ts). */
+  port: number; health_path: string | null; health_allow_auth: boolean;
   cpu: number | null; ram_mb: number | null; disk_gb: number | null; region: string | null;
   /** Idle minutes before the VM sleeps; null = always on. Absent on releases from before it. */
   sleep_after_minutes?: number | null;
@@ -83,6 +84,8 @@ export type ReleaseConfig = {
   app_url?: string;
   /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
   start_cmd?: string[] | null;
+  /** Run in each of its VMs, in place of the request for `health_path`: well when it exits 0 (apps/health.ts). Absent: none. */
+  health_cmd?: string[] | null;
   /**
    * Ports beside the main one, by name: the app answers on them at <slug>--<name> (sandboxProxy.ts lookupAppRoute), to
    * whom it lets in on the main one. No health check asks them. Absent: none.
@@ -180,7 +183,8 @@ export const apps = pgTable('apps', {
   // Runtime env (→ /etc/pt-env). Secret values encrypted at rest.
   runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
   port: integer('port').notNull(),                // the app's HTTP port (health + URL front)
-  healthPath: text('health_path').notNull().default('/'),
+  // Null = not asked over HTTP: by `health_cmd`, or else well while its program runs (apps/health.ts).
+  healthPath: text('health_path').default('/'),
   // The health path may answer 401 or 403 and still pass: for an app whose every
   // path asks for a login. Off, only 2xx and 3xx pass.
   healthAllowAuth: boolean('health_allow_auth').notNull().default(false),
@@ -195,6 +199,8 @@ export const apps = pgTable('apps', {
   releaseCmd: jsonb('release_cmd').$type<string[] | null>(),
   // What starts the app in place of the image's own command (apps/startCmd.ts). Null = the image's. Changing it never rebuilds.
   startCmd: jsonb('start_cmd').$type<string[] | null>(),
+  // Asks whether the app is well, in place of a request for health_path (apps/health.ts). Null = none. Changing it never rebuilds.
+  healthCmd: jsonb('health_cmd').$type<string[] | null>(),
   // Its ports beside `port`, by name (ReleaseConfig.ports). Null = none. Changing them never rebuilds.
   ports: jsonb('ports').$type<Record<string, number> | null>(),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.

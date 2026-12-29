@@ -8,7 +8,8 @@
 //                    route hint, wakes a stopped VM through /resume when the
 //                    hint allows it, and answers as the app in that VM would;
 //   the guest agent  for the release command, which it "runs" as releaseCmds says,
-//                    and for what it and its image can do (caps).
+//                    for what it and its image can do (caps), and for whether an app
+//                    that is not asked over HTTP is well (inside).
 //
 // So nothing here proves a build or a boot. It proves what the control plane
 // asks for, in what order, and what it does with every answer.
@@ -47,6 +48,9 @@ export class Rig {
   releaseCmds = new Map<string, ReleaseCmdPlan>();
   /** What the agent in a VM says it and its image can do; an error: it does not answer. */
   caps: string[] | Error = ['vol1', 'vol1.nodefs', 'vol1.await'];
+  /** What it says of an app that is not asked over HTTP, and each time it was asked. */
+  inside: import('./health').Inside = { is: 'well' };
+  looks: { sandboxId: string; health: import('./health').Health }[] = [];
   /** Release commands run, oldest first. */
   ran: { sandboxId: string; cmd: string[] }[] = [];
   /** What the host's edge answers for a VM it no longer has, whatever the hint says of it. */
@@ -121,8 +125,9 @@ export class Rig {
     const { __setAppsPlatformForTests } = await import('./worker');
     // On the platform itself, so that a test which stands in for more of it keeps this.
     const { platform } = await import('./platform');
-    this.guest = { guestCaps: platform.guestCaps, programEnded: platform.programEnded };
+    this.guest = { guestCaps: platform.guestCaps, programEnded: platform.programEnded, inside: platform.inside };
     platform.programEnded = async (id) => { this.asked.push(id); return this.ends(id); };
+    platform.inside = async (sandboxId, health) => { this.looks.push({ sandboxId, health }); return this.inside; };
     platform.guestCaps = async () => { if (this.caps instanceof Error) throw this.caps; return this.caps; };
     __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
   }

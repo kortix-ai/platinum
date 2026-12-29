@@ -46,6 +46,7 @@ import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRe
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { LOGIN_HINT } from './imageLogin';
+import { healthOf, type Health } from './health';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
@@ -702,7 +703,9 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     const vm = v.state === 'ready' ? await on.vmState(v.sandboxId!) : null;
     return vm && vm.state !== 'running' ? { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped before the release was switched to (${vm.state})` } } : { v };
   }
-  const seen = await on.probe(v.sandboxId!, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
+  const health = healthOf(cfg);
+  if (health.by !== 'http') return checkInside(c, v, health, spent, () => to({ state: 'ready' }));
+  const seen = await on.probe(v.sandboxId!, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
   await pause('health:probed', c.d);
   if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) return { v: await to({ state: 'ready' }) };
   const vm = await on.vmState(v.sandboxId!);
@@ -710,7 +713,22 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (spent() < TUNING.healthMaxMs) return { v };
   const printed = await on.appLog(v.sandboxId!);
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be checked (${seen.detail})`;
-  return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, cfg)].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
+  return { v, failed: { code: 'health_failed', message: `the app's ${health.path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, { port: cfg.port, health_path: health.path })].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
+}
+
+/** The same of an app that is not asked over HTTP. A program that ended does not come back by itself, so nothing is waited for. */
+async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'http' }>, spent: () => number, passed: () => Promise<VmRow>): Promise<Look> {
+  const seen = await on.inside(v.sandboxId!, health);
+  await pause('health:probed', c.d);
+  if (seen.is === 'well') return { v: await passed() };
+  const vm = await on.vmState(v.sandboxId!);
+  if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
+  if (seen.is !== 'ended' && spent() < TUNING.healthMaxMs) return { v };
+  const printed = await on.appLog(v.sandboxId!);
+  const hint = seen.is === 'ended' ? 'It has to keep running, in the foreground: a program that puts itself in the background counts as ended. What it printed is below the build log.'
+    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : "The app's own log is below the build log.";
+  return { v, failed: { code: 'health_failed', message: seen.is === 'unreachable' ? `the app could not be checked (${seen.detail})` : seen.detail,
+    hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
 }
 
 const NOT_WAITING: Failure = {

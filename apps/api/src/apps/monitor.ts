@@ -5,6 +5,8 @@
 // records the answer (apps/vms.ts says where). What it does about a bad one:
 //
 //   the app answers wrong or not at all for UNHEALTHY_MS  → cold restart that VM
+//   its program ended, for one that is asked no more       → the same, at once
+//   than that it runs (apps/health.ts)
 //   the VM is stopped                                     → start it
 //   the VM no longer exists                               → boot the live release again;
 //                                                           of several, only that VM
@@ -26,6 +28,7 @@ import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { SANDBOX_STATES } from '../sandboxState';
+import { healthOf } from './health';
 import { RestoreRefused, asItIs, hasVolumes, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, startsEarly, wanted, type Tx } from './deploys';
 import { ASK } from './askToEnd';
 import { refusalText, type LoopbackResult } from './loopback';
@@ -178,6 +181,22 @@ export async function checkApp(app: AppRow, clock = () => new Date()): Promise<v
   if (!app.stoppedAt) await inTurn(() => sample(app, d, vms, clock(), sampledAt));
 }
 
+/** What a VM that runs says of its app. `sure`: waiting for it to pass would only be waiting. */
+type Answer = { ok: true } | { ok: false; wrong: Wrong; detail: string; sure?: boolean } | { ok: null; detail: string };
+async function ask(app: AppRow, d: DeploymentRow, id: string): Promise<Answer> {
+  const cfg = releaseConfig(d, app), health = healthOf(cfg);
+  if (health.by !== 'http') {
+    const said = await on.inside(id, health);
+    if (said.is === 'well') return { ok: true };
+    if (said.is === 'unreachable') return { ok: null, detail: said.detail };
+    return { ok: false, wrong: said.is, detail: said.is === 'silent' ? NOTHING_ANSWERS : said.detail, sure: said.is === 'ended' };
+  }
+  const said = await on.probe(id, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
+  if (said.kind === 'unreachable') return { ok: null, detail: said.detail };
+  if (said.kind === 'answered') return passes(said.status, cfg.health_allow_auth) ? { ok: true } : { ok: false, wrong: said.status, detail: `${health.path} answered ${said.status}` };
+  return said.asked === false || !await on.vmAnswers(id) ? { ok: false, wrong: 'silent', detail: NOTHING_ANSWERS } : { ok: false, wrong: 'no_answer', detail: said.detail };
+}
+
 /** One look at one VM that serves. */
 async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clock: () => Date): Promise<void> {
   const seen = await look(app, at.id);
@@ -205,16 +224,14 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     return;
   }
   if (vm.state === 'running') {
-    const cfg = releaseConfig(d, app);
     // It runs, so what was asked is done but for the answer. One still waiting for its turn is an app like any other meanwhile.
     const restart = rt.restart === 'start' ? 'check' : rt.restart;
-    const answer = await meanwhile(() => on.probe(id, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) }));
-    const passed = answer.kind === 'answered' && passes(answer.status, cfg.health_allow_auth), ok = passed && !lostProgram(vm);
-    const silent = answer.kind === 'no_answer' && (answer.asked === false || !await meanwhile(() => on.vmAnswers(id))), now = clock();
+    const said = await meanwhile(() => ask(app, d, id)), now = clock(), lost = lostProgram(vm);
+    const answer: Answer = said.ok && lost ? { ok: false, wrong: 'told_to_end', detail: 'its program was told to end' } : said;
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
-    if (!ok && (await on.vmState(id)).state !== 'running') return;
-    if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt) }); return; }
-    if (ok) {
+    if (!answer.ok && (await on.vmState(id)).state !== 'running') return;
+    if (answer.ok === null) { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt) }); return; }
+    if (answer.ok) {
       const since = rt.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       const said = await conclude(seen, { health: 'healthy', detail: null, restart: restart === 'cold' ? restart : null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
@@ -223,9 +240,9 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       if (said && rt.restarts > 0 && rt.health !== 'healthy' && rt.healthySince === null) platformLine(app, `${rt.id}:${now.getTime()}`, { what: 'recovered' }, { vm: id, release: d.seq });
       return;
     }
-    const detail = silent ? NOTHING_ANSWERS : passed ? 'its program was told to end' : storable(answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail, d);
+    const detail = answer.wrong === 'silent' ? NOTHING_ANSWERS : storable(answer.detail, d);
     const since = rt.unhealthySince ?? now;
-    const sick = lostProgram(vm) || now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
+    const sick = lost || answer.sure || now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
     if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
     if (sick) await recover(seen, d, now, async () => {
@@ -234,7 +251,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       if (r === NOT_OURS) return r;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
       return r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress' ? NOT_OURS : r;
-    }, 'restart', passed ? 'ended' : answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', detail);
+    }, 'restart', answer.wrong, detail);
     return;
   }
   const now = clock(), away = leftBehind(app, d, vm);
