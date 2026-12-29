@@ -29,14 +29,15 @@ const LOOK_MS = 500;
 /** A program that cannot get rid of its answers may not read either, so they are read for nobody. But it may also send for
  *  ever, so a socket may take `EACH_AT_ONCE`, what its kernel and ours can hold together (4 and 6 MB): a program that has
  *  closed by then is done with. And as much again in every `PAUSE_MS`; for more it is paused. All of them together may take
- *  `ALL_AT_ONCE`, as many can end at the same moment. Past that a socket is paused after every read, if its sandbox had more
- *  than an equal part of it: no sandbox pays for another. */
+ *  `ALL_AT_ONCE`, as many can end at the same moment. Past that the sockets of a sandbox that had more than an equal part of
+ *  it are paused before their first read and after every one: no sandbox pays for another. */
 export const EACH_AT_ONCE = 10 << 20, ALL_AT_ONCE = 1280 << 20, PAUSE_MS = 500;
-/** So many may be paused at a time, as the kernel keeps up to 6 MB for each. For one more, the sandbox that had most pays:
- *  of its sockets the one that has sent most is closed. */
+/** So many may be paused at a time, as the kernel keeps up to 6 MB for each. For one more, the sandbox that has most of them
+ *  pays: of its sockets the one that has sent most is closed. */
 export const PAUSED_MAX = 64;
 /** They go on one by one, so that this process is never busy with all of them in one go: after `PAUSE_MS`, and as many in
- *  that time as may be paused. With each of them fades as much of what was read as Bun reads at a time. */
+ *  that time as may be paused. With each of them fades as much of what was read as Bun reads at a time: 64 MiB/s, and that is
+ *  all that is read past `ALL_AT_ONCE`. */
 export const STEP_MS = PAUSE_MS / PAUSED_MAX, READ_MAX = 512 << 10;
 
 /** Tests put their own here. */
@@ -139,6 +140,18 @@ function pays(s: Share) {
   return s.read > ALL_AT_ONCE / parts;
 }
 
+/** Not read for a while. See `PAUSED_MAX`. */
+function hold(socket: Socket<any>) {
+  socket.pause();
+  paused.add(socket);
+  if (paused.size <= PAUSED_MAX) return;
+  full(`${PAUSED_MAX} sockets whose other side sends on and on`);
+  const all = [...paused].map((s) => [s, waiting.get(s)!] as const), held = new Map<Share, number>();
+  for (const [, { of }] of all) held.set(of, (held.get(of) ?? 0) + 1);
+  const more = (a: Waiting, b: Waiting) => held.get(a.of)! - held.get(b.of)! || a.of.read - b.of.read || a.sent - b.sent;
+  close(all.reduce((a, b) => (more(b[1], a[1]) > 0 ? b : a))[0]);
+}
+
 let fullAt = -Infinity;
 /** No place for one more: said once a minute. */
 function full(who: string) {
@@ -161,24 +174,17 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
     shares.set(sandbox, of);
     timer ??= clock.later(look, LOOK_MS);
     socket.shutdown();   // without an argument: our side only
-    socket.resume();
+    if (pays(of)) hold(socket); else socket.resume();
   } catch { close(socket); }
   return {
     drop({ byteLength }) {
       const w = waiting.get(socket), now = clock.now();
       if (!w) return;   // closed, and that is final
       step ??= clock.later(goOn, STEP_MS);
-      const over = pays(w.of);
-      if (!over) { readAll += byteLength; w.of.read += byteLength; }   // or it would take the longer to fade, for the others as well
+      readAll += byteLength; w.of.read += byteLength;
       w.run = Math.max(0, w.run - EACH_AT_ONCE * (now - w.at) / PAUSE_MS) + byteLength;
       w.at = now; w.sent += byteLength;
-      if (w.run <= EACH_AT_ONCE && !over) return;
-      socket.pause();
-      paused.add(socket);
-      if (paused.size <= PAUSED_MAX) return;
-      full(`${PAUSED_MAX} sockets whose other side sends on and on`);
-      const more = (a: Waiting, b: Waiting) => (a.of === b.of ? a.sent > b.sent : a.of.read > b.of.read);
-      close([...paused].reduce((a, b) => (more(waiting.get(b)!, waiting.get(a)!) ? b : a)));
+      if (w.run > EACH_AT_ONCE || pays(w.of)) hold(socket);
     },
     closed() { forget(socket); },
   };
