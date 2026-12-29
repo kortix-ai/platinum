@@ -7,7 +7,7 @@
 
 import { Hono } from 'hono';
 import { storedBytesCache } from '../vol/limitsStoredCache';
-import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
@@ -2279,6 +2279,13 @@ async function rowLeft(mountId: string, commandId: string, state: string, ms: nu
   }
 }
 
+/** The detach a mount that is 'unmounting' waits for; null once its command has failed. */
+async function detachRunning(cmdId: string | null): Promise<{ cmdId: string; since: Date } | null> {
+  const [cmd] = await db.select({ cmdId: hostCommands.id, since: hostCommands.createdAt }).from(hostCommands)
+    .where(and(eq(hostCommands.id, cmdId ?? ''), ne(hostCommands.status, 'failed'))).limit(1);
+  return cmd ?? null;
+}
+
 function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fallback: 'commit_failed' | 'unavailable'): VolConflict {
   const r = (cmd.result ?? {}) as Record<string, any>;
   const msg = cmd.errorMessage ?? r.error ?? 'the host could not complete the volume operation';
@@ -2732,7 +2739,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // at the path, and the host's client, which the control plane no longer
     // vouched for, lost its credential with the mount still in use (prod
     // 2026-11-24, a Kortix /drives/me detached 1 s into a memory resume).
-    const attached = !isHeld(m) && (['mounted', 'pulling', 'pending'].includes(m.state) || await parkedShareInGuest(m, sbx));
+    // One that is being detached has its disk in the guest until the host
+    // says otherwise.
+    const attached = !isHeld(m) && (['mounted', 'pulling', 'pending', 'unmounting'].includes(m.state) || await parkedShareInGuest(m, sbx));
     // A sandbox between states (stopping, starting, restoring) has a host
     // command deciding this mount right now: a stop's final commit, a boot's
     // device. Ended here, the row answered commit:null while the stop's
@@ -2758,7 +2767,13 @@ export const sandboxVolumesRoute = new Hono<Env>()
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
-    const { cmdId, since } = await db.transaction(async (tx: any) => {
+    // A second detach waits for the one that runs and gives the same answer.
+    // Ended here instead, the row said detached while the host still saved the
+    // last writes: a new mount of the volume opened without them, and a detach
+    // the host then refused had no mount to go back to. One that has failed is
+    // sent again.
+    const running = m.state === 'unmounting' ? await detachRunning(m.commandId) : null;
+    const { cmdId, since } = running ?? await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
       // A shared-volume attachment commits nothing of its own: the host only
       // takes the share out of the guest.
@@ -2772,8 +2787,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (!moved.length) throw changed(); // rolls the command back too
       return { cmdId: id, since: new Date(now) };
     });
-    wakeHost(sbx.hostId);
-    await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit } });
+    if (!running) wakeHost(sbx.hostId);
+    await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit, joined: !!running } });
     const cmd = await waitForCommand(cmdId, DETACH_WAIT_MS);
     if (!cmd) {
       // The final commit is still running on the host. The row settles when

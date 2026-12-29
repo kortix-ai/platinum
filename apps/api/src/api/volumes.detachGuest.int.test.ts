@@ -35,29 +35,32 @@ app.route('/v1/sandboxes', sandboxVolumesRoute);
 const attach = (sbx: string, body: Record<string, unknown>) => app.request(`/v1/sandboxes/${sbx}/volumes/_`, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
 });
-const detach = (sbx: string, path: string) => app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent(path)}`, { method: 'DELETE' });
+const detach = async (sbx: string, path: string) => app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent(path)}`, { method: 'DELETE' });
 
 // The stand-in host: completes every volume.mount; fails the next volume.unmount
 // with `unmountFailure` (then clears it) and completes later ones. Each
 // completion goes through onVolCommandComplete, as the real one does.
 let hostRunning = true;
-type Failure = { code: string; message: string };
+type Failure = { code: string; message: string; holders?: { pid: number; comm: string }[] };
 let unmountFailure = null as Failure | null;
 let completionLagMs = 0;
+// The host works on every volume.unmount for as long as this is set.
+let unmountsRun = false;
+let finalCommit = null as { commitId: string; outcome: string } | null;
 const hostLoop = (async () => {
   while (hostRunning) {
     if (DB_READY && hostId) {
       const mounts = await pg`UPDATE host_commands SET status = 'done', result = '{}'::jsonb
                               WHERE host_id = ${hostId} AND op = 'volume.mount' AND status = 'pending' RETURNING id`;
       for (const r of mounts) await pg`UPDATE volume_mounts SET state = 'mounted' WHERE command_id = ${r.id} AND state = 'pending'`;
-      const unmounts = await pg`SELECT id, sandbox_id, payload FROM host_commands
+      const unmounts = unmountsRun ? [] : await pg`SELECT id, sandbox_id, payload FROM host_commands
                                  WHERE host_id = ${hostId} AND op = 'volume.unmount' AND status = 'pending'` as any[];
       for (const u of unmounts) {
         const fail: Failure | null = unmountFailure as Failure | null;
         unmountFailure = null;
         const body = fail
-          ? { status: 'failed' as const, result: { code: fail.code, retryable: true }, errorMessage: fail.message }
-          : { status: 'done' as const, result: { finalCommit: null } };
+          ? { status: 'failed' as const, result: { code: fail.code, retryable: true, holders: fail.holders ?? null }, errorMessage: fail.message }
+          : { status: 'done' as const, result: { finalCommit } };
         await pg`UPDATE host_commands SET status = ${body.status}, result = ${pg.json(body.result)},
                    error_message = ${fail?.message ?? null}, finished_at = now() WHERE id = ${u.id}`;
         // Prod's order, made wide: the command reads finished well before its completion moves the
@@ -71,6 +74,7 @@ const hostLoop = (async () => {
 })();
 
 async function mountedSandbox(path: string): Promise<{ sbx: string; mountId: string }> {
+  unmountsRun = false;
   const sbx = await makeSandbox(pg, { orgId: ORG, templateId: tpl, hostId }, { state: 'running' });
   sbxIds.push(sbx);
   const r = await attach(sbx, { mount_path: path, volume: volName });
@@ -125,6 +129,71 @@ dbTest('a detach the guest did not answer stays mounted, and the retry sends it 
   const row = await mountRow(mountId);
   expect(row.state).toBe('unmounted');
   expect(row.unmounted_at).not.toBeNull();
+}, 30_000);
+
+// Two detaches of one mount: a client that asks again because its first call
+// took long, or was answered "retry". The second one ended the mount at once,
+// 200 with no commit, whatever the host was doing with the disk.
+async function twoDetaches(path: string) {
+  const { sbx, mountId } = await mountedSandbox(path);
+  unmountsRun = true;
+  const first = detach(sbx, path);
+  while ((await mountRow(mountId)).state !== 'unmounting') await Bun.sleep(10);
+  const second = detach(sbx, path);
+  expect(await Promise.race([second.then((r) => r.status), Bun.sleep(400).then(() => 'waits')])).toBe('waits');
+  expect(await mountRow(mountId)).toEqual({ state: 'unmounting', unmounted_at: null });
+  return { sbx, mountId, answers: async () => { unmountsRun = false; return Promise.all([first, second]); } };
+}
+
+dbTest('a second detach waits for the one that runs, and both answers name its commit', async () => {
+  const commitId = newCommitId();
+  const { sbx, mountId, answers } = await twoDetaches('/drives/slow');
+  finalCommit = { commitId, outcome: 'fast' };
+  try {
+    for (const r of await answers()) {
+      expect(r.status).toBe(200);
+      expect(((await r.json()) as any).commit.commit_id).toBe(commitId);
+    }
+  } finally { finalCommit = null; }
+  expect((await mountRow(mountId)).state).toBe('unmounted');
+  expect(await unmountsOf(sbx)).toBe(1);
+}, 30_000);
+
+dbTest('a detach refused because a file is open refuses the second one too, and the mount stays', async () => {
+  const { sbx, mountId, answers } = await twoDetaches('/drives/busy');
+  unmountFailure = { code: 'volume_busy', message: 'files are open', holders: [{ pid: 7, comm: 'sh' }] };
+  for (const r of await answers()) {
+    expect(r.status).toBe(409);
+    expect(await r.json()).toMatchObject({ code: 'volume_busy', holders: [{ pid: 7, comm: 'sh' }] });
+  }
+  expect(await mountRow(mountId)).toEqual({ state: 'mounted', unmounted_at: null });
+  expect(await unmountsOf(sbx)).toBe(1);
+}, 30_000);
+
+dbTest('a detach asked again, as a 503 says, goes to the host again', async () => {
+  const { sbx, mountId } = await mountedSandbox('/drives/again');
+  unmountFailure = { code: 'volume_unavailable', message: 'volume daemon unavailable on this host; the detach changed nothing' };
+  const first = await detach(sbx, '/drives/again');
+  expect(first.status).toBe(503);
+  expect(await first.json()).toMatchObject({ code: 'unavailable', retryable: true });
+  expect(await mountRow(mountId)).toEqual({ state: 'unmounting', unmounted_at: null });
+  expect((await detach(sbx, '/drives/again')).status).toBe(200);
+  expect(await unmountsOf(sbx)).toBe(2);
+  expect((await mountRow(mountId)).state).toBe('unmounted');
+}, 30_000);
+
+dbTest('the late word on a refused detach does not end the one sent after it', async () => {
+  const { sbx, mountId } = await mountedSandbox('/drives/late');
+  unmountFailure = { code: 'volume_busy', message: 'files are open', holders: [] };
+  completionLagMs = 400;
+  try {
+    const first = detach(sbx, '/drives/late');
+    while (!(await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${sbx} AND op = 'volume.unmount' AND status = 'failed'`).length) await Bun.sleep(10);
+    expect((await detach(sbx, '/drives/late')).status).toBe(200);
+    expect((await first).status).toBe(409);
+  } finally { completionLagMs = 0; }
+  expect(await unmountsOf(sbx)).toBe(2);
+  expect((await mountRow(mountId)).state).toBe('unmounted');
 }, 30_000);
 
 dbTest('the same failure answered as commit_failed parks the mount, and the retry sends nothing', async () => {
