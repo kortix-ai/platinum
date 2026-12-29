@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,6 +127,76 @@ func TestRepoTokenReachesGit(t *testing.T) {
 			}
 			if b, _ := json.Marshal(done); strings.Contains(string(b), "made-up-") {
 				t.Errorf("the answer has the token: %s", b)
+			}
+		})
+	}
+}
+
+// A cancel ends the wait for the token, whether it comes between two asks or while one is
+// not answered, or before the build has its slot: the slot is free for the next build.
+func TestCancelEndsTheWaitForARepoToken(t *testing.T) {
+	oldURL, oldHost, oldRoot, oldGate := cpURL, hostID, dataRoot, buildGate
+	t.Cleanup(func() { cpURL, hostID, dataRoot, buildGate = oldURL, oldHost, oldRoot, oldGate })
+	hostID, dataRoot = "host_t", t.TempDir()
+	t.Setenv("PT_BUILD_ROOTLESS", "0")
+	bin := t.TempDir()
+	for _, name := range []string{"podman", "sudo"} { // the prune after a build stays off this machine
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, when := range []string{"between two asks", "in an ask", "before its slot"} {
+		t.Run(when, func(t *testing.T) {
+			buildGate = make(chan struct{}, 1)
+			asked, ended := make(chan struct{}, 8), make(chan struct{})
+			cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				asked <- struct{}{}
+				if when == "in an ask" {
+					select {
+					case <-ended:
+					case <-r.Context().Done():
+					}
+				}
+				http.Error(w, `{"error":"no such build"}`, http.StatusNotFound)
+			}))
+			defer cp.Close()
+			cpURL = cp.URL
+			if when == "before its slot" {
+				buildGate <- struct{}{}
+			}
+			var err error
+			go func() {
+				defer close(ended)
+				_, err = buildTemplateFromGit(context.Background(), "tpl_w", "", "x", "https://git.invalid/a/b", "", "", "", "",
+					repoToken{askAs: "cmd_1"}, nil, nil, buildEnv{}, 0, 0, filepath.Join(t.TempDir(), "rootfs"))
+			}()
+			if when == "before its slot" {
+				for _, ok := buildWaits.Load("tpl_w"); !ok; _, ok = buildWaits.Load("tpl_w") {
+					time.Sleep(time.Millisecond)
+				}
+				cancelTemplateBuild("tpl_w")
+				<-buildGate
+			} else {
+				<-asked
+				time.Sleep(50 * time.Millisecond)
+				cancelTemplateBuild("tpl_w")
+			}
+			select {
+			case <-ended:
+			case <-time.After(time.Second):
+				t.Fatal("the build still waits, and has its slot")
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("it ended with %v", err)
+			}
+			if len(buildGate) != 0 {
+				t.Error("its slot is not free")
+			}
+			if _, still := buildWaits.Load("tpl_w"); still {
+				t.Error("the wait is still known")
 			}
 		})
 	}

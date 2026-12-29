@@ -885,6 +885,8 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if store == nil {
 		defer prunePodmanImages()
 	}
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	defer store.end()
@@ -894,7 +896,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	token, err := repoTok.get(ctx, templateID)
+	token, err := repoTok.get(asking, templateID)
 	if err != nil {
 		return err.Error(), err
 	}
