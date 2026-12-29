@@ -43,6 +43,8 @@ export interface McpServerConfig {
   name: string;
   url: string;
   headers?: Record<string, string>;
+  /** Its tools ask first unless this is always_allow. */
+  permission_policy?: PermissionPolicy;
 }
 
 export interface SkillConfig {

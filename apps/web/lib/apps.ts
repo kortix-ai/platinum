@@ -18,7 +18,9 @@ export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
-export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null };
+export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null;
+  /** The port the app listens on in place of its own, when that failed the health check. */
+  listens_on?: number };
 
 export type Deployment = {
   id: string; seq: number; status: string; source?: AppSource | null;

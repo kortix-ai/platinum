@@ -16,8 +16,10 @@ MARKERS = (
     'label:"Access",hint:',  # and the form for a new app
     "The app stops answering on it.",
     "Folder in the volume",
+    "From the Dockerfile",
     "Release command",
     "Start command",
+    '"Use port "',
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",
