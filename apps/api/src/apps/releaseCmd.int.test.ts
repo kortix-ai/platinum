@@ -887,7 +887,7 @@ describe('a control plane of its own', () => {
   dbTest('after the run was taken, before the command was sent: it is not run, and the release fails and says to look at the database', () =>
     killedAt('release:taken', async (a, d) => {
       expect(d.error).toMatchObject({ code: 'release_failed', step: 'release' });
-      expect(d.error.message).toBe('whether the release command finished is not known: its VM does not have it');
+      expect(d.error.message).toBe('whether the release command finished is not known: its VM does not say that it has it');
       expect(d.error.hint).toBe('It may have run. Look at what it changes, such as your database, before you deploy again: that runs it again.');
       expect((await rig.call('GET', `/${a.id}/deployments/${a.d}`)).body.release_cmd_may_have_run).toBe(true);
       expect(await logOf(a.id, a.d)).toContain('[release] outcome unknown');
@@ -908,7 +908,7 @@ describe('a control plane of its own', () => {
 
   dbTest('after the run was taken, and the VM is gone before another looks: how it ended is still not known, not that it never started', () =>
     killedAt('release:ran', async (_a, d) => {
-      expect([d.error.code, d.error.message, runs()]).toEqual(['release_failed', 'whether the release command finished is not known: the deploy stopped while it ran', 1]);
+      expect([d.error.code, d.error.message, runs()]).toEqual(['release_failed', 'whether the release command finished is not known: its VM does not say that it has it', 1]);
     }, (a) => pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = (SELECT release_sandbox_id FROM app_deployments WHERE id = ${a.d})`));
 
   dbTest('with a region\'s own grants, where the global tables are copies it may only read, a deploy runs its command and goes live', async () => {
