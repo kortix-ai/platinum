@@ -130,6 +130,23 @@ dbTest('a build that waited does not get a login that was taken away, or is for 
   await remove(b.id);
 });
 
+dbTest('back to a release whose login was dropped: the app has none, and an image that must be built again is not pulled without', async () => {
+  const a = await building();
+  rig.builds.set('*', { ms: 0 });
+  const first = await rig.ended(a.d);
+  expect([first.status, first.source]).toEqual(['live', { kind: 'image', image: IMAGE, username: 'robot' }]);
+  const moved = await rig.call('PATCH', `/${a.id}`, { source: { kind: 'image', image: 'other.example.com/acme/web:1' } });
+  expect((await rig.ended(moved.body.deployment?.id ?? (await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id)).status).toBe('live');
+  expect((await rig.app(a.id)).source).toEqual({ kind: 'image', image: 'other.example.com/acme/web:1' });
+  await pg`UPDATE templates SET state = 'failed' WHERE id = ${first.template_id}`;
+  const builds = async () => (await pg`SELECT count(*)::int AS n FROM templates WHERE org_id = ${rig.org}`)[0]!.n;
+  const before = await builds();
+  const back = await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: first.seq })).body.deployment.id);
+  expect(back.error).toMatchObject({ code: 'build_failed', message: `the login for ${NAME} was removed from the app`, hint: 'Save a login for the image, then deploy again.' });
+  expect([await builds(), (await rig.app(a.id)).source]).toEqual([before, { kind: 'image', image: IMAGE }]);
+  await remove(a.id);
+});
+
 dbTest('only a host that can pull with a login gets it, and one that lost the ability is not chosen', async () => {
   const { buildMoveTarget, afterRefusal } = await import('../buildScheduler');
   const { pickHealthyBuildHost } = await import('../api/templates');
@@ -148,9 +165,13 @@ dbTest('only a host that can pull with a login gets it, and one that lost the ab
   const a = await building(), c = await taken(a.template);
   const build = { orgId: rig.org, name: 'x', region: 'fr-par', payload: c.payload };
   expect(await buildMoveTarget(build, rig.host)).toBeNull();
-  // Refused by a host that was rolled back with the build in its queue: by its own words, and by podman's of the reference.
+  // Refused by a host that was rolled back with the build in its queue, in the words of each older agent: with a store of
+  // its own for an image but no login, with one for git and context builds only (both host-agent build_store.go), with none
+  // and so in podman's of the reference.
   const { hostRefusal, isTenantBuildFault, isTerminalBuildFailure } = await import('../buildRetry');
   expect(hostRefusal(c.payload, 'this host cannot pull an image with a login')).toBe(NO_LOGIN_HOST);
+  expect(hostRefusal(c.payload, 'only a git or a context build can have a store of its own (store "own")')).toBe(NO_LOGIN_HOST);
+  expect(hostRefusal({ store: 'own' }, 'only a git or a context build can have a store of its own (store "own")')).toBeNull();
   expect(hostRefusal(c.payload, 'exit status 125', `Error: parsing reference "${FENCE}${NAME}:1": invalid reference format`)).toBe(NO_LOGIN_HOST);
   expect(hostRefusal({ store: 'own' }, 'exit status 125', FENCE)).toBeNull();
   expect([isTenantBuildFault(NO_LOGIN_HOST), isTerminalBuildFailure(NO_LOGIN_HOST)]).toEqual([false, false]);
@@ -161,7 +182,10 @@ dbTest('only a host that can pull with a login gets it, and one that lost the ab
   // What the registry says is the owner's to mend, and the same on every host.
   await fails(c, `the registry refused the login for ${NAME}:1`);
   expect((await rig.ended(a.d)).error).toMatchObject({ message: `the registry refused the login for ${NAME}:1`, hint: 'Save a login for the image, then deploy again.' });
-  await remove(a.id);
+  const b = await building(), missing = `the registry has no image ${NAME}:1 for linux/amd64`;
+  await fails(await taken(b.template), missing);
+  expect((await rig.ended(b.d)).error).toMatchObject({ message: missing, hint: 'Check the repository, the tag or digest, and that there is an image for linux/amd64.' });
+  await remove(a.id); await remove(b.id);
 });
 
 dbTest('nothing keeps the password: a deploy that ran, one that failed, and all that was said and written', async () => {
