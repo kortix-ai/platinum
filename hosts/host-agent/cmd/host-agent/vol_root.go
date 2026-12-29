@@ -186,7 +186,7 @@ var hungStopCloseReserve = 3 * time.Second
 type hungStop struct {
 	budget, closeReserve time.Duration
 	kill                 func(sandboxID string) error
-	killKeepDisk         func(sandboxID string)
+	killKeepDisk         func(sandboxID string) error
 	commit               func(sandboxID string, budget, daemonWait time.Duration) map[string]bool
 	close                func(sandboxID string)
 }

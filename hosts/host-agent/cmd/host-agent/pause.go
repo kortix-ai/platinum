@@ -814,7 +814,9 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 	if err := writeDiskOnlyStopMeta(sandboxID, v, snapDir, cpu, ramMb, token); err != nil {
 		return err
 	}
-	stopVMKeepDisk(sandboxID)
+	if err := stopVMKeepDisk(sandboxID); err != nil {
+		return err // it may still write: not stopped, and its volumes stay open
+	}
 	volCloseAll(sandboxID, false)
 	_ = os.Remove(ondemandMarkerPath(v.jailDir)) // VM is down; provenance resets
 	// A PRIOR full stop may have uploaded snap refs to S3 and persisted the
@@ -862,15 +864,15 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 
 // rollBackStop abandons a stop whose VM is paused: resume it and fail with
 // cause, or, when the VM will not resume, tearDown and report the stop done.
-// A failed stop is reported as state "running"; a paused VM is not.
-func rollBackStop(sandboxID string, cause error, resume func() error, tearDown func()) error {
+// A failed stop is reported as state "running"; a paused VM is not, unless it
+// outlives its teardown too.
+func rollBackStop(sandboxID string, cause error, resume, tearDown func() error) error {
 	rerr := resume()
 	if rerr == nil {
 		return cause
 	}
 	log.Printf("[host-agent] sandbox %s: stop abandoned (%v) AND resume failed (%v); force-tearing down (disk kept)", sandboxID, cause, rerr)
-	tearDown()
-	return nil
+	return tearDown()
 }
 
 // stopWedgedDiskOnly force-tears-down a VM whose VMM stopped answering mid-stop
@@ -886,9 +888,9 @@ func rollBackStop(sandboxID string, cause error, resume func() error, tearDown f
 // IP exactly as it does for stopDiskOnly. A wedged CH may still be writing its
 // snapshot into the fresh dir until it is killed, so anything it left there is
 // swept afterwards.
-func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
+func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) error {
 	noteStopOutcomeIfUnset(sandboxID, stopPathWedgedVMM)
-	stopKilledDiskOnly(sandboxID, v, reason, token, currentHungStop().killKeepDisk, func() {
+	return stopKilledDiskOnly(sandboxID, v, reason, token, currentHungStop().killKeepDisk, func() {
 		// The VMM is gone: a crash-consistent final commit (no guest freeze; the
 		// journal is replayed in userspace), then the devices close.
 		volFinalCommitAndClose(sandboxID, false, false)
@@ -901,26 +903,31 @@ func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
 // and no memory image are tried: a memory image of a guest whose volumes cannot
 // freeze is not resumable anyway (51.158.248.126, 2026-10-30: 30 s of quiesce
 // and 60 s of volume_finish, then "its memory image will not be resumed").
-func stopHungDiskOnly(sandboxID string, v *vmEntry, why, token string) {
+func stopHungDiskOnly(sandboxID string, v *vmEntry, why, token string) error {
 	t0 := time.Now()
 	h := currentHungStop() // read once here: the close may outlive this call
 	deadline := t0.Add(h.budget)
 	noteStopOutcome(sandboxID, stopPathHung)
-	stopKilledDiskOnly(sandboxID, v, "the guest is not answering ("+why+"); stopped disk-only without a freeze or a memory image", token, h.killKeepDisk, func() {
+	err := stopKilledDiskOnly(sandboxID, v, "the guest is not answering ("+why+"); stopped disk-only without a freeze or a memory image", token, h.killKeepDisk, func() {
 		h.commitAndClose(sandboxID, deadline)
 	})
 	log.Printf("[perf] %s stop path=hung disk_only total=%dms", sandboxID, time.Since(t0).Milliseconds())
+	return err
 }
 
 // stopKilledDiskOnly kills the VM (disk kept), runs commitClose for its
-// volumes, and leaves the jail as a disk-only stop.
-func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, kill func(string), commitClose func()) {
+// volumes, and leaves the jail as a disk-only stop. A VM that outlives the kill
+// is not stopped: its volumes stay open, and the stop-meta stays for the start
+// after the host has ended it (endLater).
+func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, kill func(string) error, commitClose func()) error {
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	metaErr := errors.New("vm entry has no cpu/ram to cold-boot with")
 	if v.cpu > 0 && v.ramMb > 0 {
 		metaErr = writeDiskOnlyStopMeta(sandboxID, v, snapDir, v.cpu, v.ramMb, token)
 	}
-	kill(sandboxID)
+	if err := kill(sandboxID); err != nil {
+		return err
+	}
 	commitClose()
 	if metaErr != nil {
 		_ = os.RemoveAll(snapDir)
@@ -928,7 +935,7 @@ func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, kill
 		if perr := postStoppedWithoutSnapshot(sandboxID, reason+", so it was torn down without a snapshot"); perr != nil {
 			log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
 		}
-		return
+		return nil
 	}
 	keep := map[string]bool{"stop-meta.json": true, filepath.Base(snapshotIncarnationPath(snapDir)): true}
 	if ents, err := os.ReadDir(snapDir); err == nil {
@@ -947,6 +954,7 @@ func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, kill
 		log.Printf("[host-agent] sandbox %s: could not report the discarded memory image: %v", sandboxID, err)
 	}
 	log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (%s; force-torn down, disk kept)", sandboxID, reason)
+	return nil
 }
 
 // recoverMissingStopMeta turns a jail that holds a kept rootfs but no
@@ -1241,8 +1249,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	if hung, why := stopTakesHungPath(sandboxID, true); hung {
 		stopDiscardsMemory(sandboxID) // the hung path is disk-only already
 		timing.mode = "hung_disk_only"
-		stopHungDiskOnly(sandboxID, v, why, token)
-		return nil
+		return stopHungDiskOnly(sandboxID, v, why, token)
 	}
 
 	// CALLER'S WORD (stop_discard_memory.go): POST /stop {"memory":"discard"}.
@@ -1471,9 +1478,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return rollBackStop(sandboxID, cause, func() error {
 			_, err := resumeVM()
 			return err
-		}, func() {
-			stopWedgedDiskOnly(sandboxID, v, why+" and the VM could not be resumed (VMM wedged)", token)
+		}, func() error {
 			timing.mode = "disk_only"
+			return stopWedgedDiskOnly(sandboxID, v, why+" and the VM could not be resumed (VMM wedged)", token)
 		})
 	}
 
@@ -1485,8 +1492,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// 'stopped' instead of stranding 'stopping'. The disk is kept and the
 		// stop becomes disk-only, so the next /start cold-boots it.
 		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
-		stopWedgedDiskOnly(sandboxID, v, "the VM could not be paused (VMM wedged)", token)
-		return nil
+		return stopWedgedDiskOnly(sandboxID, v, "the VM could not be paused (VMM wedged)", token)
 	}
 	timing.begin("hypervisor_snapshot")
 	timing.mode = "memory_snapshot"
@@ -1498,10 +1504,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// the VM is wedged in a paused state: force it down rather than strand it.
 		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
-			stopWedgedDiskOnly(sandboxID, v, "the snapshot failed and the VM could not be resumed (VMM wedged)", token)
 			// What the stop kept is the disk: the [stop-timing] line says so.
 			timing.mode = "disk_only"
-			return nil
+			return stopWedgedDiskOnly(sandboxID, v, "the snapshot failed and the VM could not be resumed (VMM wedged)", token)
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)
 	}
@@ -1541,7 +1546,12 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	timing.begin("teardown")
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
-	stopVMKeepDisk(sandboxID)
+	//
+	// A hypervisor that outlives the kill does not undo this stop: the VM has
+	// been paused since before its image was taken and nothing resumes it, so it
+	// writes nothing any more and the image is complete. The host goes on ending
+	// it (endLater).
+	_ = stopVMKeepDisk(sandboxID)
 	timing.begin("volume_finish")
 	// The final commit of every frozen volume epoch, vol-meta.json for the
 	// resume, and the devices closed. Before the stop-snap upload below, which

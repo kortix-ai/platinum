@@ -960,8 +960,11 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 	// capture wakes up holding it (template_ip_claims.go).
 	claimTemplateIP(v.ip)
 
-	// Source no longer needed — kill it so its IP/TAP get released.
-	stopVM(sandboxID)
+	// Source no longer needed — kill it so its IP/TAP get released. The capture
+	// does not depend on it: the source is paused and all of it is copied. One
+	// that outlives the kill keeps its IP/TAP until the host has ended it
+	// (endLater).
+	_ = stopVM(sandboxID)
 
 	// Pull the just-written memory image into page cache so the FIRST fork
 	// doesn't fault its working set from disk (see warmSnapshotPageCache).

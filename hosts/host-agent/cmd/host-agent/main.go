@@ -3710,6 +3710,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// restoreVM kills the running guest. Its volumes commit first, while
 		// it can still freeze, and close; otherwise the guest's last writes
 		// die with it and the old devices stay open behind the new VM.
+		// They close before the kill, unlike in a restore from a backup: no other
+		// sandbox waits for them, and one that cannot be prepared again costs the
+		// sandbox no disk as long as restoreVM has not run. A guest that outlives
+		// the kill fails the restore.
 		if len(volSandboxMounts(p.SandboxID)) > 0 {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
@@ -4801,15 +4805,21 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-placing it where the cmd would have written. We pass the
 		// staged file path AS the templateRootfsPath so startVM clones from
 		// IT instead of the template's pristine image.
-		// A copy still running here commits its volumes before it goes away.
-		if len(volSandboxMounts(p.SandboxID)) > 0 {
-			volFinalCommitAndClose(p.SandboxID, true, false)
+		// A copy still running here commits its volumes before it goes away, and
+		// they close once it has.
+		volumes := len(volSandboxMounts(p.SandboxID)) > 0
+		if volumes {
+			volFinalCommit(p.SandboxID, true)
+			volHoldForTeardown(p.SandboxID)
 		}
 		if serr := stopVM(p.SandboxID); serr != nil { // safe even if not running
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup: %v", serr)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
+		}
+		if volumes {
+			volCloseAll(p.SandboxID, false)
 		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); verr != nil {
@@ -5150,6 +5160,7 @@ func handle(ctx context.Context, c hostCommand) {
 			stop = func() error { return stopRootVolume(p.SandboxID) }
 		}
 		stopErr := stop()
+		outcome := takeStopOutcome(p.SandboxID) // also of a stop that failed: the next one starts clean
 		// The hints were for this stop only, whichever path it took.
 		noteStopGuestHung(p.SandboxID, false)
 		noteStopDiscardMemory(p.SandboxID, false)
@@ -5199,7 +5210,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// stop's own answer says it rather than the next start (stop_memory.go).
 			// And how it stopped: stopPath, and saved (crash_consistent when the
 			// guest did not answer and CH was killed before the commit).
-			if r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), takeStopOutcome(p.SandboxID)); r != nil {
+			if r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), outcome); r != nil {
 				result = r
 			}
 		}
