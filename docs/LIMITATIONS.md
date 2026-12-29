@@ -300,12 +300,12 @@ This is the cross-host archive path. Cross-host fallout proven by
 
 ### B. `POST /v1/sandboxes/:id/migrate` (older, host-to-host rsync)
 
-1. Pause on source.
-2. Snapshot.
-3. rsync the snapshot dir to a *named* target (XFS reflinks are host-local,
-   so this is a full data copy).
-4. Restore on target with a fresh TAP/IP/MAC.
-5. Update `hostId`, push the new IP back to the guest via `reconfigure_net`.
+1. `POST /:id/stop` first: a running sandbox is refused (409). The stop makes
+   the snapshot.
+2. rsync the snapshot dir to a *named* target (XFS reflinks are host-local,
+   so this is a full data copy), and update `hostId`.
+3. `POST /:id/start` restores it on the target with a fresh TAP/IP/MAC and
+   pushes the new IP back to the guest via `reconfigure_net`.
 
 Useful when both hosts are online; redundant once the S3 offload path is in
 play. Will probably be deprecated in favour of (A).

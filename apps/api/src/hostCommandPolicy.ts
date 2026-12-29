@@ -1115,10 +1115,10 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { r
  * sized by ram_mb) and the staging-fenced ops (start, sized by disk_gb).
  *
  * Centralised here for the same reason the egress replay is: sandbox.stop is
- * enqueued from ~10 places — POST /:id/stop, POST /:id/pause, migrateSandbox's
- * source-side stop, the admin host-drain, the auto-stop reaper, the suspension
- * cleanup, and four reconciler convergence paths — and a fix that each of them
- * had to remember is a fix that the eleventh call site silently won't have.
+ * enqueued from ~10 places — POST /:id/stop, POST /:id/pause, the admin
+ * host-drain, the auto-stop reaper, the suspension cleanup, and four reconciler
+ * convergence paths — and a fix that each of them had to remember is a fix that
+ * the eleventh call site silently won't have.
  *
  * The read is a primary-key lookup on the sandbox we are already queueing a
  * command for, and it happens only for these ops, so no hot path (exec, files,

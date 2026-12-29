@@ -571,16 +571,6 @@ describe('the host formula this test mirrors has not moved', () => {
       .toContain('return mu.Unlock');
   });
 
-  test('the migration poll waits out the clone too, on a running-migrate', () => {
-    // Second place the clone moved into. migrateSandbox stops the sandbox and then
-    // polls for THIS stop's refs; the clone now runs inside that window, so the
-    // window has to cover it or the fast path loses to a timer and
-    // crossHostTransferRefusal throws (there is no rsync on this fleet).
-    const src = strippedSrc(join(import.meta.dir, 'migration.ts'));
-    expect(src, 'the running-migrate refs poll no longer budgets the staging clone')
-      .toContain('stageCloneBudgetS(sbx.diskGb)');
-  });
-
   test('the UNCENSORED clone measurement this budget is derived from still exists', () => {
     // main.go:2684 logs clone= on every successful backup. That line IS the data
     // source: it is what let the rate be re-derived from (disk_gb, clone ms) pairs

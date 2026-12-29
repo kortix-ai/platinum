@@ -753,7 +753,7 @@ describe('cross-host resume: another start or an archive beside the move', () =>
     let third = '', booked = -1;
     const move = beside({ after: async () => {
       hosts.push(third = await readyHost(fam));
-      await real(id, { targetHostId: third, keepStopped: true });
+      await real(id, { targetHostId: third });
       booked = (await hostAlloc(tgt)).cpu;
     } });
     const agent = fakeAgent(hosts, 'done');

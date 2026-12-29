@@ -11632,7 +11632,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // compat-refusal message. Tenants get seamless host moves via admin drain.
     if (auth?.role !== 'admin') return c.json({ error: 'forbidden — migration is an operator (admin) action' }, 403);
     const id = c.req.param('id');
-    const body = (await c.req.json().catch(() => null)) as { target_host_id?: string; keep_stopped?: boolean } | null;
+    const body = (await c.req.json().catch(() => null)) as { target_host_id?: string } | null;
     if (!body?.target_host_id) return c.json({ error: 'target_host_id required' }, 400);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -11645,8 +11645,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('migrate', 'the old host would keep a writer of the volume while the new one starts; stop the sandbox first, and its start re-places it when its host cannot take it');
       return err(c, e.status, e.code, e.message, e.extra);
     }
+    if (sbx.state !== 'stopped') {
+      return err(c, 409, 'sandbox_not_stopped', `only a stopped sandbox can be moved (this one is ${sbx.state}): stop a running one first, and start it again after the move`, { state: sbx.state });
+    }
     try {
-      const r = await migrateSandbox(id, { targetHostId: body.target_host_id, keepStopped: body.keep_stopped });
+      const r = await migrateSandbox(id, { targetHostId: body.target_host_id });
       await audit(auth, 'sandbox.migrate', id, c);
       return c.json(r);
     } catch (e: any) {
@@ -14791,7 +14794,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             try {
               // The start below follows: the source keeps its copy until the
               // target runs the box (relocationOrigin.ts).
-              await migrateSandbox(id, { targetHostId: target, keepStopped: true, keepSourceUntilRunning: true, claim: held });
+              await migrateSandbox(id, { targetHostId: target, keepSourceUntilRunning: true, claim: held });
               // The move leaves the box 'stopped', which anybody may start or archive:
               // the start below is published only on the row as the move left it. A visit
               // takes a new claim, under the same leave and as open to a Stop as the

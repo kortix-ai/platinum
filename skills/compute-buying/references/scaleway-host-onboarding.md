@@ -134,11 +134,12 @@ ssh -i ~/.ssh/pt-hosts-operator ubuntu@<public ip>
    set; `proxy_reachable` true; `regional_cache_enabled` true; `sealing_state` `trusted`; `vol_v`, `juicefs_volume_v`, `shared_volume_v` equal to the other hosts;
    `sandbox_count` above 0 once demand arrives. A new host has no templates and no warm
    snapshots, and the scheduler ranks locality first, so organic placement can take hours.
-   Prove placement directly: create a small `pt-base` sandbox, `POST
-   /v1/sandboxes/<id>/migrate {"target_host_id":"<new host id>"}` (admin token), run a
+   Prove placement directly: create a small `pt-base` sandbox, stop it, `POST
+   /v1/sandboxes/<id>/migrate {"target_host_id":"<new host id>"}` (admin token; 409 until
+   the stop's snapshot is in S3, send it again), start it, run a
    command in it, delete it. Then prove a real Kortix session: `kortix sessions new
-   --project <internal project> --wait --json`, migrate its sandbox (`sandbox_url` names the
-   `sbx_…` id) to the host, `kortix sessions chat <id> --prompt 'run uname -r …'`, and
+   --project <internal project> --wait --json`, move its sandbox (`sandbox_url` names the
+   `sbx_…` id) to the host the same way, `kortix sessions chat <id> --prompt 'run uname -r …'`, and
    `kortix sessions rm <id>`. node-7: migrated in 56 s, the agent ran the command and
    answered `6.8.0-88-generic`. Warm snapshots (`metadata.snapshotTemplates`) reach a new
    host minutes after its guest kernel matches; organic placements follow. `GET /internal/admin/capacity-plan.json`:
