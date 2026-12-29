@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Combobox } from '@/components/ui/combobox';
 import { errText, type App } from '@/lib/apps';
+import { allApps } from './all-apps';
 
 type KeyApp = Pick<App, 'id' | 'slug' | 'name'>;
 export type KeyApps = { list: KeyApp[] | null; error: string; load: () => void };
@@ -16,7 +17,7 @@ export function useKeyApps(api: any, on: boolean, who?: unknown): KeyApps {
   const [list, setList] = useState<KeyApp[] | null>(null), [error, setError] = useState('');
   const load = useCallback(() => {
     setError('');
-    api.get('/v1/apps', { quiet: true }).then((r: unknown) => setList(Array.isArray(r) ? r : []), (e: unknown) => setError(errText(e)));
+    allApps(api).then(setList, (e: unknown) => setError(errText(e)));
   }, [api]);
   useEffect(() => { setList(null); if (on) load(); }, [on, load, who]);
   return { list, error, load };

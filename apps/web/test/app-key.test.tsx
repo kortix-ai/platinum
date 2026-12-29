@@ -26,6 +26,9 @@ test('the apps are offered once they are there; none, and a list that failed, sa
     assert.equal(text(), 'app blog: read');
   });
   await mount({}, null, async ({ text, show, settle }) => { await show(<Form api={{ get: async () => [] }} />); await settle(); assert.match(text(), /You have no app yet/); });
+  // One that is not on the first page of the list has its name as well.
+  const pages = { get: async (p: string) => (p.includes('cursor=') ? { apps: APPS.slice(1), next_cursor: null } : { apps: APPS.slice(0, 1), next_cursor: 'c1' }) };
+  await mount({}, null, async ({ text, show, settle }) => { await show(<Form api={pages} />); await settle(); assert.equal(text(), 'app blog: read'); });
   let fails = true;
   const api = { get: async () => { if (fails) throw { body: { error: 'the platform is away' } }; return APPS; } };
   await mount({}, null, async ({ text, show, settle, press }) => {
