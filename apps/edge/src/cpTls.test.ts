@@ -135,7 +135,7 @@ let upgrades = 0;
 const wsEdge = Bun.serve<{}>({
   hostname: '127.0.0.1', port: 0, tls: { cert: host.certPem, key: host.keyPem },
   fetch(req, srv) { upgrades++; return srv.upgrade(req, { data: {} }) ? undefined : new Response('no', { status: 400 }); },
-  websocket: { message(ws, m) { ws.send(`echo:${m}`); } },
+  websocket: { message(ws, m) { if (m === 'flood') for (let i = 0; i < 40; i++) ws.send(new Uint8Array(100_000)); else ws.send(`echo:${m}`); } },
 });
 afterAll(() => wsEdge.stop(true));
 
@@ -155,6 +155,29 @@ test('the control plane\'s WebSocket leg: wss to the pinned certificate opens an
   for (let i = 0; i < 200 && !got.length; i++) await Bun.sleep(10);
   expect(got).toEqual(['echo:hello']);
   prepared.close(1000, 'done');
+});
+
+test('a client that is backed up and leaves: the TLS leg behind it closes and gives its memory back', async () => {
+  const budget = createWsBudget({ maxBytes: 64 * 1024 * 1024, maxPerSandboxBytes: 16 * 1024 * 1024 });
+  let gone = false;
+  const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({
+    ...o, socket: { ...o.socket, close(s, e) { gone = true; o.socket.close!(s, e); } },
+  })) as typeof Bun.connect;
+  const prepared = await prepareGuestWebSocket(
+    { hostname: '127.0.0.1', port: wsEdge.port!, pathAndQs: '/ws', headers: {}, tls: { ca: host.certPem, serverName: CP_TLS_NAME } },
+    LIMITS, { budget, sandboxKey: 's', connect, log: () => {} },
+  );
+  const { got, c } = client();
+  const send = c.send;
+  c.send = (d: any) => { send(d); return -1; };   // queued under backpressure: the leg stops reading the edge
+  prepared.attach(c as any);
+  (c.data.upstream as WebSocket).send('flood');
+  for (let i = 0; i < 200 && !got.length; i++) await Bun.sleep(10);
+  expect(got).toEqual(['bytes:100000']);
+  expect(budget.diagnostics().heldBytes).toBeGreaterThan(0);
+  prepared.close(1001, 'client left');
+  for (let i = 0; i < 200 && !gone; i++) await Bun.sleep(10);
+  expect({ gone, held: budget.diagnostics().heldBytes }).toEqual({ gone: true, held: 0 });
 });
 
 test('a certificate that is not the pin: refused before the WebSocket handshake is written', async () => {

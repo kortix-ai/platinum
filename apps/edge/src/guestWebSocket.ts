@@ -541,12 +541,17 @@ export function prepareGuestWebSocket(
       else terminal = { code, reason };
     };
     const relayToClient = (code: number, reason: string) => { const c = relayClose(code, reason); endClient(c.code, c.reason); };
+    // Bun (1.4.2) never closes a TLS socket that is paused when it is ended, and cannot
+    // cut it any more either: its descriptor and its charge stay. So read on first.
+    const endSocket = (g: Socket<GuestState>) => {
+      try { if (guestPaused) { guestPaused = false; g.resume(); } g.end(); } catch {}
+    };
     // Half-close once what is queued for the guest is written.
     const endGuest = () => {
       if (eof) return;
       const g = guest;
       if (!g) return;
-      if (g.data.queue.length === 0) { try { g.end(); } catch {} }
+      if (g.data.queue.length === 0) endSocket(g);
       else g.data.ending = true;
     };
     const finish = () => {
@@ -772,7 +777,7 @@ export function prepareGuestWebSocket(
             }
             st.queue.shift(); st.queued -= head.byteLength; hold(-head.byteLength);
           }
-          if (st.ending) { try { g.end(); } catch {} }
+          if (st.ending) endSocket(g);
         },
         close() {
           clearTimeout(tlsTimer);
