@@ -212,26 +212,34 @@ onLinux('one sandbox has used all that may be read at once: the other one is not
   expect(free).toBeLessThanOrEqual(13);
 });
 
+/** `n` connections one after the other. Each has 512 KiB for us at its end, and closes. How many of them were read? */
+function shortOnes(by: typeof endAfterDelivery, n: number, sandbox: string) {
+  let read = 0;
+  while (n--) {
+    let paused = false;
+    const nothing = () => {}, socket = { fd: 1, pause() { paused = true; }, resume: nothing, shutdown: nothing, end: nothing, terminate: nothing } as unknown as Socket<any>;
+    const e = by(socket, sandbox, 'reader');
+    if (!paused) { e.drop({ byteLength: READ_MAX } as Uint8Array); read++; }
+    e.closed();
+  }
+  return read;
+}
+
 onLinux('a sandbox that has used its part: what comes then is paused before its first read, so many short connections get no more than what fades', async () => {
   const { by, forward } = await byHand();
   for (const x of await ended(ALL_AT_ONCE / EACH_AT_ONCE + 1, { by })) x.e.drop(mib(10));
-  /** `n` connections one after the other. Each has 512 KiB for us at its end, and closes. */
-  const short = (n: number, sandbox: string) => {
-    let read = 0;
-    while (n--) {
-      let paused = false;
-      const nothing = () => {}, socket = { fd: 1, pause() { paused = true; }, resume: nothing, shutdown: nothing, end: nothing, terminate: nothing } as unknown as Socket<any>;
-      const e = by(socket, sandbox, 'reader');
-      if (!paused) { e.drop({ byteLength: READ_MAX } as Uint8Array); read += READ_MAX; }
-      e.closed();
-    }
-    return read;
-  };
-  expect(short(1000, 'a')).toBe(0);
-  expect(short(100, 'b')).toBe(100 * READ_MAX);
+  expect(shortOnes(by, 1000, 'a')).toBe(0);
+  expect(shortOnes(by, 100, 'b')).toBe(100);
   let read = 0;
-  for (let i = 0; i < 200; i++) { await forward(10); read += short(10, 'a'); }   // 2 s, 1,000 a second
-  expect(read).toBeLessThanOrEqual((2000 / STEP_MS + 1) * READ_MAX);
+  for (let i = 0; i < 200; i++) { await forward(10); read += shortOnes(by, 10, 'a'); }   // 2 s, 1,000 a second
+  expect(read).toBeLessThanOrEqual(2000 / STEP_MS + 1);
+});
+
+onLinux('sandboxes that do this one after the other: the second gets half of what the first one had, the third a third', async () => {
+  const { by, forward } = await byHand();
+  expect(['a', 'b', 'c'].map((sandbox) => shortOnes(by, 3000, sandbox))).toEqual([1, 2, 3].map((n) => Math.floor(ALL_AT_ONCE / n / READ_MAX) + 1));
+  await forward(100);   // what each of them had fades, so the third one is below its third again
+  expect(shortOnes(by, 3000, 'c')).toBeGreaterThan(0);
 });
 
 onLinux('two sandboxes for some seconds, the reads in any order: one floods and gets what is left, the other gets all it sends and keeps its sockets', async () => {
@@ -295,6 +303,15 @@ onLinux('two sandboxes, each far from its part, need more pauses than there are:
   for (const x of a) x.e.drop(mib(10.5));   // 346.5 MiB
   await Bun.sleep(50);
   expect([a, b].map((all) => all.filter((x) => x.gone).length)).toEqual([1, 0]);
+});
+
+onLinux('as many paused sockets of each sandbox: the one that has sent more pays, not the one of the largest socket', async () => {
+  const { by } = await byHand(), [a, b, c] = await Promise.all([['a', 32], ['b', 32], ['c', 1]].map(([sandbox, n]) => ended(n as number, { by, sandbox: sandbox as string })));
+  for (const x of a!) x.e.drop(mib(11));
+  for (const [i, x] of b!.entries()) x.e.drop(mib(i ? 10.5 : 12));
+  c![0]!.e.drop(mib(10.5));
+  await Bun.sleep(50);
+  expect([a, b, c].map((all) => all!.filter((x) => x.gone).length)).toEqual([1, 0, 0]);
 });
 
 onLinux('only so many sockets wait, a quarter of them for one sandbox, whatever its ports: one more is closed at once, and there is room again when the others have closed', async () => {
