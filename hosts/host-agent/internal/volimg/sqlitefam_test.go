@@ -35,6 +35,9 @@ func TestSQLiteSame(t *testing.T) {
 		{"a journal with a zeroed header is not hot", SQLiteFiles{DB: f("rb-rolled.db"), Journal: mangle("rb.db-journal", func(b []byte) []byte { clear(b[:28]); return b })}, SQLiteFiles{DB: f("rb-rolled.db")}, true},
 		{"a WAL cut mid-frame loses its last commit", SQLiteFiles{DB: f("wal.db"), WAL: mangle("wal.db-wal", func(b []byte) []byte { return b[:len(b)-10] })}, SQLiteFiles{DB: f("wal-ckpt.db")}, false},
 		{"a WAL with a bad checksum loses its last commit", SQLiteFiles{DB: f("wal.db"), WAL: mangle("wal.db-wal", func(b []byte) []byte { b[len(b)-1] ^= 0xff; return b })}, SQLiteFiles{DB: f("wal-ckpt.db")}, false},
+		{"a WAL alone that holds every page is not the database that follows", SQLiteFiles{WAL: f("wal.db-wal")}, SQLiteFiles{DB: f("wal.db"), WAL: f("wal.db-wal")}, false},
+		{"nor is one beside an empty file", SQLiteFiles{DB: &BytesFile{}, WAL: f("wal.db-wal")}, SQLiteFiles{DB: f("wal.db"), WAL: f("wal.db-wal")}, false},
+		{"a database whose file goes, not its content, is the same", SQLiteFiles{DB: f("wal.db"), WAL: f("wal.db-wal")}, SQLiteFiles{WAL: f("wal.db-wal")}, true},
 		{"files that are not SQLite are never the same", SQLiteFiles{DB: &BytesFile{Data: []byte("hello")}}, SQLiteFiles{DB: &BytesFile{Data: []byte("hello")}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -119,12 +119,18 @@ type SQLiteFiles struct {
 // ErrNotSQLite: the files do not read as one SQLite database.
 var ErrNotSQLite = errors.New("volimg: not a sqlite database")
 
-// SQLiteSame reports whether two versions of a database hold the same
-// committed content: the database with its WAL's committed frames applied,
-// or with its hot journal rolled back. A connection that opens one version
-// and checkpoints or rolls back produces the other. Files that do not parse
-// as SQLite (or use a feature this does not model) are never the same.
+// SQLiteSame reports whether version b of a database holds the same committed
+// content as version a, the one before it: the database with its WAL's
+// committed frames applied, or with its hot journal rolled back. A connection
+// that opens one version and checkpoints or rolls back produces the other.
+// Files that do not parse as SQLite (or use a feature this does not model) are
+// never the same. Nor is b when it brings the database file that a lacks: a WAL
+// or journal can hold every page, but SQLite reads none of them without the
+// file. It makes an empty database, and deletes the log.
 func SQLiteSame(a, b SQLiteFiles) (bool, error) {
+	if noFile(a.DB) && !noFile(b.DB) {
+		return false, nil
+	}
 	va, err := sqliteView(a)
 	if errors.Is(err, ErrNotSQLite) {
 		return false, nil
@@ -156,6 +162,9 @@ func SQLiteSame(a, b SQLiteFiles) (bool, error) {
 	}
 	return true, nil
 }
+
+// noFile: SQLite takes an empty database file for a new database.
+func noFile(f SQLiteFile) bool { return f == nil || f.Size() == 0 }
 
 // SQLiteImage is a database's committed content as one self-contained
 // database file: its WAL's committed frames applied, or its hot journal
