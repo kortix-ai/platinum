@@ -242,7 +242,40 @@ func swapSome(r req, w *fileWatch, files []fileSwap, out []string) {
 	}
 	for _, x := range wait {
 		out[at[x]] = x.finish(w)
+	}
+	writeFolders(wait)
+	for _, x := range wait {
 		x.d.close()
+	}
+}
+
+// writeFolders has the new names outlast a power cut. A program that writes
+// into a file just put in place and calls fdatasync is told that this is safe,
+// but fdatasync does not write the folder: the cut would bring back the file
+// that was there before. A disk that takes longer than swapFor is not waited
+// for, and an error is left to that program's own fsync.
+func writeFolders(files []*swap) {
+	var folders []*os.File
+	seen := map[string]bool{}
+	for _, x := range files {
+		if dir := filepathDir(x.Path); !seen[dir] {
+			seen[dir] = true
+			if f, err := openFolder(x.d); err == nil {
+				folders = append(folders, f)
+			}
+		}
+	}
+	done, write := make(chan struct{}), syncFolder
+	go func() {
+		defer close(done)
+		for _, f := range folders {
+			_ = write(f)
+			f.Close()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(swapFor):
 	}
 }
 
