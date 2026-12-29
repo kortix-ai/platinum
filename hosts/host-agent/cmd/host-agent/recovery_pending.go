@@ -606,6 +606,9 @@ func pendingRetryOnce(budget time.Duration) {
 			return
 		}
 		n := bumpPendingAttempts(id)
+		if n == 0 {
+			return // a stop or delete has it
+		}
 		if !recovery.PendingExpired(time.Since(p.firstSeen)) {
 			log.Printf("[recover-retry] %s still unreachable (attempt %d, budget %s, held %s): %v",
 				id, n, budget, time.Since(p.firstSeen).Round(time.Second), err)

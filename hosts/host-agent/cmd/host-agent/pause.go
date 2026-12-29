@@ -1811,20 +1811,6 @@ func clearStaleSnapRefs(sandboxID, why string, captureToken ...string) {
 // memory image), so a later /start fails cleanly rather than resuming garbage.
 // Idempotent + fail-safe: every step is best-effort; a missing pid / already-dead
 // CH / absent tap all no-op.
-// closeVolumesOfKilledVM commits and closes what a VM left open that a stop
-// killed unpaused: nobody else would before the agent's next start. Not when a
-// start had the sandbox first: the open mounts are its own by then.
-func closeVolumesOfKilledVM(sandboxID string) {
-	unlock := lockSnapLifecycle(sandboxID)
-	defer unlock()
-	vmsMu.Lock()
-	_, started := vms[sandboxID]
-	vmsMu.Unlock()
-	if !started {
-		volFinalCommitAndClose(sandboxID, false, false)
-	}
-}
-
 // stampForceTerminatedStop makes the jail's local stop capture describe the
 // stop that just force-terminated a wedged hypervisor. That stop completes as
 // 'stopped' with its own command id as the row's capture token, but it wrote
@@ -1914,6 +1900,20 @@ func forceKillUntracked(sandboxID string, held *pendingVM) error {
 	_ = os.Remove(ondemandMarkerPath(jailDir))
 	log.Printf("[host-agent] sandbox %s force-terminated wedged CH (tap=%q ip=%q released, disk kept)", sandboxID, vm.tap, vm.ip)
 	return nil
+}
+
+// closeVolumesOfKilledVM commits and closes what a VM left open that a stop
+// killed unpaused: nobody else would before the agent's next start. Not when a
+// start had the sandbox first: the open mounts are its own by then.
+func closeVolumesOfKilledVM(sandboxID string) {
+	unlock := lockSnapLifecycle(sandboxID)
+	defer unlock()
+	vmsMu.Lock()
+	_, started := vms[sandboxID]
+	vmsMu.Unlock()
+	if !started {
+		volFinalCommitAndClose(sandboxID, false, false)
+	}
 }
 
 // holdGuestIPForSurvivingCH keeps a guest address reserved when the hypervisor
