@@ -299,6 +299,9 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 	for i, s := range steps {
 		n, err := tr.step(i, s)
 		reqs = append(reqs, n)
+		if err == nil && s.failAt > 0 && s.refused { // what it left behind
+			_, err = tr.step(-1, step{who: s.who, do: "read", n: 1 << 30})
+		}
 		if err != nil {
 			return reqs, fmt.Errorf("step %d, %v: %w", i+1, s, err)
 		}
