@@ -125,6 +125,14 @@ export const BUILD_SECRET_PAYLOAD_FIELDS = ['token', 'tokenSealed', 'buildEnv'] 
 export const ENDED_PAYLOAD_SQL = sql`CASE WHEN op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND NOT payload ? 'appId'
   THEN payload${sql.join(BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql.raw(` - '${f}'`)), sql``)} ELSE payload END`;
 
+/**
+ * When a command's run began, for what a build is billed that its host did not report on: null when it did not.
+ * A host that asks for the build's token (buildToken.ts) does nothing for the build before it has it. The two fields
+ * read here stay in the payload when it ends, so the UPDATE that ends it can return this.
+ */
+export const RUN_BEGAN_SQL = sql`CASE WHEN NOT payload ? 'tokenGiven' THEN picked_at
+  WHEN payload->>'tokenGiven' = extract(epoch FROM picked_at)::text THEN to_timestamp((payload->>'givenAt')::float8) END`;
+
 // Parse an integer env var SAFELY: reject NaN / non-finite / out-of-range and
 // fall back to the default with a warning, instead of silently propagating a NaN
 // into a SQL interval (`NaN seconds`) or a negative retry budget.

@@ -1,5 +1,5 @@
 import { sql, type SQL } from 'drizzle-orm';
-import { ENDED_PAYLOAD_SQL } from './buildOps';
+import { ENDED_PAYLOAD_SQL, RUN_BEGAN_SQL } from './buildOps';
 import { dbControl as db } from './db/client';
 import { hostCommands } from './db/schema';
 import { GPU_BOOT_OPS } from './gpu';
@@ -29,9 +29,9 @@ export async function reapExpiredHostCommands() {
            finished_at = NOW(), attempts = attempts + 1
      WHERE status = 'in_progress'
        AND COALESCE(picked_at, created_at) < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
-     RETURNING id, op, sandbox_id, picked_at, payload
+     RETURNING id, op, sandbox_id, ${RUN_BEGAN_SQL} AS began, payload
   `);
-  // picked_at + payload ride along so the reconciler can bill a stalled template
+  // began + payload ride along so the reconciler can bill a stalled template
   // build for the CPU it burned before it was terminalized here (buildMetering.ts
   // via reconciler §3.1). A non-build command carries them harmlessly.
   return { retried, expired };
@@ -105,7 +105,7 @@ export async function releasePreviousAgentClaims(hostId: string) {
   `);
   const failed = await db.execute(sql`
     UPDATE ${hostCommands}
-       SET status = 'failed',
+       SET status = 'failed', payload = ${ENDED_PAYLOAD_SQL},
            error_message = COALESCE(error_message, '') || ' [reconcile: the host agent restarted while it held this command; it never finished]',
            finished_at = NOW(), attempts = attempts + 1
      WHERE host_id = ${hostId}

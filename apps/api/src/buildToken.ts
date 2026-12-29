@@ -8,9 +8,9 @@ import { z } from 'zod';
 import { db } from './db/client';
 import { decrypt, encrypt, type EncryptedSecret } from './secrets';
 
-/** The fields of a git build's command that say its token, for a host that asks for it or not. */
-export const tokenPayload = (token: string | undefined, asked: boolean): { token: string; tokenSealed?: EncryptedSecret } =>
-  (token && asked ? { token: '', tokenSealed: encrypt(token) } : { token: token ?? '' });
+/** The fields of a git build's command that say its token, for a host that asks for it or not. `tokenGiven` is the run that was told it, '' for none yet. */
+export const tokenPayload = (token: string | undefined, asked: boolean): { token: string; tokenSealed?: EncryptedSecret; tokenGiven?: string } =>
+  (token && asked ? { token: '', tokenSealed: encrypt(token), tokenGiven: '' } : { token: token ?? '' });
 
 /** The token a build's host was told, to be masked in what it says: '' when it was told none, null when it was and it cannot be read any more. */
 export function tokenOf(payload: unknown): string | null {
@@ -23,7 +23,7 @@ function opened(sealed: EncryptedSecret): string | null {
 }
 
 const AskZ = z.object({ commandId: z.string().min(1).max(64) }).strict();
-const refused = (error: string, code: string) => ({ status: 409, body: { error, code } });
+export const refused = (error: string, code: string) => ({ status: 409, body: { error, code } });
 
 /**
  * The token of the build that `hostId` runs, once for each run of the command. A 409 is final, and the host says it as
@@ -48,7 +48,7 @@ export async function buildToken(hostId: string, asked: unknown): Promise<{ stat
     }
     const token = opened(run.sealed);
     if (!token) return refused('the token of the repository that this build was queued with cannot be read any more: start the build again', 'token_unreadable');
-    await tx.execute(sql`UPDATE host_commands SET payload = payload || jsonb_build_object('tokenGiven', extract(epoch FROM picked_at)::text) WHERE ${its}`);
+    await tx.execute(sql`UPDATE host_commands SET payload = payload || jsonb_build_object('tokenGiven', extract(epoch FROM picked_at)::text, 'givenAt', extract(epoch FROM clock_timestamp())) WHERE ${its}`);
     return { status: 200, body: { token } };
   });
 }

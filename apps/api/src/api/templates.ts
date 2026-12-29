@@ -27,7 +27,7 @@ import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { COUNTS_IN_TEMPLATE_LIMIT, REBUILD_BACKOFF_MS, markRebuilt, rebuildOf, rebuildRefused, rebuildWaits, type Rebuild } from '../contractRebuild';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, ENDED_PAYLOAD_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, ENDED_PAYLOAD_SQL, HOST_BUILD_SLOTS_SQL, RUN_BEGAN_SQL } from '../buildOps';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { SANDBOX_PINS_TEMPLATE_AGAINST_DELETE } from '../templatePins';
@@ -1123,7 +1123,7 @@ export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 
      WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
        AND payload->>'templateId' = ${tpl.id}
        AND status IN ('pending', 'in_progress') AND finished_at IS NULL
-     RETURNING id, op, host_id, picked_at`) as any[];
+     RETURNING id, op, host_id, ${RUN_BEGAN_SQL} AS began`) as any[];
   for (const cmd of ended) {
     const hostId = cmd.host_id ?? tpl.hostId;
     if (hostId) await enqueueHostCommand({ hostId, sandboxId: null, op: 'template.build_cancel', payload: { templateId: tpl.id } });
@@ -1132,16 +1132,17 @@ export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 
     // the /commands/complete ratify path (hosts.ts) only meters ready /
     // tenant-fault builds, and the finished_at we just set makes a late
     // completion a no-op there. Only a build that was picked up (a never-claimed
-    // 'pending' one burned nothing). Wall-clock picked_at→now; no host-reported
+    // 'pending' one, or one that still waits for its token, burned nothing:
+    // RUN_BEGAN_SQL). Wall-clock from there to now; no host-reported
     // active window survives the kill, so wall-clock stands, exactly as it does
     // for an agent too old to report one. Idempotent on the command id, so a
     // concurrent ratify/stall meter never double-bills. Fired off the response
     // path (like ratify): a metering slip must not fail a cancel the user asked for.
-    if (cmd.picked_at) {
+    if (cmd.began) {
       void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
         commandId: cmd.id, op: cmd.op, templateId: tpl.id,
         orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
-        pickedAt: new Date(cmd.picked_at), finishedAt: new Date(), outcome: 'cancelled',
+        pickedAt: new Date(cmd.began), finishedAt: new Date(), outcome: 'cancelled',
       })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
     }
   }

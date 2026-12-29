@@ -55,7 +55,7 @@ dbTest('the host that runs the build is told the token, once a run, and nobody e
   await asks(rig.host, true);
   const pat = `pat-${crypto.randomUUID()}`, a = await building(pat);
   const [waiting] = await commandsOf(a.template);
-  expect(waiting.payload).toMatchObject({ token: '', tokenSealed: { n: expect.any(String), c: expect.any(String) } });
+  expect(waiting.payload).toMatchObject({ token: '', tokenGiven: '', tokenSealed: { n: expect.any(String), c: expect.any(String) } });
   expect(JSON.stringify(waiting.payload)).not.toContain(pat);
 
   const c = await taken(a.template);
@@ -141,7 +141,7 @@ dbTest('a host that does not ask gets the token with the command, and no build t
 });
 
 dbTest('a build that is no app\'s keeps no token once it has ended, however it ended', async () => {
-  const { reapExpiredHostCommands } = await import('../hostCommandReaper');
+  const { reapExpiredHostCommands, releasePreviousAgentClaims } = await import('../hostCommandReaper');
   const { endBuildCommands } = await import('../api/templates');
   const { tokenPayload } = await import('../buildToken');
   const pat = `pat-${crypto.randomUUID()}`;
@@ -153,7 +153,7 @@ dbTest('a build that is no app\'s keeps no token once it has ended, however it e
       return { id, template, payload: async () => (await pg`SELECT status, payload FROM host_commands WHERE id = ${id}`)[0]! };
     };
     const reported = await queue(), cancelled = await queue();
-    const kept = { status: 'failed', payload: { templateId: expect.any(String), repo: 'https://github.com/acme/x' } };
+    const kept = { status: 'failed', payload: { templateId: expect.any(String), repo: 'https://github.com/acme/x', ...(asked ? { tokenGiven: '' } : {}) } };
     expect((await complete({ id: reported.id, payload: { templateId: reported.template } }, 'git clone failed')).status).toBe(200);
     expect(await reported.payload()).toEqual(kept);
     await endBuildCommands({ id: cancelled.template, hostId: rig.host, orgId: rig.org, createdBy: null });
@@ -163,6 +163,11 @@ dbTest('a build that is no app\'s keeps no token once it has ended, however it e
     await reapExpiredHostCommands();
     expect(await lost.payload()).toEqual(kept);
     expect((await apps.payload()).payload).toMatchObject(tokenPayload(pat, asked).tokenSealed ? { tokenSealed: expect.any(Object) } : { token: pat });
-    await pg`DELETE FROM host_commands WHERE id IN (${reported.id}, ${cancelled.id}, ${lost.id}, ${apps.id})`;
+    // Its host's agent restarted, and it has no other try.
+    const restarted = await queue();
+    await pg`UPDATE host_commands SET acked_at = now(), attempts = 2, max_attempts = 1 WHERE id = ${restarted.id}`;
+    await releasePreviousAgentClaims(rig.host);
+    expect(await restarted.payload()).toEqual(kept);
+    await pg`DELETE FROM host_commands WHERE id IN (${reported.id}, ${cancelled.id}, ${lost.id}, ${restarted.id}, ${apps.id})`;
   }
 });
