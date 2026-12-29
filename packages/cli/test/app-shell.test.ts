@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 const OPENED = { type: 'opened', vm: 'sbx_a', other_vms: 0, deployment: 'dpl_a', release: 12 };
-let server: ReturnType<typeof Bun.serve>, asked: string[] = [], typed = '';
+let server: ReturnType<typeof Bun.serve>, asked: string[] = [], typed = '', busy = false;
 
 beforeAll(() => {
   server = Bun.serve<{ app: string }, never>({
@@ -25,10 +25,17 @@ beforeAll(() => {
         ws.send(new TextEncoder().encode('$ '));
         if (ws.data.app === 'app_replaced') { ws.send(JSON.stringify({ type: 'ended', reason: 'replaced', release: 13 })); ws.close(1000); }
         if (ws.data.app === 'app_revoked') { ws.send(JSON.stringify({ type: 'ended', reason: 'access' })); ws.close(1000); }
+        if (ws.data.app === 'app_failed') ws.close(1011, 'no host');
+        if (ws.data.app === 'app_restarts') ws.close(1012, 'server restarting');
+        if (ws.data.app === 'app_lost') ws.terminate();
         if (ws.data.app === 'app_later') { ws.send(JSON.stringify({ type: 'ended', reason: 'something new' })); ws.close(1000); }
       },
       message(ws, m) {
-        typed += typeof m === 'string' ? m : new TextDecoder().decode(m);
+        const text = typeof m === 'string' ? m : new TextDecoder().decode(m);
+        typed += text;
+        // As a terminal does: a Ctrl-D that comes while a command runs is lost to the shell.
+        if (text.includes('sleep')) { busy = true; setTimeout(() => { busy = false; ws.send(new TextEncoder().encode('finished\n$ ')); }, 3_500); }
+        else if (text === '\x04' && !busy && typed.includes('sleep')) ws.close(1000);
         if (typed.includes('exit')) { ws.send(new TextEncoder().encode('bye')); ws.close(1000); }
       },
     },
@@ -64,6 +71,34 @@ test('when the app ends it, it says why and does not exit as if the shell had', 
   const later = await pt(['app_later']);
   expect([later.code, later.err.includes('the shell has ended: the app no longer uses the VM')]).toEqual([1, true]);
 }, 30_000);
+
+test('what is piped into it is waited for to its end, also when a command takes its time', async () => {
+  const at = Date.now(), r = await pt(['app_a'], 'sleep 3; echo finished');
+  expect([r.code, r.out, Date.now() - at >= 3_500]).toEqual([0, '$ finished\n$ ', true]);
+  // The last line had no newline.
+  expect(typed.startsWith('sleep 3; echo finished\n\x04')).toBe(true);
+}, 30_000);
+
+test('a shell that did not end by itself is an error, and it says what happened', async () => {
+  const of = async (app: string) => { const r = await pt([app]); return [r.code, r.err.trimEnd().split('\n').at(-1)]; };
+  expect(await of('app_lost')).toEqual([1, '✗ the connection was lost, and what ran in the shell may have been cut off']);
+  expect(await of('app_restarts')).toEqual([1, '✗ the API restarted, and the shell ended with it']);
+  expect(await of('app_failed')).toEqual([1, '✗ the shell was cut off: no host']);
+}, 30_000);
+
+test('a terminal has its settings back when the shell is over, after an error too', async () => {
+  for (const [app, code] of [['app_a', 0], ['app_failed', 1], ['app_lost', 1], ['app_replaced', 1]] as const) {
+    let raw = false, sent = false;
+    const flags = (t: Bun.Terminal) => [t.inputFlags, t.outputFlags, t.localFlags, t.controlFlags];
+    const p = Bun.spawn([process.execPath, MAIN, 'app', 'shell', app], {
+      env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test_key', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' },
+      terminal: { data(t) { raw ||= String(flags(t)) !== String(before); if (raw && !sent) { sent = true; t.write('exit\r'); } } },
+    });
+    const before = flags(p.terminal!);
+    expect([app, await p.exited, raw || app !== 'app_a', flags(p.terminal!)]).toEqual([app, code, true, before]);
+    p.terminal!.close();
+  }
+}, 40_000);
 
 test('no shell, and why', async () => {
   for (const [args, says] of [
