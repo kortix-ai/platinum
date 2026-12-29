@@ -341,6 +341,9 @@ func forgetSandboxDiskLimits(id string) {
 // the guest budget and the tc classes set the rate, so an org cap only lowers it.
 func vmRateLimitsFor(sandboxID string) vmRateLimits {
 	l := vmRateLimitsFromEnv()
+	if isBuildVM(sandboxID) {
+		l.DiskMBps, l.DiskIOPS = buildVMDiskMBps, buildVMDiskIOPS
+	}
 	if o, ok := sandboxDiskOverride(sandboxID); ok {
 		if o.MBps > 0 {
 			l.DiskMBps = o.MBps

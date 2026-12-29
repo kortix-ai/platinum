@@ -25,7 +25,7 @@ RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
  && apt-get -qq update \
  && apt-get -qq -y install --no-install-recommends \
       podman buildah crun netavark aardvark-dns uidmap iptables nftables \
-      e2fsprogs file git python3-minimal tar xz-utils zstd \
+      e2fsprogs file git python3 tar xz-utils zstd \
       iproute2 iputils-ping kmod procps >/dev/null \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log
 

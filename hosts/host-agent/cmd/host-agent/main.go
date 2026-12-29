@@ -1571,6 +1571,7 @@ func main() {
 	// so uncapped buildah I/O can't starve the boot's virtio-blk reads (the
 	// new-project first-session failure, 2026-07-08). See buildio.go.
 	go func() { defer guard("buildPauseWatcher"); runBuildPauseWatcher() }()
+	go func() { defer guard("buildVMCheck"); checkBuildVMAtStart(ctx) }()
 
 	// 5. Command poll loop
 	go func() {
@@ -1724,7 +1725,7 @@ func runSelfTestAndMarkReady() error {
 
 func register() (string, error) {
 	cpu, ram, disk := hostCapacity()
-	ram -= gpuScrubReserveMb()
+	ram -= gpuScrubReserveMb() + buildVMReserveMb()
 	body := map[string]any{
 		"id":              hostID,
 		"region":          region,

@@ -67,7 +67,7 @@ var ownStoreConf = "/etc/pt-builder/own-store.conf"
 
 // ownStoreCapability is ownStoreWireVersion on a host set up for it, else 0.
 func ownStoreCapability() int {
-	if !buildRootless() || !useBuildSlice() {
+	if buildInVM() || !buildRootless() || !useBuildSlice() {
 		return 0
 	}
 	if _, err := os.Stat(ownStoreConf); err != nil {

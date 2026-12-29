@@ -296,6 +296,9 @@ func sizeFlags(sizeMb, maxSizeMb int) []string {
 // whose login the pull needs, or "" (registry_login.go).
 func buildTemplateFromImage(ctx context.Context, templateID, templateName, image, entrypoint, loginOf string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	defer store.end()
+	if err := buildsBesideVMs(); err != nil {
+		return err.Error(), err
+	}
 	// Runtime brick-guard: heal the canonical guest-kernel modules dir before
 	// the build shells out. If it can't, refuse loudly here rather than let
 	// template-from-docker.sh ship (or the script's own guard hard-fail with a
@@ -403,6 +406,9 @@ func kernelModuleProfileFromSteps(steps []map[string]any) (string, error) {
 }
 
 func buildTemplateFromSpec(templateID, cacheScope, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	if err := buildsBesideVMs(); err != nil {
+		return err.Error(), err
+	}
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
@@ -669,6 +675,9 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
 func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name, contextS3Key, dockerfile, entrypoint string, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	if err := buildsBesideVMs(); err != nil {
+		return err.Error(), err
+	}
 	// Prune the just-built aec-build/* image (+ any other unused images) once the
 	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
 	// This is the kortix-default base build path. Deferred BEFORE the slot
@@ -874,6 +883,9 @@ func missingDockerfile(dfPath, name, where string) error {
 // Railpack (build_railpack.go). Everything from the podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
 func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile string, repoTok repoToken, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	if err := buildsBesideVMs(); err != nil {
+		return err.Error(), err
+	}
 	if railpack != nil && (dockerfile == railpackFence || dockerfile == railpackTrialFence) {
 		dockerfile = ""
 	}
