@@ -475,6 +475,7 @@ const SHELL_ENDED: Record<string, (release: number | null, now?: number) => stri
   vm_replaced: () => 'the app goes on in another VM than the one this shell was in',
   sleeping: () => 'the app fell asleep: nobody visited it, and nothing was typed here',
   stopped: () => 'the app was stopped', deleted: () => 'the app was deleted', vm_down: () => 'the VM this shell was in is down',
+  access: () => 'the key or account it was opened with may not open one any more',
 };
 const shell = defineCommand({
   meta: {
@@ -503,7 +504,7 @@ const shell = defineCommand({
         }
         if (n.type !== 'ended') return null;
         const why = SHELL_ENDED[n.reason]?.(release, n.release) ?? 'the app no longer uses the VM this shell was in';
-        return { line: paint.yellow('•') + ` the shell has ended: ${why}` + (n.reason === 'deleted' || n.reason === 'stopped' ? '' : paint.dim(`   (${again})`)), code: 1 };
+        return { line: paint.yellow('•') + ` the shell has ended: ${why}` + (['access', 'deleted', 'stopped'].includes(n.reason) ? '' : paint.dim(`   (${again})`)), code: 1 };
       },
     });
   }, { resourceIds: false })(c),

@@ -24,6 +24,7 @@ beforeAll(() => {
         ws.send(JSON.stringify(ws.data.app === 'app_several' ? { ...OPENED, other_vms: 2 } : OPENED));
         ws.send(new TextEncoder().encode('$ '));
         if (ws.data.app === 'app_replaced') { ws.send(JSON.stringify({ type: 'ended', reason: 'replaced', release: 13 })); ws.close(1000); }
+        if (ws.data.app === 'app_revoked') { ws.send(JSON.stringify({ type: 'ended', reason: 'access' })); ws.close(1000); }
         if (ws.data.app === 'app_later') { ws.send(JSON.stringify({ type: 'ended', reason: 'something new' })); ws.close(1000); }
       },
       message(ws, m) {
@@ -57,6 +58,8 @@ test('when the app ends it, it says why and does not exit as if the shell had', 
   const r = await pt(['app_replaced']);
   expect([r.code, r.out]).toEqual([1, '$ ']);
   expect(r.err).toContain('the shell has ended: release 13 is live now, and this was a shell in release 12   (pt app shell app_replaced)');
+  const revoked = await pt(['app_revoked']);
+  expect([revoked.code, revoked.err.trimEnd().endsWith('the shell has ended: the key or account it was opened with may not open one any more')]).toEqual([1, true]);
   // A reason that a newer API gives.
   const later = await pt(['app_later']);
   expect([later.code, later.err.includes('the shell has ended: the app no longer uses the VM')]).toEqual([1, true]);
