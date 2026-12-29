@@ -2,9 +2,27 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "registry-login",
   "pr": 5470,
-  "commit": "25af9b92cb24f183b2ed9e8637aefeccd66f90a1",
+  "commit": "494424fca33841cbd3074b56f736e3330d73e7f4",
   "claim": "A host can pull an image with a login that it asks for when the pull starts: 0 copies of it in arguments, environments, files, logs or reports, during the pull and after.",
   "metrics": [
+    {
+      "name": "deploys of an app whose image needs a login that go live, over the API",
+      "unit": "deploys",
+      "before": 0,
+      "after": 3,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "the whole way: a control plane with #5485 and a host agent with #5470, on a host installed by its own installer in a VM (Ubuntu 24.04, 8 CPUs, 10 GB, 200 GB disk) on a cloud box; a registry with TLS and a login in a container. Before is the same host with the agent of #5469, which refuses the build in its own words; the app that ran went on answering"
+    },
+    {
+      "name": "copies of 3 passwords on the host after 6 deploys, plain, base64 and as the header has it",
+      "unit": "copies",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "the arguments and environment of every process, 5 MB of journal and all 214.7 GB of the disk, read as a block device; a mark put there on purpose was found in the journal and on the disk"
+    },
     {
       "name": "addresses without TLS that got the login, when the registry sends the pull to one",
       "unit": "addresses",
@@ -26,6 +44,14 @@
   ],
   "tests": [
     {
+      "id": "the whole way from the API to an app that answers: right login, wrong password, password changed between 2 deploys, agent rolled back to #5469 while a build waits",
+      "kind": "e2e",
+      "command": "by hand: a control plane with #5485 and a host agent with #5470, on a host installed by its own installer in a VM (Ubuntu 24.04, 8 CPUs, 10 GB, 200 GB disk) on a cloud box; a registry with TLS and a login in a container",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the agent of #5469 the build ends with \"The host that took this build cannot pull an image with a login yet\" and the release with \"no host can take this build right now\""
+    },
+    {
       "id": "hosts/host-agent/cmd/host-agent/registry_login_e2e_test.go: TestRegistryLoginE2E (real podman 4.9.3, rootless, TLS registry)",
       "kind": "e2e",
       "command": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRegistryLoginE2E -v",
@@ -38,7 +64,8 @@
       "kind": "unit",
       "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'Login|PullFailure'",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "with the first, wider patterns 9 cases of TestPullFailureSaysItsOwnWords fail: a local \"permission denied\" was read as a refused login"
     },
     {
       "id": "infra/test/build-cache-scope.test.sh: --https-only",
@@ -51,9 +78,9 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "25af9b92cb24f183b2ed9e8637aefeccd66f90a1",
+      "commit": "494424fca33841cbd3074b56f736e3330d73e7f4",
       "result": "pass",
-      "detail": "Not a timing run: real pulls from a TLS registry in the test, in a privileged Ubuntu 24.04 container on a cloud box, 9 of 9 cases.",
+      "detail": "Not a timing run: real pulls from a TLS registry in the test, on the host VM of the whole-way run with its firewall rules taken out for the test, 9 of 9 cases.",
       "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRegistryLoginE2E -v"
     }
   ],
@@ -72,7 +99,7 @@
     },
     {
       "what": "a registry on the internet",
-      "why": "the test has its own registry, so that it can redirect, refuse and stall"
+      "why": "both registries were on the test machine: the one in the Go test can redirect, refuse and stall, the other is the usual open source one with a password file"
     }
   ],
   "rollback": "Revert the PR and roll the hosts. Nothing sends the field, so no build changes.",
