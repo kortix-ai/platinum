@@ -645,12 +645,13 @@ func TestAHeldVMThatEndsClosesItsVolumes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackedend", true)
 			c.end(t, v)
-			done := lockSnapLifecycle(v.id) // a command is on the sandbox: the next pass asks again
-			v.retryPass(t)
+			func() {
+				defer lockSnapLifecycle(v.id)() // a command is on the sandbox: the next pass asks again
+				v.retryPass(t)
+			}()
 			if !isPendingRecovery(v.id) || !isReserved(untrackedIP) || len(v.calls()) != 0 {
 				t.Fatalf("held=%v address reserved=%v, volume calls %v", isPendingRecovery(v.id), isReserved(untrackedIP), v.calls())
 			}
-			done()
 			v.retryPass(t)
 			v.wantGone(t)
 			if got := strings.Join(v.calls(), ","); got != c.calls {
