@@ -85,6 +85,13 @@ RUN node --version && ! timeout 3 bash -c 'echo > /dev/tcp/10.42.0.1/%d' && echo
 			if failed := strings.Contains(said(), "The image mirror failed, "); failed != c.failed {
 				t.Errorf("the log says the mirror failed: %v\n%s", failed, said())
 			}
+			// What Docker Hub says of an image it does not have reaches the customer.
+			if c.port == real {
+				_, _, err := build(context.Background(), buildVMRequest{}, map[string]string{"Dockerfile": "FROM node:no-such-tag\n"})
+				if err == nil || !strings.Contains(err.Error(), "manifest unknown") {
+					t.Errorf("an image that is not there: %v", err)
+				}
+			}
 		})
 	}
 }

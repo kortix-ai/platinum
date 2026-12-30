@@ -195,9 +195,9 @@ func TestAHostSaysWhatItsLastCheckFound(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Go(func() { keepBuildVMChecked(ctx) })
+	stop := func() { cancel(); wg.Wait() }
 	defer func() {
-		cancel()
-		wg.Wait()
+		stop()
 		buildVMCheckEvery, buildVMCheckAgain, buildVMCheckAgainMax = oldEvery, oldAgain, oldMax
 	}()
 	says("a VM works", buildVMWireVersion)
@@ -229,13 +229,50 @@ func TestAHostSaysWhatItsLastCheckFound(t *testing.T) {
 		t.Errorf("%v, and the host says %d", err, buildVMCapability())
 	}
 	fetchBuildContext = func(_ context.Context, _, to string) error { return os.WriteFile(to, []byte("src"), 0o600) }
-	f.logs = func(buildVMReq) (buildVMResp, error) {
-		_ = buildVMOps.kill("itself", buildVMProc{})
-		return buildVMResp{}, errors.New("gone")
+	const ready = `{"ready":true}` + "\n"
+	checked := checkBuildVM
+	defer func() { checkBuildVM = checked }()
+	checks := 0
+	checkBuildVM = func(ctx context.Context) error { checks++; return checked(ctx) }
+	for name, logs := range map[string]func(buildVMReq) (buildVMResp, error){
+		"a step fails": guestOutput(ready, `{"Error":"step 3"}`, 1),
+		"no result":    guestOutput(ready, "", 0),
+		"the VM dies": func(r buildVMReq) (buildVMResp, error) {
+			if r.Offset < int64(len(ready)) {
+				a, err := guestOutput(ready, "", 0)(r)
+				*a.Running = true
+				return a, err
+			}
+			_ = buildVMOps.kill("itself", buildVMProc{})
+			return buildVMResp{}, errors.New("gone")
+		},
+	} {
+		for range 3 {
+			f.logs = logs
+			if err := build(); err == nil || buildVMCapability() == 0 || checks > 0 {
+				t.Errorf("%s: %v, and the host says %d after %d checks", name, err, buildVMCapability(), checks)
+			}
+		}
 	}
-	if err := build(); !errors.Is(err, errBuildVMDied) || buildVMCapability() == 0 {
-		t.Errorf("%v, and the host says %d", err, buildVMCapability())
+
+	// One whose guest cannot even begin is broken, and is looked at again.
+	stop()
+	falls := func(what string) {
+		t.Helper()
+		buildVMChecked.ok.Store(true)
+		if err := build(); err == nil || buildVMCapability() != 0 {
+			t.Errorf("%s: %v, and the host says %d", what, err, buildVMCapability())
+		}
 	}
+	f.logs = guestOutput("", "mount: no such disk", 32)
+	falls("no tools in the VM")
+	f.logs = guestOutput("", `{"Error":"build VM: no disk pt-kmod"}`, 1)
+	falls("no modules in the VM")
+	if err := os.WriteFile(filepath.Join(dataRoot, "templates", "_kernel", "vmlinux"), []byte("Linux version 6.8.0-none (x) #1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.logs = guestOutput(ready, `{"OK":true}`, 0)
+	falls("no modules on the host")
 }
 
 // A check that failed is made again; one that passed is not.

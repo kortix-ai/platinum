@@ -154,7 +154,7 @@ var (
 var errBuildVMDiskFull = errors.New("the host ran short of disk space, so the build was ended")
 
 // buildVMChecked is whether a VM did a build's work here since the agent started. It is
-// not any more when the host lacks a part, or a VM fails before a build is in it.
+// not any more when the host lacks a part, or a VM fails before its guest is ready.
 var buildVMChecked struct {
 	sync.Mutex // one check at a time
 	ok         atomic.Bool

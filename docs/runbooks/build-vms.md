@@ -13,6 +13,7 @@ Internal: this page is not published on the docs site (`apps/web/docs-site-exclu
 | The builder image, `/var/platinum/data/builds/build-vm-<version>.ext4` | `infra/build-vm/build-image.sh`; a host roll runs it with `--if-used` |
 | `pt-builds.slice` | `infra/01-bootstrap.sh`, or a host roll |
 | `PT_L2_ISOLATION` and `PT_GUEST_INPUT` at `enforce` | the host's profile |
+| The Docker Hub mirror | `infra/scripts/install-registry-mirror.sh`, or a host roll. Without it every build counts against the pull limit of the host's address |
 | Free disk | up to 256 GiB for the build, the template's cap, and the host's own reserve |
 
 Each heartbeat of such a host says `metadata.vmBuildV`: `1` when it can build, `0` when it cannot now. Such a host
@@ -30,6 +31,16 @@ never builds another way.
   registers for sandboxes, whether a build runs or not.
 - **CPU:** half of the host's, at most 16. Under load, a sandbox goes first.
 - **Disk:** sparse files, removed with the VM. A build ends when the disk comes down to the host's reserve.
+
+## The Docker Hub mirror
+
+A build's VM may reach one port of its host, the mirror's at `10.42.0.1`, when `PT_BUILD_VM=1`,
+`platinum-registry-mirror.service` is installed and `PT_GUEST_HOST_TCP_PORTS` has its port. The agent opens it
+(`nft list chain inet platinum_filter pt_guest_in`).
+
+- A build that brings a registry login does not use it.
+- A mirror that is down, slow or breaks off costs a build some seconds: the rest comes from Docker Hub, and the
+  build's log says `The image mirror failed`.
 
 ## Move a region
 
@@ -55,6 +66,6 @@ another host. Have two before you start, so that one can be away.
 
 ## Not there yet
 
-- No layer is kept between builds. Each runs every step and pulls its base image from its registry, whose pull limit
-  then counts every build. Build VMs do not use the host's Docker mirror yet. Move no region before one of the two is there.
+- No layer is kept between builds. Each runs every step and pulls its base image. The images of Docker Hub come by the
+  host's mirror; those of other registries come from there each time.
 - A static site's folder is not taken out of an image that was built in a VM.

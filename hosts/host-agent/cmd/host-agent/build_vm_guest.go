@@ -128,6 +128,7 @@ func buildInGuest(stdin io.Reader, stdout io.Writer) (logs string, err error) {
 			return "", fmt.Errorf("build VM: %w", err)
 		}
 	}
+	inBuildVM.say(buildVMSays{Ready: true})
 	ctx := context.Background() // the host ends the VM
 	var railpack *railpackBuild
 	if req.Builder == railpackBuilder {
