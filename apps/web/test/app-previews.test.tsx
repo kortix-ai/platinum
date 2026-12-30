@@ -107,11 +107,10 @@ test('a pull request is deployed by its number or from its row, and stands in li
   }, { answer: async () => { throw { body: { error: 'the pull request is closed' } }; } });
 });
 
-test('a preview answers on the extra port of its app too, at its own address', () => {
-  const two: App = { ...APP, ports: { admin: 9000 }, port_urls: { admin: 'https://shop--admin.apps.test/' } }, urls = (of: App, slug = 'shop-pr-5') => previewUrls(of, pull(5, 'live', {}, { slug, url: `https://${slug}.apps.test/` }).preview!);
-  assert.deepEqual([urls(two), urls(APP)], [[['admin', 'https://shop-pr-5--admin.apps.test/']], []]);
-  // An address is 63 characters at most before its first dot. The API gives a preview no second one that is longer.
-  assert.deepEqual([urls(two, 'a'.repeat(56)).length, urls(two, 'a'.repeat(57)).length], [1, 0]);
+test('a preview answers on the extra port it was deployed with, whatever that of its app is called now', () => {
+  const port_urls = { admin: 'https://shop-pr-5--admin.apps.test/' }, urls = (status: string, preview: object) => previewUrls(pull(5, status, {}, preview));
+  assert.deepEqual([urls('live', { port_urls }), urls('building', { port_urls }), urls('live', { port_urls: {} }), urls('live', {})], [[['admin', port_urls.admin]], [], [], []]);
+  assert.deepEqual(previewUrls(pull(5, null)), []);
 });
 
 test('while GitHub does not let the App in, the list says so and deploys nothing', async () => {

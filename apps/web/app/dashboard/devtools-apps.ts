@@ -500,7 +500,7 @@ function pullView(a: MockApp, p: Pull, now: number) {
   const x = previewOf(a, p), v = x && appView(x, now), d = x?.dpls.at(-1), first = line(a)[0], code = p.limit ?? (p === first && !first.limit ? 'at_work' : 'turn');
   return {
     number: p.number, url: `${(a.source as { repo: string }).repo.replace(/\.git$/, '')}/pull/${p.number}`, title: p.title, author: p.author, branch: p.branch, sha: d?.commit?.sha ?? shaOf(p.number), updated_at: iso(p.at),
-    preview: x && v ? { id: x.id, slug: x.slug, url: v.url, state: v.state, health: v.health, live_sha: liveOf(x, now)?.commit?.sha ?? null, deployment: d ? view(x, d, now) : null } : null,
+    preview: x && v ? { id: x.id, slug: x.slug, url: v.url, port_urls: v.port_urls, state: v.state, health: v.health, live_sha: liveOf(x, now)?.commit?.sha ?? null, deployment: d ? view(x, d, now) : null } : null,
     waits: p.waits ? { code, message: WAITS[code], until: x ? null : iso(p.at + DAY) } : null, held: !x && !p.waits,
   };
 }
