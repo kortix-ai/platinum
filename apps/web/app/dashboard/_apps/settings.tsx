@@ -4,29 +4,32 @@
 // delete. Edits wait for Save, and the bar says whether saving redeploys.
 
 import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
-import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, LinkBreak, Password, Rocket } from '@phosphor-icons/react';
+import { ArrowsClockwise, CopySimple, Eye, EyeSlash, GlobeSimple, Key, LinkBreak, LinkSimple, Password, Rocket, Trash } from '@phosphor-icons/react';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, pathLines, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
-import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
+import { API_ORIGIN } from '@/lib/site';
+import { Ago, Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 
-export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string };
-export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; start: string; release: string };
+export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string;
+  /** How many VMs run it. None from an API that does not say. */
+  vms?: string };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; watch: string; start: string; release: string };
 
 export const draftOf = (a: App): SettingsDraft => ({
-  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd),
-  run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? '') },
+  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), watch: (a.watch_paths ?? []).join('\n'), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd),
+  run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas) },
 });
 
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
- *  The rest does not: the API applies the name, sleeping and who can open it to the running app as it is. */
+ *  The rest does not: the API applies the name, the paths a push has to touch, the number of VMs, sleeping and who can open it to the running app as it is. */
 export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
   const was = draftOf(a), body: Record<string, unknown> = {};
   if (!fromFolder(a.source) && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
@@ -38,6 +41,8 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
   if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = cmdWords(d.release);
   const deploys = Object.keys(body).length > 0;
+  num('vms', 'replicas');
+  if (a.watch_paths !== undefined && pathLines(d.watch).join('\n') !== was.watch) body.watch_paths = pathLines(d.watch);
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
   if (a.sleep_after_minutes !== undefined && d.sleep !== was.sleep) body.sleep_after_minutes = sleepValue(d.sleep);
   if (a.access_mode !== undefined) Object.assign(body, accessPatch(d.access, a.access_mode));
@@ -97,9 +102,12 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       </section>}
       {isGit && app.auto_deploy !== undefined && <section>
         <Switch label={<span className="font-medium">Deploy every push to {app.source?.kind === 'git' && app.source.ref ? app.source.ref : 'the default branch'}</span>} checked={auto ?? app.auto_deploy} disabled={auto !== null} onChange={(e) => toggle(e.target.checked)} />
+        {app.watch_paths !== undefined && (auto ?? app.auto_deploy) && <Field label="Only when these files change" optional>
+          <Textarea className="ap-cmd" rows={Math.min(8, Math.max(2, d.watch.split('\n').length))} value={d.watch} placeholder={'apps/web\npackages/ui'} spellCheck={false} autoComplete="off" autoCapitalize="off" onChange={(e) => change({ watch: e.target.value })} /></Field>}
         {app.git_webhook && <Webhook hook={app.git_webhook} />}
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
+      {app.deploy_hook !== undefined && <DeployHook app={app} change={send} />}
       {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} usual={usualSize(app)} onChange={(p) => change({ run: { ...d.run, ...p } })} />
         {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
@@ -113,7 +121,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
-      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
+      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
       <section className="ap-delete"><h2 className="ap-h">Delete app</h2><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );
@@ -198,6 +206,8 @@ export function BuildFields({ form, onChange }: { form: SourceForm; onChange: (p
   );
 }
 
+/** As many as the API runs of one app. */
+const MAX_VMS = 10;
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
@@ -209,18 +219,19 @@ export function RuntimeFields({ form, onChange, anyPort = false, usual = {} }: {
         <Field label="Port" error={(anyPort && !form.port ? null : portProblem(form.port)) ?? undefined}><Input value={form.port} placeholder={anyPort ? 'From the Dockerfile' : undefined} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
         <Field label="Health path"><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
       </div>
-      <div className="ap-three">
+      <div className={form.vms !== undefined ? 'ap-three ap-four' : 'ap-three'}>
         <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
           {!form.cpu && <option value="">{usual.cpu ?? 'Default'}</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
         <Field label="Memory"><PlatinumSelect className="input w-full" value={form.ram} onChange={(e) => onChange({ ram: e.target.value })}>
           {!form.ram && <option value="">{usual.ram ?? 'Default'}</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
-        <DiskField value={form.disk} usual={usual.disk} onChange={(disk) => onChange({ disk })} />
+        <SizeField id="ap-disk" label="Disk (GiB)" min={2} max={100} value={form.disk} usual={usual.disk} onChange={(disk) => onChange({ disk })} />
+        {form.vms !== undefined && <SizeField id="ap-vms" label="VMs" min={1} max={MAX_VMS} value={form.vms} onChange={(vms) => onChange({ vms })} />}
       </div>
     </>
   );
 }
-const DiskField = ({ value, usual, onChange }: { value: string; usual?: string; onChange: (v: string) => void }) => (
-  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} placeholder={usual} onChange={(e: any) => onChange(String(e.target.value))} /></div>
+const SizeField = ({ id, label, min, max, value, usual, onChange }: { id: string; label: string; min: number; max: number; value: string; usual?: string; onChange: (v: string) => void }) => (
+  <div className="ui-field"><label className="ui-label" htmlFor={id}>{label}</label><NumberField id={id} min={min} max={max} value={value} placeholder={usual} onChange={(e: any) => onChange(String(e.target.value))} /></div>
 );
 
 export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onChange: (k: SourceForm['kind']) => void }) {
@@ -239,6 +250,31 @@ export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onC
 function KindMark({ kind }: { kind: SourceForm['kind'] }) {
   const mask = `url(https://cdn.simpleicons.org/${kind === 'git' ? 'github' : 'docker'}) center / contain no-repeat`;
   return <span aria-hidden className="inline-block size-[18px] shrink-0 bg-current" style={{ mask, WebkitMask: mask }} />;
+}
+
+/** A secret address that deploys the app when something POSTs to it. The API answers it once, so it is shown until the page is left. On the
+ *  API's own host, and first with its key in a header: what a request passes on its way can log its address. */
+function DeployHook({ app, change }: { app: App; change: Change<App> }) {
+  const { api, ui } = useApps();
+  const [url, setUrl] = useState(''), [bare, key] = url.split('?key='), [busy, setBusy] = useState(false);
+  const hook = app.deploy_hook, at = `/v1/apps/${app.id}/deploy-hook`;
+  const make = async () => {
+    const r = await change(() => api.post(at, {}, { quiet: true }), (a, r: any) => a && { ...a, deploy_hook: { created_at: r.created_at } }) as any;
+    setUrl(API_ORIGIN.replace(/\/+$/, '') + r.path);
+  };
+  const create = async () => { setBusy(true); try { await make(); } catch (e) { ui.toast.error(errText(e)); } setBusy(false); };
+  const replace = () => ui.confirm({ title: 'Replace the deploy hook?', body: 'You get a new address. The one you have now stops working at once.', confirmLabel: 'Replace', action: make });
+  const remove = () => ui.confirm({ title: 'Remove the deploy hook?', body: 'Its address stops working at once.', confirmLabel: 'Remove', danger: true,
+    action: async () => { await change(() => api.del(at, { quiet: true }), (a) => a && { ...a, deploy_hook: null }); setUrl(''); } });
+  return (
+    <section><h2 className="ap-h">Deploy hook</h2>
+      {!hook ? <div><Button loading={busy} onClick={create}><LinkSimple aria-hidden />Create deploy hook</Button></div> : <div className="ap-hooks">
+        {url && <><p className="ap-sub" role="status">Copy it now, it is not shown again. Use the address only in a tool that cannot send a header.</p>
+          {[['Command', `curl -X POST -H "Authorization: Bearer ${key}" ${bare}`], ['Address', url]].map(([what, value]) => <div key={what} className="ap-hook"><span>{what}</span><code>{value}</code><Copy value={value} what={what} /></div>)}</>}
+        <div className="flex flex-wrap items-center gap-2"><span className="ap-sub">Created <Ago at={hook.created_at} /></span>
+          <Button variant="ghost" size="sm" onClick={replace}><ArrowsClockwise aria-hidden />Replace</Button><Button variant="ghost" size="sm" onClick={remove}><Trash aria-hidden />Remove</Button></div></div>}
+    </section>
+  );
 }
 
 /** What to paste into the repository's webhook settings. A reader without write access gets no secret. */
