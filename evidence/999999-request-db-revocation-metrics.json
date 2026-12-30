@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "request-db-revocation-metrics",
+  "pr": 999999,
+  "commit": "837e2384e4a23b80be7bc76ebd2f905441a9c89b",
+  "claim": "Opt-in metrics distinguish 2 request DB client phases and 3 revocation read outcomes without changing admission.",
+  "metrics": [
+    {
+      "name": "fixed DB phase count series from actual local server",
+      "unit": "series",
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_metrics --parallel 1 --out output/pr/giga-local-commit.jsonl (run 20261230T183823-1d8783)"
+    },
+    {
+      "name": "observer CPU for 100000 hook calls disabled/enabled",
+      "unit": "ms",
+      "before": 12.664212,
+      "after": 277.843962,
+      "n": 100000,
+      "where": "local",
+      "source": "cd apps/api; bun-1.4.2 -e: requestQueryObserver(request,()=>true), 100000 assigned/done(ok) calls each with syncReliabilityMetrics(false) and true; performance.now elapsed"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/db/requestTiming.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:5432/platinum_test bun-1.4.2 test src/db/requestTiming.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Driver observer disabled: queue test expected 2 observations, received 0. Final restored run 5 pass, 24 expectations."
+    },
+    {
+      "id": "apps/api/src/sandboxProxy.revocation.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun-1.4.2 test src/sandboxProxy.revocation.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Original previewRevocation.ts: fixed verdict count expected 1, received 0; final restored 16 pass, 89 expectations."
+    },
+    {
+      "id": "verify/giga/checks_meta.py::meta.reliability_metrics",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_metrics --parallel 1 --out output/pr/giga-local-commit.jsonl",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "837e2384e4a23b80be7bc76ebd2f905441a9c89b",
+      "result": "pass",
+      "detail": "Actual local CP with owned migrated PostgreSQL 15: Giga 1 pass, 0 fail/error/skip; operator scrape 200 and anonymous/junk 401; enabled 1, both client phases (2 series), 0 sandboxes. Hosted Dev candidate proof not claimed.",
+      "source": "run 20261230T183823-1d8783, output/pr/giga-local-commit.jsonl; local server boot from committed code"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "hosted Dev enabled telemetry and preprod-gate",
+      "why": "Scoped Dev key is org/owner, not admin. No authorized hosted operator credential or lane runner in session; no flag/deployment/access change performed. Local actual server/PG and registered Giga check exercised instead."
+    },
+    {
+      "what": "pure server SQL execution, cursor iterator phase timing",
+      "why": "Client assignment-to-settlement includes transport, pipeline and server waits. Cursor iterators replace driver resolvers; explicitly excluded."
+    },
+    {
+      "what": "Production counts, p95/p99 and collection",
+      "why": "No Production deploy or configured authorized Platinum Production ops source; historical and disabled windows unknown."
+    }
+  ],
+  "rollback": "PUT /internal/admin/config/flags.reliability_metrics with value false via existing authorized operator, or revert this PR; no migration.",
+  "links": [
+    "OPS.md",
+    "https://linear.app/kortix/issue/KRTX-6310"
+  ]
+}
