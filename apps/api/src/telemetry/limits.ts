@@ -93,3 +93,15 @@ export const LAST = 8 * MiB, LAST_MS = 3_000;
 export const FEED_BYTES = 8 * MiB;
 /** Most of what says that one VM is about to go, with its release's secrets. */
 export const LAST_BYTES = 4 * MiB;
+
+// ── logs that go to a place of the owner's (exportQueue.ts) ──
+/** What waits for one target: this much gzipped, in so many files, for so long. Then the oldest goes. */
+export const EXPORT_TARGET = { bytes: 64 * MiB, files: 2_000, ms: 24 * 3600_000 };
+/** What waits for all targets of a box. Then the target with the most gives way. Under MIN_FREE_BYTES it grows no further than LOW_DISK_LANE. */
+export const EXPORT_BOX = GiB;
+/** Lines that are not on the disk yet, of all targets. */
+export const EXPORT_MEMORY = 16 * MiB;
+/** The most of one body before gzip: some services refuse one over 1 MB. */
+export const EXPORT_BODY = 900_000;
+/** How long lines are gathered for a body, and for how long a file that nobody has taken yet is added to: a target that is down gets a few large ones. */
+export const EXPORT_LINGER_MS = 1_000, EXPORT_JOIN_MS = 10 * 60_000;
