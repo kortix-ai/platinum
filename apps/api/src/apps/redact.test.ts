@@ -107,7 +107,7 @@ describe('the secrets it is given', () => {
       if (!whole.startsWith(had)) throw new Error(JSON.stringify({ secrets, text, had, whole }));
       for (const s of secrets) if (s.trim() && s.length >= 4 && whole.replaceAll('[REDACTED]', '\0').includes(s.trim().length >= 4 ? s.trim() : s)) throw new Error(JSON.stringify({ secrets, text, whole }));
     }
-  });
+  }, 30_000);   // 3,000 rounds take 3 s on a quiet machine, and the limit is 5 s when none is given
   test('text that is still growing stops before what may become one', () => {
     const s = ['tok-123456', 'two words here'];
     expect(redact('a tok-12', s, true)).toBe('a ');

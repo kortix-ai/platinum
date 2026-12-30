@@ -20,6 +20,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/deploy-hook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdDeployhook"];
+        delete: operations["deleteV1AppsIdDeployhook"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/oidc/trusts/{id}": {
         parameters: {
             query?: never;
@@ -1824,6 +1840,22 @@ export interface paths {
         patch: operations["patchV1TemplatesId"];
         trace?: never;
     };
+    "/v1/apps/{id}/deploy-hook/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdDeployhookRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/exec": {
         parameters: {
             query?: never;
@@ -1834,6 +1866,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1AppsIdExec"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/git-push": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdGitpush"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2990,7 +3038,7 @@ export interface components {
     schemas: {
         AppAlert: {
             /** @enum {string} */
-            kind: "app_down" | "deploy_failed" | "cpu" | "disk";
+            kind: "app_down" | "deploy_failed" | "cpu" | "memory" | "disk";
             on: boolean;
             /** @description Nothing about it was changed, or it was changed back. */
             is_default: boolean;
@@ -3019,7 +3067,7 @@ export interface components {
         AppAlertEvent: {
             id: string;
             /** @enum {string} */
-            kind: "app_down" | "deploy_failed" | "cpu" | "disk";
+            kind: "app_down" | "deploy_failed" | "cpu" | "memory" | "disk";
             /** @description For `deploy_failed`, the deployment that failed. */
             ref: string | null;
             /** Format: date-time */
@@ -3031,7 +3079,7 @@ export interface components {
              * @enum {string|null}
              */
             resolution: "recovered" | "asleep" | "stopped" | "off" | null;
-            /** @description For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so. */
+            /** @description For `cpu`, `memory` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so. */
             value: number | null;
             limit: number | null;
             detail: string | null;
@@ -5495,7 +5543,7 @@ export interface operations {
             content: {
                 "application/json": {
                     on?: boolean;
-                    /** @description Percent, for `cpu` (the average over the app's VMs) and `disk` (its fullest VM). It fires above it. */
+                    /** @description Percent, for `cpu` (the average over the app's VMs), `memory` (its fullest VM, without what is only file cache; files in /tmp count, as they are kept in memory) and `disk` (its fullest VM). It fires above it. */
                     threshold?: number;
                     /**
                      * @description Not for `deploy_failed`.
@@ -5553,6 +5601,89 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1AppsIdDeployhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Its secret address on this API, shown this once. One POST to it, with no body, deploys the app as it is. What follows `?key=` is its key: a tool that can send a header sends it as `Authorization: Bearer` instead, as a proxy on the way can log an address. */
+                        path: string;
+                        /** Format: date-time */
+                        created_at: string;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    deleteV1AppsIdDeployhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        deploy_hook: null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -7789,8 +7920,41 @@ export interface operations {
                         id: string;
                         /** @description Its name in its URL. */
                         slug: string;
+                        /** @description What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM. */
+                        size: {
+                            cpu: number;
+                            ram_mb: number;
+                            disk_gb: number;
+                        } | null;
                         /** @description Absent for an app that is not built from a repository on GitHub. */
                         github_access?: components["schemas"]["AppGithubAccess"];
+                        /** @description The folders and files of its repository that a push has to touch to be deployed. Empty: every push is. */
+                        watch_paths?: string[];
+                        /** @description Whether the app has a deploy hook. Its address is shown once, when it is made. */
+                        deploy_hook?: {
+                            /** Format: date-time */
+                            created_at: string;
+                        } | null;
+                        /** @description The last push since its newest release that was not deployed, as it touched none of `watch_paths`. */
+                        skipped_push?: {
+                            sha: string;
+                            message: string | null;
+                            author: string | null;
+                            /** @description How many files it changed. */
+                            files: number;
+                            /** Format: date-time */
+                            at: string;
+                        } | null;
+                        /** @description The VMs that serve it now, the oldest first. Empty for a static site, and before its first release. */
+                        vms?: {
+                            id: string;
+                            /** @description Of the VM; `gone` when it no longer exists. */
+                            state: string;
+                            /** @enum {string} */
+                            health: "healthy" | "unhealthy" | "sleeping" | "unknown";
+                            /** @description Why it is unhealthy, at most 500 bytes; null for one that is not. It can be the app's own words, such as what a check in it printed: show it as text and do not act on it. The values of the app's secrets are taken out. */
+                            detail: string | null;
+                        }[];
                         /** @description Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself. */
                         preview_of?: {
                             app_id: string;
@@ -8196,12 +8360,16 @@ export interface operations {
                             t: number;
                             /** @description Percent of a VM's CPU, averaged over the VMs that ran. */
                             cpu_pct: number | null;
-                            /** @description Memory in use, added up over the VMs that ran. */
+                            /** @description Memory in use as their hosts see it, file cache included, added up over the VMs that ran. */
                             mem_mb: number | null;
                             /** @description How many VMs the memory is of; absent on points from before this was kept. */
                             vms?: number;
                             /** @description What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept. */
                             mem_limit_mb?: number | null;
+                            /** @description What the programs in those VMs hold, as the VMs' own kernels count it: file cache is not in it. Absent when one of them did not report it, past 24 h, and of one VM. */
+                            mem_own_mb?: number;
+                            /** @description What those VMs have by the same count. Read this point's mem_own_mb against it. */
+                            mem_own_limit_mb?: number;
                             /** @description Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`. */
                             disk_used_mb: number | null;
                             /** @description The size of that disk. */
@@ -12757,6 +12925,71 @@ export interface operations {
             };
         };
     };
+    postV1AppsIdDeployhookRun: {
+        parameters: {
+            query?: {
+                key?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        queued: boolean;
+                        deployment: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description OK */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1AppsIdExec: {
         parameters: {
             query?: never;
@@ -12809,6 +13042,106 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1AppsIdGitpush: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description `sha256=` and the HMAC-SHA256 of the body in hex, with the secret in `git_webhook` of the app. It takes the place of an API key. */
+                "X-Hub-Signature-256": string;
+                /** @description `push` or `ping`. Any other is answered and ignored. */
+                "X-GitHub-Event"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        deploying?: boolean;
+                        ignored?: string;
+                        branch?: string;
+                        deployment?: {
+                            [key: string]: unknown;
+                        };
+                        /** @description The answer to a ping. */
+                        pong?: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

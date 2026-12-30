@@ -62,7 +62,7 @@ export const COMPONENTS: Record<string, JSON> = {
   AppAlert: {
     type: 'object',
     properties: {
-      kind: { type: 'string', enum: ['app_down', 'deploy_failed', 'cpu', 'disk'] },
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed', 'cpu', 'memory', 'disk'] },
       on: { type: 'boolean' },
       is_default: { type: 'boolean', description: 'Nothing about it was changed, or it was changed back.' },
       threshold: { type: ['number', 'null'], description: 'The limit, in `unit`; null for a kind that measures no number.' },
@@ -80,12 +80,12 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     properties: {
       id: { type: 'string' },
-      kind: { type: 'string', enum: ['app_down', 'deploy_failed', 'cpu', 'disk'] },
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed', 'cpu', 'memory', 'disk'] },
       ref: { type: ['string', 'null'], description: 'For `deploy_failed`, the deployment that failed.' },
       fired_at: { type: 'string', format: 'date-time' },
       resolved_at: { type: ['string', 'null'], format: 'date-time' },
       resolution: { type: ['string', 'null'], enum: ['recovered', 'asleep', 'stopped', 'off', null], description: 'Why it is over; null while it lasts.' },
-      value: { type: ['number', 'null'], description: 'For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.' },
+      value: { type: ['number', 'null'], description: 'For `cpu`, `memory` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.' },
       limit: { type: ['number', 'null'] },
       detail: { type: ['string', 'null'] },
       notices: { type: 'array', description: 'What was told of it.', items: { type: 'object', properties: {
@@ -2926,7 +2926,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     description: 'Only the fields that are sent change. A field the kind does not have is refused.',
     properties: {
       on: { type: 'boolean' },
-      threshold: { type: 'number', minimum: 1, maximum: 100, description: 'Percent, for `cpu` (the average over the app\'s VMs) and `disk` (its fullest VM). It fires above it.' },
+      threshold: { type: 'number', minimum: 1, maximum: 100, description: 'Percent, for `cpu` (the average over the app\'s VMs), `memory` (its fullest VM, without what is only file cache; files in /tmp count, as they are kept in memory) and `disk` (its fullest VM). It fires above it.' },
       for_minutes: { type: 'integer', enum: [1, 2, 5, 10, 15, 30], description: 'Not for `deploy_failed`.' },
       email: { type: 'boolean' },
       webhook: { type: 'boolean' },
@@ -3807,11 +3807,34 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
+    size: { type: ['object', 'null'], description: 'What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform\'s usual size for each of them that is null. Null for a static site, which has no VM.',
+      properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } }, required: ['cpu', 'ram_mb', 'disk_gb'] },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
+    watch_paths: { type: 'array', items: { type: 'string' }, description: 'The folders and files of its repository that a push has to touch to be deployed. Empty: every push is.' },
+    deploy_hook: { type: ['object', 'null'], description: 'Whether the app has a deploy hook. Its address is shown once, when it is made.', properties: { created_at: { type: 'string', format: 'date-time' } }, required: ['created_at'] },
+    skipped_push: { type: ['object', 'null'], description: 'The last push since its newest release that was not deployed, as it touched none of `watch_paths`.', properties: {
+      sha: { type: 'string' }, message: { type: ['string', 'null'] }, author: { type: ['string', 'null'] }, files: { type: 'integer', description: 'How many files it changed.' }, at: { type: 'string', format: 'date-time' },
+    }, required: ['sha', 'message', 'author', 'files', 'at'] },
+    vms: { type: 'array', description: 'The VMs that serve it now, the oldest first. Empty for a static site, and before its first release.', items: { type: 'object', properties: {
+      id: { type: 'string' }, state: { type: 'string', description: 'Of the VM; `gone` when it no longer exists.' }, health: { type: 'string', enum: ['healthy', 'unhealthy', 'sleeping', 'unknown'] },
+      detail: { type: ['string', 'null'], description: 'Why it is unhealthy, at most 500 bytes; null for one that is not. It can be the app\'s own words, such as what a check in it printed: show it as text and do not act on it. The values of the app\'s secrets are taken out.' },
+    }, required: ['id', 'state', 'health', 'detail'] } },
     preview_of: { type: 'object', description: 'Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.', properties: {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },
-  }, required: ['id', 'slug'] }, '404': ref('ApiError') },
+  }, required: ['id', 'slug', 'size'] }, '404': ref('ApiError') },
+  'POST /v1/apps/{id}/deploy-hook': { '201': { type: 'object', description: 'The hook, and the end of the one before it.', properties: {
+    path: { type: 'string', description: 'Its secret address on this API, shown this once. One POST to it, with no body, deploys the app as it is. What follows `?key=` is its key: a tool that can send a header sends it as `Authorization: Bearer` instead, as a proxy on the way can log an address.' }, created_at: { type: 'string', format: 'date-time' },
+  }, required: ['path', 'created_at'] }, '404': ref('ApiError') },
+  'DELETE /v1/apps/{id}/deploy-hook': { '200': { type: 'object', description: 'The app has no deploy hook now. The same when it had none.', properties: { deploy_hook: { type: 'null' } }, required: ['deploy_hook'] }, '404': ref('ApiError') },
+  'POST /v1/apps/{id}/deploy-hook/run': { '202': { type: 'object', properties: { queued: { type: 'boolean' }, deployment: { type: 'object', additionalProperties: true } }, required: ['queued', 'deployment'] },
+    '402': ref('ApiError'), '404': { ...ref('ApiError'), description: 'There is no such app, it has no deploy hook, or the key is not its key.' } as JSON, '409': { ...ref('ApiError'), description: '`app_stopped`, `rolled_back`, `volumes_changed` or `no_source`: the app is not deployed by its hook as it is now.' } as JSON, '429': ref('ApiError') },
+  'POST /v1/apps/{id}/git-push': { '200': { type: 'object', description: 'The push was taken. `deploying`: a release was queued for it. `ignored`: why none was.', properties: {
+    ok: { type: 'boolean' }, deploying: { type: 'boolean' }, ignored: { type: 'string' }, branch: { type: 'string' }, deployment: { type: 'object', additionalProperties: true }, pong: { type: 'boolean', description: 'The answer to a ping.' },
+  }, required: ['ok'] }, '400': { ...ref('ApiError'), description: '`repo_not_found` or `ref_not_found`: the repository cannot be read any more, or has no such branch.' } as JSON,
+    '401': { ...ref('ApiError'), description: 'The signature is not one with the secret of `git_webhook`.' } as JSON, '402': ref('ApiError'), '404': ref('ApiError'),
+    '409': { ...ref('ApiError'), description: '`volumes_changed`: the app has other volumes now, and `git_webhook` another secret.' } as JSON, '413': ref('ApiError'),
+    '502': { ...ref('ApiError'), description: '`git_unreachable` or `push_not_found`: the repository did not say what the branch holds. Nothing was deployed. Send the push again.' } as JSON },
   'GET /v1/apps/{id}/previews': { '200': ref('AppPreviews'), '404': ref('ApiError'), '409': { ...ref('ApiError'), description: '`region_unsupported`: there are no previews in this region yet.' } as JSON },
   'POST /v1/apps/{id}/previews/{number}/deploy': {
     '202': { ...ref('AppPullRequest'), description: 'It is in line, and is deployed as soon as there is room. It counts as a message of the pull request: an app of the same repository whose previews were turned on after the last one begins with it too.' } as JSON,
@@ -3900,9 +3923,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     points: { type: 'array', description: 'The oldest first. A time nothing was measured in, as while the app was asleep, has none.', items: { type: 'object', properties: {
       t: { type: 'integer', description: 'Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it.' },
       cpu_pct: { type: ['number', 'null'], description: 'Percent of a VM\'s CPU, averaged over the VMs that ran.' },
-      mem_mb: { type: ['number', 'null'], description: 'Memory in use, added up over the VMs that ran.' },
+      mem_mb: { type: ['number', 'null'], description: 'Memory in use as their hosts see it, file cache included, added up over the VMs that ran.' },
       vms: { type: 'integer', description: 'How many VMs the memory is of; absent on points from before this was kept.' },
       mem_limit_mb: { type: ['number', 'null'], description: 'What those VMs could hold together. Read this point\'s mem_mb against it; absent on points from before this was kept.' },
+      mem_own_mb: { type: 'integer', description: 'What the programs in those VMs hold, as the VMs\' own kernels count it: file cache is not in it. Absent when one of them did not report it, past 24 h, and of one VM.' },
+      mem_own_limit_mb: { type: 'integer', description: 'What those VMs have by the same count. Read this point\'s mem_own_mb against it.' },
       disk_used_mb: { type: ['integer', 'null'], description: 'Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`.' },
       disk_limit_mb: { type: ['integer', 'null'], description: 'The size of that disk.' },
     }, required: ['t', 'cpu_pct', 'mem_mb', 'disk_used_mb', 'disk_limit_mb'] } },
@@ -4468,6 +4493,7 @@ const LOG_FILTERS: JSON[] = [
 ];
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'POST /v1/apps/{id}/deploy-hook/run': [q('key', 'string', false, { description: 'The key of the hook. Or send it as `Authorization: Bearer`, which counts alone when both are there.' })],
   'GET /v1/deploy/plan': [
     q('repo', 'string', true, { description: 'A public GitHub repository, `owner/name` or its github.com URL.' }),
     q('ref', 'string', false, { description: 'A branch or a tag. Without it, the default branch.' }),
@@ -4617,9 +4643,22 @@ QUERY_PARAMS['GET /v1/browsers'].unshift(metadataFilterParam('browsers'));
 QUERY_PARAMS['GET /v1/browsers/profiles'].unshift(metadataFilterParam('profiles'));
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
+  'POST /v1/apps/{id}/git-push': [
+    { name: 'X-Hub-Signature-256', in: 'header', required: true, schema: { type: 'string' }, description: '`sha256=` and the HMAC-SHA256 of the body in hex, with the secret in `git_webhook` of the app. It takes the place of an API key.' },
+    { name: 'X-GitHub-Event', in: 'header', required: false, schema: { type: 'string', default: 'push' }, description: '`push` or `ping`. Any other is answered and ignored.' },
+  ],
   'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
+};
+
+/** Operations under /v1 that take no API key: what they ask for instead is in their own description. */
+const NO_API_KEY: ReadonlySet<string> = new Set(['POST /v1/apps/{id}/deploy-hook/run', 'POST /v1/apps/{id}/git-push']);
+/** What the spec says of an operation's API key. */
+export const apiKeyOf = (op: string): { security?: JSON[]; asks: boolean } => {
+  const path = op.slice(op.indexOf(' ') + 1);
+  if (NO_API_KEY.has(op)) return { security: [], asks: false };
+  return path.startsWith('/v1') || path.startsWith('/internal') ? { security: [{ bearerAuth: [] }], asks: true } : { asks: false };
 };
 
 // Operations served by a wildcard handler (`router.all('/*')`), which the live

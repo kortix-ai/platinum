@@ -27,14 +27,14 @@ type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 type Dpl = {
   seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null; startCmd?: string[] | null;
   created: number; start: number | null; outcome: Outcome; took: Record<StepName, number>;   // step lengths, ms
-  cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; reused?: number;
+  cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; listens?: number; reused?: number;
 };
 type MockApp = {
   id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   vms?: number; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
-  access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null;
+  access?: 'public' | 'password' | 'token' | 'none'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null;
   alerts?: Record<string, Partial<Alert>>;   // by kind: only what differs from the default
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
   /** The pull request that it is a preview of, and of which app. It is in no list of apps. */
@@ -128,11 +128,11 @@ function build(now: number): MockApp[] {
       slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy', saved: 'capped', alerts: { cpu: { on: true } }, pulls: pulls({ denied: true }),
       env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
     }, [{ at: 2 * DAY, end: 'live' }, { at: 7 * DAY, end: 'replaced' }, { at: 18 * DAY, end: 'replaced' }]),
-    // First deploy failed its health check: no live release at all.
+    // Its health check failed, as it listens on another port than it is set to: no live release at all.
     add({
       slug: 'webhook-relay', source: git('relay', 'main'), port: 8000, healthPath: '/ready', cpu: 1, ramMb: 512, region: 'us-east', age: 3 * HOUR, health: 'unknown',
       build: { PYTHON_VERSION: '3.12' }, env: { RELAY_TARGET: plain('https://hooks.acme.dev/in'), RELAY_SIGNING_SECRET: sealed },
-    }, [{ at: 160 * MIN, end: 'failed', outcome: 'health' }, { at: 3 * HOUR, end: 'failed', outcome: 'build' }]),
+    }, [{ at: 160 * MIN, end: 'failed', outcome: 'health', listens: 80 }, { at: 3 * HOUR, end: 'failed', outcome: 'build' }]),
     add({
       slug: 'status-page', name: 'Status', source: image('louislam/uptime-kuma:1.23.16'), port: 3001, cpu: 1, ramMb: 512, age: 40 * DAY, stopped: true, health: 'unknown',
       env: { TZ: plain('UTC') },
@@ -226,6 +226,7 @@ function errorFor(a: MockApp, d: Dpl) {
     : { code: 'build_failed', step: 'build', message: 'next build exited with code 1: type error in app/guides/page.tsx.', hint: 'Run the same build locally, fix the error and push again.' };
   if (d.outcome === 'release') return { code: 'release_failed', step: 'release', message: 'the release command exited 1', hint: 'Its output is at the end of the log. The live release was not touched.' };
   if (d.outcome === 'boot') return { code: 'boot_failed', step: 'boot', message: 'The app exited with code 127 right after it started.', hint: 'Check the start command in the Dockerfile. Code 127 means the command was not found.' };
+  if (d.listens) return { code: 'health_failed', step: 'health', message: `the app listens on port ${d.listens}, but it is set to 8000`, hint: `Set the app's port to ${d.listens}, or have the app listen on the port that PORT names.`, listens_on: d.listens };
   return { code: 'health_failed', step: 'health', message: `GET ${a.healthPath} on port ${a.port} answered 401 for 120 seconds.`, hint: 'The health path must answer 2xx or 3xx without signing in. Point it at a public path in Settings.' };
 }
 
@@ -273,7 +274,7 @@ function appView(a: MockApp, now: number) {
     build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
-    url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
+    url: a.access === 'none' ? '' : `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
   };
 }
 
@@ -323,7 +324,8 @@ function dplLog(a: MockApp, d: Dpl, now: number): string {
   say(p.at.boot?.from, '==> Starting the app');
   if (d.outcome === 'boot') say(p.end, d.quota ? '==> Start failed: vCPU limit reached' : '/bin/sh: pnpm: not found', ...(d.quota ? [] : ['==> The app exited with code 127']));
   say(p.at.health?.from, `==> Checking GET ${a.healthPath} on port ${a.port}`);
-  if (d.outcome === 'health') say(p.end, '==> Health check failed: 401 for 120 seconds', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${a.port}`, `INFO:     10.0.0.1:41022 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`, `INFO:     10.0.0.1:41030 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`);
+  if (d.outcome === 'health' && d.listens) say(p.end, '==> Health check failed: nothing answers', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${d.listens}`);
+  else if (d.outcome === 'health') say(p.end, '==> Health check failed: 401 for 120 seconds', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${a.port}`, `INFO:     10.0.0.1:41022 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`, `INFO:     10.0.0.1:41030 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`);
   say(p.at.switch?.from, 'Answered 200', '==> Switching traffic');
   if (d.outcome === 'live') say(p.end, `==> Live at https://${a.slug}.${DOMAIN}/`);
   if (d.cancelled != null) out.push('==> Cancelled');
@@ -353,6 +355,8 @@ function metrics(a: MockApp, q: URLSearchParams, now: number) {
     const x = t / step, wave = (Math.sin(x / 5) + Math.sin(x / 2.3 + a.slug.length)) / 2, hot = a.health === 'unhealthy';
     points.push({
       t: iso(t), cpu_pct: Math.round((hot ? 78 + wave * 14 : 18 + wave * 9 + (x % 17 < 1 ? 31 : 0)) * 10) / 10, mem_mb: Math.round(limit * (hot ? 0.91 + wave * 0.03 : 0.42 + wave * 0.04)), mem_limit_mb: limit,
+      // Kept for the last day only.
+      ...((range === '1h' || range === '24h') && !q.get('vm') ? { mem_own_mb: Math.round(limit * (hot ? 0.86 + wave * 0.03 : 0.21 + wave * 0.04)), mem_own_limit_mb: Math.round(limit * 0.96) } : {}),
       disk_used_mb: Math.round(disk * (0.34 + 0.0004 * ((t - (now - span)) / HOUR))), disk_limit_mb: disk,
     });
   }
@@ -425,7 +429,7 @@ function domainsWrite(a: MockApp, method: string, rest: string, body: any, now: 
 type Alert = { on: boolean; threshold: number | null; for_minutes: number | null; email: boolean; webhook: boolean };
 const alertOf = (on: boolean, for_minutes: number | null = null, threshold: number | null = null): Alert => ({ on, threshold, for_minutes, email: true, webhook: true });
 const ALERTS: Record<string, Alert & { unit?: string }> = {
-  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
+  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, memory: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
 };
 const told = (at: number, email: number, webhook: number, of = 'fired') => [['email', email, 'no_mail'], ['webhook', webhook, 'nobody']].map(([channel, sent, skipped]) => ({ channel, of, at: iso(at), to: sent, sent, skipped: sent ? null : skipped }));
 function alertEvents(a: MockApp, now: number) {
@@ -659,9 +663,9 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   if (method === 'PATCH' && !m[2]) {
     const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null, a.startCmd ?? null]), before = shape();
     if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
-      const mode = body.access_mode ?? a.access ?? 'public', secret = mode === 'public' ? null : body.access_secret ?? a.accessSecret ?? null;
-      if (mode === 'public' && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
-      if (mode !== 'public' && !secret) return refuse(400, 'access_secret_required', `access_mode '${mode}' needs an access_secret`);
+      const mode = body.access_mode ?? a.access ?? 'public', open = mode === 'public' || mode === 'none', secret = open ? null : body.access_secret ?? a.accessSecret ?? null;
+      if (open && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
+      if (!open && !secret) return refuse(400, 'access_secret_required', `access_mode '${mode}' needs an access_secret`);
       a.access = mode; a.accessSecret = secret;
     }
     if (body.name !== undefined) a.name = body.name;

@@ -38,6 +38,7 @@ const post = async (path: string, body: unknown, as: object) => {
 const ask = (commandId: unknown, host = rig.host) => post(`/${host}/build-login`, { commandId }, asHost(host));
 const login = (id: string, username: string, password: string) => pg`UPDATE apps SET source = source || ${pg.json({ username, token_enc: seal(password) })}::jsonb WHERE id = ${id}`;
 const IMAGE = 'R.example.com/acme/web:1', NAME = 'r.example.com/acme/web';
+const NOT_GIVEN = { status: 409, cache: 'no-store', body: { error: 'the login of the image was given to this build already, or the build has ended', code: 'not_given' } };
 const NOBODY = { status: 404, cache: 'no-store', body: { error: 'no such build', code: 'not_found' } };
 
 /** An app with a login, and its build, which goes on until it is told to end. */
@@ -78,9 +79,10 @@ dbTest('its command says that it needs a login and never which; the host that ru
 
   // Two at once: one is told.
   const both = await Promise.all([ask(c.id), ask(c.id)]);
-  expect(both.map((r) => r.status).sort()).toEqual([200, 404]);
+  expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
   expect(both.find((r) => r.status === 200)).toEqual({ status: 200, cache: 'no-store', body: { repository: NAME, username: 'robot', password: 'pass' } });
-  expect(await ask(c.id)).toEqual(NOBODY);
+  expect(await ask(c.id)).toEqual(NOT_GIVEN);
+  expect(await ask(c.id, other)).toEqual(NOBODY);
 
   // The answer was lost: a new run asks again, and gets the password there is by then.
   await login(a.id, 'robot', 'newer');
@@ -94,11 +96,11 @@ dbTest('its command says that it needs a login and never which; the host that ru
   await rig.call('POST', `/${a.id}/deployments/${a.d}/cancel`);
   await rig.ended(a.d);
   await unasked();
-  expect(await ask(again.id), 'the release was cancelled').toEqual(NOBODY);
+  expect(await ask(again.id), 'the release was cancelled').toEqual(NOT_GIVEN);
   await rig.settled(a.id);
   await pg`UPDATE app_deployments SET status = 'building' WHERE id = ${a.d}`; // the command alone is enough
   await unasked();
-  expect(await ask(again.id), 'the build has ended').toEqual(NOBODY);
+  expect(await ask(again.id), 'the build has ended').toEqual(NOT_GIVEN);
   await pg`UPDATE app_deployments SET status = 'cancelled' WHERE id = ${a.d}`;
   await remove(a.id);
 });
@@ -128,6 +130,21 @@ dbTest('a build that waited does not get a login that was taken away, or is for 
   const none = await rig.ended((await rig.call('POST', `/${b.id}/deploy`)).body.deployment.id);
   expect([none.template_id, none.error.message]).toEqual([null, says]);
   await remove(b.id);
+});
+
+dbTest('a login that cannot be read any more: the host is told so, and the owner to save one', async () => {
+  const a = await building();
+  await pg`UPDATE apps SET source = jsonb_set(source, '{token_enc,c}', '"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"') WHERE id = ${a.id}`;
+  const says = `the login for ${NAME} cannot be read any more`;
+  await pg`UPDATE hosts SET state = 'draining' WHERE id = ${other}`; // the last attempt would move there
+  for (let run = 1; run <= 3; run++) {
+    const c = await taken(a.template), r = await ask(c.id);
+    expect([r.status, r.body]).toEqual([409, { error: says, code: 'login_unreadable' }]);
+    expect((await fails(c, says)).body.retry ?? false).toBe(run < 3);
+  }
+  await pg`UPDATE hosts SET state = 'ready' WHERE id = ${other}`;
+  expect((await rig.ended(a.d)).error).toMatchObject({ code: 'build_failed', message: says, hint: 'Save a login for the image, then deploy again.' });
+  await remove(a.id);
 });
 
 dbTest('back to a release whose login was dropped: the app has none, and an image that must be built again is not pulled without', async () => {
@@ -185,11 +202,14 @@ dbTest('only a host that can pull with a login gets it, and one that lost the ab
   const b = await building(), missing = `the registry has no image ${NAME}:1 for linux/amd64`;
   await fails(await taken(b.template), missing);
   expect((await rig.ended(b.d)).error).toMatchObject({ message: missing, hint: 'Check the repository, the tag or digest, and that there is an image for linux/amd64.' });
+  const p = await building(), inside = `the registry is at a private address, which no build can reach: ${NAME}:1`;
+  expect((await fails(await taken(p.template), inside)).body.retry).toBeFalsy();
+  expect((await rig.ended(p.d)).error).toMatchObject({ message: inside, hint: 'Use a registry that can be reached from the internet.' });
   // Any other pull that failed: nothing more is in the log.
   const e = await building(), vague = `the image could not be pulled: ${NAME}:1`;
   while ((await fails(await taken(e.template), vague)).body.retry);
   expect((await rig.ended(e.d)).error).toMatchObject({ message: vague, hint: 'Check the image and its login, and that its registry can be reached from the internet. The build log says no more than this message.' });
-  await remove(a.id); await remove(b.id); await remove(e.id);
+  await remove(a.id); await remove(b.id); await remove(p.id); await remove(e.id);
 });
 
 dbTest('nothing keeps the password: a deploy that ran, one that failed, and all that was said and written', async () => {

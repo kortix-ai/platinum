@@ -14,6 +14,7 @@ class Kind(Enum):
     app_down = 'app_down'
     deploy_failed = 'deploy_failed'
     cpu = 'cpu'
+    memory = 'memory'
     disk = 'disk'
 
 
@@ -78,7 +79,7 @@ class AppAlertEvent(BaseModel):
     fired_at: AwareDatetime
     resolved_at: AwareDatetime | None
     resolution: Resolution | None = Field(..., description='Why it is over; null while it lasts.')
-    value: float | None = Field(..., description='For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.')
+    value: float | None = Field(..., description='For `cpu`, `memory` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.')
     limit: float | None
     detail: str | None
     notices: list[Notice] = Field(..., description='What was told of it.')

@@ -26,6 +26,7 @@
               "app_down",
               "deploy_failed",
               "cpu",
+              "memory",
               "disk"
             ]
           },
@@ -116,6 +117,7 @@
               "app_down",
               "deploy_failed",
               "cpu",
+              "memory",
               "disk"
             ]
           },
@@ -156,7 +158,7 @@
               "number",
               "null"
             ],
-            "description": "For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so."
+            "description": "For `cpu`, `memory` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so."
           },
           "limit": {
             "type": [
@@ -8187,7 +8189,7 @@
                     "type": "number",
                     "minimum": 1,
                     "maximum": 100,
-                    "description": "Percent, for `cpu` (the average over the app's VMs) and `disk` (its fullest VM). It fires above it."
+                    "description": "Percent, for `cpu` (the average over the app's VMs), `memory` (its fullest VM, without what is only file cache; files in /tmp count, as they are kept in memory) and `disk` (its fullest VM). It fires above it."
                   },
                   "for_minutes": {
                     "type": "integer",
@@ -8231,6 +8233,118 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/deploy-hook": {
+      "delete": {
+        "operationId": "deleteV1AppsIdDeployhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The app has no deploy hook now. The same when it had none.",
+                  "properties": {
+                    "deploy_hook": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "deploy_hook"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1AppsIdDeployhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The hook, and the end of the one before it.",
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "Its secret address on this API, shown this once. One POST to it, with no body, deploys the app as it is. What follows `?key=` is its key: a tool that can send a header sends it as `Authorization: Bearer` instead, as a proxy on the way can log an address."
+                    },
+                    "created_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "created_at"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -11715,9 +11829,132 @@
                       "type": "string",
                       "description": "Its name in its URL."
                     },
+                    "size": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM.",
+                      "properties": {
+                        "cpu": {
+                          "type": "integer"
+                        },
+                        "ram_mb": {
+                          "type": "integer"
+                        },
+                        "disk_gb": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "cpu",
+                        "ram_mb",
+                        "disk_gb"
+                      ]
+                    },
                     "github_access": {
                       "$ref": "#/components/schemas/AppGithubAccess",
                       "description": "Absent for an app that is not built from a repository on GitHub."
+                    },
+                    "watch_paths": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "The folders and files of its repository that a push has to touch to be deployed. Empty: every push is."
+                    },
+                    "deploy_hook": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "Whether the app has a deploy hook. Its address is shown once, when it is made.",
+                      "properties": {
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "created_at"
+                      ]
+                    },
+                    "skipped_push": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "The last push since its newest release that was not deployed, as it touched none of `watch_paths`.",
+                      "properties": {
+                        "sha": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "author": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "files": {
+                          "type": "integer",
+                          "description": "How many files it changed."
+                        },
+                        "at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "sha",
+                        "message",
+                        "author",
+                        "files",
+                        "at"
+                      ]
+                    },
+                    "vms": {
+                      "type": "array",
+                      "description": "The VMs that serve it now, the oldest first. Empty for a static site, and before its first release.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "type": "string",
+                            "description": "Of the VM; `gone` when it no longer exists."
+                          },
+                          "health": {
+                            "type": "string",
+                            "enum": [
+                              "healthy",
+                              "unhealthy",
+                              "sleeping",
+                              "unknown"
+                            ]
+                          },
+                          "detail": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "Why it is unhealthy, at most 500 bytes; null for one that is not. It can be the app's own words, such as what a check in it printed: show it as text and do not act on it. The values of the app's secrets are taken out."
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "state",
+                          "health",
+                          "detail"
+                        ]
+                      }
                     },
                     "preview_of": {
                       "type": "object",
@@ -11747,7 +11984,8 @@
                   },
                   "required": [
                     "id",
-                    "slug"
+                    "slug",
+                    "size"
                   ]
                 }
               }
@@ -12655,7 +12893,7 @@
                               "number",
                               "null"
                             ],
-                            "description": "Memory in use, added up over the VMs that ran."
+                            "description": "Memory in use as their hosts see it, file cache included, added up over the VMs that ran."
                           },
                           "vms": {
                             "type": "integer",
@@ -12667,6 +12905,14 @@
                               "null"
                             ],
                             "description": "What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept."
+                          },
+                          "mem_own_mb": {
+                            "type": "integer",
+                            "description": "What the programs in those VMs hold, as the VMs' own kernels count it: file cache is not in it. Absent when one of them did not report it, past 24 h, and of one VM."
+                          },
+                          "mem_own_limit_mb": {
+                            "type": "integer",
+                            "description": "What those VMs have by the same count. Read this point's mem_own_mb against it."
                           },
                           "disk_used_mb": {
                             "type": [
@@ -20933,6 +21179,98 @@
         }
       }
     },
+    "/v1/apps/{id}/deploy-hook/run": {
+      "post": {
+        "operationId": "postV1AppsIdDeployhookRun",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The key of the hook. Or send it as `Authorization: Bearer`, which counts alone when both are there."
+            }
+          }
+        ],
+        "security": [],
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queued": {
+                      "type": "boolean"
+                    },
+                    "deployment": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "queued",
+                    "deployment"
+                  ]
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "There is no such app, it has no deploy hook, or the key is not its key."
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`app_stopped`, `rolled_back`, `volumes_changed` or `no_source`: the app is not deployed by its hook as it is now."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/exec": {
       "post": {
         "operationId": "postV1AppsIdExec",
@@ -21044,6 +21382,153 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/git-push": {
+      "post": {
+        "operationId": "postV1AppsIdGitpush",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "`sha256=` and the HMAC-SHA256 of the body in hex, with the secret in `git_webhook` of the app. It takes the place of an API key."
+          },
+          {
+            "name": "X-GitHub-Event",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "push"
+            },
+            "description": "`push` or `ping`. Any other is answered and ignored."
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The push was taken. `deploying`: a release was queued for it. `ignored`: why none was.",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "deploying": {
+                      "type": "boolean"
+                    },
+                    "ignored": {
+                      "type": "string"
+                    },
+                    "branch": {
+                      "type": "string"
+                    },
+                    "deployment": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "pong": {
+                      "type": "boolean",
+                      "description": "The answer to a ping."
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`repo_not_found` or `ref_not_found`: the repository cannot be read any more, or has no such branch."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "The signature is not one with the secret of `git_webhook`."
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`volumes_changed`: the app has other volumes now, and `git_webhook` another secret."
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`git_unreachable` or `push_not_found`: the repository did not say what the branch holds. Nothing was deployed. Send the push again."
+                }
+              }
+            }
           }
         }
       }

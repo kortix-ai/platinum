@@ -2443,14 +2443,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
     // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM), railpackV (host-agent
-    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go), repoTokenV
-    // (host-agent repo_token.go) and siteFolderV (host-agent build_folder.go) are capabilities that have to be able to fall:
+    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go), repoTokenV (host-agent repo_token.go),
+    // siteFolderV (host-agent build_folder.go) and vmBuildV (host-agent build_vm_room.go) are capabilities that have to be able to fall:
     // an agent rolled back below one registers without it, and a merged key never falls. Dropped here, so only the
     // registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam,
     // templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'siteFolderV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'siteFolderV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'siteFolderV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'siteFolderV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;

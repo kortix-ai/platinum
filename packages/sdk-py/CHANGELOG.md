@@ -5,6 +5,18 @@
 ### Added
 - `browsers.handoff.start(id, mode="drive")`: the person's live page also has an address bar and opens and closes tabs.
   The default stays `control`.
+- `client.apps` (sync and `platinum.aio`), the names of the TypeScript SDK: `list`, `get`, `create`, `update`, `delete`,
+  `deploy`, `rollback`, `stop`, `start`, `restart`, `list_deployments`, `deployments`, `get_deployment`,
+  `deployment_logs`, `cancel_deployment`. `wait_for_live=True` answers once the release has ended, and raises
+  `AppDeploymentNotLiveError` with the release when it did not go live. Apps are in preview, turned on per organization.
+- `client.apps.exec`, `logs` and `metrics`: run a command in an app's live VM, and read its output, CPU, memory and disk.
+- `client.apps.logs_search` and `logs_summary`: find and count an app's saved lines, also of VMs that are gone. `requests`: its
+  visits, how they were answered and how long they waited. `traces` and `trace`: the requests it sent traces of, and one step
+  by step. `telemetry`: how long that is kept and how much of the day's room is used. `exec` and `logs` take `vm`: which VM.
+- `client.apps.domains` (`list`, `add`, `verify`, `remove`), `client.apps.connections` (`list`, `create`, `delete`, `repos`) and
+  `client.apps.github_install`: hostnames of your own, and saved git credentials.
+- `client.apps.previews` (`list`, `deploy`): the previews of an app's pull requests.
+- `client.apps.alerts` (`list`, `set`, `reset`): what an app's owner is alerted about, from which value on and how they are told.
 
 ### Fixed
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole

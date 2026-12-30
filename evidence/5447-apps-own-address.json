@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-own-address",
+  "pr": 5447,
+  "commit": "b3ef0afe07ea5ac5ab4155f04508e2a84309eaa4",
+  "claim": "A program in an app reads the address of its app in PT_APP_URL: right in 3 of 3 steps on a real VM, where main tells it nothing, 0 steps.",
+  "metrics": [
+    {
+      "name": "steps in the life of an app in which its program was told the right address",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "apps_told_address_steps of apps.told_address on a whole installation in a virtual machine with nested KVM, the app in a VM of its own: first release, the owner's own variable, that variable taken off. Before: the same installation with the control plane of main 011ec326ce0a, where the program is told nothing"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_address.py::apps.told_address",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.told_address",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 011ec326ce0a: after its first release the program says it was told nothing"
+    },
+    {
+      "id": "apps/api/src/apps/appUrl.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/appUrl.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's deploys.ts and platform.ts: 0 pass, 2 fail; the VM has no such variable"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b3ef0afe07ea5ac5ab4155f04508e2a84309eaa4",
+      "result": "pass",
+      "detail": "apps.told_address passed once, in 108.8 s, of which 45 s is switching Apps on and off: 3 of 3 steps.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.told_address, in the installation named above"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a custom domain and a preview on a real VM",
+      "why": "the installation has no public DNS and no GitHub App; both are in the integration tests, against Postgres"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. VMs made after that are told no address; those that run keep it. No migration."
+}

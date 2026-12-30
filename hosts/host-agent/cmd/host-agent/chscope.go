@@ -76,11 +76,20 @@ func chScopeIndexHolds(procRoot, scopeDir string, readFile func(string) ([]byte,
 			}
 			return false
 		}
-		if !strings.Contains(string(cg), "/"+filepath.Base(scopeDir)+"/pt-vm-"+sbx+"-") {
+		if !strings.Contains(string(cg), "/"+filepath.Base(chScopeDirOf(scopeDir, sbx))+"/pt-vm-"+sbx+"-") {
 			return false
 		}
 	}
 	return true
+}
+
+// chScopeDirOf is the slice directory that holds the VM id's scopes: vmsDir, or
+// for a build VM (build_vm.go) the builds' slice beside it.
+func chScopeDirOf(vmsDir, id string) string {
+	if isBuildVM(id) {
+		return filepath.Join(filepath.Dir(vmsDir), buildsSlice)
+	}
+	return vmsDir
 }
 
 // chPidForSockInScope looks for the hypervisor serving apiSock among the
@@ -91,6 +100,7 @@ func chPidForSockInScope(procRoot, scopeDir, apiSock string, readFile func(strin
 	if sbx == "" {
 		return 0, false
 	}
+	scopeDir = chScopeDirOf(scopeDir, sbx)
 	ents, err := os.ReadDir(scopeDir)
 	if err != nil {
 		return 0, false

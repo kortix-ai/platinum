@@ -7,6 +7,7 @@ import { AppPage } from '../app/dashboard/_apps/app-page';
 import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
+import { previewsBlocked } from '../lib/appPreviews';
 import { held, mount } from './apps-rig';
 
 const APP: App = { id: 'app_1', slug: 'shop', state: 'running', port: 80, healthPath: '/', url: 'https://shop.apps.test/', source: { kind: 'image', image: 'nginx:1.27' }, sleep_after_minutes: null, runtime_env: { MODE: { value: 'a' } }, deployments: [] };
@@ -26,6 +27,34 @@ test('a new app takes no edits while it is being created, and takes them again w
     await create.fail({ body: { error: 'no' } });
     await press(/^15 min$/);
     assert.deepEqual(picked(node), ['Public', '15 min']);
+  });
+});
+
+test('a new app from a repository is created without a port unless one is typed; one from an image has 8080', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    await type('Repository', 'https://github.com/acme/site');
+    assert.match(text(), /sizeAutomatic, /);
+    await deploy();
+    await type('Port', '80'); assert.match(text(), /size:80\/, /); await deploy();
+    await type('Port', '0'); await deploy();
+    await type('Port', ''); await deploy();
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await deploy();
+    assert.deepEqual(sent.map((b) => ('port' in b ? b.port : 'none')), ['none', 80, 'none', 8080]);
+  });
+});
+
+test('the form for a new app says the size it sends, also with the disk left empty', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, field }) => {
+    const said = () => [...node.querySelectorAll('summary')].find((s: any) => /size/.test(s.textContent)).querySelector('.ap-more-hint').textContent.replaceAll('\u00a0', ' ');
+    const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    assert.equal(said(), ':8080/, 2 vCPU, 2 GiB, 4 GiB disk'); await deploy();
+    await type('Disk', '10'); assert.equal(said(), ':8080/, 2 vCPU, 2 GiB, 10 GiB disk'); await deploy();
+    await type('Disk', ''); assert.deepEqual([said(), field('Disk').placeholder], [':8080/, 2 vCPU, 2 GiB, 4 GiB disk', '4']); await deploy();
+    assert.deepEqual(sent.map((b) => [b.cpu, b.ram_mb, b.disk_gb]), [[2, 2048, 4], [2, 2048, 10], [2, 2048, 4]]);
   });
 });
 
@@ -118,6 +147,23 @@ test('a failed deployment and paused auto-deploy are said before sleep; the badg
   await show({ deployments: [live], source: { kind: 'git', repo: 'https://github.com/a/b' }, auto_deploy: false }, /Auto-deploy is off/, /This app is asleep/);
   await show({ deployments: [live] }, /This app is asleep/, /failed|Auto-deploy is off/);
 });
+
+test('a deployment that failed on the wrong port offers the one the app listens on, and only where that still helps', async () => {
+  const failed = { id: 'dpl_2', seq: 2, status: 'failed', trigger: 'manual', steps: [], error: { code: 'health_failed', message: 'the app listens on port 80, but it is set to 3000', hint: null, listens_on: 80 } };
+  const sent: any[] = [];
+  const show = (app: Partial<App>, d: any, look: (offered: boolean, press: (what: RegExp) => Promise<void>) => Promise<void> | void) => mount({
+    get: async (p: string) => (p === '/v1/apps/app_1' ? { ...APP, port: 3000, deployments: [failed], ...app } : p.endsWith('/logs?cursor=0') ? { text: '', cursor: 0, done: true } : p.endsWith(`/deployments/${d.id}`) ? d : []),
+    patch: async (p: string, body: any) => { sent.push([p, body]); return { ...APP, port: 80, deployment: { id: 'dpl_3', seq: 3, status: 'queued' } }; },
+  }, <AppPage route={{ page: 'deployment', id: 'app_1', deployment: d.id }} />, async ({ text, press }) => {
+    assert.match(text(), /The app listens on port 80, but it is set to 3000/);
+    await look(/Use port 80/.test(text()), press);
+  });
+  await show({}, failed, async (offered, press) => { assert.equal(offered, true); await press(/^Use port 80$/); assert.match((globalThis as any).window.location.hash, /dpl_3/); });
+  assert.deepEqual(sent, [['/v1/apps/app_1', { port: 80 }]]);
+  for (const [app, d] of [[{ port: 80 }, failed], [{ deployments: [{ ...failed, id: 'dpl_9', seq: 9 }, failed] }, failed], [{ preview_of: { app_id: 'app_0', pull_request: 7 } }, failed],
+    [{}, { ...failed, error: { ...failed.error, listens_on: undefined } }]] as any[]) await show(app, d, (offered) => assert.equal(offered, false, JSON.stringify(app)));
+});
+
 test('a password is typed once, applies without a redeploy, and only its dots come back', async () => {
   const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false };
   const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, access_mode: body.access_mode ?? now.access_mode, has_access_secret: true }; return { ...now, redeploy_queued: false }; };
@@ -135,6 +181,28 @@ test('a password is typed once, applies without a redeploy, and only its dots co
     assert.deepEqual(sent.pop(), { access_secret: 'open says me' });
     assert.doesNotMatch(text(), /x-pt-app-token/);
     await press(/^Token$/); assert.match(text(), /x-pt-app-token: YOUR_TOKEN/); button(/^Copy header$/);
+  });
+});
+
+test('an app with no address says so: nothing to open, no sleep to set, no domain to add, and no preview', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false, sleep_after_minutes: 5 };
+  const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, ...body, url: '' }; return { ...now, redeploy_queued: false }; };
+  await mount({ get: reads(() => now), patch }, page('settings'), async ({ press, text }) => {
+    assert.match(text(), /Sleep when idle/);
+    await press(/^No address$/);
+    assert.match(text(), /Nobody can open it\. For workers, bots and databases\./); assert.doesNotMatch(text(), /Sleep when idle/);
+    await press(/^Save$/);
+    assert.deepEqual(sent, [{ access_mode: 'none' }]);
+    assert.doesNotMatch(text(), /Needs a|shop\.apps\.test/);
+  });
+  await mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? { ...now, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live' }] } : p.includes('/metrics') ? { points: [] } : []) }, <AppPage route={{ page: 'app', id: 'app_1', tab: 'overview' }} />, async ({ text }) => {
+    assert.match(text(), /No address/); assert.match(text(), /Always on/);
+  });
+  assert.equal(previewsBlocked(now, {} as any)?.title, 'This app has no address');
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type }) => {
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await press(/^5 min$/); await press(/^No address$/);
+    await act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    assert.deepEqual([sent[1].access_mode, 'sleep_after_minutes' in sent[1]], ['none', false]);
   });
 });
 
@@ -362,11 +430,11 @@ test('an app deployed from a folder says so, and its Settings ask for no reposit
 /** The memory chart over `samples` of [used, limit, VMs], a minute apart: its axis, its line, and its caption at each sample, the latest first. */
 async function memoryChart(samples: number[][], now: number) {
   const live = { id: 'dpl_1', seq: 1, status: 'live' }, t0 = Math.floor(Date.now() / 1000) - 60 * samples.length;
-  const points = samples.map(([mem_mb, mem_limit_mb, vms], i) => ({ t: t0 + 60 * i, cpu_pct: 5, mem_mb, ...(vms ? { mem_limit_mb, vms } : {}) }));
-  const seen = { axis: '', line: '', captions: [] as string[] };
+  const points = samples.map(([mem_mb, mem_limit_mb, vms, mem_own_mb], i) => ({ t: t0 + 60 * i, cpu_pct: 5, mem_mb, ...(vms ? { mem_limit_mb, vms } : {}), ...(mem_own_mb ? { mem_own_mb, mem_own_limit_mb: 1000 } : {}) }));
+  const seen = { label: '', axis: '', line: '', captions: [] as string[] };
   await mount({ get: reads(() => ({ ...APP, ramMb: 1024, health: 'healthy', currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: now } : undefined)) }, page('overview'), async ({ node }) => {
     const chart = node.querySelectorAll('.ap-chart')[1], plot = chart.querySelector('.ap-plot');
-    seen.axis = chart.querySelector('.ap-max').textContent; seen.line = chart.querySelector('path').getAttribute('d');
+    seen.label = chart.querySelector('figcaption span').textContent; seen.axis = chart.querySelector('.ap-max').textContent; seen.line = chart.querySelector('path').getAttribute('d');
     for (const _ of samples) {
       seen.captions.push(chart.querySelector('.ap-chart-v').textContent);
       await act(async () => plot.dispatchEvent(new (globalThis as any).window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
@@ -378,15 +446,21 @@ async function memoryChart(samples: number[][], now: number) {
 test('memory is read against what the app had then: one VM, three, and one again', async () => {
   const c = await memoryChart([[512, 1024, 1], [2048, 3072, 3], [512, 1024, 1]], 1024);
   assert.equal(c.axis, '3 GiB');
-  assert.deepEqual(c.captions, ['512 MiB of 1 GiB', '2 GiB of 3 GiB', '512 MiB of 1 GiB']);
+  assert.deepEqual(c.captions, ['512 MiB', '2 GiB', '512 MiB'].map((m, i) => `${m} of ${i === 1 ? 3 : 1} GiB, with file cache`));
   assert.deepEqual(c.heights, [82.7, 33.7, 82.7]);
 });
 
 test('with one VM throughout, and with an API that gives no limit with a sample, memory reads as it did', async () => {
   const one = await memoryChart([[512, 1024, 1], [768, 1024, 1]], 1024), older = await memoryChart([[512], [768]], 1024);
-  for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB', '512 MiB of 1 GiB']); assert.deepEqual(c.heights, [50, 25.5]); }
+  for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB, with file cache', '512 MiB of 1 GiB, with file cache']); assert.deepEqual(c.heights, [50, 25.5]); }
   // Kept from before the API gave limits, next to newer ones: against today's limit.
-  assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
+  assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB, with file cache', '512 MiB of 3 GiB, with file cache']);
+});
+
+test('memory is what the app\'s programs hold where the VMs say it, and only that; else it is called the VM\'s, file cache included', async () => {
+  const c = await memoryChart([[900, 1024, 1], [950, 1024, 1, 250], [980, 1024, 1, 500]], 1024);
+  assert.deepEqual([c.label, c.axis, c.captions, c.heights], ['Memory', '1000 MiB', ['500 MiB of 1000 MiB', '250 MiB of 1000 MiB', 'No sample'], [74.5, 50]]);
+  assert.equal((await memoryChart([[900, 1024, 1], [950, 1024, 1]], 1024)).label, 'VM memory');
 });
 
 test('CPU and memory are read at the same moment, by keyboard, and a finger lifted keeps it', async () => {
@@ -395,16 +469,16 @@ test('CPU and memory are read at the same moment, by keyboard, and a finger lift
   await mount({ get: reads(() => ({ ...APP, ramMb: 1024, currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: 1024 } : undefined)) }, page('overview'), async ({ node }) => {
     const plots = [...node.querySelectorAll('.ap-plot')], shown = () => [...node.querySelectorAll('.ap-chart-v')].map((x: any) => x.textContent);
     const send = (plot: any, type: string, init: any) => act(async () => { plot.dispatchEvent(new (globalThis as any).window[type.startsWith('key') ? 'KeyboardEvent' : 'PointerEvent'](type, { bubbles: true, ...init })); });
-    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB, with file cache']);
     await send(plots[0], 'keydown', { key: 'Home' });
-    assert.deepEqual(shown(), ['10%', '100 MiB of 1 GiB']);
-    assert.match(plots[1].getAttribute('aria-valuetext'), /^100 MiB of 1 GiB at /);
+    assert.deepEqual(shown(), ['10%', '100 MiB of 1 GiB, with file cache']);
+    assert.match(plots[1].getAttribute('aria-valuetext'), /^100 MiB of 1 GiB, with file cache at /);
     await send(plots[1], 'keydown', { key: 'ArrowRight' });
-    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB, with file cache']);
     await send(plots[1], 'pointerout', { pointerType: 'touch' });
-    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB, with file cache']);
     await send(plots[1], 'pointerout', { pointerType: 'mouse' });
-    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB, with file cache']);
   });
 });
 
@@ -428,6 +502,29 @@ for (const [label, field] of [['Release command', 'release_cmd'], ['Start comman
     await press(/^Save/);
   });
   assert.deepEqual(sent, [{ [field]: ['npm', 'run', 'migrate'] }]);
+});
+
+test('an app without a size shows the one it gets, marked as the default, and only what its owner set without the mark', async () => {
+  const seen = async (more: Partial<App>) => {
+    let app: App = { ...APP, cpu: null, ramMb: null, diskGb: null, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live', source: APP.source!, steps: [] } as any], ...more }; const sent: any[] = [];
+    let fields: unknown[] = [], line = '';
+    const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+    await mount({ get: reads(() => app), patch }, page('settings'), async ({ field, type, press, show, node }) => {
+      const [cpu, ram] = [...node.querySelectorAll('.ap-three .pt-select-trigger')].map((x: any) => x.textContent);
+      fields = [cpu, ram, field('Disk').value || field('Disk').placeholder || ''];
+      await type('Display name', 'Shop'); await press(/^Save/);
+      await show(page('overview'));
+      line = [...node.querySelectorAll('.ap-facts div')].find((x: any) => x.textContent.startsWith('Size')).querySelector('dd').textContent;
+    });
+    assert.deepEqual(sent, [{ name: 'Shop' }], 'a default is shown, not sent');
+    return [...fields, line];
+  };
+  const size = { cpu: 1, ram_mb: 512, disk_gb: 2 };
+  assert.deepEqual(await seen({ size }), ['1 vCPU (default)', '512 MiB (default)', '2 (default)', '1 vCPU, 512 MiB, 2 GiB disk (default)']);
+  assert.deepEqual(await seen({ ramMb: 1024, size: { ...size, ram_mb: 1024 } }), ['1 vCPU (default)', '1 GiB', '2 (default)', '1 vCPU (default), 1 GiB, 2 GiB disk (default)']);
+  assert.deepEqual(await seen({ cpu: 2, ramMb: 2048, diskGb: 5, size: { cpu: 2, ram_mb: 2048, disk_gb: 5 } }), ['2 vCPU', '2 GiB', '5', '2 vCPU, 2 GiB, 5 GiB disk']);
+  // An API that does not say it.
+  assert.deepEqual(await seen({}), ['Default', 'Default', '', 'Default']);
 });
 
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
@@ -507,6 +604,17 @@ test('alerts: the switch turns one on, an edit sends only what changed, and Rese
     await press(/^Edit App down/);
     assert.throws(() => field('Above'), /no field/);
     await assert.rejects(press(/^Reset to default$/), /no button/);
+  });
+});
+
+test('the memory alert says that files in /tmp count, where it is set, and no other alert does', async () => {
+  const rows = [CPU, { ...CPU, kind: 'memory' }];
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: rows, events: [] } : undefined)) }, page('alerts'), async ({ press, settle, text }) => {
+    await settle();
+    await press(/^Edit CPU/);
+    assert.doesNotMatch(text(), /\/tmp/);
+    await press(/^Edit Memory/);
+    assert.match(text(), /Files in \/tmp count: they are kept in memory\./);
   });
 });
 

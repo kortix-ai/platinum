@@ -4,14 +4,14 @@
 // delete. Edits wait for Save, and the bar says whether saving redeploys.
 
 import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
-import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, Password, Rocket } from '@phosphor-icons/react';
+import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, LinkBreak, Password, Rocket } from '@phosphor-icons/react';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
 import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
@@ -63,7 +63,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || sleepProblem(d.sleep) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
@@ -100,14 +100,14 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         {app.git_webhook && <Webhook hook={app.git_webhook} />}
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
-      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
+      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} usual={usualSize(app)} onChange={(p) => change({ run: { ...d.run, ...p } })} />
         {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
       {hasVm && app.release_cmd !== undefined && <CommandField label="Release command" value={d.release} placeholder="npm run migrate" onChange={(release) => change({ release })} />}
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
         {isGit && body.volumes !== undefined && !app.git_webhook?.via_github_app && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
-      {hasVm && app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
+      {hasVm && app.sleep_after_minutes !== undefined && d.access.mode !== 'none' && <section><h2 className="ap-h">Sleep when idle</h2>
         <SleepFields key={resets} value={d.sleep} onChange={(sleep) => change({ sleep })} /></section>}
       {app.access_mode !== undefined && <section><h2 className="ap-h">Access</h2>
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
@@ -150,10 +150,10 @@ export function SleepFields({ value, onChange }: { value: string | null; onChang
   );
 }
 
-const ACCESS_MODES = [['public', 'Public', GlobeSimple], ['password', 'Password', Password], ['token', 'Token', Key]] as const;
+const ACCESS_MODES = [['public', 'Public', GlobeSimple], ['password', 'Password', Password], ['token', 'Token', Key], ['none', 'No address', LinkBreak]] as const;
 /** How a client sends the token (apps/api/src/apps/access.ts). */
 const TOKEN_HEADER = 'x-pt-app-token: YOUR_TOKEN';
-/** Anyone, or whoever has the secret. A stored one shows as dots until it is replaced. */
+/** Anyone, whoever has the secret, or nobody. A stored one shows as dots until it is replaced. */
 export function AccessFields({ value, stored, onChange }: { value: AccessForm; stored: boolean; onChange: (v: AccessForm) => void }) {
   const [show, setShow] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -164,7 +164,8 @@ export function AccessFields({ value, stored, onChange }: { value: AccessForm; s
       <div className="ap-presets" role="group" aria-label="Access">
         {ACCESS_MODES.map(([mode, label, Icon]) => <button key={mode} type="button" aria-pressed={value.mode === mode} onClick={() => onChange({ ...value, mode })}><Icon size={16} aria-hidden />{label}</button>)}
       </div>
-      {value.mode !== 'public' && <div className="ap-secret" ref={box}>
+      {value.mode === 'none' && <p className="ap-sub" role="status">Nobody can open it. For workers, bots and databases.</p>}
+      {hasSecret(value.mode) && <div className="ap-secret" ref={box}>
         {kept
           ? <div className="ap-env-sealed"><span aria-label={`Stored ${value.mode}`}>••••••••••</span><Button variant="ghost" size="sm" aria-label={`Replace the ${value.mode}`} onClick={() => swap('')}>Replace</Button></div>
           : <><Input aria-label={value.mode === 'token' ? 'Token' : 'Password'} type={show ? 'text' : 'password'} value={value.secret ?? ''} placeholder="8 to 512 characters" autoComplete="new-password" spellCheck={false} onChange={(e) => onChange({ ...value, secret: e.target.value })} />
@@ -200,25 +201,26 @@ export function BuildFields({ form, onChange }: { form: SourceForm; onChange: (p
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
-export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void }) {
+/** `anyPort`: it may be left to the Dockerfile. `usual`: what a field that is not set stands for, shown in it. */
+export function RuntimeFields({ form, onChange, anyPort = false, usual = {} }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; usual?: { cpu?: string; ram?: string; disk?: string } }) {
   return (
     <>
       <div className="ap-two ap-two-even">
-        <Field label="Port" error={portProblem(form.port) ?? undefined}><Input value={form.port} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
+        <Field label="Port" error={(anyPort && !form.port ? null : portProblem(form.port)) ?? undefined}><Input value={form.port} placeholder={anyPort ? 'From the Dockerfile' : undefined} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
         <Field label="Health path"><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
       </div>
       <div className="ap-three">
         <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
-          {!form.cpu && <option value="">Default</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
+          {!form.cpu && <option value="">{usual.cpu ?? 'Default'}</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
         <Field label="Memory"><PlatinumSelect className="input w-full" value={form.ram} onChange={(e) => onChange({ ram: e.target.value })}>
-          {!form.ram && <option value="">Default</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
-        <DiskField value={form.disk} onChange={(disk) => onChange({ disk })} />
+          {!form.ram && <option value="">{usual.ram ?? 'Default'}</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
+        <DiskField value={form.disk} usual={usual.disk} onChange={(disk) => onChange({ disk })} />
       </div>
     </>
   );
 }
-const DiskField = ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
-  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
+const DiskField = ({ value, usual, onChange }: { value: string; usual?: string; onChange: (v: string) => void }) => (
+  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} placeholder={usual} onChange={(e: any) => onChange(String(e.target.value))} /></div>
 );
 
 export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onChange: (k: SourceForm['kind']) => void }) {

@@ -9,21 +9,23 @@ import { InlineError } from '@/components/inline-error';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Field, InputGroup } from '@/components/ui/field';
-import { accessForm, accessPatch, accessProblem, afterDeployHref, envProblem, envValues, errText, fmtSleep, sleepProblem, sleepValue, slugFrom, slugProblem, SLUG_MAX, type AccessForm, type App, type EnvRow } from '@/lib/apps';
+import { accessForm, accessPatch, accessProblem, afterDeployHref, envProblem, envValues, errText, fmtMem, fmtSleep, sleepProblem, sleepValue, slugFrom, slugProblem, SLUG_MAX, type AccessForm, type App, type EnvRow } from '@/lib/apps';
 import { go, hostOf, LinkButton, More, useApps } from './parts';
 import { Crumbs } from './app-page';
 import { EnvEditor } from './env-editor';
 import { AccessFields, BuildFields, Fields, healthPath, portProblem, RuntimeFields, SleepFields, SourceKind, type RuntimeForm } from './settings';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 
-/** Where each kind usually listens: web frameworks on 3000, images on 8080. */
-const PORT = { git: '3000', image: '8080' } as const;
+/** The port to begin with. A repository needs none: its Dockerfile says it, or else it is 3000. */
+const PORT = { git: '', image: '8080' } as const;
+/** The disk of an app whose form says none, in GiB. */
+const DISK = 4;
 
 export function NewApp() {
   const { api } = useApps();
   const [source, setSource] = useState<SourceForm>(() => formOf());
   const [slug, setSlug] = useState<string | null>(null);   // null: follows the source
-  const [run, setRun] = useState<RuntimeForm>({ port: PORT.git, health: '/', cpu: '2', ram: '2048', disk: '4' });
+  const [run, setRun] = useState<RuntimeForm>({ port: PORT.git, health: '/', cpu: '2', ram: '2048', disk: String(DISK) });
   const [ownPort, setOwnPort] = useState(false);
   const [env, setEnv] = useState<EnvRow[]>([]);
   const [build, setBuild] = useState<EnvRow[]>([]);
@@ -45,20 +47,22 @@ export function NewApp() {
 
   const name = slug ?? slugFrom(source.kind === 'git' ? source.repo : source.image);
   const nameErr = name && name === taken ? 'That name is taken. Pick another one.' : tried || slug ? slugProblem(name) : null;
+  const diskGb = Number(run.disk) || DISK;
+  const portFree = source.kind === 'git' && !run.port;
   const changeSource = (p: Partial<SourceForm>) => { setErr(''); setSource((s) => ({ ...s, ...p })); if (p.kind && !ownPort) setRun((r) => ({ ...r, port: PORT[p.kind!] })); };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
     setTried(true); setErr('');
-    if (sourceProblem(source) || slugProblem(name) || portProblem(run.port)) return;
-    const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || sleepProblem(sleep);
+    if (sourceProblem(source) || slugProblem(name) || (portProblem(run.port) && !portFree)) return;
+    const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || (access.mode === 'none' ? null : sleepProblem(sleep));
     if (bad) { setErr(bad); return; }
     setBusy(true);
     try {
       const r = await api.post('/v1/apps', {
-        slug: name, source: sourceOf(source), port: Number(run.port), health_path: healthPath(run.health), runtime_env: envValues(env), build_env: envValues(build),
-        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: Number(run.disk) || 4, ...(region ? { region } : {}), ...(sleep !== null ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
+        slug: name, source: sourceOf(source), ...(portFree ? {} : { port: Number(run.port) }), health_path: healthPath(run.health), runtime_env: envValues(env), build_env: envValues(build),
+        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: diskGb, ...(region ? { region } : {}), ...(sleep !== null && access.mode !== 'none' ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
       }, { quiet: true });
       go(afterDeployHref(r.id, r));
     } catch (x: any) {
@@ -80,12 +84,12 @@ export function NewApp() {
         </Field>
       </section>
       <More label="Variables" count={env.filter((r) => r.key).length}><EnvEditor label="App variables" rows={env} onChange={setEnv} runtime /></More>
-      <More label="Port, health check and size" hint={`:${run.port}${healthPath(run.health)}`}>
-        <RuntimeFields form={run} onChange={(p) => { if (p.port !== undefined) setOwnPort(true); setRun((r) => ({ ...r, ...p })); }} />
+      <More label="Port, health check and size" hint={[portFree ? 'Automatic' : `:${run.port}${healthPath(run.health)}`, `${run.cpu} vCPU`, fmtMem(Number(run.ram)), `${diskGb} GiB disk`].map((x) => x.replaceAll(' ', '\u00a0')).join(', ')}>
+        <RuntimeFields form={run} usual={{ disk: String(DISK) }} anyPort={source.kind === 'git'} onChange={(p) => { if (p.port !== undefined) setOwnPort(!!p.port); setRun((r) => ({ ...r, ...p })); }} />
         {regions.length > 1 && <Field label="Region"><PlatinumSelect className="input w-full" value={region} onChange={(e) => setRegion(e.target.value)}><option value="">Any region</option>{regions.map((r) => <option key={r.region} value={r.region}>{r.label || r.region}</option>)}</PlatinumSelect></Field>}
       </More>
-      <More label="Access" hint={{ public: 'Public', password: 'Password', token: 'Token' }[access.mode]}><AccessFields value={access} stored={false} onChange={setAccess} /></More>
-      <More label="Sleep when idle" hint={sleepProblem(sleep) ? undefined : fmtSleep(sleepValue(sleep))}><SleepFields value={sleep} onChange={setSleep} /></More>
+      <More label="Access" hint={{ public: 'Public', password: 'Password', token: 'Token', none: 'No address' }[access.mode]}><AccessFields value={access} stored={false} onChange={setAccess} /></More>
+      {access.mode !== 'none' && <More label="Sleep when idle" hint={sleepProblem(sleep) ? undefined : fmtSleep(sleepValue(sleep))}><SleepFields value={sleep} onChange={setSleep} /></More>}
       {source.kind === 'git' && <More label="Build"><BuildFields form={source} onChange={changeSource} />
         <div className="flex flex-col gap-2"><span className="ui-label">Build variables</span><EnvEditor label="Build variables" rows={build} onChange={setBuild} runtime={false} /></div></More>}
       </Fields>

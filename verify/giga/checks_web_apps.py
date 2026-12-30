@@ -15,9 +15,13 @@ MARKERS = (
     '"aria-label":"Access"',  # an app's settings; the word alone is in many places
     'label:"Access",hint:',  # and the form for a new app
     "The app stops answering on it.",
+    "Nobody can open it. For workers, bots and databases.",
     "Folder in the volume",
+    "From the Dockerfile",
+    " vCPU (default)",
     "Release command",
     "Start command",
+    '"Use port "',
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",

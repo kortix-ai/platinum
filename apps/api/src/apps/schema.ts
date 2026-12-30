@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { bigint, boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { bigint, boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 import type { AppRepo } from './github';
@@ -41,7 +41,7 @@ export const isSite = (source: AppSource | undefined): boolean =>
 // {n,c}); a plain value is a string. GET masks secrets (write-only).
 export type AppEnvValue = { value: string } | { secret: { n: string; c: string } };
 
-export type DeployTrigger = 'create' | 'manual' | 'push' | 'env' | 'rollback';
+export type DeployTrigger = 'create' | 'manual' | 'push' | 'env' | 'rollback' | 'hook';
 export type DeployStepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type DeployStep = {
   name: DeployStepName;
@@ -64,7 +64,8 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 export type AppVolumesMap = Record<string, AppVolumeMount>;
 /** The app's shape as a release runs it: editing the app changes the next release, never the live one. */
 export type ReleaseConfig = {
-  port: number; health_path: string; health_allow_auth: boolean;
+  /** `health_path` null, and no `health_cmd`: well while its program runs (apps/health.ts). */
+  port: number; health_path: string | null; health_allow_auth: boolean;
   cpu: number | null; ram_mb: number | null; disk_gb: number | null; region: string | null;
   /** Idle minutes before the VM sleeps; null = always on. Absent on releases from before it. */
   sleep_after_minutes?: number | null;
@@ -84,8 +85,12 @@ export type ReleaseConfig = {
    * make a VM has to ask for the same one. Absent: they are told nothing.
    */
   traces_to?: string;
+  /** Where the app answers, as its VMs are told in PT_APP_URL. Decided once, as traces_to is. Absent: they are told nothing. */
+  app_url?: string;
   /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
   start_cmd?: string[] | null;
+  /** Run in each of its VMs, in place of the request for `health_path`: well when it exits 0 (apps/health.ts). Absent: none. */
+  health_cmd?: string[] | null;
   /**
    * Ports beside the main one, by name: the app answers on them at <slug>--<name> (sandboxProxy.ts lookupAppRoute), to
    * whom it lets in on the main one. No health check asks them. Absent: none.
@@ -94,16 +99,19 @@ export type ReleaseConfig = {
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
-export type AppAccessMode = 'public' | 'password' | 'token';
+/** `none`: the app has no address at all (apps/routeSql.ts). */
+export type AppAccessMode = 'public' | 'password' | 'token' | 'none';
 /**
  * One sample of the VMs that ran: epoch seconds, CPU % of their allocation, resident MB of all of them together.
  * And of how many the memory is, and what those could have held: mem_mb is to be read against that, not against
  * what the app has now. A point from before these were kept has neither, and was of one VM.
+ * mem_mb is what their host sees in use, file cache included. mem_own_mb is what their programs hold, as the VMs' own
+ * kernels count it, of mem_own_limit_mb: absent unless each of them reported it.
  */
-export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null };
+export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null; mem_own_mb?: number; mem_own_limit_mb?: number };
 
 /** What an app can be alerted about (apps/alertRules.ts). */
-export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'disk';
+export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'memory' | 'disk';
 /**
  * What the owner chose for one alert; a field that is absent is the default's. `on_since`: when it was last turned on,
  * so that what failed while it was off stays untold.
@@ -148,6 +156,30 @@ export type PullRequestApp = { preview?: string; waits?: string; held?: string; 
  */
 export type PullRequestComment = { id?: number; hash: string; at: string; gone?: true; went?: string };
 
+// Apps that belong together (apps/projects.ts), and the variables that all of them are given: the same maps as an
+// app's own. Bounded: MAX_PROJECTS rows an organization, deleted for good with the project.
+export const appProjects = pgTable('app_projects', {
+  id: text('id').primaryKey(),                    // prj_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  name: text('name').notNull(),
+  runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
+  buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  createdBy: text('created_by'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  nameUniq: uniqueIndex('app_projects_org_name_uniq').on(t.orgId, sql`lower(${t.name})`),
+}));
+
+/** The last push that was not deployed, as none of its files is in the app's watch paths (apps/watchPaths.ts). `release`: the commit of the release it came after. */
+export type SkippedPush = { sha: string; message: string | null; author: string | null; files: number; at: string; release: string };
+
+/**
+ * An app's deploy hook (api/appDeployHook.ts): what its key hashes to, never the key. `volumes`: the mounts the app had,
+ * of one made with a key that may not mount every volume. It ends when they change.
+ */
+export type AppDeployHook = { hash: string; created_at: string; volumes?: AppVolumesMap };
+
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;
 
@@ -158,6 +190,8 @@ export const apps = pgTable('apps', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   slug: text('slug').notNull(),                   // DNS label → <slug>.apps.<domain>
   name: text('name'),
+  // The project it is in; null = none. No foreign key: a deleted app keeps its row, and would keep its project.
+  projectId: text('project_id'),
   source: jsonb('source').$type<AppSource>().notNull(),
   // Build-time variables (apps/env.ts). Rows from before a build value could be
   // secret hold plain strings.
@@ -165,7 +199,10 @@ export const apps = pgTable('apps', {
   // Runtime env (→ /etc/pt-env). Secret values encrypted at rest.
   runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
   port: integer('port').notNull(),                // the app's HTTP port (health + URL front)
-  healthPath: text('health_path').notNull().default('/'),
+  // The port that was given to the app because its owner set none (apps/expose.ts takesPort). Null = they did.
+  portTaken: integer('port_taken'),
+  // Null = not asked over HTTP: by `health_cmd`, or else well while its program runs (apps/health.ts).
+  healthPath: text('health_path').default('/'),
   // The health path may answer 401 or 403 and still pass: for an app whose every
   // path asks for a login. Off, only 2xx and 3xx pass.
   healthAllowAuth: boolean('health_allow_auth').notNull().default(false),
@@ -180,6 +217,8 @@ export const apps = pgTable('apps', {
   releaseCmd: jsonb('release_cmd').$type<string[] | null>(),
   // What starts the app in place of the image's own command (apps/startCmd.ts). Null = the image's. Changing it never rebuilds.
   startCmd: jsonb('start_cmd').$type<string[] | null>(),
+  // Asks whether the app is well, in place of a request for health_path (apps/health.ts). Null = none. Changing it never rebuilds.
+  healthCmd: jsonb('health_cmd').$type<string[] | null>(),
   // Its ports beside `port`, by name (ReleaseConfig.ports). Null = none. Changing them never rebuilds.
   ports: jsonb('ports').$type<Record<string, number> | null>(),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
@@ -197,13 +236,17 @@ export const apps = pgTable('apps', {
   // turned it off ('rollback'): the next manual deploy lifts it.
   autoDeploy: boolean('auto_deploy').notNull().default(true),
   autoDeployHold: text('auto_deploy_hold'),
+  // The folders and files of the repository that a push has to touch to be deployed. Null = every push is.
+  watchPaths: jsonb('watch_paths').$type<string[] | null>(),
+  skippedPush: jsonb('skipped_push').$type<SkippedPush | null>(),
+  deployHook: jsonb('deploy_hook').$type<AppDeployHook | null>(),
   // Scale to zero: idle this many minutes, the VM stops with its memory and the
   // next request wakes it. Null = always on. Changing it rebuilds nothing.
   sleepAfterMinutes: integer('sleep_after_minutes'),
   // The owner stopped the app: nothing but Start or a deploy of theirs wakes it.
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
   // Who may open the app's URL (apps/access.ts): anyone, a visitor who knows the
-  // password, or a client sending the token. The secret is encrypted at rest
+  // password, a client sending the token, or nobody: it has no URL then. The secret is encrypted at rest
   // and never returned. Read by the proxy, not by a release: a change applies
   // at once, without a redeploy.
   accessMode: text('access_mode').$type<AppAccessMode>().notNull().default('public'),
@@ -287,6 +330,8 @@ export const appDeployments = pgTable('app_deployments', {
   seqUniq: uniqueIndex('app_deployments_app_seq_uniq').on(t.appId, t.seq),
   // One deploy of an app at a time, in the database, not in a process.
   oneActive: uniqueIndex('app_deployments_one_active').on(t.appId).where(sql`${t.status} in ('building', 'booting', 'checking')`),
+  // The releases of all apps of an organization, newest first (apps/list.ts). Read backwards; built by apps/api/migrations/2026-12-30-app-deployments-org-index.sql.
+  orgIdx: index('app_deployments_org_idx').on(t.orgId, t.createdAt, t.id),
   dueIdx: index('app_deployments_due_idx').on(t.runAt).where(sql`${t.runAt} is not null`),
 }));
 
@@ -514,6 +559,9 @@ export const appCustomDomains = pgTable('app_custom_domains', {
   failures: integer('failures').notNull().default(0),
   checkCode: text('check_code'),                      // why it is failing, or was suspended
   checkError: text('check_error'),
+  // Another domain of this app that visitors of this one are sent to. Only while that one serves and sends nobody on
+  // itself, which is asked at every read (routeSql.ts): else this domain serves the app.
+  redirectTo: text('redirect_to').references((): AnyPgColumn => appCustomDomains.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Hostname first: it is also how a hostname's rows are found, whatever their status.

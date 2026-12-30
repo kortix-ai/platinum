@@ -6,7 +6,7 @@ import time
 
 from checks_apps import IMAGE, _name, _until, apps_on
 from checks_deep_account import Receiver, Undo, envelope, hide, new_webhook, sig_ok
-from core import Fail, check
+from core import Fail, Skip, check
 
 
 def _empty_app(apps, ctx):
@@ -22,15 +22,15 @@ def _alerts(apps, app):
 
 @check("apps.alert_settings", "lifecycle", kind="correctness", cost="light", serial=True)
 def alert_settings(ctx):
-    """An app starts with "app is down" and "deploy failed" on, and CPU and disk off. A change to one is kept and leaves the other as it was, a reset undoes it, and a field or an alert that does not exist is refused."""
+    """An app starts with "app is down" and "deploy failed" on, and CPU, memory and disk off. A change to one is kept and leaves the other as it was, a reset undoes it, and a field or an alert that does not exist is refused."""
     with apps_on(ctx) as apps:
         app = _empty_app(apps, ctx)
         first = _alerts(apps, app)
         on = {k: (a["on"], a["is_default"], a["for_minutes"]) for k, a in first.items()}
         if on.get("app_down") != (True, True, 2) or on.get("deploy_failed") != (True, True, None):
             raise Fail(f"a new app's alerts are {on}")
-        if (off := {k: (first[k]["on"], first[k]["threshold"], first[k]["unit"]) for k in ("cpu", "disk")}) != {"cpu": (False, 90, "%"), "disk": (False, 80, "%")}:
-            raise Fail(f"a new app's CPU and disk alerts are {off}")
+        if (off := {k: (first[k]["on"], first[k]["threshold"], first[k]["unit"]) for k in ("cpu", "memory", "disk")}) != {"cpu": (False, 90, "%"), "memory": (False, 90, "%"), "disk": (False, 80, "%")}:
+            raise Fail(f"a new app's CPU, memory and disk alerts are {off}")
         changed = apps.call("PUT", f"/{app}/alerts/app_down", {"for_minutes": 10, "email": False})
         now = _alerts(apps, app)
         if now["app_down"] != changed or (changed["for_minutes"], changed["email"], changed["on"], changed["is_default"]) != (10, False, True, False):
@@ -218,3 +218,38 @@ def alert_usage(ctx):
         ctx.metrics["over_after_s"] = round(time.monotonic() - t, 1)
         if [(e["id"], e["resolution"]) for e in over] != [(cpu["id"], "recovered"), (disk["id"], "recovered")]:
             raise Fail(f"{cpu['id']} and {disk['id']} fired, and ended as {over}")
+
+
+@check("apps.alert_memory", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def alert_memory(ctx):
+    """An app whose files fill the VM's cache raises no memory alert; one whose programs take the memory raises one after the minute its owner chose, with the percentage, and it ends once the memory is given back."""
+    with apps_on(ctx) as apps:
+        app = apps.create({"kind": "image", "image": IMAGE}, cpu=1, ram_mb=1024, disk_gb=4)
+        aid = app["id"]
+        apps.live(aid, app["deployment"]["id"])
+        run = lambda line: apps.call("POST", f"/{aid}/exec", {"cmd": ["sh", "-c", line], "timeout_ms": 60_000})
+        apps.call("PUT", f"/{aid}/alerts/memory", {"on": True, "threshold": 40, "for_minutes": 1, "email": False})  # nobody is mailed by a check
+        # On the disk: /tmp is in memory in a VM.
+        cached = run("dd if=/dev/zero of=/big bs=1M count=900 2>/dev/null; cat /big >/dev/null; awk '/^MemFree|^MemTotal/{print $2}' /proc/meminfo")
+        total, free = (int(x) for x in cached["stdout"].split())
+        ctx.metrics["not_free_with_cache_pct"] = round(100 * (1 - free / total), 1)
+        if ctx.metrics["not_free_with_cache_pct"] <= 45:
+            raise Fail(f"a file of 900 MB left {free} of {total} kB free: too little cache to say anything about the alert")
+        time.sleep(100)
+        now = _alerts(apps, aid)["memory"]
+        if now["state"] == "no_data":
+            raise Skip("no VM of this target reports its memory yet, and the alert says no_data, as it should")
+        if now["state"] != "ok" or _event(apps, aid, "memory"):
+            raise Fail(f"with {ctx.metrics['not_free_with_cache_pct']}% of the memory not free, most of it file cache, the alert is {now}")
+        t = time.monotonic()
+        # A file in memory is no cache: nothing but its end gives it back.
+        run("mount -o remount,size=90% /dev/shm; dd if=/dev/zero of=/dev/shm/held bs=1M count=600 2>/dev/null")
+        fired = _until("the memory alert", lambda: _event(apps, aid, "memory"), WAIT_S, 3)
+        ctx.metrics["memory_fired_after_s"] = round(time.monotonic() - t, 1)
+        ctx.metrics["memory_pct"] = fired["value"]
+        if ctx.metrics["memory_fired_after_s"] < 60 or fired["limit"] != 40 or not 40 < fired["value"] <= 100:
+            raise Fail(f"after {ctx.metrics['memory_fired_after_s']} s, asked for 60 s over 40%: {fired}")
+        run("rm /dev/shm/held")
+        over = _until("the memory alert to end", lambda: (e := _event(apps, aid, "memory")) and e["resolved_at"] and e, 2 * WAIT_S, 3)
+        if (over["id"], over["resolution"]) != (fired["id"], "recovered"):
+            raise Fail(f"{fired['id']} fired, and ended as {over}")

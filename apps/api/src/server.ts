@@ -108,6 +108,8 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { APP_WEBHOOK_PATH } from './apps/github';
 import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback } from './api/apps';
+import { appProjectsRoute } from './api/appProjects';
+import { runHook } from './api/appDeployHook';
 import { appAlertsRoute } from './api/observe/alerts';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
@@ -2111,6 +2113,8 @@ app.get('/v1/runners/readyz', async (c) => {
 // X-Hub-Signature-256 HMAC over the raw body, verified in the handler; 404s
 // when flags.apps_enabled is off. Remove this line with the apps feature.
 app.post('/v1/apps/:id/git-push', handleGitPush);
+// An app's deploy hook, PUBLIC like the push above: the secret in its address is the credential, checked in the handler.
+app.post('/v1/apps/:id/deploy-hook/run', runHook);
 // GitHub App install redirect target — PUBLIC (GitHub calls it after a user
 // installs the App; the org is carried in a signed state param, verified in the
 // handler). 404s when apps / the App are unconfigured.
@@ -2549,6 +2553,8 @@ app.route('/v1/deploy', deployRoute);
 // lines + the import + the apps/ module + api/apps.ts + the migration to remove.
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// Ahead of appsRoute, so `projects` is never read as an app's id.
+app.route('/v1/apps/projects', appProjectsRoute);
 app.route('/v1/apps', appsRoute);
 app.route('/v1/apps', appAlertsRoute);
 // EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for

@@ -1926,9 +1926,12 @@ export type {
   AppState, AppHealth, AppAccessMode, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView,
   AppDeploymentRef, AppDeployment, AppInfo, AppDetail, AppMutation, AppCreateOptions, AppUpdateOptions, AppDeployOptions,
   AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppExecOptions, AppExecResult, AppLogs, AppDeploymentLogPage,
+  AppLogFilters, AppLogLevel, AppLogLine, AppLogsPage, AppLogsSearchOptions, AppLogsSummary, AppLogsSummaryOptions, AppLogsTail, AppLogsTailOptions,
+  AppRequests, AppRequestsOptions, AppTelemetry, AppTrace, AppTraces, AppTracesOptions,
   AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
   GitConnection, GitConnectionList, GitRepository,
   AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView, AppPreviews, AppPullRequest,
+  AppAlert, AppAlertEvent, AppAlertKind, AppAlertOptions, AppAlerts,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export { SandboxAgents, AgentRun } from './agent-runs.js';

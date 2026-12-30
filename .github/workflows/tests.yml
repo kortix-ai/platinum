@@ -1361,7 +1361,9 @@ jobs:
             --summary "$RUNNER_TEMP/cov/summary.md" \
             --all-sources src \
             --parts \
-            "$RUNNER_TEMP/parts/api-unit.info" \
+            "$RUNNER_TEMP/parts/api-unit-1.info" \
+            "$RUNNER_TEMP/parts/api-unit-2.info" \
+            "$RUNNER_TEMP/parts/api-unit-3.info" \
             "$RUNNER_TEMP/parts/api-int-1.info" \
             "$RUNNER_TEMP/parts/api-int-2.info" ||
             { echo "::error::apps/api coverage merge failed (a missing part, or below MIN_COVERAGE; see above)"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }

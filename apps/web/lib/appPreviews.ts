@@ -96,11 +96,12 @@ export function previewsBlocked(a: App, d: Previews): Blocked | null {
     return approve ? { title, paused, off: true, text: `The GitHub App waits for a permission on ${repo}.`, link: { label: 'Approve on GitHub', href: approve, github: true } }
       : { title, paused, off: true, text: `The GitHub App has no access to the pull requests of ${repo}.`, link: { label: 'GitHub accounts', href: appsHref({ page: 'github' }), github: true } };
   }
+  if (a.access_mode === 'none') return { title: 'This app has no address', paused: false, off: true, text: 'A preview is there to be looked at. Give the app an address first.', link: settings };
   if (!d.limits.at_once) return { title: 'This app is too large for previews', paused: false, off: true, text: `It has ${previewSize(d.estimate)}. Previews can take half of the organization’s pool, each with room for two VMs.`, link: settings };
   return d.paused_by ? { title, paused, off: false, text: `The app is built from another repository or connection since. Turn them on again for ${repo}.` } : null;
 }
 export const previewSize = (e: Previews['estimate']) => `${e.cpu} vCPU, ${fmtMem(e.ram_mb)}`;
-export const OPENED_BY: Record<AccessMode, string> = { public: 'Anyone', password: 'Whoever has the app’s password', token: 'Whoever has the app’s token' };
+export const OPENED_BY: Record<AccessMode, string> = { public: 'Anyone', password: 'Whoever has the app’s password', token: 'Whoever has the app’s token', none: 'Nobody' };
 /** Who gets no preview, and what of the app is not in one. */
 export const leftOut = (a: App, domains: number): string =>
   ['Forks', Object.keys(a.volumes ?? {}).length > 0 && 'volumes', !!a.release_cmd?.length && 'the release command', domains > 0 && 'custom domains'].filter(Boolean).join(', ');

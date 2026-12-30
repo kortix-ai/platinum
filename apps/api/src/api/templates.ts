@@ -39,6 +39,7 @@ import { buildCacheScope } from '../buildCacheScope';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
 import { GENERAL_POOL } from '../hostPools';
+import { switchesItsRegion } from '../buildVmHosts';
 import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
@@ -158,6 +159,8 @@ const HOST_HAS_LOGIN_SQL = hostHas('registryLoginV');
 const HOST_ASKS_TOKEN_SQL = hostHas('repoTokenV');
 /** It can keep one folder of a build, for a static site (host-agent build_folder.go). */
 const HOST_KEEPS_FOLDER_SQL = hostHas('siteFolderV');
+/** Its builds run in VMs, and it can do them (host-agent build_vm_room.go). */
+const HOST_BUILDS_IN_VMS_SQL = hostHas('vmBuildV');
 
 export async function pickHealthyBuildHost(
   region?: string | null,
@@ -176,7 +179,11 @@ export async function pickHealthyBuildHost(
   // stores is never the answer, not at the first pick either. `login`, an image
   // that is pulled with one, is the same, and so are `asksToken`: a queued build whose
   // command does not say its token, and `siteFolder`: a static site's.
-  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean; asksToken?: boolean; siteFolder?: boolean } = {},
+  // `orWait`: with no such host in a region whose builds run in VMs only
+  // (buildVmHosts.ts), the answer is one that is away. The build waits there as
+  // `pending` until another can take it (reconcileQueuedBuilds) or its time is up
+  // (reconcileWedgedTemplateBuilds).
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean; asksToken?: boolean; siteFolder?: boolean; orWait?: boolean } = {},
 ): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; asksToken: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
@@ -238,7 +245,9 @@ export async function pickHealthyBuildHost(
   // Concurrent picks read the same loads, so a parallel burst can land on one
   // host (Development 2026-10-24: 9 parallel builds → 6, 3, 0); the same pass
   // spreads it within one reconciler cycle of BUILD_REBALANCE_AFTER_S.
-  const pick = async (withinSeconds: number) => {
+  const inRegion = (h: 'hosts' | 'v') => dcs
+    ? sqlExpr`${sqlExpr.raw(h)}.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`;
+  const pick = async (withinSeconds: number | null) => {
     const rows = await db.execute(sqlExpr`
       SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
              (COALESCE(hosts.metadata->>'cordoned','') = 'true') AS cordoned,
@@ -250,16 +259,18 @@ export async function pickHealthyBuildHost(
              AND hc.status IN ('pending', 'in_progress')
              AND hc.op IN ${BUILD_GATED_OPS_SQL}
         ) load
-       WHERE hosts.state='ready'
+       WHERE ${withinSeconds === null
+          ? switchesItsRegion('hosts')
+          : sqlExpr`hosts.state='ready' AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL`}
          AND hosts.pool = ${GENERAL_POOL}
-         AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
+         AND (${HOST_BUILDS_IN_VMS_SQL} OR NOT EXISTS (SELECT 1 FROM hosts v WHERE ${switchesItsRegion('v')} AND ${inRegion('v')}))
          ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
          ${opts.railpack === 'require' ? sqlExpr`AND ${HOST_HAS_RAILPACK_SQL}` : sqlExpr``}
          ${opts.ownStore ? sqlExpr`AND ${HOST_HAS_OWN_STORE_SQL}` : sqlExpr``}
          ${opts.login ? sqlExpr`AND ${HOST_HAS_LOGIN_SQL}` : sqlExpr``}
          ${opts.asksToken ? sqlExpr`AND ${HOST_ASKS_TOKEN_SQL}` : sqlExpr``}
          ${opts.siteFolder ? sqlExpr`AND ${HOST_KEEPS_FOLDER_SQL}` : sqlExpr``}
-         AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
+         AND ${inRegion('hosts')}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${opts.railpack ? sqlExpr`${HOST_HAS_RAILPACK_SQL} DESC,` : sqlExpr``}
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
@@ -278,7 +289,8 @@ export async function pickHealthyBuildHost(
     console.warn(`[build] no host with a fresh heartbeat; queueing on ${stale.id} `
       + `(last seen within ${BUILD_HOST_TOLERANCE_S}s) instead of 503ing the caller`);
   }
-  return stale ? { ...stale, stale: true } : null;
+  const answer = stale ?? (opts.orWait ? await pick(null) : null);
+  return answer ? { ...answer, stale: true } : null;
 }
 
 // Prepaid-credit gate for a build path, mirroring native create
@@ -424,6 +436,7 @@ async function pickBuildHost(
     ownStore: args.ownStore,
     login: args.login,
     siteFolder: args.siteFolder,
+    orWait: true,
   });
   if (!host) {
     // Retry-After: this is a liveness condition, not a permanent rejection —
@@ -976,7 +989,7 @@ export class InlineBuildFailedError extends Error {
  *  while its host stayed up ("[reconcile] build produced no output ...") is not
  *  one of these: a RUN that hangs does that. templates.reconcile-lost-build.test.ts
  *  holds this to the reconciler's wording. */
-export const RECONCILE_LOST_BUILD = /\n\[reconcile(\] build (host|wedged) |: build delivered but no heartbeat )/;
+export const RECONCILE_LOST_BUILD = /\n\[reconcile(\] (build host|build wedged|no build host) |: build delivered but no heartbeat )/;
 
 /** Local-DB poll until template reaches `ready` (true) or `failed` (throws
  *  InlineBuildFailedError). false = the row is gone or the wait ran out. 500ms
@@ -1145,7 +1158,7 @@ export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 
     // the /commands/complete ratify path (hosts.ts) only meters ready /
     // tenant-fault builds, and the finished_at we just set makes a late
     // completion a no-op there. Only a build that was picked up (a never-claimed
-    // 'pending' one, or one that still waits for its token, burned nothing:
+    // 'pending' one, or one that still waits for its token or login, burned nothing:
     // RUN_BEGAN_SQL). Wall-clock from there to now; no host-reported
     // active window survives the kill, so wall-clock stands, exactly as it does
     // for an agent too old to report one. Idempotent on the command id, so a

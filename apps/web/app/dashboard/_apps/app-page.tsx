@@ -12,7 +12,7 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import { GithubMark } from '@/components/github-mark';
 import { pullUrl } from '@/lib/appPreviews';
 import {
-  appsHref, appTabs, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
+  appsHref, appTabs, errorOf, ERROR_TITLE, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sizeText, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, NewTab, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
@@ -142,7 +142,7 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
         <Blank icon={<Rocket size={28} />} title="Nothing deployed yet" action={sourceLabel(app.source)
           ? <Button variant="accent" loading={actions.busy === 'deploy'} onClick={actions.deploy}><Rocket aria-hidden />Deploy</Button>
           : <LinkButton variant="accent" href={appsHref({ page: 'app', id: app.id, tab: 'settings' })}>Choose a source</LinkButton>}>
-          {sourceLabel(app.source) ? 'The first deployment puts the app on its URL.' : 'Pick a repository or an image in Settings first.'}
+          {sourceLabel(app.source) ? app.access_mode === 'none' ? 'The first deployment starts the app.' : 'The first deployment puts the app on its URL.' : 'Pick a repository or an image in Settings first.'}
         </Blank>
       )}
       {(live || last) && <Facts app={app} />}
@@ -164,10 +164,10 @@ function Facts({ app }: { app: App }) {
     ['Source', <span key="s" className="ap-meta-item min-w-0"><SourceMark source={s} size={15} /><span className="truncate" title={sourceLabel(s)}>{sourceLabel(s)}</span></span>],
     ...(vm ? [
       ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
-      ['Size', [app.cpu && `${app.cpu} vCPU`, fmtMem(app.ramMb), app.diskGb && `${app.diskGb} GiB disk`].filter(Boolean).join(', ') || 'Default'],
+      ['Size', sizeText(app)],
     ] as Array<[string, React.ReactNode]> : []),
     ['Region', app.region || 'Any'],
-    ...(vm && app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.sleep_after_minutes)] as [string, string]] : []),
+    ...(vm && app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.access_mode === 'none' ? null : app.sleep_after_minutes)] as [string, string]] : []),
   ];
   return <dl className="ap-facts">{facts.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
 }
@@ -177,7 +177,7 @@ function Notice({ app, change }: { app: App; change: Change<App> }) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState(false);
   const all = app.deployments ?? [], last = all[0];
-  if (app.state === 'stopped') return <Alert title="This app is stopped">Its URL does not answer until you start it.</Alert>;
+  if (app.state === 'stopped') return <Alert title="This app is stopped">{app.access_mode === 'none' ? 'It does not run until you start it.' : 'Its URL does not answer until you start it.'}</Alert>;
   if (app.state === 'degraded' || app.health === 'unhealthy') {
     return <Alert variant="warning" title="The health check is failing" actions={<LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'logs' })}>View logs</LinkButton>}>
       <span><code>{app.healthPath || '/'}</code> on port {app.port} does not answer 2xx or 3xx.</span></Alert>;

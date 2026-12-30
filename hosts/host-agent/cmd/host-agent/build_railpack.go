@@ -695,6 +695,9 @@ func railpackSweep(launcher string) {
 // railpackPlanError tells a source Railpack cannot plan from a host that could
 // not run it. Only the first leaves an info file that says so.
 func railpackPlanError(err error, infoFile string) error {
+	if errors.As(err, &errBuildMemory{}) {
+		return err
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == railpackExitTransient {
 		return fmt.Errorf("railpack plan: a download failed: %w", err)
@@ -721,8 +724,11 @@ func railpackPlanError(err error, infoFile string) error {
 var buildkitStepExit = regexp.MustCompile(`(?m)^(?:error|ERROR): failed to solve: process .* did not complete successfully: exit code: (\d+)\s*$`)
 
 func railpackBuildError(err error, logs string) error {
+	if errors.As(err, &errBuildMemory{}) {
+		return err
+	}
 	m := buildkitStepExit.FindStringSubmatch(logs)
-	if m == nil || m[1] == "137" { // killed: the build's memory limit, or us
+	if m == nil || m[1] == "137" { // killed, by us or a limit that is not the build's own
 		return fmt.Errorf("railpack build: %w", err)
 	}
 	return fmt.Errorf("%s: a step exited with status %s", railpackFailedPrefix, m[1])

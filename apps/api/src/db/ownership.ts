@@ -46,6 +46,8 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // the pull requests an org's app previews are made for. Read and written through dbGlobal only (apps/schema.ts):
   // no region reads a copy.
   'app_pull_requests',
+  // the projects an org groups its apps in, with the variables they share. The same (apps/projects.ts).
+  'app_projects',
   // agent profiles: named sets of an org's secrets, used by creates in every region (agentProfiles/).
   'agent_profiles',
   // ChatGPT sign-ins behind a profile's Codex login: refreshed by the global leader only, through
@@ -144,6 +146,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // Permanent opaque generation fences, locked with the owning region's create transaction.
   'regional_create_generations',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments', 'app_deployment_logs', 'app_runtime', 'app_vms', 'app_sites', 'app_site_files',
+  // an org's connections to code hosts: written by the control plane that is asked, and read by those that build there
+  'git_connections',
   // an app's alerts: decided from its releases and the health of its VMs, by the region that has both
   'app_alert_events', 'app_alert_state',
   // a browser is its sandbox plus a name: written where the sandbox is
