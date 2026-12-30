@@ -49,7 +49,7 @@ import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
 import { answersRefusal, appTemplates, fillIn, templateView } from '../apps/templates';
-import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
+import { AppVolumeRefusal, admitAppVolumes, appVolumes, keepsVolumes, parseAppVolumes, volumeScopeRefusal, volumesChangeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { forget } from '../apps/autoscale';
@@ -1213,7 +1213,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const held = await portNameTaken(found.slug, body.ports, auth.orgId);
     if (held) return c.json(held, 409);
     const merge = body.env_mode === 'merge';
-    const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
+    const specs = body.volumes !== undefined ? parseAppVolumes(body.volumes) : undefined;
+    const volumes = specs && (boundApp(auth.scopes) ? await keepsVolumes(auth, found, specs) : await appVolumes(auth, specs));
     const size = { ...(body.cpu !== undefined ? { cpu: body.cpu } : {}), ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}), ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}) };
     // Previews can be turned off in any region. GitHub is asked before the app is held, and not for one that is a preview itself: act() refuses that.
     if (body.previews && body.previews.enabled !== false && !previewsHere()) return c.json(NOT_HERE, 409);
@@ -1265,7 +1266,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...access,
       });
       // Deploys on push back on: a push mounts the app's volumes.
-      const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
+      const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes, app);
       if (refused) throw refused;
       if (x.app.accessMode === 'none' && x.app.previews?.on_since) {
         throw new AccessRefused('previews_need_address', 'a preview is there to be looked at, so an app with previews needs an address: turn its previews off, or give it another access_mode');
@@ -1282,7 +1283,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k))) return { d: null, access };
       const d = await shipEdit(x, auth, moved);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
-      if (!d) await admitAppVolumes(app.orgId, auth, mountsOf(x.app.source, x.app), x.tx);
+      if (!d) await admitAppVolumes(x.app, auth, mountsOf(x.app.source, x.app), x.tx);
       return { d, access };
     });
     if (done instanceof Response) return done;
@@ -1412,13 +1413,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
       if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? (isSite(target.source) ? 'its files are no longer kept' : 'its image is no longer kept') : 'it never went live'}`, code: 'no_rollback_target' }, 409);
       // The app would be built from what that release was from now on.
-      const outside = sourceOutOfScope(auth, app.source, target.source, true);
+      const outside = sourceOutOfScope(auth, app.source, target.source, true), cfg = releaseConfig(target, app);
       if (outside) return c.json(outside, 403);
+      const others = volumesChangeRefusal(auth, app, cfg.volumes);
+      if (others) throw others;
       if (await mustNotRestore(target, app, x.tx)) throw new RestoreRefused();
       // What is building now would be replaced the moment it went live.
       const pending = await pendingIds(app.id, x.tx);
       await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
-      const cfg = releaseConfig(target, app);
       await x.save({
         source: keepLogin(target.source, app.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
         port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, healthCmd: cfg.health_cmd ?? null, ports: cfg.ports ?? null, startTimeoutMinutes: cfg.start_timeout_minutes ?? null, releaseTimeoutMinutes: cfg.release_timeout_minutes ?? null,
@@ -1693,7 +1695,7 @@ async function appExec(c: any, named?: string): Promise<Response> {
     // A command reaches the files of what the live release mounts.
     if (Array.isArray(auth.scopes)) {
       if (!live) return c.json({ error: 'the app\'s live release is not known, so neither is what this key may do in its VM', code: 'not_running' }, 409);
-      const refused = volumeScopeRefusal(auth, releaseConfig(live, app).volumes);
+      const refused = volumeScopeRefusal(auth, releaseConfig(live, app).volumes, app);
       if (refused) return c.json(refused.body, refused.status);
     }
     // Its VM is found running, and serving that same release, and its idle time starts again in one write, so it cannot
@@ -1891,7 +1893,7 @@ async function startApp(c: any): Promise<Response> {
     const { stoppedAt } = x.app;
     // Edited while it was stopped: what starts is the app as it is now.
     const edited = editedSince(d, x.app);
-    if (!edited) await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx); // a new release is asked as it is queued
+    if (!edited) await admitAppVolumes(x.app, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx); // a new release is asked as it is queued
     await x.save({ stoppedAt: null });
     await comingUp(x);
     return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : stoppedAt && await startsEarly(d, x.app, x.tx) ? await restoreLive(x, d, auth) : null };
@@ -1943,7 +1945,7 @@ async function restartApp(c: any): Promise<Response> {
   const t = await appOp(c, 'restart', async (x, d, auth) => {
     if (x.app.stoppedAt) return null;
     if (await startsEarly(d, x.app, x.tx)) return restoreLive(x, d, auth);
-    await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx);
+    await admitAppVolumes(x.app, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx);
     await comingUp(x, true);
     return null;
   });

@@ -98,13 +98,13 @@ export const seesValues = ({ scopes }: Caller, id: string): boolean => {
 };
 
 /**
- * What a key bound to an app may edit of it. Not here, so refused: who may open the app, its volumes, and its previews,
- * which are apps of their own. A field that is new is refused as well, until it is added on purpose; the test of this file
- * lists those that are refused, each with its reason.
+ * What a key bound to an app may edit of it. Not here, so refused: who may open the app, and its previews, which are apps
+ * of their own. A field that is new is refused as well, until it is added on purpose; the test of this file lists those
+ * that are refused, each with its reason. `volumes` only as they are already (apps/volumes.ts keepsVolumes).
  */
 export const EDITS: ReadonlySet<string> = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'env_mode', 'health_path', 'health_allow_auth', 'release_cmd', 'start_cmd', 'ports',
-  'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'replicas',
+  'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'replicas', 'volumes',
 ]);
 /** Why such a key may not make this edit, or null. */
 export function editRefusal({ scopes }: Caller, edit: object) {
