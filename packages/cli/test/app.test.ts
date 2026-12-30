@@ -54,6 +54,7 @@ let hooked: { created_at: string } | null = null;
 let notYet = false; // the API knows the start command and the extra port, and does not take them
 /** An app's extra port as the API shows it. */
 const ported = (ports?: Record<string, number> | null) => ({ ports: ports ?? {}, port_urls: Object.fromEntries(Object.keys(ports ?? {}).map((name) => [name, `https://shop--${name}.apps.test/`])) });
+let source: Record<string, unknown> | undefined; // of the app that is read
 let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
@@ -119,7 +120,7 @@ beforeAll(() => {
     if (req.method === 'PATCH' && body && 'ports' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, ...ported(body.ports) });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET' && noAddress) return Response.json({ id: 'app_1', slug: 'shop', url: '', access_mode: 'none' });
-    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null, ...ported(), deploy_hook: hooked }) });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, source, ...(old ? {} : { release_cmd: null, start_cmd: null, ...ported(), deploy_hook: hooked }) });
     if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd || body?.ports)) {
       return Response.json({ id: 'app_1', slug: 'shop', url: body.access_mode === 'none' ? '' : 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...ported(body.ports), ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
@@ -129,7 +130,7 @@ beforeAll(() => {
 });
 afterAll(() => server?.stop(true));
 let noAddress = false;
-beforeEach(() => { noAddress = false; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; });
+beforeEach(() => { noAddress = false; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; source = undefined; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -223,6 +224,19 @@ describe('pt app', () => {
     const [bad] = await sent(env, '--image', image, '--image-user', 'robot');
     expect(bad.code).not.toBe(0);
     for (const r of [made, flag, bad]) expect(r.out + r.err).not.toMatch(/giga-mark|other-mark/);
+  });
+
+  test('set --clear-image-login forgets the login of the image it has, and nothing of an app without one', async () => {
+    const image = 'r.example.com/acme/web:1';
+    source = { kind: 'image', image, username: 'robot', has_token: true };
+    expect((await pt('set', 'app_1', '--clear-image-login', '--name', 'Shop')).code).toBe(0);
+    expect(last('PATCH').body).toEqual({ name: 'Shop', source: { kind: 'image', image, token: null } });
+    calls = [];
+    for (source of [{ kind: 'image', image, has_token: false }, { kind: 'git', repo: 'https://github.com/me/shop', has_token: true }]) {
+      const no = await pt('set', 'app_1', '--clear-image-login', '--name', 'Shop');
+      expect([no.code, no.err.includes('has no image login, so nothing was changed')]).toEqual([1, true]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
   });
 
   test('env sends only what it names, without reading the rest first; alone it lists', async () => {

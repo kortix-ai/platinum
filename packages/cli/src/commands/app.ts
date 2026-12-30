@@ -386,6 +386,7 @@ const SET_ARGS = {
   'clear-start-cmd': { type: 'boolean', description: 'Start with the image\'s own command again' },
   'extra-port': RUNTIME_ARGS['extra-port'],
   'clear-extra-port': { type: 'boolean', description: 'Answer on the main port only' },
+  'clear-image-login': { type: 'boolean', description: 'Forget the login of the image\'s registry (--image-user), from the next deploy on' },
   access: { type: 'string', description: 'Who may open the URL: public, password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
@@ -401,6 +402,11 @@ const set = defineCommand({
     const body: Record<string, unknown> = checkSettings({
       ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}),
     });
+    if (args['clear-image-login']) {
+      const { source } = await ctx.client.get(`/v1/apps/${args.id}`);
+      if (source?.kind !== 'image' || !source.has_token) throw new CliError('this app has no image login, so nothing was changed');
+      body.source = { kind: 'image', image: source.image, token: null };
+    }
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     // Asked first: one from before one of these would save the rest of the edit, and deploy it without.
     const later = LATER.filter(([k]) => k in body), app = later.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
