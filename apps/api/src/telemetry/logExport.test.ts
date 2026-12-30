@@ -17,6 +17,8 @@ const ends: (() => unknown)[] = [], stops: (() => unknown)[] = [];
 afterEach(async () => { await Promise.all(stops.splice(0).map((f) => f())); for (const f of ends.splice(0)) await f(); });
 
 type Got = { lines: string[]; headers: Headers; raw: number };
+/** Requests that a receiver has and does not answer yet. */
+let held = 0;
 /** A receiver. `says` decides; what it answers 2xx to is in `got`. */
 function receiver(says: (g: Got, n: number) => number | Response | Promise<number | Response> = () => 200) {
   const got: Got[] = [], asked: Got[] = [];
@@ -24,7 +26,9 @@ function receiver(says: (g: Got, n: number) => number | Response | Promise<numbe
     const raw = Bun.gunzipSync(new Uint8Array(await req.arrayBuffer())), text = Buffer.from(raw).toString();
     const g = { lines: req.headers.get('content-type') === 'application/x-ndjson' ? text.trimEnd().split('\n').map((l) => JSON.parse(l).message as string) : [], headers: req.headers, raw: raw.length };
     asked.push(g);
+    held++;
     const a = await says(g, asked.length), res = typeof a === 'number' ? new Response('the token abc is not known', { status: a }) : a;
+    held--;
     if (res.ok) got.push(g);
     return res;
   } });
@@ -52,7 +56,9 @@ function rig(o: Partial<LogExportOptions> = {}, dir = mkdtempSync(join(tmpdir(),
   });
   ends.push(() => rmSync(dir, { recursive: true, force: true }));
   stops.push(() => (box.dead ? null : x.stop().catch(() => {})));
-  const until = async (f: () => unknown) => { for (let i = 0; i < 400; i++) { if (f()) return; await Bun.sleep(5); } throw new Error('it did not happen'); };
+  const until = async (f: () => unknown) => { for (let i = 0; i < 400; i++) { if (f()) return quiet(0); await Bun.sleep(5); } throw new Error('it did not happen'); };
+  /** What was begun has gone, but for what a receiver or a test holds back: a clock that a test moves does not wait for a machine that is busy. */
+  const quiet = async (ms: number) => { await Bun.sleep(ms); for (let i = 0; i < 200 && (x['due'] || x['under'].size > held); i++) await Bun.sleep(5); };
   /** As a control plane does it: the list without what is secret, and then what is asked for. */
   const feed = async (l: List) => {
     const { need, ticket } = await x.feed({ ...l, targets: l.targets.map(({ to: _, ...t }) => t) } satisfies TargetList);
@@ -65,9 +71,9 @@ function rig(o: Partial<LogExportOptions> = {}, dir = mkdtempSync(join(tmpdir(),
   return {
     x, dir, clock, inits, until, feed, tell, box,
     /** Lines, and what comes of them now. */
-    put: async (...lines: string[]) => { x.take(lines.map((l) => row(l))); await x.tick(); await Bun.sleep(30); },
+    put: async (...lines: string[]) => { x.take(lines.map((l) => row(l))); await x.tick(); await quiet(30); },
     /** Time goes by, a minute at a time, with a list each. */
-    pass: async (ms: number, l: List, step = MIN) => { for (const end = clock.now + ms; clock.now < end;) { clock.now = Math.min(end, clock.now + step); await feed(l); await x.tick(); await Bun.sleep(20); } },
+    pass: async (ms: number, l: List, step = MIN) => { for (const end = clock.now + ms; clock.now < end;) { clock.now = Math.min(end, clock.now + step); await feed(l); await x.tick(); await quiet(20); } },
     state: (id = 'alt_1') => x.states().find((s) => s.target === id),
   };
 }
@@ -81,7 +87,7 @@ test('lines go to each target of their org, with its headers and ours, and no ot
   expect([a.lines(), b.lines()]).toEqual([['one', 'two', 'of the other app'], ['of the other app']]);
   const h = a.got[0]!.headers;
   expect([h.get('authorization'), h.get('x-forwarded-for'), h.get('content-type'), h.get('content-encoding'), h.get('host')?.startsWith('127.0.0.1')]).toEqual(['Bearer abc', null, 'application/x-ndjson', 'gzip', true]);
-  await r.until(() => r.state()!.sent_lines);
+  await r.until(() => r.state()!.sent_lines && r.state('alt_2')!.sent_lines);
   expect(r.state()).toMatchObject({ status: 'ok', http_status: 200, error: null, sent_lines: 3, sent_bytes: a.got[0]!.raw, dropped_lines: 0, waiting_bytes: 0, oldest_at: null });
   expect(r.x.states().map((s) => s.sent_lines)).toEqual([3, 1, 0]);
 });
@@ -133,7 +139,7 @@ test('a token that ran out costs no line: it is tried every five minutes, and at
   // Not what the receiver wrote, in which the token is.
   expect(JSON.stringify(r.x.states())).not.toContain('abc');
   await r.feed(list(target('alt_1', a.url, { rev: 2, to: { url: a.url, headers: { authorization: 'Bearer new' } } })));
-  await r.until(() => a.lines().length === 2);
+  await r.until(() => a.lines().length === 2 && r.state()!.sent_lines === 2);
   // A control plane that had read the list before the change does not bring the old one back.
   await r.feed(l);
   expect(r.state()).toMatchObject({ rev: 2, status: 'ok', sent_lines: 2, dropped_lines: 0 });
