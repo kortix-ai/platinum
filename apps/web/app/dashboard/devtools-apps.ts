@@ -14,7 +14,7 @@ import { BUILDS, COMPUTE, HOURS_PER_MONTH, STORAGE } from '../../lib/pricing';
 export { MockReply };
 
 type Source =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   | { kind: 'static'; bundle_s3_key: string };
@@ -619,7 +619,7 @@ const toEnv = (body: any, before: Env): Env => {
   }
   return out;
 };
-const toSource = (s: any): Source => { if (s?.kind !== 'git') return s; const { token, ...rest } = s; return { ...rest, has_token: !!token }; };
+const toSource = (s: any): Source => { if (s?.kind !== 'git' && s?.kind !== 'image') return s; const { token, ...rest } = s; return s.kind === 'git' ? { ...rest, has_token: !!token } : { ...rest, ...(rest.username ? { has_token: true } : {}) }; };
 
 export function mockAppsWrite(method: string, path: string, body: any): any {
   if (PROD) return undefined;
