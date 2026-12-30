@@ -129,7 +129,9 @@ export async function markLive(tx: Tx, d: Pick<DeploymentRow, 'id' | 'appId'>, v
 async function markAll(ex: Tx | typeof db, appId: string, restart: 'cold' | 'start' | null): Promise<void> {
   const said = { ...FRESH, health: 'unknown' as const, healthySince: null, restart };
   if (!await perVmOf(ex, appId)) return void await writeRuntime(ex, appId, runtimePatch(said, said));
-  await ex.update(appVms).set({ ...said, stateAt: sql`CASE WHEN ${appVms.sandboxId} IS NULL THEN now() ELSE ${appVms.stateAt} END` }).where(and(eq(appVms.appId, appId), sql`${appVms.state} <> 'draining'`));
+  // One that does not serve has no health to forget. What it says there is that it is in the place of one that did not come
+  // up, which no word of the owner's undoes: else a deploy would make more (vms.ts keptApart).
+  await ex.update(appVms).set({ ...said, health: sql`CASE WHEN ${appVms.state} = 'serving' THEN 'unknown' ELSE ${appVms.health} END`, stateAt: sql`CASE WHEN ${appVms.sandboxId} IS NULL THEN now() ELSE ${appVms.stateAt} END` }).where(and(eq(appVms.appId, appId), sql`${appVms.state} <> 'draining'`));
 }
 /** The owner stopped the app: nothing is known yet, nothing is left to carry out, and recovery may run again. */
 export const markUnknown = (appId: string, tx?: Tx) => markAll(tx ?? db, appId, null);

@@ -27,6 +27,7 @@ import { LAST_START_KEY } from '../startRestore';
 import { ASK, programEnded } from './askToEnd';
 import { readListening } from './listening';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
+import type { KeepApart } from '../scheduler';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
 import { chargedTo } from './charges';
@@ -219,7 +220,7 @@ export async function appOfVm(s: { id: string; orgId: string; templateId: string
  * that has ended or been given back, or where `record` says the VM is not wanted.
  */
 async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
-  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner;
+  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner;
 }): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
   const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
@@ -233,6 +234,7 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
       appMarks: chargedTo(app),
       // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
       noRoomAuditId: `aud_${vm.key}`,
+      keepApart: vm.keepApart,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);
@@ -418,8 +420,8 @@ export const platform = {
    * Boot the VM of row `v` for its release, or find the one already booted.
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
-  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow, keepApart?: KeepApart): Promise<string> {
+    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart, record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
@@ -530,6 +532,14 @@ export const platform = {
     }
     return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost, started: s.startedAt?.getTime() ?? null, upS: Math.max(0, Math.floor((now - started) / 1000)), askedMs };
   },
+  /**
+   * Whether no host ever said that this VM runs. That is no proof that nothing in it ran: a guest that is not ready in
+   * time, or whose volume cannot be mounted, was started and is reported as a failed start (host-agent main.go).
+   */
+  async neverUp(sandboxId: string): Promise<boolean> {
+    const [s] = await db.select({ startedAt: sandboxes.startedAt }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !!s && !s.startedAt;
+  },
   /** Whether a VM that sleeps can wake on another host than its own, from the copy of it that was stored (api/sandboxes.ts /start). */
   async wakesElsewhere(sandboxId: string): Promise<boolean> {
     const { hasCompleteImmutableResumeRefs, snapRefsFreshForCurrentStop } = await import('../migration');
@@ -605,13 +615,25 @@ export const platform = {
   programEnded: (sandboxId: string, upS: number): Promise<boolean> => programEnded(sandboxId, upS),
 
   /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
-  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {
+  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false, deleteIf?: RecordOwner): Promise<void> {
     const last = lastLines(sandboxId);
     if (wait) await last;
     const { sandboxesRoute } = await import('../api/sandboxes');
     // DESTROY(app-retire-vm): a release that was replaced, failed, cancelled, or whose app the owner deleted.
-    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`);
+    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`, { vars: { deleteIf } });
     if (r.status >= 400 && r.status !== 404) throw new Error(`VM ${sandboxId}: ${refusalText(r)}`);
+  },
+  /**
+   * Delete the VM of row `v`, which failed to start, if all of that is still so as it is deleted: the release is its worker's,
+   * the row waits for this VM, and the VM never came up. If not it throws, and nothing is deleted: the platform may have booted
+   * the VM on another host since it was looked at (reconciler.ts reconcileFailedColdBoots), and it may serve. None of the three
+   * can change before the delete is committed, and a deleted VM is not booted again.
+   */
+  deleteFailedVm(d: DeploymentRow, v: VmRow): Promise<void> {
+    return platform.deleteVm(d, v.sandboxId!, false, async (tx, vm) => (await tx.select({ id: sandboxes.id }).from(appDeployments)
+      .innerJoin(appVms, and(eq(appVms.deploymentId, appDeployments.id), eq(appVms.id, v.id), eq(appVms.state, 'starting')))
+      .innerJoin(sandboxes, and(eq(sandboxes.id, appVms.sandboxId), eq(sandboxes.id, vm), eq(sandboxes.state, 'failed-start'), isNull(sandboxes.startedAt)))
+      .where(heldAs(d)).for('update')).length > 0);
   },
 
   /** Stop without the memory image, so the next start is a fresh boot of the app. */

@@ -102,7 +102,7 @@ import {
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
   newBurstSpread, settleBurstSpread, lastSpreadHost, noteCreateArrival,
-  type CapacityReconcileDeferral, type ReservedHostFacts,
+  type CapacityReconcileDeferral, type KeepApart, type ReservedHostFacts,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
   hostInflightUnarchiveCount, unarchiveHomeSpillMax, guestRamMb,
@@ -5383,7 +5383,11 @@ type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; clientRequest?: boo
   appMarks?: Record<string, string | number>;
   /** The id of the audit row that says there was no room for this sandbox: whoever asks again until there is gives the
    *  same one each time, and it is written once (apps/platform.ts; no request can set it). */
-  noRoomAuditId?: string };
+  noRoomAuditId?: string;
+  /** The sandboxes this one is to run on another host than: a wish that refuses nothing (scheduler.ts; no request can set it). */
+  keepApart?: KeepApart;
+  /** A delete is wanted only while this is true, asked in its own transaction (apps/platform.ts; no request can set it). */
+  deleteIf?: RecordOwner };
 /**
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
@@ -7298,7 +7302,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // create's placements count in each host's depth for every later pick of
     // this process until it settles below: when its spawn transaction ends.
     const arrival = noteCreateArrival(auth.orgId);
-    const burstSpread = schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread() : null;
+    // A VM of an app that has several (KEPT APART, scheduler.ts) takes it whatever the setting: only this pick knows
+    // where the others are, and those being made at the same moment.
+    const apart = c.get('keepApart') ?? null;
+    const burstSpread = apart || schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread(apart) : null;
     // PER-ORG RAM OVERCOMMIT (org setting ramOvercommit, unset = 1; scheduler.ts
     // ramOvercommitOf). Decided once per create, so the early reservation, the
     // in-transaction placement and the refusal's diagnosis judge the same line.
@@ -15494,6 +15501,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let terminalAudit: (() => Promise<void>) | undefined;
     try {
       const [prev] = await pipelinedTransaction(db, async (tx) => {
+        // What it locks to answer stays as it is until this delete is committed.
+        const deleteIf = c.get('deleteIf');
+        if (deleteIf && !await deleteIf(tx as any, id)) return [{ changed: true }];
         const auditTail = terminalOptions ? deleteAuditTail(c, id) : null;
         const terminal = auditTail ? deleteTerminalTail(id, auth.orgId, auditTail.token, terminalOptions!) : null;
         const tombstone = sqlExpr`
@@ -15557,7 +15567,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }, { answerAtCommit: settleLater, ...(deletePoolShare ? { slot: acquireDeleteSlot } : {}) });
       const sbx = prev?.sandbox;
       const children: string[] = prev?.children ?? [];
-      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      if (!sbx || sbx.deletedAt) return prev?.changed ? err(c, 409, 'sandbox_changed', 'it has changed since its delete was decided on, and was not deleted') : err(c, 404, 'sandbox_not_found', 'sandbox not found');
       // Exact historical precedence: absence, scope root, then live children.
       if (scopeRoots.includes(id)) return c.json({
         error: 'this API key is scoped to this sandbox and cannot delete it',

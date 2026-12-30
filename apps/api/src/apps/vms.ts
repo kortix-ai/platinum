@@ -42,6 +42,7 @@ import { sandboxes } from '../db/schema';
 import { lockApp, pendingRelease, type Tx } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { Refused } from './platform';
+import type { KeepApart } from '../scheduler';
 import { appDeployments, appRuntime, appVms, apps } from './schema';
 import { COLD_RESTART, PENDING, RESTARTING, isRestarting, replicasOf, type AppRow, type DeploymentRow } from './state';
 
@@ -327,6 +328,22 @@ export const orphansOf = (d: string) => sql`${appVms.deploymentId} <> ${d}
   AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.vm_retired_at IS NULL)`;
 /** The draining rows the live release `d` deletes: its own and orphans. Any other release deletes its own. */
 export const drainsOf = (d: string) => sql`${appVms.state} = 'draining' AND (${appVms.deploymentId} = ${d} OR (${orphansOf(d)}))`;
+
+/**
+ * What the VM made for row `v` of release `d` is kept apart from: the release's others. It goes to the host with the
+ * fewest of them, one with none if that has room (scheduler.ts KEPT APART). Only this release's: another's are deleted
+ * once this one serves, and until then would take the free hosts away from it, so that two of its own share one. Those
+ * that drain do not count either.
+ *
+ * Undefined: it goes where any sandbox would. So does an app's only VM, and one in place of a VM that did not come up
+ * (worker.ts again, which marks the row): that may have been for its host, as one that cannot fetch the image. So does
+ * the last of the `maxTries` a row has, for the same reason.
+ */
+export function keptApart(app: AppRow, d: DeploymentRow, v: VmRow, maxTries: number): KeepApart | undefined {
+  // The rows decide for a live app that was given its second VM since `app` was read.
+  if (!(v.perVm || replicasOf(app, d) > 1) || v.health === 'unhealthy' || v.restarts >= maxTries - 1) return undefined;
+  return { group: d.id, hosts: sql`SELECT s.host_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE v.deployment_id = ${d.id} AND v.state <> 'draining'` };
+}
 
 /** Whether the live release has VMs to add, to finish or to delete: work for the deploy worker. */
 export async function unsettled(app: AppRow, live: DeploymentRow, rows: VmRow[], maxTries: number): Promise<boolean> {

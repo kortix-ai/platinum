@@ -1666,15 +1666,17 @@ function candidateHostsWhere(
  * lottery draw. A read: nothing is locked or reserved. Each key is the ORDER BY's
  * own text (scheduler.burstSpread.test.ts renders both and holds them equal), so
  * with no uncommitted placement of this process anywhere the pick is the one
- * allocationStatement would make.
+ * allocationStatement would make. Only a create kept apart from others (KeepApart)
+ * reads one more: k_apart, how many of them each host has.
  */
-function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; excludeGpuHosts?: boolean; preferSnapshotRestores?: boolean }, a: PlacementArgs, pool: string): SQL {
+function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; excludeGpuHosts?: boolean; preferSnapshotRestores?: boolean }, a: PlacementArgs, pool: string, apart: KeepApart | null): SQL {
   const prefer = a.preferHosts.length ? a.preferHosts : null;
   const polling = a.pollingHostIds && a.pollingHostIds.length ? a.pollingHostIds : null;
   return sql`
     SELECT id,
       ${noGpuRank(a.gpus) ? sql`${noGpuRank(a.gpus)}::int` : sql`0`} AS k_no_gpu,
-      ${a.preferSnap
+      ${apart ? sql`cardinality(array_positions(ARRAY(${apart.hosts}), ${hosts.id})) AS k_apart,
+      ` : sql``}${a.preferSnap
         ? snapshotRank(a.preferSnap)
         : sql`0`} AS k_snapshot,
       ${a.preferTpl || a.preferTplId
@@ -1726,9 +1728,10 @@ type ScheduleRequest = GpuAsk & {
     cpu: number; ramMb: number; diskGb: number;
     region?: string | null;
     // THE BURST-SPREAD PICK (reserveSpread): a customer create of an org with
-    // schedBurstSpread on passes its BurstSpread here, and is placed by the
-    // two-phase pick that counts this process's uncommitted placements in each
-    // host's depth. Absent or null = allocationStatement's pick, unchanged.
+    // schedBurstSpread on, or one kept apart from others (KeepApart), passes its
+    // BurstSpread here, and is placed by the two-phase pick that counts this
+    // process's uncommitted placements in each host's depth. Absent or null =
+    // allocationStatement's pick, unchanged.
     burstSpread?: BurstSpread | null;
     // flags.create_gate_batch (gateBatch.ts): the burst-spread pick's reservation,
     // outside a transaction, that queues behind two of its host's in flight goes
@@ -2213,11 +2216,28 @@ export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, reme
 // process counts once its host command commits. A burst split over several
 // processes spreads within each of them.
 
+/**
+ * KEPT APART: sandboxes that serve as one, the VMs of an app's release (apps/vms.ts keptApart), and are to run on
+ * different hosts, so that a host that dies takes as few of them as can be. `group` names them in this process, and
+ * `hosts` selects the host of each one there is.
+ *
+ * Nothing else would: a new release's image is on the host that built it and on no other, template locality sends
+ * every VM there, and a deploy asks for all of them at the same moment. So such a create takes the pick above, which
+ * then puts the host with the fewest of its group first. Those there are it reads with the ranking; those this process
+ * is placing right now are in its notes, so creates of one moment see each other.
+ *
+ * A REORDER, never a filter: the candidates are the same, and what the pick does not place is placed as any other
+ * create is (reserveSpread). The key is below noGpuRank, as a GPU host stays the last resort, and above the locality
+ * keys, which bring the group together: a host without the image fetches it, so the VM there boots later. Within a pool
+ * tier, as every key. A create that is in no group reads none of this, and its statements stay as they are.
+ */
+export type KeepApart = { group: string; hosts: SQL };
+
 /** One placement made by the burst-spread pick whose host command is not committed yet. */
-export type SpawnNote = { hostId: string; at: number; committedAt: number | null };
+export type SpawnNote = { hostId: string; at: number; committedAt: number | null; group?: string };
 /** One create's placements under the burst-spread pick (ScheduleRequest.burstSpread), settled when it ends. */
-export type BurstSpread = { notes: SpawnNote[] };
-export const newBurstSpread = (): BurstSpread => ({ notes: [] });
+export type BurstSpread = { notes: SpawnNote[]; apart: KeepApart | null };
+export const newBurstSpread = (apart: KeepApart | null = null): BurstSpread => ({ notes: [], apart });
 
 // WHICH CREATES ARE A BURST (flags.sched_burst_spread_adaptive). A create is in a
 // burst when another create of the same org is IN FLIGHT in this process: it
@@ -2285,7 +2305,7 @@ const COMMITTED_NOTE_GRACE_MS = 5_000;
 const spawnNotes = new Set<SpawnNote>();
 
 function noteSpawn(spread: BurstSpread, hostId: string, now = performance.now()): SpawnNote {
-  const n: SpawnNote = { hostId, at: now, committedAt: null };
+  const n: SpawnNote = { hostId, at: now, committedAt: null, group: spread.apart?.group };
   spawnNotes.add(n);
   spread.notes.push(n);
   return n;
@@ -2297,8 +2317,8 @@ function forgetSpawn(spread: BurstSpread, n: SpawnNote): void {
   if (i >= 0) spread.notes.splice(i, 1);
 }
 
-/** Per host, this process's placements that a read sent at `sentAt` cannot see as committed host commands. */
-export function uncommittedSpawns(sentAt: number, now = performance.now()): Map<string, number> {
+/** Per host, this process's placements that a read sent at `sentAt` cannot see as committed host commands. `group`: only those of it. */
+export function uncommittedSpawns(sentAt: number, now = performance.now(), group?: string): Map<string, number> {
   const by = new Map<string, number>();
   for (const n of spawnNotes) {
     if (now - n.at >= SPAWN_NOTE_MAX_MS || (n.committedAt !== null && now - n.committedAt >= COMMITTED_NOTE_GRACE_MS)) {
@@ -2307,6 +2327,7 @@ export function uncommittedSpawns(sentAt: number, now = performance.now()): Map<
     }
     // Committed before the read was sent: the read counts its host command itself.
     if (n.committedAt !== null && n.committedAt <= sentAt) continue;
+    if (group !== undefined && n.group !== group) continue;
     by.set(n.hostId, (by.get(n.hostId) ?? 0) + 1);
   }
   return by;
@@ -2337,31 +2358,36 @@ export const lastSpreadHost = (spread: BurstSpread | null | undefined): string |
 
 /** A candidate of spreadRankStatement: allocationStatement's keys, as numbers. */
 export type SpreadCandidate = {
-  id: string; kNoGpu: number; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
+  id: string; kNoGpu: number; kApart: number; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
 };
 const spreadCandidate = (r: any): SpreadCandidate => ({
-  id: String(r.id), kNoGpu: Number(r.k_no_gpu), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
+  id: String(r.id), kNoGpu: Number(r.k_no_gpu), kApart: Number(r.k_apart ?? 0), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
   kPolling: Number(r.k_polling), depth: Number(r.depth), score: Number(r.score),
 });
 
 /**
  * allocationStatement's ORDER BY, key for key, with each candidate's depth
- * raised by this process's uncommitted placements on it. Synchronous on purpose.
+ * raised by this process's uncommitted placements on it. For a create kept apart
+ * from others (KeepApart) the fewest of them come first: kApart, raised by those
+ * of its group (`uncommittedApart`). Synchronous on purpose.
  */
-export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: ReadonlyMap<string, number>): SpreadCandidate | null {
+export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: ReadonlyMap<string, number>, uncommittedApart?: ReadonlyMap<string, number>): SpreadCandidate | null {
   let best: SpreadCandidate | null = null;
   let bestDepth = 0;
+  let bestApart = 0;
   for (const c of cands) {
     const d = c.depth + (uncommitted.get(c.id) ?? 0);
+    const apart = c.kApart + (uncommittedApart?.get(c.id) ?? 0);
     const above = best === null ? true
       : c.kNoGpu !== best.kNoGpu ? c.kNoGpu > best.kNoGpu
+      : apart !== bestApart ? apart < bestApart
       : c.kSnapshot !== best.kSnapshot ? c.kSnapshot > best.kSnapshot
       : c.kTemplate !== best.kTemplate ? c.kTemplate > best.kTemplate
       : c.kPrefer !== best.kPrefer ? c.kPrefer > best.kPrefer
       : c.kPolling !== best.kPolling ? c.kPolling > best.kPolling
       : d !== bestDepth ? d < bestDepth
       : c.score > best.score;
-    if (above) { best = c; bestDepth = d; }
+    if (above) { best = c; bestDepth = d; bestApart = apart; }
   }
   return best;
 }
@@ -2369,9 +2395,15 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
 /**
  * reserveHost's tiers under the burst-spread pick: rank, pick and note, reserve
  * the pick. Outside a transaction a pick that lost its race moves on to the next
- * best candidate. Inside one it moves on to the next pool tier, as
- * allocationStatement's path does: Postgres keeps the row lock of a host whose
- * re-check failed, so walking on would hold two hosts' locks to COMMIT.
+ * best candidate. Inside one it moves on to the next pool tier: Postgres keeps
+ * the row lock of a host whose re-check failed, so walking on would hold two
+ * hosts' locks to COMMIT.
+ *
+ * A create kept apart from others (KeepApart) is refused, and leaves a pool, only
+ * where any other create is: what the pick did not place in a tier,
+ * allocationStatement places there, before the next tier. In a transaction that can
+ * lock a second host. It is what that statement does by itself when it waits for its
+ * first choice and loses it: it locks the next best, and keeps both.
  */
 /** The reservation a batched burst create sends for `hostId` (reserveSpread's, outside a transaction). For tests. */
 export function burstReservationFor(req: ScheduleRequest, hostId: string, pool: string): Reservation {
@@ -2384,12 +2416,13 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
   // The reservation of the chosen host ranks nothing (pinnedPickArgs): with
   // placement.reserve_pick_once a batch of that host's reservations picks once.
   const pinned = cfgBool(K.RESERVE_PICK_ONCE) ? pinnedPickArgs(a) : a;
+  const placed = (r: any, pool: string) => ({ id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) });
   for (const pool of poolTiers(req)) {
     const sentAt = performance.now();
-    const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool)) as any[]).map(spreadCandidate);
+    const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool, spread.apart)) as any[]).map(spreadCandidate);
     while (left.length) {
       // From the pick to its note nothing awaits, so no other pick of this process runs in between.
-      const pick = pickSpread(left, uncommittedSpawns(sentAt))!;
+      const pick = pickSpread(left, uncommittedSpawns(sentAt), spread.apart ? uncommittedSpawns(sentAt, undefined, spread.apart.group) : undefined)!;
       const note = noteSpawn(spread, pick.id);
       let r: any;
       try {
@@ -2399,12 +2432,18 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
           : await runReservation(reservation, inTx ? dbOrTx : undefined);
       }
       catch (e) { forgetSpawn(spread, note); throw e; }
-      if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
+      if (r) return placed(r, pool);
       // It filled up, or stopped being a candidate, since the read: nothing was placed there.
       forgetSpawn(spread, note);
       if (inTx) break;
       left.splice(left.indexOf(pick), 1);
     }
+    if (!spread.apart) continue;
+    const r = await runReservation(allocationFor(req, a, pool, undefined, false, null, !inTx), inTx ? dbOrTx : undefined);
+    if (!r) continue;
+    // Noted as a pick is: the next one of this moment is to stay clear of it.
+    noteSpawn(spread, r.id);
+    return placed(r, pool);
   }
   return undefined;
 }

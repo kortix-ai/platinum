@@ -41,8 +41,10 @@ export class Rig {
   answers = new Map<string, AppPlan>();
   /** VMs do not finish booting while this is set. */
   holdBoots = false;
-  /** Deleted VMs do not end while this is set. */
-  holdDeletes = false;
+  /** Deleted VMs do not end while this is set: their host does not get to it, or says that it could not. */
+  holdDeletes: boolean | 'failed' = false;
+  /** What becomes of a new VM on a host: it runs, or never does, as the image cannot be fetched there or never is, or its agent does not answer; or it ran, and ended before anybody looked. */
+  boot: (host: string, vm: string) => 'runs' | 'no image' | 'fetching' | 'no agent' | 'ran' = () => 'runs';
   /** What each build was sent, by template. */
   built = new Map<string, any>();
   releaseCmds = new Map<string, ReleaseCmdPlan>();
@@ -194,6 +196,8 @@ export class Rig {
         await done();
       } else if (c.op === 'sandbox.create') {
         if (this.holdBoots) continue;
+        const what = this.boot(host, c.sandbox_id);
+        if (what !== 'runs') { await this.bootsNot(host, c.id, c.sandbox_id, what); continue; }
         await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = ${this.address()} WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
         await done();
       } else if (c.op === 'sandbox.stop') {
@@ -203,12 +207,31 @@ export class Rig {
         await pg`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${c.sandbox_id} AND state = 'starting'`;
         await done();
       } else if (c.op === 'sandbox.delete') {
+        if (this.holdDeletes === 'failed') await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE id = ${c.id}`;
         if (this.holdDeletes) continue;
         // DESTROY(apps-test-rig): what a host reports once a deleted VM has ended.
         await pg`UPDATE sandboxes SET state = 'deleted' WHERE id = ${c.sandbox_id} AND deleted_at IS NOT NULL`;
         await done();
       } else await done();
     }
+  }
+
+  /** A new VM that does not come to run on this host, as `boot` says. */
+  private async bootsNot(host: string, commandId: string, sandboxId: string, what: ReturnType<Rig['boot']>): Promise<void> {
+    if (what === 'ran') {
+      await this.pg`UPDATE sandboxes SET state = 'failed-start', started_at = now() WHERE id = ${sandboxId} AND state = 'provisioning'`;
+      await this.pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${commandId}`;
+    }
+    if (what !== 'no image' && what !== 'no agent') return;
+    // What a real host posts (hosts/host-agent/cmd/host-agent/main.go), to the route it posts it to. The second is one the
+    // platform boots once more on another host (reconciler.ts reconcileFailedColdBoots).
+    const errorMessage = what === 'no image' ? 'template materialize failed: manifest: 403 Forbidden' : "in-VM agent didn't respond across 3 boot attempts";
+    await this.pg`UPDATE host_commands SET status = 'in_progress' WHERE id = ${commandId}`;
+    const { hostsRoute } = await import('../api/hosts');
+    const { loopback } = await import('./loopback');
+    const r = await loopback(hostsRoute, { role: 'host', hostId: host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, 'POST', `/${host}/commands/complete`,
+      { body: { commandId, status: 'failed', errorMessage, sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage } } });
+    if (r.status >= 400) throw new Error(`the host's answer: ${r.status} ${JSON.stringify(r.body)}`);
   }
 
   // ── the guest agent, for the release command ────────────────────────────
