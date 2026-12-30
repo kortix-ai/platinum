@@ -10,6 +10,10 @@
 // worse than end(): the wait is bounded, and after it the socket is closed like
 // that all the same, which leaves the rest to the kernel as before.
 //
+// One thing end() does right: a client in the middle of an upload gets a reset,
+// so it knows that nobody takes the rest. A client whose program has closed gets
+// that here too, but not before it has everything (`Talk`).
+//
 // Whether a slow reader is still taking bytes only the kernel knows: they have
 // left this process, and no event tells when they arrive. Its table of
 // connections says it, and that is a file: no native call is needed.
@@ -39,9 +43,32 @@ export const PAUSED_MAX = 64;
  *  that time as may be paused. With each of them fades as much of what was read as Bun reads at a time: 64 MiB/s, and that is
  *  all that is read past `ALL_AT_ONCE`. */
 export const STEP_MS = PAUSE_MS / PAUSED_MAX, READ_MAX = 512 << 10;
+/** A client goes on answering what it reads when its program has closed. One that sends more than this is in the middle of an
+ *  upload. */
+export const UPLOAD = 64 << 10;
+/** One that had just sent more than this has nothing to answer: it is in the middle of an upload, or through with it. A connection
+ *  begins with a larger window, so as little as this is on its way at once, and arrives before a reset that is sent now. */
+export const FEW = 10 << 10;
+/** Who has said nothing for this long is quiet. The client of a quiet program has nothing to answer either. */
+export const QUIET_MS = 1_000;
 
 /** Tests put their own here. */
 export const clock = { now: () => performance.now(), later: (run: () => void, ms: number): unknown => setTimeout(run, ms) };
+
+/** What a client and its program say to each other. When the program has closed, that tells how the client's connection ends. */
+export class Talk {
+  /** `ahead`: what the client has said since it was quiet, less what the program has said to that. One that only answers says less.
+   *  `pause`: its longest pause in that time. */
+  said = 0; saidAt = -Infinity; ahead = 0; heardAt = -Infinity; pause = 0;
+  program(bytes: number) { this.said += bytes; this.saidAt = clock.now(); this.ahead = Math.max(0, this.ahead - bytes); }
+  client(bytes: number) {
+    const now = clock.now(), pause = now - this.heardAt;
+    if (pause < QUIET_MS) this.pause = Math.max(this.pause, pause); else this.ahead = this.pause = 0;
+    this.ahead += bytes; this.heardAt = now;
+  }
+  /** Is it in the middle of an upload, or was it just before? */
+  uploads(now: number) { return this.ahead > FEW && now - this.heardAt < QUIET_MS; }
+}
 
 /** What the socket's own `data` and `close` handlers have to call from now on. */
 export type Ending = { drop(bytes: Uint8Array): void; closed(): void };
@@ -50,8 +77,8 @@ export type Ending = { drop(bytes: Uint8Array): void; closed(): void };
 type Share = { sandbox: string; waiting: number; read: number };
 /** `left`: what the kernel still had to deliver when it was asked last, our end counts as a byte. `missed`: how many times in a
  *  row its table did not list the paused socket. `sent`: what was read for nobody since the end, `run`: what of it has not
- *  faded yet, `at`: when the last of it came. */
-type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number };
+ *  faded yet, `at`: when the last of it came. `enough`: with more than that sent, it is reset once no more than `flies` is left. */
+type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number; enough: number; flies: number; talk?: Talk };
 const waiting = new Map<Socket<any>, Waiting>(), paused = new Set<Socket<any>>(), shares = new Map<string, Share>();
 /** How many wait now. */
 export const endsWaiting = () => waiting.size;
@@ -75,11 +102,25 @@ function close(socket: Socket<any>) {
   try { socket.resume(); socket.shutdown(); socket.end(); } catch { try { socket.terminate(); } catch {} }
 }
 
+/** Our end, behind the last byte. A client in the middle of an upload must not see one: it could be through with that before the
+ *  reset comes, and take our end for the answer to it. So it has to be silent for twice its longest pause first. */
+function end(socket: Socket<any>) {
+  const w = waiting.get(socket), now = clock.now();
+  if (!w || w.sent > w.enough) return;   // gone, or a reset is what it gets
+  const wait = w.talk?.uploads(now) ? w.talk.heardAt + Math.min(2 * w.talk.pause, QUIET_MS) - now : 0;
+  if (wait > 0) clock.later(() => end(socket), wait);
+  else try { socket.shutdown(); } catch { close(socket); }   // without an argument: our side only
+}
+
 let timer: unknown;
 let askedAt: number | undefined, askAt = 0;
 
 function look() {
   timer = waiting.size ? clock.later(look, LOOK_MS) : undefined;   // first, so that nothing below can lose it
+  check();
+}
+
+function check() {
   const now = clock.now();
   letGo(askedAt !== undefined && now - askedAt >= END_STALL_MS);   // no answer for so long: the limits hold without it
   if (!waiting.size || askedAt !== undefined || now < askAt) return;
@@ -111,9 +152,14 @@ async function ask() {
   const began = clock.now(), { table, whole } = await readTable(), now = clock.now();
   askAt = now + Math.min(END_STALL_MS, 20 * (now - began));   // about 2 ms for every 1,000 connections of the machine, most of it in another thread
   for (const [socket, w] of waiting) {
+    if (w.began >= began) continue;   // this may be from before its last bytes
     const left = table.get(w.inode);
     // Not listed any more: the other side has closed and has everything, or has reset. A paused socket does not say so itself.
     w.missed = left === undefined && whole && paused.has(socket) ? w.missed + 1 : 0;
+    if (w.left === Infinity) {
+      if (left! <= FEW) w.flies = left!;
+      else if (!w.enough) { w.enough = UPLOAD; end(socket); }   // it has yet to read, so it may answer that
+    }
     if (left !== undefined && left < w.left) { w.left = left; w.movedAt = now; }
   }
 }
@@ -122,6 +168,7 @@ async function ask() {
 function letGo(stalled: boolean) {
   const now = clock.now(), secs = (since: number) => `${Math.round((now - since) / 1000)} s`;
   for (const [socket, w] of waiting) {
+    if (w.sent > w.enough && w.left <= w.flies) { forget(socket); try { socket.terminate(); } catch {} continue; }
     const over = w.missed > 1;   // once can be a row that was skipped, as others went while the table was read
     if (!over && now - w.began < w.maxMs && !(stalled && now - w.movedAt >= w.stallMs)) continue;
     if (over || w.left > 1) console.warn(`[end-socket] sandbox ${w.of.sandbox}, ${w.who}: closed ${over ? 'as the kernel does not list the connection any more' : `with ${w.left === Infinity ? 'an unknown number of' : w.left} bytes not delivered yet, ${secs(w.movedAt)} after the last progress`}, ${secs(w.began)} after its end`);
@@ -172,19 +219,23 @@ function full(who: string) {
 }
 
 /** End a socket that all bytes were written to. `sandbox` is the id of the sandbox it belongs to: the places and what may be
- *  read for nobody are shared out by it. `who` is the other side, for the log. */
-export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS }: { stallMs?: number; maxMs?: number } = {}): Ending {
+ *  read for nobody are shared out by it. `who` is the other side, for the log. `talk`: if that is a client whose program has
+ *  closed. */
+export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS, talk }: { stallMs?: number; maxMs?: number; talk?: Talk } = {}): Ending {
   const began = clock.now(), of = shares.get(sandbox) ?? { sandbox, waiting: 0, read: 0 };
-  if (waiting.size >= ENDING_MAX || of.waiting >= ENDING_MAX_EACH) {
+  const answers = talk && !talk.uploads(began) && began - talk.saidAt <= QUIET_MS;
+  if (talk && !answers && talk.said <= FEW) try { socket.end(); } catch {}   // that little is on its way, and end() brings the reset if it sends on
+  else if (waiting.size >= ENDING_MAX || of.waiting >= ENDING_MAX_EACH) {
     full(of.waiting >= ENDING_MAX_EACH ? `${of.waiting} sockets of sandbox ${sandbox}` : `${ENDING_MAX} sockets`);
     close(socket);
   } else try {
-    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began });
+    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? UPLOAD : 0, flies: 0, talk });
     of.waiting++;
     shares.set(sandbox, of);
     timer ??= clock.later(look, LOOK_MS);
-    socket.shutdown();   // without an argument: our side only
     if (pays(of)) hold(socket); else socket.resume();
+    // What a client has sent by now is read between these two turns, if its socket was paused.
+    if (talk) setImmediate(() => setImmediate(end, socket)); else end(socket);
   } catch { close(socket); }
   return {
     drop({ byteLength }) {
@@ -194,7 +245,9 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
       readAll += byteLength; w.of.read += byteLength;
       w.run = Math.max(0, w.run - EACH_AT_ONCE * (now - w.at) / PAUSE_MS) + byteLength;
       w.at = now; w.sent += byteLength;
+      talk?.client(byteLength);
       if (w.run > EACH_AT_ONCE || pays(w.of)) hold(socket);
+      if (w.sent > w.enough && askedAt === undefined && now >= askAt) check();   // has it got everything by now?
     },
     closed() { forget(socket); },
   };

@@ -2,12 +2,12 @@
 // what waits for it bounded? Real sockets; the reader has the small receive buffer of the CI machines, so most of the
 // 4 MiB are still with the kernel of the sender when that one ends.
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, promises as files, readFileSync, rmSync } from 'node:fs';
+import { fstatSync, mkdtempSync, promises as files, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Socket } from 'bun';
 import { loadOrMakeIdentity } from './cpTls';
-import { ALL_AT_ONCE, EACH_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, READ_MAX, STEP_MS, type Ending } from './endSocket';
+import { ALL_AT_ONCE, EACH_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, FEW, PAUSED_MAX, QUIET_MS, READ_MAX, STEP_MS, Talk, undelivered, UPLOAD, type Ending } from './endSocket';
 import { ciReceiveBuffer } from './receiveBuffer.fixture';
 
 const SIZE = 4 * 1024 * 1024, WAIT = 300;
@@ -49,14 +49,14 @@ let copies = 0;
 /** endSocket.ts with a clock that stands still until it is moved, so that nothing depends on how busy the machine is. It is
  *  a copy of its own: no timer and no bytes of the tests before. */
 async function byHand() {
-  const { endAfterDelivery: by, endsWaiting, clock } = await import(`./endSocket.ts?${++copies}`) as typeof import('./endSocket');
+  const { endAfterDelivery: by, endsWaiting, clock, Talk } = await import(`./endSocket.ts?${++copies}`) as typeof import('./endSocket');
   const jobs = new Set<{ at: number; run(): void }>(), warn = spyOn(console, 'warn').mockImplementation(() => {});
   cleanups.push(() => warn.mockRestore());
   let now = 0;
   clock.now = () => now;
   clock.later = (run, ms) => { const job = { at: now + ms, run }; jobs.add(job); return job; };
   return {
-    by, endsWaiting, warn,
+    by, endsWaiting, warn, Talk,
     /** Something takes so long, and no timer runs meanwhile. */
     takes(ms: number) { now += ms; },
     async forward(ms: number) {
@@ -110,6 +110,141 @@ for (const [who, opts] of Object.entries<Parameters<typeof reader>[0]>({
     if (who.includes('longer')) expect(performance.now() - t0).toBeGreaterThan(WAIT * 2);
   });
 }
+
+/** What a client and its program have said when that one closes: it `said` so much, and was `quiet` for so long then. */
+const talked = (said: number, { quiet = 0, ahead = 0, pause = 0, now = performance.now(), talk = new Talk() } = {}) => Object.assign(talk, { said, saidAt: now - quiet, ahead, heardAt: now, pause });
+
+/** Ends a socket that has not been read for a moment, as that of a client that sends more than its program takes. */
+function endPaused(s: Socket<any>, end: () => Ending): Ending {
+  let e: Ending | undefined;
+  s.pause(); setTimeout(() => { e = end(); }, 100);
+  return { drop: (b) => e?.drop(b), closed: () => e?.closed() };
+}
+for (const [who, { end, quiet, ahead, ...opts }] of Object.entries<{ quiet?: number; ahead?: number; end: string; answers?: boolean; pours?: number }>({
+  'answers': { answers: true, end: 'normal' },
+  'is in the middle of an upload': { pours: Infinity, end: 'ECONNRESET' },
+  'has just finished an upload': { ahead: SIZE, end: 'normal' },
+  'has just finished an upload, and answers': { answers: true, ahead: SIZE, end: 'normal' },
+  'says nothing to a program that had been quiet': { quiet: QUIET_MS * 2, end: 'normal' },
+  'answers a program that had been quiet, but not until it had everything': { answers: true, quiet: QUIET_MS * 2, end: 'normal' },
+})) {
+  onLinux(`a client whose program has closed gets every byte, and if it ${who} a ${end === 'normal' ? 'normal end' : 'reset'} behind them`, async () => {
+    const r = reader({ ...opts, pause: () => 20 });
+    await sender(r.port, SIZE, (s) => endPaused(s, () => endAfterDelivery(s, 'a', 'client', { stallMs: 60_000, talk: talked(SIZE, { quiet, ahead }) })));
+    await until(() => r.saw.end !== '');
+    expect(r.saw).toEqual({ got: SIZE, end });
+  });
+}
+
+/** A client whose program closes now. `left`: what the kernel says is not delivered yet, of this client only. No timer runs by itself. */
+async function clientOf(said: number, how: { quiet?: number; ahead?: number; pause?: number }, left: number) {
+  const { by, endsWaiting, takes, forward, Talk } = await byHand(), saw: string[] = [], kernel = { left, reads: 0 }; let client!: Socket<any>, ino = 0;
+  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { client = s; }, data() {}, end() { saw.push('end'); }, close(_s, e) { if (e) saw.push('reset'); } } });
+  const read = spyOn(files, 'readFile').mockImplementation((async () => (kernel.reads++, `\n 0: 0100007F:1F90 0100007F:B3C2 04 ${kernel.left.toString(16).toUpperCase().padStart(8, '0')}:00000000 01:00000014 00000000  1000        0 ${ino} 2\n`)) as unknown as typeof files.readFile);
+  cleanups.push(() => l.stop(true), () => read.mockRestore());
+  const me = await sender(l.port, 10, (s) => { ino = fstatSync((s as any).fd).ino; const e = by(s, 'a', 'client', { talk: talked(said, { ...how, now: 0, talk: new Talk() }) }); takes(1); return e; });
+  const now = async (ms = 0) => { await Bun.sleep(50); await forward(ms); await Bun.sleep(20); return saw.join(); };
+  await now();   // what it had sent by then was read
+  return {
+    kernel, endsWaiting,
+    /** What the client has seen, and what `ms` later. */
+    now,
+    async says(bytes: number) { const all = me.dropped + bytes; client.write(block.subarray(0, bytes)); await until(() => me.dropped >= all || me.gone > 0); return now(); },
+  };
+}
+
+onLinux('a client is reset as soon as it has sent more than an answer, if the rest for it is on its way for sure. Else it gets that first', async () => {
+  for (const rest of [FEW, FEW + 1]) {
+    const c = await clientOf(SIZE, { ahead: FEW }, rest);
+    expect([await c.says(UPLOAD), await c.says(1)]).toEqual(['end', rest === FEW ? 'end,reset' : 'end']);
+    if (rest === FEW) continue;
+    for (const left of [FEW, 0]) {   // the last bytes of a long answer need not be on their way
+      c.kernel.left = left;
+      await c.now(100);
+      expect(await c.says(1)).toBe(left ? 'end' : 'end,reset');
+    }
+  }
+});
+
+for (const [who, how] of Object.entries({ 'a client that had just sent a lot': { ahead: FEW + 1 }, 'the client of a program that had been quiet': { quiet: QUIET_MS + 1 } })) {
+  onLinux(`${who} has nothing to answer: a word brings the reset, but not before it has the rest`, async () => {
+    let c = await clientOf(SIZE, how, FEW);
+    expect([await c.now(), await c.says(1)]).toEqual(['end', 'end,reset']);
+    c = await clientOf(SIZE, how, FEW + 1);
+    expect([await c.now(), await c.says(UPLOAD), await c.says(1)]).toEqual(['end', 'end', 'end']);   // it may answer that
+    c.kernel.left = 0;
+    await c.now(100);
+    expect(await c.says(1)).toBe('end,reset');
+  });
+  onLinux(`${who} is closed at once if its program has said little in all`, async () => {
+    for (const said of [0, FEW, FEW + 1]) {
+      const c = await clientOf(said, how, 1 << 20);
+      expect([await c.now(), c.endsWaiting(), await c.says(1), c.kernel.reads > 0]).toEqual(said > FEW ? ['end', 1, 'end', true] : ['end', 0, 'end,reset', false]);
+    }
+  });
+}
+
+onLinux('a client that was just sending sees no end before it is silent for twice its longest pause, a second at most, and none at all if it goes on', async () => {
+  const how = { ahead: FEW + 1, pause: 20 };
+  let c = await clientOf(SIZE, how, 0);
+  expect([await c.now(38), await c.now(1)]).toEqual(['', 'end']);
+  c = await clientOf(SIZE, how, 0);
+  expect([await c.now(38), await c.says(1)]).toEqual(['', 'reset']);
+  c = await clientOf(SIZE, how, FEW + 1);
+  expect([await c.now(38), await c.says(1)]).toEqual(['', '']);   // its longest pause was 39 ms now
+  expect([await c.now(77), await c.now(1)]).toEqual(['', 'end']);
+  c = await clientOf(SIZE, { ...how, pause: QUIET_MS - 1 }, 0);
+  expect([await c.now(QUIET_MS - 2), await c.now(1)]).toEqual(['', 'end']);
+  c = await clientOf(SIZE, { ...how, ahead: FEW }, 0);
+  expect(await c.now()).toBe('end');   // this one had only answered
+});
+
+onLinux('what a client had sent when its program closed is read first, if its socket was paused: one in the middle of an upload sees no end', async () => {
+  const seen: unknown[] = [];
+  for (const has of [UPLOAD, UPLOAD + 1]) {
+    const saw: string[] = []; let e: Ending | undefined;
+    const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { s.write(block.subarray(0, has)); }, data() {}, end() { saw.push('end'); }, close(_s, err) { if (err) saw.push('reset'); } } });
+    cleanups.push(() => l.stop(true));
+    const { socket } = await sender(l.port, 10, (s) => { s.pause(); return { drop: (b) => e?.drop(b), closed: () => e?.closed() }; });
+    await Bun.sleep(50);   // all of it has arrived
+    e = endAfterDelivery(socket, 'a', 'client', { talk: talked(SIZE) });
+    await Bun.sleep(100);
+    seen.push(saw);
+  }
+  expect(seen).toEqual([['end'], ['reset']]);
+});
+
+test('a client is ahead with what it has said since it was quiet, less what its program has said to that', async () => {
+  const { Talk, takes } = await byHand(), t = new Talk(), now = () => [t.said, t.ahead, t.pause, t.uploads(t.heardAt), t.uploads(t.heardAt + QUIET_MS - 1), t.uploads(t.heardAt + QUIET_MS)];
+  t.client(FEW); takes(7); t.client(3); takes(2); t.program(2);
+  expect(now()).toEqual([2, FEW + 1, 7, true, true, false]);
+  t.program(1);
+  expect(now()).toEqual([3, FEW, 7, false, false, false]);
+  t.program(1 << 20); takes(QUIET_MS - 3); t.client(5);
+  expect(now()).toEqual([(1 << 20) + 3, 5, QUIET_MS - 1, false, false, false]);
+  takes(QUIET_MS); t.client(8);
+  expect(now()).toEqual([(1 << 20) + 3, 8, 0, false, false, false]);
+});
+
+onLinux('a table that was read before the last bytes for a client says nothing about them', async () => {
+  const { by, endsWaiting, forward } = await byHand(), old = Promise.withResolvers<void>();
+  await ended(1, { by });
+  const r = reader({ pours: Infinity, pause: () => 20 });
+  let e: Ending | undefined, reads = 0;
+  const { socket } = await sender(r.port, 10, () => ({ drop: (b) => e?.drop(b), closed: () => e?.closed() }));
+  while (await undelivered(socket) !== 0) await Bun.sleep(5);   // these 10 it has
+  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => { const rows = readFileSync(path, 'latin1'); reads++; await old.promise; return rows; }) as unknown as typeof files.readFile);
+  cleanups.push(() => { old.resolve(); read.mockRestore(); });
+  await forward(500);
+  expect(reads).toBe(1);   // it lists this client, with nothing left to deliver
+  for (let left = SIZE; left; await Bun.sleep(5)) left -= Math.max(0, socket.write(new Uint8Array(left)));
+  e = by(socket, 'a', 'client', { talk: talked(SIZE, { now: 500 }) });
+  await until(() => endsWaiting() === 2);
+  old.resolve();
+  await Bun.sleep(20);   // that answer is in before the clock goes on
+  for (let i = 0; i < 1000 && r.saw.end === ''; i++) { await forward(10); await Bun.sleep(5); }
+  expect(r.saw.got).toBe(SIZE + 10);
+});
 
 // Its kernel has the last 256 KiB long before it has read them. A socket closed by then answers its next write with a reset.
 const strict = `

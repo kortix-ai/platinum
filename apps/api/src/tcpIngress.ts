@@ -24,7 +24,7 @@ import type { WsBudget } from '../../edge/src/wsBudget';
 import { reserveRequest } from './requestMeter';
 import { previewTokenSecret } from './hmac';
 import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
-import { endAfterDelivery, END_MAX_MS, undelivered, type Ending } from '../../edge/src/endSocket';
+import { endAfterDelivery, END_MAX_MS, Talk, undelivered, type Ending } from '../../edge/src/endSocket';
 import { TCP_EXPOSURE_JSONPATH } from './tcpExpose';
 
 export type TcpBinding = { sbxId: string; port: number; publicPort: number };
@@ -66,7 +66,7 @@ type Conn = { clientIp: string; binding: TcpBinding; socket: Socket<ConnState>; 
 /** `closed`: this connection holds nothing here any more. `ending`: the guest has closed, and the player has not taken all of the
  *  queue yet. `stalled`: has the player stopped taking it? See letGoIfStalled(). `end`: its socket still waits for the player to
  *  close (endSocket.ts). */
-type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; ending?: boolean; stalled?: Timer; end?: Ending };
+type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; talk: Talk; ending?: boolean; stalled?: Timer; end?: Ending };
 
 /** `::ffff:1.2.3.4` → `1.2.3.4`: the address the guest's PROXY line names. */
 const plainIp = (a: string) => a.replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/, '$1');
@@ -104,7 +104,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     if (st.closed) return;
     if (st.queue.length) { st.ending = true; letGoIfStalled(c); return; }
     // The kernel still has up to 4 MB of it: a plain end() loses them if the player says something now.
-    st.end = endAfterDelivery(c.socket, c.binding.sbxId, `player on :${c.binding.publicPort}`);
+    st.end = endAfterDelivery(c.socket, c.binding.sbxId, `player on :${c.binding.publicPort}`, { talk: st.talk });
     close(c, why);
   };
   // A player can stop reading for good. Nobody else ends its connection if its guest has closed, or if so much is queued that the
@@ -126,6 +126,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
   // Guest → client bytes. A short write keeps the tail; drain() resumes it.
   const writeToClient = (c: Conn, bytes: Uint8Array) => {
     const st = c.socket.data;
+    st.talk.program(bytes.byteLength);
     if (st.queue.length === 0) {
       const n = c.socket.write(bytes);
       if (n >= bytes.byteLength) return;
@@ -249,12 +250,13 @@ export function createTcpIngress(deps: TcpIngressDeps) {
       hostname: deps.hostname ?? '0.0.0.0',
       port: binding.publicPort,
       reusePort: true,
+      allowHalfOpen: true,   // see end()
       socket: {
         open(socket) {
           // Read nothing until the edge leg is up: the kernel buffers the
           // client's first bytes, so no CP-side queue is needed for them.
           socket.pause();
-          socket.data = { queue: [], queued: 0, closed: false };
+          socket.data = { queue: [], queued: 0, closed: false, talk: new Talk() };
           // Endpoint metadata may be missing. Capture it once for
           // admission, routing and the signed claims before any async work.
           const { remoteAddress, remotePort, localAddress, localPort } = socket;
@@ -277,10 +279,13 @@ export function createTcpIngress(deps: TcpIngressDeps) {
           const c = socket.data.conn;
           if (socket.data.end) return socket.data.end.drop(bytes);
           if (!c?.ws || c.ws.readyState !== WebSocket.OPEN) return;
+          socket.data.talk.client(bytes.byteLength);
           c.ws.send(bytes);
           if (c.ws.bufferedAmount > HIGH_WATER) watchBackpressure(c);
         },
         drain(socket) { const c = socket.data.conn; if (c) flushToClient(c); },
+        // The player has finished sending. That ends the connection, unless the guest has closed: then the player still gets the rest.
+        end(socket) { if (!socket.data.ending && !socket.data.end) socket.end(); },
         // No error: the player closed, and all it sent was read.
         close(socket, err) { socket.data.end?.closed(); const c = socket.data.conn; if (c) close(c, err ? 'client reset' : 'client closed', !!err); },
         error(socket) { const c = socket.data.conn; if (c) close(c, 'client error', true); },
