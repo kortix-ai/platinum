@@ -15,8 +15,13 @@ Internal: this page is not published on the docs site (`apps/web/docs-site-exclu
 | `PT_L2_ISOLATION` and `PT_GUEST_INPUT` at `enforce` | the host's profile |
 | Free disk | up to 256 GiB for the build, the template's cap, and the host's own reserve |
 
-The agent registers `metadata.vmBuildV`: `1` when it can, `0` when it is set to but lacks a part. Its log names
-the part, after `[build-vm]`. Such a host never builds another way.
+Each heartbeat of such a host says `metadata.vmBuildV`: `1` when it can build, `0` when it cannot now. Such a host
+never builds another way.
+
+- After a start of the agent it is `0` until a VM did a small build's work there, which takes some seconds.
+- It falls when a part goes missing or a build's VM does not start. The agent tries again after a minute, then
+  less often, up to every 10 minutes, and it rises by itself.
+- The log says why, after `[build-vm]`.
 
 ## What it takes
 
@@ -31,11 +36,13 @@ the part, after `[build-vm]`. Such a host never builds another way.
 A region is switched by its **first** such host: from then on all its builds wait for one, and none goes to
 another host. Have two before you start, so that one can be away.
 
-1. Roll the hosts, so that each has an agent that can do it. Nothing changes yet.
+1. Roll the hosts, so that each has an agent that can do it, after the control plane of the same release: an
+   older one does not read `vmBuildV` from a heartbeat. Nothing changes yet.
 2. On two hosts at least: put `PT_BUILD_VM=1` in `host.env`, then
    `sudo bash /opt/platinum/infra/build-vm/build-image.sh`. The image is there before the agent asks for it.
-3. Restart both agents, one right after the other.
-4. Look at `metadata.vmBuildV` of both hosts: it is `1`.
+3. Restart the first agent, and wait until `metadata.vmBuildV` of its host is `1`. Until then a
+   new build of the region is refused with `503` and `Retry-After`.
+4. Restart the second, and wait for its `1` too. Later restarts go one host at a time in the same way.
 5. Run the live check: `giga.py run --target <target> --check template.build_in_vm`.
 
 ## A host that is away
