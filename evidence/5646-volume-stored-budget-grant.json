@@ -81,7 +81,7 @@
     },
     {
       "what": "dynamic test on shared hosted Dev or preprod target",
-      "why": "Mutating the org recovery grant is unsafe on a shared test org because cached config reads cannot arbitrate with operators. The check is limited to loopback and an explicitly owned isolated org; hosted targets skip before grant acquisition. Production allowance code was unchanged by this test isolation fix."
+      "why": "Shared org grants cannot be safely arbitrated using cached config reads. The mutating check requires loopback and an explicitly owned isolated org with no other writers; hosted targets skip before grant acquisition. Production allowance code is unchanged by this isolation fix."
     }
   ],
   "rollback": "PATCH /internal/admin/org-overrides/orgId with unset:[volStoredBudget], or set the exact saved prior volStoredBudget object. Poll normal GET limits.stored_bytes after runtime refresh. Reset can refuse future writes over inherited cap but deletes nothing. Code revert ignores grant; no migration.",
