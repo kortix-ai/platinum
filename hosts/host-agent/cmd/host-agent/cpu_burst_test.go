@@ -85,7 +85,7 @@ func TestScopedCmdOfABurstVM(t *testing.T) {
 		t.Fatalf("another VM's quota %s, want 100%%", q)
 	}
 	// A native admission (chscope_native.go) gets the same cap.
-	props, err := nativeVMScopeProperties(1, 1, vmCPUMaxFor("sbx_burst", 1), 2048)
+	props, err := nativeVMScopeProperties("pt-vm-sbx_burst-1.scope", 1, 1, vmCPUMaxFor("sbx_burst", 1), 2048)
 	if err != nil {
 		t.Fatal(err)
 	}

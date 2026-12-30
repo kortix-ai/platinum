@@ -13,11 +13,15 @@ from chaos import cp_run
 from core import Fail, Skip
 
 # Bun loads this before the server: every listener is put on loopback, unshared. Bun.listen is that of the public ports of
-# sandboxes (tcpIngress.ts): there the control plane listens already, so the copy gets none of their visitors.
+# sandboxes (tcpIngress.ts): there the control plane listens already, so the copy gets none of their visitors. It is a
+# block of its own, as the stand-in after it shares the file: a stand-in that named a constant `listen` too did not load,
+# and its copy exited with 1 before it answered (apps.build_own_store, 2026-12-29).
 LOOPBACK = r"""
-const serve = Bun.serve, listen = Bun.listen;
-Bun.serve = ((o: any) => serve.call(Bun, { ...o, hostname: '127.0.0.1', reusePort: false })) as any;
-Bun.listen = ((o: any) => listen.call(Bun, { ...o, hostname: '127.0.0.1', reusePort: false })) as any;
+{
+  const serve = Bun.serve, listen = Bun.listen;
+  Bun.serve = ((o: any) => serve.call(Bun, { ...o, hostname: '127.0.0.1', reusePort: false })) as any;
+  Bun.listen = ((o: any) => listen.call(Bun, { ...o, hostname: '127.0.0.1', reusePort: false })) as any;
+}
 """
 
 # On the control plane's box: start the copy, run the check's `body` against it, print what it left in `seen`, end it.

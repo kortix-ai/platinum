@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-sdk-py",
+  "pr": 5344,
+  "commit": "681bfa07df3a397bd8376b2127daddf2310720c0",
+  "claim": "The Python SDK has 15 calls for apps, sync and async, and had 0. A live run of 8 steps passes on both clients, 16 of 16.",
+  "metrics": [
+    {
+      "name": "steps of an app's life that the Python SDK carries out, sync and async together",
+      "unit": "steps",
+      "before": 0,
+      "after": 16,
+      "n": 16,
+      "where": "local",
+      "source": "apps_sdk_py_sync_steps and apps_sdk_py_async_steps of apps.sdk_py on a control plane of this commit on a build machine, with Postgres and a stand-in for the VM host; before: the same check with main's packages/sdk-py (699567c22)"
+    },
+    {
+      "name": "mistakes put into the new code one at a time that its tests catch",
+      "unit": "mistakes",
+      "after": 17,
+      "n": 17,
+      "where": "local",
+      "source": "17 one-line changes of platinum/_apps.py, __init__.py and aio.py, each alone, against tests/test_apps.py"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_sdk_py.py::apps.sdk_py",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's SDK it stops at its first call, 0 of 8 steps: the client has no apps"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_apps.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest tests/test_apps.py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's SDK has no client.apps, so every test fails"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "681bfa07df3a397bd8376b2127daddf2310720c0",
+      "result": "pass",
+      "detail": "apps.sdk_py passed: on the sync and on the async client an app is made and waited for, edited without a release, given a start command, merged variables, rolled back and deleted.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a release on a real VM through this SDK",
+      "why": "the VM host was a stand-in; the check runs with real VMs in the release gate"
+    },
+    {
+      "what": "the published package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
