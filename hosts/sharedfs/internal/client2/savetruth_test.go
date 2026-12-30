@@ -239,6 +239,7 @@ func (w *writer) keep(ver uint64) {
 const slowest = time.Minute
 
 type truth struct {
+	t      *testing.T
 	r      *Client // reads what the service has
 	w      [2]*writer
 	leases bool
@@ -255,7 +256,7 @@ func newTruth(t *testing.T, leases bool) *truth {
 	t.Helper()
 	_, _, mk := realPair(t, nil)
 	r := mkWith(t, mk, "reader", func(c *Config) { c.ReqTimeout = time.Minute }) // a slow machine
-	tr := &truth{r: r, leases: leases}
+	tr := &truth{t: t, r: r, leases: leases}
 	for i := range tr.w {
 		c, err := New(Config{Metad: r.cfg.Metad, HTTP: r.cfg.HTTP, Vol: r.cfg.Vol, Cache: t.TempDir(), ID: fmt.Sprint("w", i), Mountpoint: "/x", NoLeases: !leases})
 		if err != nil {
@@ -310,7 +311,7 @@ func (tr *truth) saved() (uint64, []byte, error) {
 	for i, sha := range r.Chunks {
 		b := tr.chunks[sha]
 		if b == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), slowest)
 			var err error
 			b, err = tr.r.st.getChunk(ctx, sha)
 			cancel()
@@ -356,6 +357,19 @@ func (tr *truth) view(w *writer) ([]byte, error) {
 	}
 	w.keep(ver)
 	return play(base, w.pending), nil
+}
+
+// order is run, made again if it fails after more than openPubAfter: the mounts may
+// have saved by themselves then (openPublisher), at a time that no step says.
+func (tr *truth) order(steps []step) (reqs []int, err error) {
+	for try := 0; ; try++ {
+		t0 := time.Now()
+		reqs, err = tr.run(steps)
+		if err == nil || time.Since(t0) < openPubAfter || try == 4 {
+			return reqs, err
+		}
+		tr.t.Logf("made again, it took %v: %v", time.Since(t0).Round(time.Millisecond), err)
+	}
 }
 
 // run makes the steps to a new file. The error is the first thing that is not
@@ -671,13 +685,21 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 		out = []step{{do: "write", n: size}, {do: "save"}, {who: 1, do: "read", n: 1 << 30}}
 	}
 	for range n {
-		if r.Intn(8) == 0 { // an answer is lost, and the other mount saves the same bytes
+		if r.Intn(8) == 0 { // an answer is lost, and the other mount saves the same bytes, or cuts the file
 			a, off, n := r.Intn(2), at(), []int64{1, 60, 5000, cs + 100}[r.Intn(4)]
 			if inside {
 				n = min(n, size-off)
 			}
 			out = append(out, step{who: a, do: "write", off: off, n: n}, step{who: a, do: "save", failAt: 1 + r.Intn(3)},
-				step{who: 1 - a, do: "read", n: 1 << 30}, step{who: 1 - a, do: "write", off: off, n: n}, step{who: 1 - a, do: "save"})
+				step{who: 1 - a, do: "read", n: 1 << 30})
+			if cut := at(); r.Intn(3) > 0 {
+				out = append(out, step{who: 1 - a, do: "write", off: off, n: n})
+			} else if inside {
+				out = append(out, step{who: 1 - a, do: "truncate", n: max(cut, cs+100)})
+			} else {
+				out = append(out, step{who: 1 - a, do: "truncate", n: cut})
+			}
+			out = append(out, step{who: 1 - a, do: "save"})
 			if r.Intn(2) == 0 {
 				out = append(out, step{who: a, do: "write", off: at(), n: 60})
 			}
@@ -746,14 +768,14 @@ func (tr *truth) least(steps []step, err error) []step {
 		again = false
 		for i := len(steps) - 1; i >= 0; i-- {
 			less := append(append([]step(nil), steps[:i]...), steps[i+1:]...)
-			if _, e := tr.run(less); e != nil && kind(e) == kind(err) {
+			if _, e := tr.order(less); e != nil && kind(e) == kind(err) {
 				steps, again = less, true
 				continue
 			}
 			if steps[i].failAt > 0 || steps[i].more {
 				less = append([]step(nil), steps...)
 				less[i].failAt, less[i].more = 0, false
-				if _, e := tr.run(less); e != nil && kind(e) == kind(err) {
+				if _, e := tr.order(less); e != nil && kind(e) == kind(err) {
 					steps, again = less, true
 				}
 			}
@@ -765,7 +787,7 @@ func (tr *truth) least(steps []step, err error) []step {
 // report is how steps fail, cut down to what they fail with.
 func (tr *truth) report(steps []step, err error) string {
 	few := tr.least(steps, err)
-	_, ferr := tr.run(few)
+	_, ferr := tr.order(few)
 	out := fmt.Sprintf("whole chunks %v: %v", tr.w[0].c.noMerge.Load(), ferr)
 	for _, s := range few {
 		out += "\n    " + s.String()
@@ -790,7 +812,7 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 				}
 				r := rand.New(rand.NewSource(int64(seed)))
 				steps := randomSteps(r, 6+r.Intn(8), leases)
-				reqs, err := tr.run(steps)
+				reqs, err := tr.order(steps)
 				if err != nil {
 					t.Fatal(tr.report(steps, err))
 				}
@@ -800,7 +822,7 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 						for _, refused := range []bool{true, false} {
 							with := append([]step(nil), steps...) // in place of a failure it may have had
 							with[i].failAt, with[i].refused = k, refused
-							if _, err := tr.run(with); err != nil && !seen[kind(err)] {
+							if _, err := tr.order(with); err != nil && !seen[kind(err)] {
 								seen[kind(err)] = true
 								t.Error(tr.report(with, err))
 							}

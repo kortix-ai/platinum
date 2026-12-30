@@ -200,3 +200,39 @@ func TestSaveUnderALeaseTakenAfterAnothersSave(t *testing.T) {
 		}
 	}
 }
+
+// A save's answer is lost, another mount cuts the file, and this one writes behind
+// the cut. As the first save is settled the file moves to the shorter version: from
+// its end to the new write there are zeros, not what this mount's cache holds of
+// the file before.
+func TestCutByAnotherWhileASaveHasNoAnswer(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for _, cut := range []int64{5000, cs, 2*cs - 50} { // in the first piece, between two, in one that the save changed
+			for _, refused := range []bool{false, true} {
+				t.Run(fmt.Sprintf("whole chunks %v, cut at %d, refused %v", whole, cut, refused), func(t *testing.T) {
+					tr := newTruth(t, false)
+					for _, w := range tr.w {
+						w.c.noMerge.Store(whole)
+					}
+					for k := range 4 { // the last save: goes through, or fails at its k-th request
+						if _, err := tr.run([]step{
+							{do: "write", n: 3*cs + 5000},
+							{do: "save"},
+							{do: "write", off: 100, n: cs + 100},
+							{do: "save", failAt: 1, refused: refused},
+							{who: 1, do: "truncate", n: cut},
+							{who: 1, do: "save"},
+							{do: "write", off: 3*cs + 700, n: 60},
+							{do: "save", failAt: k, refused: true},
+							{do: "read", n: 1 << 30},
+							{do: "write", off: cut + 10, n: 5},
+							{do: "truncate", n: 3*cs + 300},
+						}); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+			}
+		}
+	}
+}

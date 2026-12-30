@@ -672,11 +672,30 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 				c.vlogf("publish ino=%d: list: %v", fd.ino, err)
 			}
 		}()
-	} else if size := fd.sizeOn(in.Size); size != fd.size {
-		if err := fd.fhFor(size).Truncate(size); err != nil {
-			return syscall.EIO
+	} else {
+		size := fd.sizeOn(in.Size)
+		if size != fd.size {
+			if err := fd.fhFor(size).Truncate(size); err != nil {
+				return syscall.EIO
+			}
+			fd.size = size
 		}
-		fd.size = size
+		// others cut the file, and what is unsaved here goes on behind its new
+		// end: zeros are in between, not what the cache has there of before
+		if mixed && size > in.Size {
+			for i := int(in.Size / cs); int64(i)*cs < size; i++ {
+				if fd.dirty[i] {
+					continue // unfilled, see above
+				}
+				if fd.holes == nil {
+					fd.holes = map[int]bool{}
+				}
+				if fd.unfilled == nil {
+					fd.unfilled = map[int]bool{}
+				}
+				fd.dirty[i], fd.holes[i], fd.unfilled[i] = true, true, true
+			}
+		}
 	}
 	if fd.grown <= fd.size && !fd.isDirty() {
 		fd.grown = 0
