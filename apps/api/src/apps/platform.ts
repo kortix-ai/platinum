@@ -267,7 +267,8 @@ export type ReleaseRun = {
   before: boolean;
   started(process: string): Promise<void>;
 };
-export type ReleaseCmdEnd = { exitCode: number | null; stdout: string; stderr: string; error: string | null };
+/** `tooLong`: it did not end in the time it had. */
+export type ReleaseCmdEnd = { exitCode: number | null; stdout: string; stderr: string; error: string | null; tooLong?: true };
 /** How often a command is asked for once it has run for some seconds, and how long after its time a VM may take to say that it stopped it. */
 export const CMD = { everyMs: 1_000, graceMs: 60_000, /** A command that was sent can still be on its way to its VM for this long (invmAgent.ts PROC_RPC_TIMEOUT_MS, and a little more). */ arrivesMs: 20_000 };
 
@@ -503,9 +504,9 @@ export const platform = {
       }
       const tooLong = `it was still running after ${Math.round(timeoutMs / 1000)} s`;
       if (end && 'lost' in end) return unknown(`its VM started again while it ran: ${end.lost}`);
-      if (end?.timedOut) return unknown(tooLong, end.output);
+      if (end?.timedOut) return { ...unknown(tooLong, end.output), tooLong: true };
       if (end) return { exitCode: end.exitCode, stdout: end.output, stderr: '', error: null };
-      if (late) return unknown(tooLong);
+      if (late) return { ...unknown(tooLong), tooLong: true };
       await Bun.sleep(waitMs);
     }
   },

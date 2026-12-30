@@ -53,7 +53,7 @@ import { exposedPort, takesPort } from './expose';
 import { listensInstead, notListening } from './listening';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
-import { LIMITS, releaseCmdMs, startMs } from './limits';
+import { LIMITS, moreTime, releaseCmdMs, startMs } from './limits';
 import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps, isSite } from './schema';
@@ -613,7 +613,7 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
   const cmd = cfg.release_cmd!;
   // Before anything is said of its VM: the command was sent. Whoever sent it is gone; it may still run.
-  if (c.d.releaseSentAt) return c.d.releaseSandboxId ? outcome(c, cfg, true) : concluded(c, cmd, LOST);
+  if (c.d.releaseSentAt) return c.d.releaseSandboxId ? outcome(c, cfg, true) : concluded(c, cfg, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -638,7 +638,7 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   await pause('release:ready', c.d);
   const run = await c.claimReleaseRun();
   if (run === 'not wanted') return notWanted(c);
-  if (run === 'taken before') return concluded(c, cmd, LOST);
+  if (run === 'taken before') return concluded(c, cfg, LOST);
   await pause('release:taken', c.d);
   // The last look before it is sent: a cancel since then has said the command may have run, but it need not.
   if (!await insist(() => c.wanted())) return notWanted(c);
@@ -655,7 +655,7 @@ async function outcome(c: Claim, cfg: ReleaseConfig, before = false): Promise<Ne
   if (!answer) return notWanted(c);
   // Cancelled while it ran, and it did answer: that is kept in the log, and changes nothing else.
   if (!await c.wanted().catch(() => true)) return notWanted(c, ranOf(cmd, answer));
-  return concluded(c, cmd, answer);
+  return concluded(c, cfg, answer);
 }
 
 type Answer = ReleaseCmdEnd;
@@ -665,14 +665,15 @@ const howOf = (a: Answer): string =>
 const ranOf = (cmd: string[], a: Answer): Ran => ({ cmd, stdout: a.stdout, stderr: a.stderr, how: howOf(a) });
 
 /** The one run is over: go on to boot the release, or end it. */
-async function concluded(c: Claim, cmd: string[], a: Answer): Promise<Next> {
+async function concluded(c: Claim, cfg: ReleaseConfig, a: Answer): Promise<Next> {
+  const cmd = cfg.release_cmd!;
   if (a.exitCode === 0) {
     await c.writeOutcome({ steps: withSteps(c.d.steps, { release: 'done', boot: 'running' }) }, ranOf(cmd, a));
     return 0;
   }
   return end(c, 'failed', a.exitCode === null ? {
     code: 'release_failed', message: `whether the release command finished is not known: ${a.error}`,
-    hint: 'It may have run. Look at what it changes, such as your database, before you deploy again: that runs it again.',
+    hint: `It may have run. Look at what it changes, such as your database, before you deploy again: that runs it again.${a.tooLong ? moreTime('release', cfg) : ''}`,
   } : {
     code: 'release_failed', message: `the release command ${howOf(a)}`,
     hint: 'Its output is at the end of the log. The live release was not touched.',
@@ -730,13 +731,13 @@ async function endReleaseCmd(c: Claim): Promise<boolean> {
 }
 
 /** What to do about a health check that does not pass, from what it last saw. */
-export function healthHint(seen: { kind: string; status?: number }, cfg: { port: number; health_path: string }): string {
+export function healthHint(seen: { kind: string; status?: number }, cfg: ReleaseConfig): string {
   if (seen.kind === 'unreachable') return 'Platinum could not complete the health check. Deploy again in a few minutes.';
-  if (seen.kind === 'no_answer') return `Nothing answered on port ${cfg.port}. The app must listen on 0.0.0.0:${cfg.port} (PORT is set to it), not only on 127.0.0.1.`;
+  if (seen.kind === 'no_answer') return `Nothing answered on port ${cfg.port}. The app must listen on 0.0.0.0:${cfg.port} (PORT is set to it), not only on 127.0.0.1.${moreTime('start', cfg)}`;
   if (seen.status === 401 || seen.status === 403) return 'The health path asks for a login. Point it at a path that does not, or turn on "allow 401 and 403" if every path does.';
   if (seen.status === 400) return 'The app refused the request. If it only accepts known host names, allow the name in X-Forwarded-Host, or turn its host check off.';
   if (seen.status === 404) return `The app is up but has nothing at ${cfg.health_path}. Set the health path to one it serves.`;
-  return 'The app is up but answers with an error. Its own log is below the build log.';
+  return `The app is up but answers with an error. Its own log is below the build log.${moreTime('start', cfg)}`;
 }
 
 /** The platform's last word in the app's own log, when it is why the app does not run (hosts/invm-agent volwait.go). */
@@ -813,7 +814,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     return vm && vm.state !== 'running' ? { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped before the release was switched to (${vm.state})` } } : { v };
   }
   const health = healthOf(cfg);
-  if (health.by !== 'http') return checkInside(c, v, health, () => startMs(cfg, TUNING.healthMaxMs) - spent(), () => to({ state: 'ready' }));
+  if (health.by !== 'http') return checkInside(c, v, health, cfg, () => startMs(cfg, TUNING.healthMaxMs) - spent(), () => to({ state: 'ready' }));
   const seen = await on.probe(v.sandboxId!, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
   await pause('health:probed', c.d);
   if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) return { v: await to({ state: 'ready' }) };
@@ -829,11 +830,11 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
       hint: `Set the app's port to ${elsewhere}, or have the app listen on the port that PORT names.`, printed, listensOn: elsewhere } };
   }
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be checked (${seen.detail})`;
-  return { v, failed: { code: 'health_failed', message: `the app's ${health.path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, { port: cfg.port, health_path: health.path })].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
+  return { v, failed: { code: 'health_failed', message: `the app's ${health.path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, { ...cfg, health_path: health.path })].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
 }
 
 /** The same of an app that is not asked over HTTP. A program that ended does not come back by itself, so nothing is waited for. */
-async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'http' }>, leftMs: () => number, passed: () => Promise<VmRow>): Promise<Look> {
+async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'http' }>, cfg: ReleaseConfig, leftMs: () => number, passed: () => Promise<VmRow>): Promise<Look> {
   const seen = await on.inside(v.sandboxId!, health);
   await pause('health:probed', c.d);
   if (seen.is === 'well') return { v: await passed() };
@@ -843,7 +844,7 @@ async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'ht
   if (seen.is !== 'ended' && left > 0) return { v, left };
   const printed = await on.appLog(v.sandboxId!);
   const hint = seen.is === 'ended' ? 'It has to keep running, in the foreground: a program that puts itself in the background counts as ended. What it printed is below the build log.'
-    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : "The app's own log is below the build log.";
+    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : `The app's own log is below the build log.${moreTime('start', cfg)}`;
   return { v, failed: { code: 'health_failed', message: seen.is === 'unreachable' ? `the app could not be checked (${seen.detail})` : seen.detail,
     hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
 }

@@ -34,6 +34,7 @@ import {
 import { NOT_SHOWN, logPage, logText, readLog, type Tx } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
 import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
+import { LIMITS } from '../apps/limits';
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { GitHubError } from '../github/client';
@@ -253,7 +254,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes, releaseTimeoutMinutes, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -275,6 +276,9 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     volumes: a.volumes ?? {},
     release_cmd: releaseCmd ?? null,
     start_cmd: startCmd ?? null,
+    // Null: the usual time (apps/limits.ts).
+    start_timeout_minutes: startTimeoutMinutes,
+    release_timeout_minutes: releaseTimeoutMinutes,
     ports: a.ports ?? {},
     // Where it answers on each of them; nowhere without an address.
     port_urls: a.accessMode === 'none' ? {} : portUrls(a),
@@ -703,8 +707,8 @@ const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no proj
  * not would ask over HTTP, and restart an app that is well. Null asks for none, so it is taken.
  */
 const NoHealthCmdYetZ = z.null({ message: 'not available yet; the app is asked for its health path' }).optional();
-/** How long a release may take, which a control plane from before does not know: it would keep to the usual time. */
-const NoLimitYetZ = z.null({ message: 'not available yet; an app has 3 minutes to start, and a release command 5' }).optional();
+/** Whole minutes; null = the usual time (apps/limits.ts). Kept but without effect on a static site: it has no VM. */
+const MinutesZ = (max: number) => z.number().int().min(1).max(max).nullable().optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -736,8 +740,8 @@ const CreateBody = z.object({
   ports: PortsZ,
   project_id: NoProjectYetZ,
   health_cmd: NoHealthCmdYetZ,
-  start_timeout_minutes: NoLimitYetZ,
-  release_timeout_minutes: NoLimitYetZ,
+  start_timeout_minutes: MinutesZ(LIMITS.start.max),
+  release_timeout_minutes: MinutesZ(LIMITS.release.max),
   auto_deploy: z.boolean().optional(),
   watch_paths: WatchPathsZ,
   build_env: EnvInZ.optional(),
@@ -784,8 +788,8 @@ const PatchBody = z.object({
   ports: PortsZ,
   project_id: NoProjectYetZ,
   health_cmd: NoHealthCmdYetZ,
-  start_timeout_minutes: NoLimitYetZ,
-  release_timeout_minutes: NoLimitYetZ,
+  start_timeout_minutes: MinutesZ(LIMITS.start.max),
+  release_timeout_minutes: MinutesZ(LIMITS.release.max),
   auto_deploy: z.boolean().optional(),
   watch_paths: WatchPathsZ,
   cpu: z.number().int().max(16).nullable().optional(),
@@ -985,6 +989,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
       runtimeEnv: sealEnv(body.runtime_env),
       port, portTaken: body.port === undefined && git ? GIT_PORT : null, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
       releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null, ports: portsIn(body.ports),
+      startTimeoutMinutes: body.start_timeout_minutes ?? null, releaseTimeoutMinutes: body.release_timeout_minutes ?? null,
       autoDeploy: body.auto_deploy ?? true, watchPaths: body.watch_paths?.length ? body.watch_paths : null,
       cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
       region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
@@ -1242,6 +1247,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),
         ...(body.start_cmd !== undefined ? { startCmd: body.start_cmd } : {}),
+        ...(body.start_timeout_minutes !== undefined ? { startTimeoutMinutes: body.start_timeout_minutes } : {}),
+        ...(body.release_timeout_minutes !== undefined ? { releaseTimeoutMinutes: body.release_timeout_minutes } : {}),
         ...(body.ports !== undefined ? { ports: portsIn(body.ports) } : {}),
         ...size,
         ...(volumes !== undefined ? { volumes } : {}),
@@ -1308,7 +1315,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'),
       volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: NoHealthCmdYetZ,
-      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ,
+      start_timeout_minutes: notOnDeploy('gives the app the time it has to start'), release_timeout_minutes: notOnDeploy('gives the release command the time it has'),
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
