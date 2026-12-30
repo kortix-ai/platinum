@@ -308,16 +308,20 @@ export const __deliverForTests = deliver;
 // coherence mechanism. Empty results are cached too — that is the common case.
 const SUBS_TTL_MS = 10_000;
 const subsCache = new Map<string, { rows: any[]; expires: number }>();
-export function invalidateWebhookSubs(orgId: string): void { subsCache.delete(orgId); }
+let subsEvictions = 0;
+export function invalidateWebhookSubs(orgId: string): void { subsEvictions++; subsCache.delete(orgId); }
 export function __resetWebhookSubsCacheForTests(): void { subsCache.clear(); }
 export async function enabledSubscriptions(orgId: string): Promise<any[]> {
   const now = Date.now();
   const hit = subsCache.get(orgId);
   if (hit && hit.expires > now) return hit.rows;
+  const evictions = subsEvictions;
   const rows = await db.execute(sql`
     SELECT id, org_id, url, secret, secret_enc, events FROM ${webhooks}
      WHERE org_id = ${orgId} AND enabled = true
   `) as any;
+  // Read before a write that evicted meanwhile: kept, it would hide that write for the whole TTL.
+  if (evictions !== subsEvictions) return rows;
   subsCache.set(orgId, { rows, expires: now + SUBS_TTL_MS });
   if (subsCache.size > 10_000) {
     for (const [k, v] of subsCache) { if (v.expires < now) subsCache.delete(k); if (subsCache.size < 5_000) break; }
