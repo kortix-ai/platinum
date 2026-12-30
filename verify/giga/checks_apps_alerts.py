@@ -280,10 +280,13 @@ def alert_memory(ctx):
             run("rm -f /dev/shm/held")
             if now["state"] != "no_data" or fired:
                 raise Fail(f"no VM reports its own memory, and with 600 MB held the alert is {now}, event {fired}")
+            if any("mem_own_mb" in p for p in seen):
+                # A VM did report its own memory, so no_data means the alerts are not being judged at all.
+                raise Fail(f"the app's points carry the VM's own memory and the alert still says no_data: {seen[-1]}")
             if seen:
                 ctx.metrics["host_mem_pct"] = round(100 * seen[-1]["mem_mb"] / seen[-1]["mem_limit_mb"], 1)
                 if ctx.metrics["host_mem_pct"] <= 40:
-                    raise Fail(f"600 MB held and 900 MB cached in 1024 MB, and the host's number is {seen[-1]}: the run proves nothing")
+                    raise Fail(f"600 MB held and 900 MB cached, and the host's number is {seen[-1]}: the run proves nothing")
             ctx.note("no VM of this target reports its own memory: proved the alert stays no_data and never fires on the host's number; "
                      "the firing path runs where VMs report it")
             return f"no VM reports its own memory: the alert stayed no_data with the host at {ctx.metrics.get('host_mem_pct')}% of {seen[-1]['mem_limit_mb'] if seen else '?'} MB"
