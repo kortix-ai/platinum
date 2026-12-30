@@ -253,7 +253,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, watchPaths, skippedPush: _skipped, deployHook,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -703,6 +703,8 @@ const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no proj
  * not would ask over HTTP, and restart an app that is well. Null asks for none, so it is taken.
  */
 const NoHealthCmdYetZ = z.null({ message: 'not available yet; the app is asked for its health path' }).optional();
+/** How long a release may take, which a control plane from before does not know: it would keep to the usual time. */
+const NoLimitYetZ = z.null({ message: 'not available yet; an app has 3 minutes to start, and a release command 5' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -734,6 +736,8 @@ const CreateBody = z.object({
   ports: PortsZ,
   project_id: NoProjectYetZ,
   health_cmd: NoHealthCmdYetZ,
+  start_timeout_minutes: NoLimitYetZ,
+  release_timeout_minutes: NoLimitYetZ,
   auto_deploy: z.boolean().optional(),
   watch_paths: WatchPathsZ,
   build_env: EnvInZ.optional(),
@@ -780,6 +784,8 @@ const PatchBody = z.object({
   ports: PortsZ,
   project_id: NoProjectYetZ,
   health_cmd: NoHealthCmdYetZ,
+  start_timeout_minutes: NoLimitYetZ,
+  release_timeout_minutes: NoLimitYetZ,
   auto_deploy: z.boolean().optional(),
   watch_paths: WatchPathsZ,
   cpu: z.number().int().max(16).nullable().optional(),
@@ -1302,6 +1308,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'),
       volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: NoHealthCmdYetZ,
+      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ,
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
@@ -1399,7 +1406,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const cfg = releaseConfig(target, app);
       await x.save({
         source: keepLogin(target.source, app.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
-        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, healthCmd: cfg.health_cmd ?? null, ports: cfg.ports ?? null,
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, healthCmd: cfg.health_cmd ?? null, ports: cfg.ports ?? null, startTimeoutMinutes: cfg.start_timeout_minutes ?? null, releaseTimeoutMinutes: cfg.release_timeout_minutes ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
       return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };

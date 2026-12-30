@@ -53,6 +53,7 @@ import { exposedPort, takesPort } from './expose';
 import { listensInstead, notListening } from './listening';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
+import { LIMITS, releaseCmdMs, startMs } from './limits';
 import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps, isSite } from './schema';
@@ -84,12 +85,12 @@ export const TUNING = {
   bootMaxMs: 10 * 60_000,
   /** What an app is down without (waitsForRoom) is asked for again this often after that, for as long as it takes. */
   roomMs: 60_000,
-  /** The release command's wall time, after its VM is running. */
-  releaseCmdMaxMs: 5 * 60_000,
+  /** The release command's wall time, after its VM is running, where the release names none (limits.ts). */
+  releaseCmdMaxMs: LIMITS.release.usual * 60_000,
   /** Its VM is asked to end, and waited for, this long before the release fails rather than boot beside it. */
   releaseVmEndMaxMs: 5 * 60_000,
-  /** A first start can run migrations or unpack itself before it serves. */
-  healthMaxMs: 180_000,
+  /** A first start can run migrations or unpack itself before it serves. Where the release names no time of its own (limits.ts). */
+  healthMaxMs: LIMITS.start.usual * 60_000,
   /** What the app listens on is looked at this long after its release went live: a program opens its ports one by one. */
   portsLookMs: 30_000,
   /** And no later than this, as after a restart of ours: by then a closed port says nothing of the release. */
@@ -599,7 +600,7 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
   const cmd = cfg.release_cmd!;
   // Before anything is said of its VM: the command was sent. Whoever sent it is gone; it may still run.
-  if (c.d.releaseSentAt) return c.d.releaseSandboxId ? outcome(c, cmd, true) : concluded(c, cmd, LOST);
+  if (c.d.releaseSentAt) return c.d.releaseSandboxId ? outcome(c, cfg, true) : concluded(c, cmd, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -628,13 +629,14 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   await pause('release:taken', c.d);
   // The last look before it is sent: a cancel since then has said the command may have run, but it need not.
   if (!await insist(() => c.wanted())) return notWanted(c);
-  return outcome(c, cmd);
+  return outcome(c, cfg);
 }
 
 /** Send the command, or wait for the one that was sent `before`, and go on from how it ended. */
-async function outcome(c: Claim, cmd: string[], before = false): Promise<Next> {
+async function outcome(c: Claim, cfg: ReleaseConfig, before = false): Promise<Next> {
+  const cmd = cfg.release_cmd!;
   c.onlyWaits();
-  const answer = await runWhileWanted(c, on.runReleaseCmd(c.d.releaseSandboxId!, cmd, TUNING.releaseCmdMaxMs, {
+  const answer = await runWhileWanted(c, on.runReleaseCmd(c.d.releaseSandboxId!, cmd, releaseCmdMs(cfg, TUNING.releaseCmdMaxMs), {
     name: `pt-release-${c.d.id}`, before, sentAt: c.d.releaseSentAt!, process: c.d.releaseProcess, started: (process) => c.runsAs(process),
   }));
   if (!answer) return notWanted(c);
@@ -708,8 +710,13 @@ export function platformSaid(printed: string): string | null {
 
 /** `printed`: what the app itself said, for the release's log. `why`: what the app's own log says, if that is more than the code. */
 type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why; listensOn?: number };
-/** One VM after a look at it: what it came to, or why it will not serve. */
-type Look = { v: VmRow } | { v: VmRow; failed: Failure };
+/** One VM after a look at it: what it came to, with the time it has `left` to pass its health check, or why it will not serve. */
+type Look = { v: VmRow; left?: number } | { v: VmRow; failed: Failure };
+/**
+ * How long until these VMs are asked again: not past the end of their time. What was asked by then is waited for, and a
+ * good answer counts; nothing is asked after it, but once where no control plane was there to ask at the end.
+ */
+const nextLook = (looks: Look[]): number => Math.min(TUNING.pollMs, ...looks.map((l) => ('left' in l && l.left !== undefined ? l.left : TUNING.pollMs)));
 
 /**
  * Whether this release is what the app runs, or that again in the place of a VM it lost: until its VM is made, the app is
@@ -769,13 +776,14 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     return vm && vm.state !== 'running' ? { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped before the release was switched to (${vm.state})` } } : { v };
   }
   const health = healthOf(cfg);
-  if (health.by !== 'http') return checkInside(c, v, health, spent, () => to({ state: 'ready' }));
+  if (health.by !== 'http') return checkInside(c, v, health, () => startMs(cfg, TUNING.healthMaxMs) - spent(), () => to({ state: 'ready' }));
   const seen = await on.probe(v.sandboxId!, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
   await pause('health:probed', c.d);
   if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) return { v: await to({ state: 'ready' }) };
   const vm = await on.vmState(v.sandboxId!);
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
-  if (spent() < TUNING.healthMaxMs) return { v };
+  const left = startMs(cfg, TUNING.healthMaxMs) - spent();
+  if (left > 0) return { v, left };
   // At once: a VM that does not answer costs either of them seconds.
   const [printed, listening] = await Promise.all([on.appLog(v.sandboxId!), seen.kind === 'no_answer' ? on.listening(v.sandboxId!) : null]);
   const elsewhere = listensInstead(listening, cfg);
@@ -788,13 +796,14 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
 }
 
 /** The same of an app that is not asked over HTTP. A program that ended does not come back by itself, so nothing is waited for. */
-async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'http' }>, spent: () => number, passed: () => Promise<VmRow>): Promise<Look> {
+async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'http' }>, leftMs: () => number, passed: () => Promise<VmRow>): Promise<Look> {
   const seen = await on.inside(v.sandboxId!, health);
   await pause('health:probed', c.d);
   if (seen.is === 'well') return { v: await passed() };
   const vm = await on.vmState(v.sandboxId!);
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
-  if (seen.is !== 'ended' && spent() < TUNING.healthMaxMs) return { v };
+  const left = leftMs();
+  if (seen.is !== 'ended' && left > 0) return { v, left };
   const printed = await on.appLog(v.sandboxId!);
   const hint = seen.is === 'ended' ? 'It has to keep running, in the foreground: a program that puts itself in the background counts as ended. What it printed is below the build log.'
     : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : "The app's own log is below the build log.";
@@ -864,7 +873,7 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
     await c.write({ status: 'checking', steps: withSteps(c.d.steps, { boot: 'done', health: 'running' }) });
     return 0;
   }
-  if (done.some((l) => l.v.state !== 'ready')) return TUNING.pollMs;
+  if (done.some((l) => l.v.state !== 'ready')) return nextLook(done);
   // From here a cancel is refused: the URL is about to move.
   await c.write({ switchingAt: new Date(), steps: withSteps(c.d.steps, { health: 'done', switch: 'running' }) });
   return switchOver(c, app);
@@ -989,7 +998,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
     }
     if ('failed' in look) { wait.push(await again(c, look.v, look.failed)); return; }
     if (look.v.state === 'ready') came = await serve(c, look.v) || came;
-    wait.push(look.v.state === 'ready' ? 0 : TUNING.pollMs);
+    wait.push(look.v.state === 'ready' ? 0 : nextLook([look]));
   }));
   const broke = looks.find((l) => l.status === 'rejected');
   if (broke) throw broke.reason;

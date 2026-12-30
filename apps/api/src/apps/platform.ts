@@ -35,6 +35,7 @@ import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
 import { LOGIN_HINT, loginGone, loginOf } from './imageLogin';
 import { askInside, type Health, type Inside } from './health';
+import { releaseCmdMs } from './limits';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
@@ -94,10 +95,10 @@ const vmKey = (d: Pick<DeploymentRow, 'id'>, v: Pick<VmRow, 'id'>) => (v.id === 
 const releaseVmKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-cmd-${d.id}`;
 /**
  * The release VM's hard lifetime: past a boot (TUNING.bootMaxMs, 10 minutes)
- * and the command (TUNING.releaseCmdMaxMs, 5), so it never cuts either short.
+ * and the command, with some to spare, so it never cuts either short.
  * The worker deletes the VM itself; this only bounds one a bug left behind.
  */
-export const RELEASE_VM_TTL_S = 20 * 60;
+export const releaseVmTtlS = (cfg: ReleaseConfig): number => 15 * 60 + releaseCmdMs(cfg) / 1000;
 
 /**
  * What a volume is refused with while it is not free yet, each only when it says when to ask again (retry_after):
@@ -181,7 +182,7 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
   const own = vmCreateBody(app, d, cfg);
   return {
     ...own,
-    ttl_seconds: RELEASE_VM_TTL_S,
+    ttl_seconds: releaseVmTtlS(cfg),
     metadata: { app_id: app.id, app_release_cmd: true },
     // PT_APP_CMD is what /sbin/pt-app starts in place of the image's own command: the app
     // must not run beside its migration. Last, so the app's environment cannot set it.

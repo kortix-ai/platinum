@@ -100,6 +100,9 @@ export type ReleaseConfig = {
    * whom it lets in on the main one. No health check asks them. Absent: none.
    */
   ports?: Record<string, number>;
+  /** How many minutes its VMs may take to start, and its release command to run (apps/limits.ts, which has the usual ones). Absent: those. */
+  start_timeout_minutes?: number;
+  release_timeout_minutes?: number;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
@@ -225,6 +228,9 @@ export const apps = pgTable('apps', {
   healthCmd: jsonb('health_cmd').$type<string[] | null>(),
   // Its ports beside `port`, by name (ReleaseConfig.ports). Null = none. Changing them never rebuilds.
   ports: jsonb('ports').$type<Record<string, number> | null>(),
+  // How long a release may take to start, and its command to run (ReleaseConfig). Null = the usual time.
+  startTimeoutMinutes: integer('start_timeout_minutes'),
+  releaseTimeoutMinutes: integer('release_timeout_minutes'),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
   replicas: integer('replicas').notNull().default(1),
   // The live release + its VM. app_vms says what serves; this names one of them
