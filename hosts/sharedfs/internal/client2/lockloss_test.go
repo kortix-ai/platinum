@@ -1,13 +1,13 @@
 package client2
 
 import (
-	"math"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -223,10 +223,9 @@ func TestLockPartitionLongerThanLeaseLosesLocks(t *testing.T) {
 	closeH(h3)
 }
 
-// A lock this mount released by range unlocks stays noted (the table does
-// not track ranges): renews under its live lease keep it, never lost, and
-// once the epoch holds no entry at all (LockNone) it is forgotten. A renew
-// from a metad that does not report extends every lock granted before it.
+// A lock this mount released by range unlocks is forgotten with the last of
+// them. A renew from a metad that does not report extends every lock granted
+// before it.
 func TestLockRenewReportRangeUnlockAndOldMetad(t *testing.T) {
 	e := newLockHost(t)
 	a, _ := e.host("hostA", false)
@@ -243,39 +242,19 @@ func TestLockRenewReportRangeUnlockAndOldMetad(t *testing.T) {
 			t.Fatal(errno)
 		}
 	}
-	// past a lease: renews kept it (owner 13's entry keeps the epoch's
-	// lease in use)
+	if held, lost := a.lockState(k); held || lost {
+		t.Fatalf("a lock released by range unlocks: held %v lost %v, want neither", held, lost)
+	}
+	// past a lease owner 13 has its lock still, and 12 may lock again
 	time.Sleep(e.ttl + 2*time.Second)
-	if held, lost := a.lockState(k); !held || lost {
-		t.Fatalf("range-unlocked lock after a lease: held %v lost %v, want held", held, lost)
+	if !a.holdsLock(ino, 13, "p") {
+		t.Fatal("a renewed lock is not held")
 	}
 	if errno := a.setlk(bg, ino, 12, posixW(0, 9), 0, false); errno != 0 {
 		t.Fatalf("re-lock of the range-unlocked owner: %v", errno)
 	}
-	if errno := a.setlk(bg, ino, 12, posixU(0, 4), 0, false); errno != 0 {
-		t.Fatal(errno)
-	}
-	if errno := a.setlk(bg, ino, 12, posixU(5, 9), 0, false); errno != 0 {
-		t.Fatal(errno)
-	}
-	if errno := a.setlk(bg, ino, 13, posixU(0, math.MaxUint64), 0, false); errno != 0 {
-		t.Fatal(errno)
-	}
-	deadline := time.Now().Add(e.ttl)
-	for {
-		if held, lost := a.lockState(k); !held && !lost {
-			break
-		}
-		if lostNoted(a, k) {
-			t.Fatal("range-unlocked lock marked lost")
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("range-unlocked lock never forgotten once the epoch held none")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if errno := a.setlk(bg, ino, 13, posixW(20, 29), 0, false); errno != 0 {
-		t.Fatal(errno)
+	if errno := a.setlk(bg, ino, 12, posixU(0, 4), 0, false); errno != 0 || !a.holdsLock(ino, 12, "p") {
+		t.Fatalf("an unlock of a part of it: %v, or it is not held any more", errno)
 	}
 
 	// old metad: an answered renew with no report renews what was granted
@@ -290,5 +269,70 @@ func TestLockRenewReportRangeUnlockAndOldMetad(t *testing.T) {
 	}
 	if n := a.stats.locksLost.Load(); n != 0 {
 		t.Fatalf("%d locks marked lost", n)
+	}
+}
+
+// A lock is lost with nothing left to save. The open file says so until it is
+// closed, also when the lock's owner is gone by another close; the program may
+// ask by its close only.
+func TestOpenFileThatLostItsLockSaysSo(t *testing.T) {
+	e := newLockHost(t, func(c *metad.Config) { c.LeaseTTL = 2 * time.Second })
+	a, px := e.host("hostA", true)
+	obs, _ := e.host("obs", false)
+	ino := e.file(obs, "f")
+	h, plain := openH(t, a, ino), openH(t, a, ino)
+	reads := openH(t, a, ino)
+	reads.write = false
+	if errno := hwrite(h, "saved"); errno != 0 || h.Fsync(bg, 0) != 0 {
+		t.Fatal(errno)
+	}
+	if errno := h.Setlk(bg, 1, posixW(0, 9), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := reads.Setlk(bg, 2, &fuse.FileLock{Typ: fRdlck, Start: 20, End: 29}, 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	crash(px, false)
+	time.Sleep(e.ttl + time.Second)
+	px.Heal()
+	for _, x := range []struct {
+		name string
+		h    *handle
+	}{{"the writer", h}, {"the reader", reads}} {
+		if errno := x.h.Flush(bg); errno != syscall.EIO {
+			t.Errorf("%s: close: %v, want EIO", x.name, errno)
+		}
+	}
+	a.dropLocks(ino, 1, "f", "p") // the owner closed the file another time
+	a.dropLocks(ino, 2, "f", "p")
+	for _, x := range []struct {
+		name  string
+		errno syscall.Errno
+	}{
+		{"lock", h.Setlk(bg, 1, posixW(0, 9), 0)},
+		{"lock by another owner", h.Setlk(bg, 3, posixW(0, 9), 0)},
+		{"unlock", h.Setlk(bg, 1, posixU(0, 9), 0)},
+		{"write", hwrite(h, "x")},
+		{"fsync", h.Fsync(bg, 0)},
+		{"close", h.Flush(bg)},
+		{"the reader's lock", reads.Setlk(bg, 2, &fuse.FileLock{Typ: fRdlck, Start: 20, End: 29}, 0)},
+		{"the reader's close", reads.Flush(bg)},
+	} {
+		if x.errno != syscall.EIO {
+			t.Errorf("%s: %v, want EIO", x.name, x.errno)
+		}
+	}
+	if errno := plain.Flush(bg); errno != 0 {
+		t.Errorf("close of a file without a lock: %v", errno)
+	}
+	again := openH(t, a, ino)
+	if errno := again.Setlk(bg, 1, posixW(0, 9), 0); errno != 0 {
+		t.Errorf("a lock after a new open: %v", errno)
+	}
+	if errno := hwrite(again, "again"); errno != 0 || again.Flush(bg) != 0 {
+		t.Errorf("write and close after a new open: %v", errno)
+	}
+	for _, h := range []*handle{h, reads, plain, again} {
+		closeH(h, 1)
 	}
 }

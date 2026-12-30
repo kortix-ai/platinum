@@ -170,7 +170,7 @@ func cfrClone(src, dst *handle, offIn, offOut, ln uint64) (uint32, bool) {
 	d.size = size
 	d.present = make([]bool, len(shas))
 	d.sizeDirty, d.cut = true, 0 // the next publish names the chunks
-	d.noteLockedSize(w)
+	d.noteLockedSize(w, 0)
 	d.mtime = time.Now().UnixNano()
 	d.lastEnd = -1
 	c.stats.cfrClones.Add(1)

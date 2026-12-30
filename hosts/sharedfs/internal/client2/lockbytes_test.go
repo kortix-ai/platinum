@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,8 +20,8 @@ import (
 
 // A mount is cut off with bytes written under a lock and not published. Its
 // lock expires, and another mount may lock the file and change it. When the
-// mount is back, its bytes must not undo that change: they go, and the
-// program is told. Nothing else goes: not what was written without a lock,
+// mount is back, its bytes must not undo that change: they go. The program is
+// told that it lost the lock, whether they went or not. Nothing else goes: not what was written without a lock,
 // and not a byte if nobody else has changed the file.
 func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 	e := newLockHost(t)
@@ -31,12 +32,15 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 		name   string
 		size   int                // of the file, all '.'
 		write  func(h *handle)    // by a program on A, under the lock
-		plain  bool               // another program on A writes at 20, without a lock
+		plain  func(h *handle)    // by another program on A, without a lock, after it
 		unlock bool               // the program on A unlocks while it is cut off
+		after  func(h *handle)    // by the first program on A again
 		other  func(h *handle)    // by a program on B, under the lock ("nil": it takes none)
 		holds  bool               // B still has the lock when A is back
 		want   func(f []byte)     // what the file has to be, from its '.' start
+		end    int                // and its size (0: unchanged)
 		eio    bool               // the program on A is told
+		whole  bool               // though none of its bytes went
 		ino    uint64             //
 		h, h2  *handle            //
 		unl    chan syscall.Errno //
@@ -55,6 +59,13 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 		}
 		put("short", 0)(h)
 	}
+	cut := func(n int64) func(*handle) {
+		return func(h *handle) {
+			if err := h.fd.truncateBy(h, n); err != nil {
+				t.Error(err)
+			}
+		}
+	}
 	none := func(*handle) {}
 	const big = 3<<20 + 5000
 	var cases []*tcase
@@ -64,15 +75,24 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 		cases = append(cases,
 			&tcase{name: n + "changed", size: sz, write: put("AAAA", 0), other: put("BBBB", 0), want: at("BBBB", 0), eio: true},
 			&tcase{name: n + "changed elsewhere", size: sz, write: put("AAAA", 0), other: put("BBBB", far), want: at("BBBB", int(far)), eio: true},
-			&tcase{name: n + "changed beside bytes without a lock", size: sz, write: put("AAAA", 0), plain: true, other: put("BBBB", 0),
+			&tcase{name: n + "changed beside bytes without a lock", size: sz, write: put("AAAA", 0), plain: put("PPPP", 20), other: put("BBBB", 0),
 				want: func(f []byte) { copy(f, "BBBB"); copy(f[20:], "PPPP") }, eio: true},
+			&tcase{name: n + "written over without a lock, changed elsewhere", size: sz, write: put("AAAA", 0), plain: put("PPPP", 0), other: put("BBBB", far),
+				want: func(f []byte) { copy(f, "PPPP"); copy(f[far:], "BBBB") }, eio: true, whole: true},
+			&tcase{name: n + "half written over without a lock, changed", size: sz, write: put("AAAA", 0), plain: put("PP", 2), other: put("BBBB", 0), want: at("BBPP", 0), eio: true},
+			&tcase{name: n + "written over without a lock and once more with it, changed", size: sz, plain: put("PPPP", 0), other: put("BBBB", 0), want: at("BBPP", 0), eio: true,
+				write: put("AAAA", 0), after: put("AA", 0)},
+			&tcase{name: n + "rewritten from nothing, cut without a lock", size: sz, write: rewrite, plain: cut(3), other: put("BBBB", 0), want: at("BBB", 0), eio: true, whole: true, end: 3},
+			&tcase{name: n + "cut without a lock, then written", size: sz, plain: cut(50), after: put("AAAA", 60), write: none, other: put("BBBB", 0), want: at("BBBB", 0), eio: true, end: 50},
+			&tcase{name: n + "cut, changed elsewhere", size: sz, write: cut(10), other: put("BBBB", far), want: at("BBBB", int(far)), eio: true},
+			&tcase{name: n + "rewritten from nothing, changed elsewhere", size: sz, write: rewrite, other: put("BBBB", far), want: at("BBBB", int(far)), eio: true},
 			&tcase{name: n + "changed, unlocked while cut off", size: sz, write: put("AAAA", 0), unlock: true, other: put("BBBB", 0), want: at("BBBB", 0), eio: true},
 			&tcase{name: n + "rewritten from nothing", size: sz, write: rewrite, other: put("BBBB", 0), want: at("BBBB", 0), eio: true},
 			&tcase{name: n + "made longer", size: sz, write: put("AAAA", int64(sz)+10), other: put("BBBB", 0), want: at("BBBB", 0), eio: true},
-			&tcase{name: n + "locked, not changed", size: sz, write: put("AAAA", 0), other: none, want: at("AAAA", 0)},
+			&tcase{name: n + "locked, not changed", size: sz, write: put("AAAA", 0), other: none, want: at("AAAA", 0), eio: true, whole: true},
 			&tcase{name: n + "locked still, not changed", size: sz, write: put("AAAA", 0), other: none, holds: true, want: at("", 0), eio: true},
-			&tcase{name: n + "left alone", size: sz, write: put("AAAA", 0), want: at("AAAA", 0)},
-			&tcase{name: n + "left alone, unlocked while cut off", size: sz, write: put("AAAA", 0), unlock: true, want: at("AAAA", 0)},
+			&tcase{name: n + "left alone", size: sz, write: put("AAAA", 0), want: at("AAAA", 0), eio: true, whole: true},
+			&tcase{name: n + "left alone, unlocked while cut off", size: sz, write: put("AAAA", 0), unlock: true, want: at("AAAA", 0), eio: true, whole: true},
 		)
 	}
 	for i, c := range cases {
@@ -90,12 +110,18 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 		}
 	}
 	for _, c := range cases {
+		if _, errno := c.h.Read(bg, make([]byte, c.size), 0); errno != 0 { // A has all of it
+			t.Fatal(errno)
+		}
 		c.write(c.h)
-		if c.plain {
-			put("PPPP", 20)(c.h2)
+		if c.plain != nil {
+			c.plain(c.h2)
+		}
+		if c.after != nil {
+			c.after(c.h)
 		}
 	}
-	cut := crash(px, false)
+	gone := crash(px, false)
 	for i, c := range cases {
 		if c.unlock {
 			c.unl = make(chan syscall.Errno, 1)
@@ -120,10 +146,10 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 		}
 		closeH(h)
 	}
-	if d := time.Since(cut); d < e.ttl+time.Second {
+	if d := time.Since(gone); d < e.ttl+time.Second {
 		time.Sleep(e.ttl + time.Second - d) // every lock of A has expired
 	}
-	t.Logf("cut off for %v", time.Since(cut).Round(100*time.Millisecond))
+	t.Logf("cut off for %v", time.Since(gone).Round(100*time.Millisecond))
 	px.Heal()
 	for _, c := range cases {
 		// each is published by the first who asks, and the one who wrote the
@@ -160,9 +186,13 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 		}
 		lost[l.Ino]++
 	}
+	end := time.Now().Add(5 * time.Second) // until then every mount has heard of every change
 	for _, c := range cases {
 		want := bytes.Repeat([]byte("."), c.size)
 		c.want(want)
+		if c.end > 0 {
+			want = want[:c.end]
+		}
 		for _, m := range []*Client{a, b} {
 			fd, err := m.file(c.ino)
 			if err != nil {
@@ -170,7 +200,7 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 			}
 			got := make([]byte, c.size+100)
 			var n int
-			for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			for ; ; time.Sleep(20 * time.Millisecond) {
 				if n, err = fd.read(got, 0); err != nil {
 					t.Fatalf("%s: read: %v", c.name, err)
 				}
@@ -180,10 +210,10 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 			}
 			if !bytes.Equal(got[:n], want) {
 				t.Errorf("%s: %s reads %d bytes, %q ... %q, want %d, %q ... %q", c.name, m.cfg.ID, n, got[:30], got[max(n-45, 0):n],
-					len(want), want[:30], want[len(want)-45:])
+					len(want), want[:min(len(want), 30)], want[max(len(want)-45, 0):])
 			}
 		}
-		if (lost[c.ino] == 1) != c.eio || lost[c.ino] > 1 {
+		if (lost[c.ino] == 1) != (c.eio && !c.whole) || lost[c.ino] > 1 {
 			t.Errorf("%s: reported lost %d times", c.name, lost[c.ino])
 		}
 		// closed and opened again, the file is as good as any
@@ -201,6 +231,39 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 			t.Errorf("%s: an unlock after a new open: %v", c.name, errno)
 		}
 		closeH(h)
+	}
+}
+
+// A program's bytes, written under a lock, are on their way in the background.
+// Another one writes over some of them without a lock, and that save fails: only
+// the others are still the lock's.
+func TestMarksOfABackgroundSaveThatFails(t *testing.T) {
+	u := newUnderWay(t, mergeKick+2)
+	h, plain := openH(t, u.c, u.fd.ino), openH(t, u.c, u.fd.ino)
+	if errno := h.Setlkw(bg, 1, posixW(0, 9), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	u.writers(1)
+	if errno := hwrite(h, "AAAA"); errno != 0 {
+		t.Fatal(errno)
+	}
+	for i := 1; i < mergeKick; i++ {
+		u.write([]byte("a"), i*int(cs))
+	}
+	time.Sleep(mergeCold + 10*time.Millisecond)
+	u.writers(2)
+	x := u.h.next("publish")
+	u.write([]byte("a"), mergeKick*int(cs)) // starts it
+	<-x.here
+	if errno := hwrite(plain, "PP"); errno != 0 {
+		t.Fatal(errno)
+	}
+	x.goOn <- false
+	u.out(0)
+	u.fd.mu.Lock()
+	defer u.fd.mu.Unlock()
+	if l := u.fd.locked; len(l) != 1 || !slices.Equal(l[0].spans[0], []span{{2, 4}}) {
+		t.Errorf("written under the lock: %+v, want the bytes 2 and 3", l)
 	}
 }
 
@@ -539,6 +602,7 @@ func TestLateBytesOfAFileUnderADirectoryLease(t *testing.T) {
 		name string
 		run  func(e *env)
 		want string
+		lost bool // the lock is, and nothing else
 	}{
 		{"the lock moved to metad, left alone", func(e *env) {
 			recall(e)
@@ -546,14 +610,14 @@ func TestLateBytesOfAFileUnderADirectoryLease(t *testing.T) {
 			crash(e.px, false)
 			time.Sleep(3 * time.Second)
 			e.px.Heal()
-		}, "AAAA"},
+		}, "AAAA", true},
 		{"the lock moved to metad, changed", func(e *env) {
 			recall(e)
 			write(e.T, e.h, "AAAA")
 			crash(e.px, false)
 			change(e)
 			e.px.Heal()
-		}, "BBBB"},
+		}, "BBBB", false},
 		{"the lease lost to a change of another file", func(e *env) {
 			l := e.a.leaseFor(e.d)
 			crash(e.px, false)
@@ -563,7 +627,7 @@ func TestLateBytesOfAFileUnderADirectoryLease(t *testing.T) {
 				e.Fatal(errno)
 			}
 			e.px.Heal()
-		}, "AAAA"},
+		}, "AAAA", false},
 		{"changed, and a lease again before the publish", func(e *env) {
 			recall(e)
 			write(e.T, e.h, "AAAA")
@@ -573,7 +637,7 @@ func TestLateBytesOfAFileUnderADirectoryLease(t *testing.T) {
 			e.px.Heal()
 			lease(e)
 			e.h.fd.mu.Unlock()
-		}, "BBBB"},
+		}, "BBBB", false},
 	} {
 		for _, saves := range []int{0, 1, 3} { // of the file before the lock is taken
 			for _, size := range []int{100, 200 << 10} {
@@ -611,8 +675,8 @@ func TestLateBytesOfAFileUnderADirectoryLease(t *testing.T) {
 					if errno := e.a.flushFor(e.ino); errno != 0 {
 						t.Errorf("flush: %v", errno)
 					}
-					if want := c.want == "BBBB"; (told == syscall.EIO) != want || len(e.a.Losses()) > 0 != want {
-						t.Errorf("close: %v, reported %+v, want both %v", told, e.a.Losses(), want)
+					if gone := c.want == "BBBB"; (told == syscall.EIO) != (gone || c.lost) || len(e.a.Losses()) > 0 != gone {
+						t.Errorf("close: %v, reported %+v; want EIO %v, reported %v", told, e.a.Losses(), gone || c.lost, gone)
 					}
 					h := openH(t, e.b, e.ino)
 					got := make([]byte, 4)

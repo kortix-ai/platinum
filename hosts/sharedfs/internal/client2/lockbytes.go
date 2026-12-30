@@ -12,7 +12,11 @@ package client2
 // published came after no change of another. metad refuses the publish if the
 // lock is gone and another client has a lock on the file or has changed it.
 // Then these bytes are dropped, and reported like the ops of a lost lease
-// (loss.go); what others wrote here without a lock stays and is published.
+// (loss.go); what others wrote here without a lock stays and is published, over
+// them too: a byte is its last writer's. What such a program had written, and the
+// lock's holder wrote over before it was published, is gone with the holder's.
+// A size set under a lock and one set without a lock are never pending together
+// (mixes), as no part of the file would tell them apart.
 //
 // A publish into a directory lease asks nobody, so it goes there only while
 // this mount has the lock for sure (journalOK), else to metad.
@@ -27,7 +31,6 @@ package client2
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"syscall"
 	"time"
@@ -64,13 +67,12 @@ func cutSpan(ss []span, a, b int64) []span {
 	return out
 }
 
-// noteRange: k's owner has [start, start+n) (n 0: to the end) locked for
-// writing now, or not.
-func (c *Client) noteRange(k lockKey, write bool, start, n int64) {
-	end := int64(math.MaxInt64)
-	if n > 0 && start <= math.MaxInt64-n {
-		end = start + n
-	}
+// noteRange: by request id, k's owner has [start, start+n) (n 0: to the end)
+// locked for reading or writing now, or not (typ, as fcntl's). As at metad, it
+// leaves what a later request took. An owner that has nothing locked any more is
+// forgotten.
+func (c *Client) noteRange(k lockKey, typ uint32, start, n int64, id uint64) {
+	end := rangeEnd(start, n)
 	t := &c.locks
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -78,9 +80,46 @@ func (c *Client) noteRange(k lockKey, write bool, start, n int64) {
 	if e == nil {
 		return
 	}
-	e.write = cutSpan(e.write, start, end)
-	if write {
-		e.write = append(e.write, span{start, end})
+	var now []lockedRange
+	for _, r := range e.ranges {
+		if r.id > id {
+			now = append(now, r)
+			continue
+		}
+		for _, s := range cutSpan([]span{r.span}, start, end) {
+			now = append(now, lockedRange{s, r.write, r.id})
+		}
+	}
+	if typ != fUnlck {
+		now = append(now, lockedRange{span{start, end}, typ == fWrlck, id})
+	}
+	if e.ranges = now; len(now) == 0 && !e.lost {
+		t.forgetLockLocked(k)
+	}
+}
+
+// hasLocked: what k's owner has locked of [start, start+n) (n 0: to the end).
+func (c *Client) hasLocked(k lockKey, start, n int64) []lockedRange {
+	c.locks.mu.Lock()
+	defer c.locks.mu.Unlock()
+	if e := c.locks.held[k]; e != nil {
+		return e.within(start, n)
+	}
+	return nil
+}
+
+// noteBack: k's owner has had again instead of what request id took.
+func (c *Client) noteBack(k lockKey, id uint64, had []lockedRange) {
+	t := &c.locks
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.held[k]
+	if e == nil {
+		return
+	}
+	e.ranges = append(slices.DeleteFunc(e.ranges, func(r lockedRange) bool { return r.id == id }), had...)
+	if len(e.ranges) == 0 && !e.lost {
+		t.forgetLockLocked(k)
 	}
 }
 
@@ -94,7 +133,7 @@ func (c *Client) writeLock(h *handle) *writeLock {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		for k := range t.byH[h] {
-			if e := t.held[k]; e != nil && !e.lost && len(e.write) > 0 {
+			if e := t.held[k]; e != nil && !e.lost && e.writes() {
 				return &writeLock{h: h, gen: e.gen}
 			}
 		}
@@ -114,30 +153,77 @@ func (c *Client) writeLock(h *handle) *writeLock {
 	return nil
 }
 
-// noteLocked: [off, end) was written under w (nil: under no lock). fd.mu held.
-func (fd *fileData) noteLocked(w *writeLock, off, end int64) *lockedBytes {
-	if w == nil {
-		return nil
+// noteLocked: [off, end) was written, under w (nil: under no lock): from now on
+// these bytes are w's and nobody else's. fd.mu held.
+func (fd *fileData) noteLocked(w *writeLock, off, end int64) {
+	for i := off / cs; i*cs < end && len(fd.locked) > 0; i++ {
+		fd.unlockSpans(int(i), []span{{max(off-i*cs, 0), min(end-i*cs, cs)}}, fd.locked)
 	}
+	if w == nil {
+		fd.locked = withBytes(fd.locked)
+		return
+	}
+	b := fd.markOf(w)
+	for i := off / cs; i*cs < end; i++ {
+		b.spans[int(i)] = append(b.spans[int(i)], span{max(off-i*cs, 0), min(end-i*cs, cs)})
+	}
+	fd.locked = withBytes(fd.locked)
+}
+
+// unlockSpans takes ss of chunk i out of bs.
+func (fd *fileData) unlockSpans(i int, ss []span, bs []*lockedBytes) {
+	for _, b := range bs {
+		left, ok := b.spans[i]
+		if !ok {
+			continue
+		}
+		for _, s := range ss {
+			left = cutSpan(left, s.a, s.b)
+		}
+		if b.spans[i] = left; len(left) == 0 {
+			delete(b.spans, i)
+		}
+	}
+}
+
+// withBytes is bs without the marks that mark nothing.
+func withBytes(bs []*lockedBytes) []*lockedBytes {
+	return slices.DeleteFunc(bs, func(b *lockedBytes) bool { return len(b.spans) == 0 && !b.size })
+}
+
+// markOf is the mark of what is written under w now.
+func (fd *fileData) markOf(w *writeLock) *lockedBytes {
 	i := slices.IndexFunc(fd.locked, func(b *lockedBytes) bool { return b.writeLock == *w })
 	if i < 0 {
 		i = len(fd.locked)
 		// version 1: created here and not published (its count starts at 0)
 		fd.locked = append(fd.locked, &lockedBytes{writeLock: *w, ver: max(fd.ver, 1), spans: map[int][]span{}})
 	}
-	b := fd.locked[i]
-	for i := off / cs; i*cs < end; i++ {
-		s := span{max(off-i*cs, 0), min(end-i*cs, cs)}
-		b.spans[int(i)] = append(cutSpan(b.spans[int(i)], s.a, s.b), s)
-	}
-	return b
+	return fd.locked[i]
 }
 
-// noteLockedSize: the file's size or whole content was set under w.
-func (fd *fileData) noteLockedSize(w *writeLock) {
-	if b := fd.noteLocked(w, 0, 0); b != nil {
-		b.size = true
+// noteLockedSize: the file was cut or extended to n, or cloned, under w (nil:
+// under no lock).
+func (fd *fileData) noteLockedSize(w *writeLock, n int64) {
+	for _, b := range fd.locked {
+		for i := range b.spans {
+			fd.unlockSpans(i, []span{{max(n-int64(i)*cs, 0), cs}}, []*lockedBytes{b})
+		}
 	}
+	if w != nil {
+		fd.markOf(w).size = true
+	}
+	fd.locked = withBytes(fd.locked)
+}
+
+// mixes: a change under w (nil: under no lock), which sets the file's size or
+// does not, has to wait until what is pending is published. fd.mu held.
+func (fd *fileData) mixes(w *writeLock, sets bool) bool {
+	bs := fd.allLocked()
+	if w == nil {
+		return sets && len(bs) > 0
+	}
+	return (fd.sizeDirty || sets && fd.grown > 0) && !slices.ContainsFunc(bs, func(b *lockedBytes) bool { return b.size })
 }
 
 // takeLocked takes the marks of the chunks in pub (a publish carries them now).
@@ -156,7 +242,7 @@ func (fd *fileData) takeLocked(pub map[int][]span) (took []*lockedBytes) {
 			took = append(took, t)
 		}
 	}
-	fd.locked = slices.DeleteFunc(fd.locked, func(b *lockedBytes) bool { return len(b.spans) == 0 })
+	fd.locked = withBytes(fd.locked)
 	return took
 }
 
@@ -278,6 +364,7 @@ func (fd *fileData) dropLocked() syscall.Errno {
 		fd.unfilled = map[int]bool{}
 	}
 	var n int64
+	resized := false
 	fd.locked = slices.DeleteFunc(fd.locked, func(b *lockedBytes) bool {
 		if b.gen != x.gen {
 			return false
@@ -305,11 +392,28 @@ func (fd *fileData) dropLocked() syscall.Errno {
 		}
 		if b.size {
 			fd.sizeDirty, fd.fullNext, fd.grown = false, false, 0
+			resized = true
 		}
 		b.h.dropped.Store(true)
 		b.h.lockLost.Store(true)
 		return true
 	})
+	if resized { // the cache was cut too: only what is still to be published is as it says
+		for i := range fd.present {
+			if fd.dirty[i] && fd.spanFull(i) {
+				continue
+			}
+			fd.present[i] = false
+			delete(fd.pre, i)
+			delete(fd.known, i)
+			if fd.unfilled[i] = fd.dirty[i] && len(fd.spans[i]) > 0; !fd.unfilled[i] {
+				delete(fd.unfilled, i)
+				delete(fd.dirty, i)
+				delete(fd.holes, i)
+				delete(fd.wlast, i)
+			}
+		}
+	}
 	c := fd.c
 	if x.gen != 0 {
 		c.locks.mu.Lock()

@@ -18,11 +18,11 @@ const (
 
 	OLock   = "lock"   // ReqL{Ino, LockKind, LockType, LockStart, LockLen, LockOwner, LockWait, LockWaitMs, LockTest}
 	OUnlock = "unlock" // ReqL{Ino, LockKind, LockStart, LockLen, LockOwner}; LockLen 0 = to EOF
-	// OLockEnd: ReqL{Ino, LockKind, LockOwner, LockOf, LockDrop}. The OLock
+	// OLockEnd: ReqL{Ino, LockKind, LockOwner, LockOf, LockDl, LockDrop, LockKeep}. The OLock
 	// with id LockOf is over: RespL.Lock is an entry it left (none: it was
 	// not granted, or what it left is released since), and no copy of it
 	// still on its way is granted after this answer. With LockDrop its
-	// entries go too. EINVAL: nothing done, metad cannot say (it predates
+	// entries go too, but for LockKeep (RespL.LockShort). EINVAL: nothing done, metad cannot say (it predates
 	// this, or did when it wrote the owner's entries on the file).
 	OLockEnd = "lockend"
 

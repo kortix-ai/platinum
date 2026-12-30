@@ -47,7 +47,10 @@ import (
 // run here long after its caller went on. Each acts only as of its place in
 // the caller's order, which is its id: an unlock leaves what the same owner
 // took with a later request (Acq); a lock is not granted after its deadline
-// (Dl), nor after its client declared it over (OLockEnd, lockEnd).
+// (Dl), nor after its client declared it over (OLockEnd, lockEnd). For that
+// lockEnd leaves a mark, ("lke", cid, ep, id) → the time (ns) from which nothing
+// needs it, a little after that deadline. Later OLockEnds of the client clear the
+// marks that are past it, and TrimLocks those of a client that sends none.
 
 // Late publishes. The bytes a client wrote under a lock may reach metad when
 // that lock has expired, and another client has locked and changed the file:
@@ -102,6 +105,8 @@ func (k *keys) lk(ino uint64) []byte                   { return cat(k.p, pack("l
 func (k *keys) lkby(cid, ep string, ino uint64) []byte { return cat(k.p, pack("lkby", cid, ep, ino)) }
 func (k *keys) lkbyPrefix(cid, ep string) []byte       { return cat(k.p, pack("lkby", cid, ep)) }
 func (k *keys) lkl(cid, ep string) []byte              { return cat(k.p, pack("lkl", cid, ep)) }
+func (k *keys) lkePrefix(cid, ep string) []byte        { return cat(k.p, pack("lke", cid, ep)) }
+func (k *keys) lke(cid, ep string, id uint64) []byte   { return cat(k.p, pack("lke", cid, ep, id)) }
 func (k *keys) lknFiles(cid, ep string) []byte         { return cat(k.p, pack("lkn", cid, ep, "f")) }
 func (k *keys) lknEnts(cid, ep string) []byte          { return cat(k.p, pack("lkn", cid, ep, "e")) }
 
@@ -365,7 +370,7 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			rowF, dlF := tx.Get(v.k.lk(r.Ino)), tx.Get(v.k.lkd(r.Ino))
 			var endF Future
 			if !r.LockTest && r.ID != 0 {
-				endF = tx.Get(v.k.op(cid, ep, r.ID)) // lockEnd's mark
+				endF = tx.Get(v.k.lke(cid, ep, r.ID)) // lockEnd's mark
 			}
 			var byF, leaseF Future
 			var heldF RangeFuture
@@ -636,10 +641,34 @@ func (v *Volume) writeReleased(tx Tx, ino uint64, ls []lockEnt, me *lockEnt, had
 	addCount(tx, v.k, me.Cid, me.Ep, d)
 }
 
-// lockEnd: the client's lock request r.LockOf is over (OLockEnd). The mark
-// that keeps a late copy of it from being granted is an idempotency record
-// under its id, which nothing else is stored under, and goes with those
-// (TrimOps): a copy that comes after that is past its deadline.
+// lockEndGrace: a lock that lock() began to grant by its deadline is granted
+// this long after it at the latest (a transaction's 5 s, and what the clocks of
+// two metads differ).
+const lockEndGrace = 10 * time.Second
+
+// handBack is what entry l, which a request is to give up again, had replaced
+// (keep: what its owner had locked before), among the entries ls of the file.
+// short: a write lock of keep is a read lock now and cannot be more, as another
+// owner has a lock there.
+func handBack(l lockEnt, keep []wire2.LockSpan, ls []lockEnt) (out []lockEnt, short bool) {
+	for _, k := range keep {
+		p, end := l, int64(math.MaxInt64)
+		if k.Len > 0 && k.Start <= math.MaxInt64-k.Len {
+			end = k.Start + k.Len
+		}
+		if p.Start, p.End = max(l.Start, k.Start), min(l.End, end); p.Start >= p.End {
+			continue
+		}
+		p.Type = k.Type
+		if l.Type == wire2.LockRead && slices.ContainsFunc(ls, func(o lockEnt) bool { return o.conflicts(&p) }) {
+			p.Type, short = wire2.LockRead, true
+		}
+		out = append(out, p)
+	}
+	return out, short
+}
+
+// lockEnd: the client's lock request r.LockOf is over (OLockEnd).
 func (v *Volume) lockEnd(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	me := v.lockReq(cid, ep, r)
 	if r.LockOf == 0 {
@@ -648,9 +677,10 @@ func (v *Volume) lockEnd(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	rr, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 		rowF, byF := tx.Get(v.k.lk(r.Ino)), tx.SnapGet(v.k.lkby(cid, ep, r.Ino))
 		leaseF, cntF := tx.SnapGet(v.k.lkl(cid, ep)), readCount(tx, v.k, cid, ep)
-		opKey := v.k.op(cid, ep, r.LockOf)
-		endF := tx.Get(opKey)
-		ls := v.liveLocks(tx, must(rowF), time.Now().UnixNano(), map[lockHolder]lockLease{{cid, ep}: decLockLease(must(leaseF))})
+		markB, markE := prefixRange(v.k.lkePrefix(cid, ep))
+		marksF := tx.SnapGetRange(markB, markE, 16)
+		now := time.Now().UnixNano()
+		ls := v.liveLocks(tx, must(rowF), now, map[lockHolder]lockLease{{cid, ep}: decLockLease(must(leaseF))})
 		out := &wire2.RespL{}
 		var rest []lockEnt
 		for i := range ls {
@@ -660,13 +690,23 @@ func (v *Volume) lockEnd(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			}
 			if l.sameOwner(me) && l.Acq == r.LockOf {
 				out.Lock, out.LockGen, out.LockTTL = l.info(), l.Gen, int64(v.ttl())
+				back, short := handBack(*l, r.LockKeep, ls)
+				rest, out.LockShort = append(rest, back...), out.LockShort || short
 				continue
 			}
 			rest = append(rest, *l)
 		}
-		if must(endF) == nil {
-			b, _ := json.Marshal(wire2.Resp{Errno: wire2.ETIMEDOUT, Detail: "declared over"})
-			tx.SetVersionstampedValue(opKey, cat(make([]byte, stampLen), b), 0)
+		for _, m := range mustRange(marksF) {
+			if leInt(m.Value) < now {
+				tx.Clear(m.Key)
+			}
+		}
+		until := now + int64(OpRetain) // a client that does not say
+		if r.LockDl != 0 {
+			until = r.LockDl + int64(lockEndGrace)
+		}
+		if until > now {
+			tx.Set(v.k.lke(cid, ep, r.LockOf), leBytes(until))
 		}
 		if out.Lock != nil && r.LockDrop {
 			v.writeReleased(tx, r.Ino, rest, me, lkbyCount(must(byF)), cntF)
@@ -928,12 +968,46 @@ func TrimLocks(kv KV, prefix, vol string, now int64) (int64, error) {
 	if err != nil {
 		return n, err
 	}
+	d, err := trimLockEnds(kv, k, now)
+	if n += d; err != nil {
+		return n, err
+	}
 	for _, h := range order {
 		d, err := trimHolder(kv, k, h[0], h[1], now)
 		n += d
 		if err != nil {
 			return n, err
 		}
+	}
+	return n, nil
+}
+
+// trimLockEnds drops the marks of requests declared over that are past their
+// time (lockEnd).
+func trimLockEnds(kv KV, k *keys, now int64) (n int64, err error) {
+	lo, hi := prefixRange(cat(k.p, pack("lke")))
+	for lo != nil {
+		r, _, _, err := kv.Update(func(tx Tx) (any, error) {
+			kvs := mustRange(tx.GetRange(lo, hi, trimLocksPage))
+			var done [2]any // how many went, and where to go on
+			gone := int64(0)
+			for _, m := range kvs {
+				if leInt(m.Value) < now {
+					tx.Clear(m.Key)
+					gone++
+				}
+			}
+			if done[0] = gone; len(kvs) == trimLocksPage {
+				done[1] = cat(kvs[len(kvs)-1].Key, []byte{0x00})
+			}
+			return done, nil
+		})
+		if err != nil {
+			return n, err
+		}
+		done := r.([2]any)
+		n += done[0].(int64)
+		lo, _ = done[1].([]byte)
 	}
 	return n, nil
 }

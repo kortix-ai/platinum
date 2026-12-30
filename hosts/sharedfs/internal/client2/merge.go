@@ -493,6 +493,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	}
 	if errno != 0 {
 		for i, ss := range pub { // still ours to publish: with what came since
+			fd.unlockSpans(i, fd.spans[i], fl.locked)
 			for _, s := range ss {
 				fd.addSpan(i, s.a, s.b)
 			}
@@ -500,7 +501,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			m.first = fl.first[i]
 			fd.wlast[i] = m
 		}
-		fd.locked = append(fd.locked, fl.locked...)
+		fd.locked = append(fd.locked, withBytes(fl.locked)...)
 		if errno == syscall.ENOLCK && r != nil {
 			fd.refused = &refusal{r.Inode, heldGen, r.Detail}
 			return errno

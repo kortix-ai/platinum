@@ -857,7 +857,7 @@ func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
 	w := fd.c.writeLock(h)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(false, false); errno != 0 {
+	if errno := fd.ready(false, false, w); errno != 0 {
 		return 0, errno
 	}
 	if !fd.isDirty() || !fd.have {
@@ -876,8 +876,9 @@ func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
 }
 
 // ready waits until a write may be made: appends, an O_APPEND one, else one
-// with a place of its own (alone: a truncate). What is pending of the other
-// kind is published first. An append goes behind whatever other mounts appended
+// with a place of its own (alone: a truncate), under w. What is pending of the
+// other kind is published first, and so is what does not go together with regard
+// to locks (mixes). An append goes behind whatever other mounts appended
 // meanwhile, bytes with a place do not: pending together, the append had to take
 // a place as well, the end this mount knew, and lay over what another mount had
 // appended there. While that publish runs no writer adds to the file, else it
@@ -885,7 +886,7 @@ func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
 //
 // Each wait lets other programs at the file, so everything is looked at again
 // after it. When ready returns, fd.mu was held since the last look.
-func (fd *fileData) ready(appends, alone bool) syscall.Errno {
+func (fd *fileData) ready(appends, alone bool, w *writeLock) syscall.Errno {
 	if fd.pubCond == nil {
 		fd.pubCond = sync.NewCond(&fd.mu)
 	}
@@ -903,7 +904,7 @@ func (fd *fileData) ready(appends, alone bool) syscall.Errno {
 			fd.pubCond.Wait()
 		case fd.unk != nil && !appends:
 			errno = fd.resolveUnknown()
-		case fd.isDirty() && fd.appendOnly != appends:
+		case fd.isDirty() && (fd.appendOnly != appends || !appends && fd.mixes(w, alone)):
 			fd.turning, turn = true, true
 			errno = fd.publishOne()
 		case len(fd.flights) > 0 && (appends || alone):
@@ -922,7 +923,7 @@ func (fd *fileData) ready(appends, alone bool) syscall.Errno {
 func (fd *fileData) appendWrite(data []byte) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(true, false); errno != 0 {
+	if errno := fd.ready(true, false, nil); errno != 0 {
 		return 0, errno
 	}
 	if !fd.isDirty() {
@@ -1083,7 +1084,7 @@ func (fd *fileData) truncateBy(h *handle, n int64) error {
 	w := fd.c.writeLock(h)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(false, true); errno != 0 {
+	if errno := fd.ready(false, true, w); errno != 0 {
 		return errno
 	}
 	if !fd.isDirty() || !fd.have {
@@ -1098,7 +1099,7 @@ func (fd *fileData) truncateBy(h *handle, n int64) error {
 		return err
 	}
 	fd.appendOnly, fd.appendBuf = false, nil
-	fd.noteLockedSize(w)
+	fd.noteLockedSize(w, n)
 	return nil
 }
 

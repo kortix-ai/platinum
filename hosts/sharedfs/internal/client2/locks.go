@@ -34,8 +34,9 @@ package client2
 //
 // As with a lost NFS lock, a lost lock stays lost until it is closed: a
 // lock, unlock or upgrade of it (same file, owner and lock space) fails
-// EIO, and so do writes, fallocate, copy_file_range into and fsync through
-// every open file that took a lock of it, until that file is closed. The
+// EIO, and so do every new lock and writes, fallocate, copy_file_range into and
+// fsync through every open file that took a lock of it, until that file is
+// closed; the close says EIO too, as a program may ask no other time. The
 // close that drops it (FLUSH for a POSIX owner, RELEASE for flock and OFD)
 // forgets it, so the file reopened locks afresh. Reads, other files and
 // other owners are not affected. Bytes written under the lock before it
@@ -50,7 +51,11 @@ package client2
 // sure (askLock): one without a clear answer is declared over (OLockEnd), and
 // metad says whether it was granted. What cannot be settled at once is owed
 // (lockTable.owed): it is sent again, under the same id, until metad answers,
-// and before any new lock of the same owner on the file.
+// and before any new lock of the same owner on the file. An unlock is owed
+// likewise, and the program is not kept: it has let go. The owner may hold
+// other locks there: it keeps them, as they were before the request. While
+// maxOwed owners have something owed, nobody takes a new lock (ENOLCK), so the
+// queue of a long outage has an end.
 
 import (
 	"context"
@@ -58,6 +63,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -98,7 +104,50 @@ type heldLock struct {
 	until time.Time // metad's expiry of it is no earlier than this
 	lost  bool
 	hs    map[*handle]bool // the handles it was taken through
-	write []span           // the ranges of the file locked for writing
+	// what it has locked of the file, as metad's row says it
+	ranges []lockedRange
+}
+
+type lockedRange struct {
+	span
+	write bool
+	id    uint64 // the request that took it
+}
+
+func (e *heldLock) writes() bool {
+	return slices.ContainsFunc(e.ranges, func(r lockedRange) bool { return r.write })
+}
+
+// within: what e has locked of [start, start+n) (n 0: to the end).
+func (e *heldLock) within(start, n int64) (out []lockedRange) {
+	end := rangeEnd(start, n)
+	for _, r := range e.ranges {
+		if r.a, r.b = max(r.a, start), min(r.b, end); r.a < r.b {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func lockSpans(rs []lockedRange) (out []wire2.LockSpan) {
+	for _, r := range rs {
+		l := wire2.LockSpan{Type: wire2.LockRead, Start: r.a, Len: r.b - r.a}
+		if r.write {
+			l.Type = wire2.LockWrite
+		}
+		if r.b == math.MaxInt64 {
+			l.Len = 0
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func rangeEnd(start, n int64) int64 {
+	if n > 0 && start <= math.MaxInt64-n {
+		return start + n
+	}
+	return math.MaxInt64
 }
 
 func spaceKind(space string) string {
@@ -359,8 +408,12 @@ func (c *Client) oweLocked(k lockKey, q wire2.ReqL) {
 		o = &owedReqs{}
 		t.owed[k] = o
 	}
-	if q.Op == wire2.OUnlock && slices.ContainsFunc(o.qs, func(p wire2.ReqL) bool { return p.Op == wire2.OUnlock }) {
-		return // both release all of k
+	if q.Op == wire2.OUnlock && len(o.qs) > 1 {
+		// it does what the earlier ones it covers would. The first may be under way.
+		rest := slices.DeleteFunc(o.qs[1:], func(p wire2.ReqL) bool {
+			return p.Op == wire2.OUnlock && q.LockStart <= p.LockStart && rangeEnd(p.LockStart, p.LockLen) <= rangeEnd(q.LockStart, q.LockLen)
+		})
+		o.qs = o.qs[:1+len(rest)]
 	}
 	o.qs = append(o.qs, q)
 	if !t.paying {
@@ -394,19 +447,21 @@ func (c *Client) payNext(k lockKey, o *owedReqs) syscall.Errno {
 	if len(o.qs) == 0 {
 		return 0 // another caller sent the last
 	}
-	q, e := o.qs[0], t.held[k]
-	// an owner that still holds locks of k may have had one of them replaced
-	// by the request: it keeps what that took, until its next unlock or its
-	// close
-	q.LockDrop = q.Op == wire2.OLockEnd && (e == nil || e.lost)
+	q := o.qs[0]
+	if q.Op == wire2.OLockEnd {
+		q.LockDrop = true
+		if e := t.held[k]; e != nil && !e.lost {
+			q.LockKeep = lockSpans(e.within(q.LockStart, q.LockLen))
+		}
+	}
 	t.mu.Unlock()
 	r, errno := c.callL(q)
 	t.mu.Lock()
 	if !answered(errno) {
 		return errno
 	}
-	if e := t.held[k]; e != nil && errno == 0 && r.Lock != nil && !q.LockDrop && r.Lock.Type == wire2.LockRead {
-		c.markLostLocked(k, e, "a request for a read lock, which had no answer, may have replaced a write lock")
+	if e := t.held[k]; e != nil && errno == 0 && r.LockShort {
+		c.markLostLocked(k, e, "a request for a read lock, which had no answer, replaced a write lock, and another owner reads there since")
 	}
 	if o.qs = o.qs[1:]; len(o.qs) == 0 {
 		delete(t.owed, k)
@@ -414,7 +469,18 @@ func (c *Client) payNext(k lockKey, o *owedReqs) syscall.Errno {
 	return 0
 }
 
-// payOwed runs while anything is owed.
+// maxOwed bounds lockTable.owed. (A variable for tests.)
+var maxOwed = 4096
+
+// owesMuch: no new lock now.
+func (c *Client) owesMuch() bool {
+	c.locks.mu.Lock()
+	defer c.locks.mu.Unlock()
+	return len(c.locks.owed) >= maxOwed
+}
+
+// payOwed runs while anything is owed. Every owner has its turn in each pass,
+// some at a time, so none waits for another that cannot be settled.
 func (c *Client) payOwed() {
 	t := &c.locks
 	const least = 100 * time.Millisecond
@@ -427,7 +493,20 @@ func (c *Client) payOwed() {
 			return
 		}
 		wait = min(2*wait, 5*time.Second)
-		if !slices.ContainsFunc(ks, func(k lockKey) bool { return c.pay(k) != 0 }) {
+		var wg sync.WaitGroup
+		var left atomic.Bool
+		sem := make(chan struct{}, 16)
+		for _, k := range ks {
+			sem <- struct{}{}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				if c.pay(k) != 0 {
+					left.Store(true)
+				}
+			})
+		}
+		wg.Wait()
+		if !left.Load() {
 			wait = least
 		}
 		select {
@@ -447,16 +526,31 @@ func answered(errno syscall.Errno) bool {
 	return false
 }
 
-// letGo releases k at metad and forgets it, at the close that drops it. An
-// unlock without an answer is owed.
+// sendUnlock sends the unlock q of k and returns metad's answer. Without one it
+// is owed, and as good as done: the owner has let go, and others wait until it
+// is.
+func (c *Client) sendUnlock(k lockKey, q wire2.ReqL) syscall.Errno {
+	_, errno := c.callL(q)
+	if answered(errno) {
+		return errno
+	}
+	c.logf("unlock ino=%d owner=%d [%d,+%d): %v; sent again until metad answers", k.ino, k.owner, q.LockStart, q.LockLen, errno)
+	c.owe(k, q)
+	return 0
+}
+
+// letGo releases k at metad and forgets it, at the close that drops it.
 func (c *Client) letGo(k lockKey) {
 	q, seq := unlockAll(k), c.lockSeq()
 	q.ID = c.k.nextID.Add(1)
-	if _, errno := c.callL(q); !answered(errno) {
-		c.logf("release ino=%d owner=%d: unlock: %v; sent again until metad answers", k.ino, k.owner, errno)
-		c.owe(k, q)
-	}
+	c.sendUnlock(k, q)
 	c.forgetLock(k, seq)
+}
+
+// endOf declares q, a lock request of k with that deadline, over.
+func endOf(q wire2.ReqL, k lockKey, deadline time.Time) wire2.ReqL {
+	return wire2.ReqL{Req: wire2.Req{Op: wire2.OLockEnd, Ino: k.ino}, LockKind: q.LockKind, LockOwner: k.owner,
+		LockOf: q.ID, LockDl: deadline.UnixNano(), LockStart: q.LockStart, LockLen: q.LockLen}
 }
 
 // askLock sends the lock request q of k and says for sure how it ended:
@@ -465,7 +559,6 @@ func (c *Client) letGo(k lockKey) {
 // sent twice is declared over, and metad says whether it was granted. When
 // that has no answer either, it is owed.
 func (c *Client) askLock(ctx context.Context, k lockKey, q wire2.ReqL, deadline time.Time) (*wire2.RespL, syscall.Errno) {
-	q.ID = c.k.nextID.Add(1)
 	type answer struct {
 		r     *wire2.RespL
 		errno syscall.Errno
@@ -489,7 +582,7 @@ func (c *Client) askLock(ctx context.Context, k lockKey, q wire2.ReqL, deadline 
 	case <-ctx.Done():
 		a.errno = syscall.EINTR
 	}
-	end := wire2.ReqL{Req: wire2.Req{Op: wire2.OLockEnd, Ino: k.ino}, LockKind: q.LockKind, LockOwner: k.owner, LockOf: q.ID}
+	end := endOf(q, k, deadline)
 	r, errno := c.callLD(end, time.Now().Add(c.cfg.ReqTimeout/4))
 	switch {
 	case errno == 0 && r.Lock != nil:
@@ -546,8 +639,10 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			return errno
 		}
 	}
-	if _, lost := c.lockState(k); lost || lk.Typ != fUnlck && h != nil && h.dropped.Load() {
-		return syscall.EIO // a lost lock: until it is closed (see the top)
+	// a lost lock: until the file it was taken through is closed (see the top).
+	// What another owner still holds through that file it may release.
+	if held, lost := c.lockState(k); lost || h != nil && h.writeLost() && (lk.Typ != fUnlck || !held) {
+		return syscall.EIO
 	}
 	// an unlock of ino still waiting for the kernel's pages goes first
 	if errno := c.relWait(ctx, ino); errno != 0 {
@@ -580,17 +675,13 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			} else if c.lockDropped(k) {
 				pubErr = syscall.EIO // what was written under it is gone
 			}
-			seq := c.lockSeq()
-			errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
-			if errno == 0 && start == 0 && ln == 0 {
-				c.forgetLock(k, seq)
+			q := unlockAll(k)
+			q.ID, q.LockStart, q.LockLen = c.k.nextID.Add(1), start, ln
+			if errno := c.sendUnlock(k, q); pubErr == 0 {
+				pubErr = errno
 			}
-			if errno == 0 {
-				c.noteRange(k, false, start, ln)
-				return pubErr
-			}
-			c.logf("unlock ino=%d owner=%d [%d,+%d): failed after %d tries: %v; the lock is still held", ino, owner, start, ln, unlockTries, errno)
-			return errno
+			c.noteRange(k, fUnlck, start, ln, q.ID)
+			return pubErr
 		}
 		pubErr, pend := c.lockRelease(ino)
 		if pend == nil {
@@ -635,6 +726,9 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			return errno
 		}
 	}
+	if c.owesMuch() {
+		return syscall.ENOLCK
+	}
 	typ := wire2.LockRead
 	if lk.Typ == fWrlck {
 		typ = wire2.LockWrite
@@ -645,6 +739,7 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 	for {
 		q := wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: kind, LockType: typ,
 			LockStart: start, LockLen: ln, LockOwner: owner, LockWait: wait, LockWaitMs: waitMs}
+		q.ID = c.k.nextID.Add(1)
 		sent := time.Now()
 		give := context.Background() // only a wait is given up: the answer to the others is on its way
 		if wait {
@@ -652,11 +747,14 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 		}
 		r, errno := c.askLock(give, k, q, sent.Add(time.Duration(waitMs)*time.Millisecond+c.cfg.ReqTimeout))
 		if errno == 0 {
-			had, _ := c.lockState(k)
+			had := c.hasLocked(k, start, ln)
 			c.noteGrant(k, r.LockGen, grantUntil(c, sent, r), h)
-			c.noteRange(k, lk.Typ == fWrlck, start, ln)
+			c.noteRange(k, lk.Typ, start, ln, q.ID)
 			if errno := c.lockBarrier(ino); errno != 0 {
-				c.giveBack(k, had, q)
+				// the caller hears no: the request is over
+				c.noteBack(k, q.ID, had)
+				c.owe(k, endOf(q, k, sent.Add(c.cfg.ReqTimeout)))
+				c.pay(k)
 				return errno
 			}
 			return 0
@@ -898,25 +996,6 @@ func (c *Client) lockBarrier(ino uint64) syscall.Errno {
 	return 0
 }
 
-// giveBack releases the lock request q was just granted, which the caller does
-// not get. had: its owner holds locks of the file already. The request may have
-// been an upgrade of one, and then that one goes with it: they count as lost.
-func (c *Client) giveBack(k lockKey, had bool, q wire2.ReqL) {
-	if !had {
-		c.letGo(k)
-		return
-	}
-	c.locks.mu.Lock()
-	if e := c.locks.held[k]; e != nil {
-		c.markLostLocked(k, e, "an upgrade of it failed")
-	}
-	c.locks.mu.Unlock()
-	q.Op, q.LockWait, q.LockWaitMs, q.ID = wire2.OUnlock, false, 0, c.k.nextID.Add(1)
-	if _, errno := c.callL(q); !answered(errno) {
-		c.owe(k, q)
-	}
-}
-
 // holdsLock: owner holds a lock of this space on ino (some range), not
 // lost.
 func (c *Client) holdsLock(ino, owner uint64, space string) bool {
@@ -1001,23 +1080,6 @@ func (c *Client) dropLocks(ino, owner uint64, spaces ...string) {
 	}
 	unlock(errno)
 }
-
-// unlockRetry sends an unlock until metad answers it: a failed unlock
-// leaves a lock no one will release while this mount holds any other.
-// Each try has its own request deadline; it gives up after unlockTries.
-func (c *Client) unlockRetry(q wire2.ReqL) syscall.Errno {
-	var errno syscall.Errno
-	q.ID = c.k.nextID.Add(1) // of every try: a late one leaves what is locked after it
-	for try := 0; try < unlockTries; try++ {
-		if _, errno = c.callL(q); errno == 0 || errno == syscall.ENOENT || errno == syscall.EINVAL {
-			return errno
-		}
-		time.Sleep(time.Duration(try+1) * 100 * time.Millisecond)
-	}
-	return errno
-}
-
-const unlockTries = 5
 
 func (h *handle) Getlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32, out *fuse.FileLock) syscall.Errno {
 	h.fd.c.revalOther(ctx, "getlk", h.fd.ino)

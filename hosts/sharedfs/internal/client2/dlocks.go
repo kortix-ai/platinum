@@ -441,9 +441,9 @@ func (t *dlockTable) coolFile(ino uint64, now time.Time) {
 
 // lockAtMetad takes a served lock at metad (the end of its delegation).
 func (c *Client) lockAtMetad(ino uint64, e *dlockEnt) bool {
-	typ := wire2.LockRead
+	typ, ftyp := wire2.LockRead, uint32(fRdlck)
 	if e.write {
-		typ = wire2.LockWrite
+		typ, ftyp = wire2.LockWrite, fWrlck
 	}
 	var ln int64
 	if e.end != math.MaxInt64 {
@@ -455,7 +455,8 @@ func (c *Client) lockAtMetad(ino uint64, e *dlockEnt) bool {
 		return false
 	}
 	sent := time.Now()
-	r, errno := c.askLock(context.Background(), k, wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: spaceKind(e.space), LockType: typ,
+	id := c.k.nextID.Add(1)
+	r, errno := c.askLock(context.Background(), k, wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino, ID: id}, LockKind: spaceKind(e.space), LockType: typ,
 		LockStart: e.start, LockLen: ln, LockOwner: e.owner}, sent.Add(c.cfg.ReqTimeout))
 	if errno != 0 {
 		c.logf("lock ino=%d owner=%d: taking a served lock at metad: errno %d %s", ino, e.owner, errno, detail(respOf(r)))
@@ -468,7 +469,7 @@ func (c *Client) lockAtMetad(ino uint64, e *dlockEnt) bool {
 	for h := range e.hs {
 		c.noteGrant(k, r.LockGen, until, h)
 	}
-	c.noteRange(k, e.write, e.start, ln)
+	c.noteRange(k, ftyp, e.start, ln, id)
 	return true
 }
 

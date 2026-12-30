@@ -1,8 +1,11 @@
 package metad
 
 import (
-	"encoding/json"
+	"cmp"
 	"fmt"
+	"math"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -213,40 +216,146 @@ func TestLateCopiesOfLockRequests(t *testing.T) {
 	t.Logf("%d orders", runs)
 }
 
-// The mark of a request declared over is an idempotency record: it goes with
-// those, and no other request reads it.
-func TestLockEndMarkIsTrimmed(t *testing.T) {
-	defer func(r time.Duration) { OpRetain = r }(OpRetain)
-	OpRetain = 0
+// A request may have replaced what its owner held before it. Given up, the
+// owner has that again, and nothing more.
+func TestLockEndGivesBackWhatItReplaced(t *testing.T) {
+	const r, w = wire2.LockRead, wire2.LockWrite
+	at := func(typ string, start, n int64) wire2.LockSpan {
+		return wire2.LockSpan{Type: typ, Start: start, Len: n}
+	}
+	for _, x := range []struct {
+		name  string
+		had   []wire2.LockSpan // the owner's before the request
+		ask   wire2.LockSpan
+		never bool            // the request itself did not run
+		other *wire2.LockSpan // another client locks after the grant
+		want  string
+		short bool
+	}{
+		{name: "nothing before", ask: at(w, 0, 10), want: ""},
+		{name: "elsewhere", had: []wire2.LockSpan{at(w, 0, 10)}, ask: at(w, 100, 10), want: "w[0,10)"},
+		{name: "the same", had: []wire2.LockSpan{at(w, 0, 10)}, ask: at(w, 0, 10), want: "w[0,10)"},
+		{name: "read to write", had: []wire2.LockSpan{at(r, 0, 10)}, ask: at(w, 0, 10), want: "r[0,10)"},
+		{name: "write to read", had: []wire2.LockSpan{at(w, 0, 10)}, ask: at(r, 0, 10), want: "w[0,10)"},
+		{name: "write to read, another reads there now", had: []wire2.LockSpan{at(w, 0, 10)}, ask: at(r, 0, 10),
+			other: &wire2.LockSpan{Type: r, Start: 5, Len: 10}, want: "r[0,10)", short: true},
+		{name: "write to read, another reads elsewhere", had: []wire2.LockSpan{at(w, 0, 10)}, ask: at(r, 0, 20),
+			other: &wire2.LockSpan{Type: r, Start: 15, Len: 10}, want: "w[0,10)"},
+		{name: "over the edge", had: []wire2.LockSpan{at(r, 0, 10)}, ask: at(w, 5, 10), want: "r[0,5) r[5,10)"},
+		{name: "in the middle of two", had: []wire2.LockSpan{at(r, 0, 10), at(w, 20, 10)}, ask: at(w, 5, 20), want: "r[0,5) r[5,10) w[20,25) w[25,30)"},
+		{name: "the whole file", had: []wire2.LockSpan{at(r, 7, 0)}, ask: at(w, 0, 0), want: "r[7,)"},
+		{name: "never granted", had: []wire2.LockSpan{at(r, 0, 10)}, ask: at(w, 0, 20), never: true, want: "r[0,10)"},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			c := newLockCaller(t)
+			lock := func(l wire2.LockSpan) wire2.ReqL {
+				q := c.lock(l.Type)
+				q.LockStart, q.LockLen = l.Start, l.Len
+				return q
+			}
+			for _, l := range x.had {
+				if r := c.run(lock(l)); r.Errno != 0 {
+					t.Fatal(r.Resp)
+				}
+			}
+			q := lock(x.ask)
+			if !x.never {
+				if r := c.run(q); r.Errno != 0 {
+					t.Fatal(r.Resp)
+				}
+			}
+			if o := x.other; o != nil {
+				b := lockReq(c.ino, wire2.LockPosix, o.Type, o.Start, o.Len, 9, false)
+				b.ID = 7
+				if r := c.v.DoL("B", "ep", nil, &b); r.Errno != 0 {
+					t.Fatal(r.Resp)
+				}
+			}
+			end := c.end(q, true)
+			end.LockKeep = x.had
+			res := c.run(end)
+			if got := c.ranges("A"); res.Errno != 0 || (res.Lock != nil) == x.never || res.LockShort != x.short || got != x.want {
+				t.Fatalf("errno %d, granted %v, short %v; the owner has %q, want %q", res.Errno, res.Lock != nil, res.LockShort, got, x.want)
+			}
+			if r := c.run(q); r.Errno != wire2.ETIMEDOUT || c.ranges("A") != x.want {
+				t.Fatalf("a late copy: %+v, the owner has %q", r.Resp, c.ranges("A"))
+			}
+			if r := c.run(c.unlock()); r.Errno != 0 || c.ranges("A") != "" {
+				t.Fatalf("unlock: %+v, the owner has %q", r.Resp, c.ranges("A"))
+			}
+		})
+	}
+}
+
+// ranges: what cid has locked in the file, by start.
+func (c *lockCaller) ranges(cid string) string {
+	r, err := c.v.srv.kv.Read(func(tx Tx) (any, error) { return must(tx.Get(c.v.k.lk(c.ino))), nil })
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	ls := slices.DeleteFunc(decEnts(r.([]byte)), func(l lockEnt) bool { return l.Cid != cid })
+	slices.SortFunc(ls, func(a, b lockEnt) int { return cmp.Compare(a.Start, b.Start) })
+	var out []string
+	for _, l := range ls {
+		if l.End == math.MaxInt64 {
+			out = append(out, fmt.Sprintf("%s[%d,)", l.Type, l.Start))
+		} else {
+			out = append(out, fmt.Sprintf("%s[%d,%d)", l.Type, l.Start, l.End))
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// The mark of a request declared over goes a little after its deadline, with a
+// later one of the client or with TrimLocks, and is not made after that.
+func TestLockEndMarkGoes(t *testing.T) {
 	c := newLockCaller(t)
-	l := c.lock("w")
-	c.run(c.end(l, false))
 	marks := func() int {
 		r, err := c.v.srv.kv.Read(func(tx Tx) (any, error) {
-			v := must(tx.Get(c.v.k.op("A", "ep", l.ID)))
-			if v == nil {
-				return 0, nil
-			}
-			var p wire2.Resp
-			return 1, json.Unmarshal(v[stampLen:], &p)
+			b, e := prefixRange(c.v.k.lkePrefix("A", "ep"))
+			return len(mustRange(tx.GetRange(b, e, 0))), nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return r.(int)
 	}
-	if marks() != 1 {
-		t.Fatal("no mark")
+	end := func(dl time.Time) {
+		t.Helper()
+		q := c.end(c.lock("w"), true)
+		q.LockDl = dl.UnixNano()
+		if r := c.run(q); r.Errno != 0 {
+			t.Fatal(r.Resp)
+		}
 	}
-	h, err := c.v.srv.kv.Read(func(tx Tx) (any, error) { return must(tx.Get(c.v.k.head())), nil })
-	if err != nil {
-		t.Fatal(err)
+	now := time.Now()
+	soon := now.Add(300*time.Millisecond - lockEndGrace)
+	for range 5 {
+		end(soon)
 	}
-	cut := append([]byte(nil), h.([]byte)...)
-	for i := range cut {
-		cut[i] = 0xff
+	if n := marks(); n != 5 {
+		t.Fatalf("%d marks of 5 requests", n)
 	}
-	if _, err := TrimOps(c.v.srv.kv, c.v.srv.cfg.Prefix, "lv", cut); err != nil || marks() != 0 {
-		t.Fatalf("%v, %d marks left", err, marks())
+	if end(now.Add(-lockEndGrace)); marks() != 5 {
+		t.Fatal("a mark for a request that is long past its deadline")
+	}
+	trim := func(at time.Time) {
+		t.Helper()
+		if _, err := TrimLocks(c.v.srv.kv, c.v.srv.cfg.Prefix, "lv", at.UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if trim(now); marks() != 5 {
+		t.Fatalf("%d marks left before their time", marks())
+	}
+	time.Sleep(350 * time.Millisecond)
+	if end(now.Add(time.Minute)); marks() != 1 {
+		t.Fatalf("%d marks, want only the new one", marks())
+	}
+	if trim(now.Add(time.Minute)); marks() != 1 {
+		t.Fatal("the mark went before its time")
+	}
+	if trim(now.Add(2 * time.Minute)); marks() != 0 {
+		t.Fatalf("%d marks left", marks())
 	}
 }

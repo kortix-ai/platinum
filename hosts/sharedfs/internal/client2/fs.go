@@ -984,16 +984,16 @@ func (h *handle) Flush(ctx context.Context) syscall.Errno {
 	if h.fd.isLost() {
 		return syscall.EIO
 	}
-	if !h.write {
-		return 0
-	}
-	if h.n.c.cfg.AsyncClose {
+	var errno syscall.Errno
+	switch {
+	case !h.write:
+	case h.n.c.cfg.AsyncClose:
 		go h.fd.publish()
-		return 0
+	default:
+		errno = h.fd.publish()
 	}
-	errno := h.fd.publish()
-	if errno == 0 && h.dropped.Load() {
-		return syscall.EIO
+	if errno == 0 && h.writeLost() {
+		return syscall.EIO // a program may ask no other time
 	}
 	return errno
 }
@@ -1010,7 +1010,7 @@ func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	if errno := h.fd.publish(); errno != 0 {
 		return errno
 	}
-	if h.dropped.Load() {
+	if h.writeLost() {
 		return syscall.EIO
 	}
 	return h.n.c.flushFor(h.fd.ino) // durable = committed in metad

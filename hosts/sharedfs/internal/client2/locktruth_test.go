@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -24,8 +25,8 @@ import (
 //
 //   - no two programs were told they hold what only one can;
 //   - what a program was told it holds, the service holds for it;
-//   - a program is refused only what another one holds, or what an earlier
-//     request without an answer may have taken;
+//   - a program is refused only what another one holds, or what a request
+//     without an answer may have taken, until its mount has settled that;
 //   - when all have closed the file, the service holds nothing.
 
 type netFault int
@@ -50,8 +51,9 @@ type lockStep struct {
 	who     int    // program 0..3; its mount is who / 2
 	do      string // read, write (lock), unlock, close, lease, settle (what its mount owes is sent)
 	wait    bool
-	cells   int // 1, 2, 3 = both
-	at      int // the at-th request of the step (1 = first) has the fault
+	cells   int  // 1, 2, 3 = both
+	at      int  // the at-th request of the step (1 = first) has the fault
+	on      bool // and all after it
 	fault   netFault
 	arrives int // steps until a late one arrives
 }
@@ -65,7 +67,7 @@ func (s lockStep) String() string {
 		out += " wait"
 	}
 	if s.fault != noFault {
-		out += fmt.Sprintf(" (request %d %v, +%d)", s.at, s.fault, s.arrives)
+		out += fmt.Sprintf(" (request %d%s %v, +%d)", s.at, map[bool]string{true: " and on"}[s.on], s.fault, s.arrives)
 	}
 	return out
 }
@@ -128,7 +130,7 @@ func (tr *lockTruth) call(c *Client, q wire2.ReqL, send func(wire2.ReqL) (*wire2
 	var f netFault
 	s := tr.s
 	if s != nil && c == tr.w[s.who/2] {
-		if tr.n++; tr.n == s.at {
+		if tr.n++; tr.n == s.at || s.on && tr.n > s.at {
 			f = s.fault
 		}
 	}
@@ -198,8 +200,17 @@ func cellLock(cells int, typ uint32) *fuse.FileLock {
 }
 
 type lockProg struct {
-	told  [lockCells]byte // 0, 'r', 'w'
-	loose bool            // an answer did not come: the service may hold more for it
+	told [lockCells]byte // 0, 'r', 'w'
+	down [lockCells]bool // it asked for 'r' instead of 'w', and has no answer: either, until its mount has settled it
+	lost bool            // and told so: the service may hold something for it until it closes the file
+}
+
+// has: what it has of range x for sure.
+func (p *lockProg) has(x int, owes bool) byte {
+	if p.down[x] && owes {
+		return 'r'
+	}
+	return p.told[x]
 }
 
 func (tr *lockTruth) run(steps []lockStep) (reqs []int, err error) {
@@ -211,6 +222,7 @@ func (tr *lockTruth) run(steps []lockStep) (reqs []int, err error) {
 	var p [4]lockProg
 	owner := func(who int) uint64 { return uint64(10 + who) }
 	key := func(who int) lockKey { return lockKey{ino, owner(who), "p"} }
+	has := func(who, x int) byte { return p[who].has(x, tr.owes(key(who), who/2)) }
 	for _, c := range tr.w {
 		if in, errno := c.getattr(ino, true); errno != 0 {
 			return nil, errno
@@ -252,8 +264,11 @@ func (tr *lockTruth) run(steps []lockStep) (reqs []int, err error) {
 		tr.s = nil
 		tr.mu.Unlock()
 		if _, lost := c.lockState(key(s.who)); lost { // it is told so: every use of the lock fails
-			*me = lockProg{loose: true}
+			*me = lockProg{lost: true}
 			continue
+		}
+		if !tr.owes(key(s.who), s.who/2) {
+			me.down = [lockCells]bool{} // settled: the write lock is one again
 		}
 		mine := byte(0)
 		switch s.do {
@@ -273,37 +288,29 @@ func (tr *lockTruth) run(steps []lockStep) (reqs []int, err error) {
 		}
 		switch errno {
 		case 0:
-			each(func(x int) { me.told[x] = mine })
-			if mine == 0 && s.cells == 3 {
-				me.loose = false
-			}
+			each(func(x int) { me.told[x], me.down[x] = mine, false })
 		case syscall.EAGAIN, syscall.EINTR:
 			why := s.fault != noFault || errno == syscall.EINTR
 			for o := range p {
-				why = why || p[o].loose || tr.owes(key(o), o/2)
+				why = why || p[o].lost || tr.owes(key(o), o/2)
 				each(func(x int) {
-					why = why || o != s.who && p[o].told[x] != 0 && (mine == 'w' || p[o].told[x] == 'w')
+					why = why || o != s.who && has(o, x) != 0 && (mine == 'w' || has(o, x) == 'w')
 				})
 			}
 			if !why {
 				return reqs, fmt.Errorf("step %d, %v: refused (%v), and nobody holds it", i+1, s, errno)
 			}
 		default:
-			if s.fault == noFault && !me.loose {
+			if s.fault == noFault {
 				return reqs, fmt.Errorf("step %d, %v: %v although nothing failed", i+1, s, errno)
 			}
-			me.loose = true
-			each(func(x int) { // a write lock it asked to turn into a read lock may be one
-				if mine == 'r' && me.told[x] == 'w' {
-					me.told[x] = 'r'
-				}
-			})
+			each(func(x int) { me.down[x] = me.down[x] || mine == 'r' && me.told[x] == 'w' })
 		}
 		for x := range lockCells {
 			for a := range p {
 				for b := range a {
-					if p[a].told[x] != 0 && p[b].told[x] != 0 && (p[a].told[x] == 'w' || p[b].told[x] == 'w') {
-						return reqs, fmt.Errorf("step %d, %v: programs %d and %d were both told they hold range %d (%c, %c)", i+1, s, b, a, x+1, p[b].told[x], p[a].told[x])
+					if ha, hb := has(a, x), has(b, x); ha != 0 && hb != 0 && (ha == 'w' || hb == 'w') {
+						return reqs, fmt.Errorf("step %d, %v: programs %d and %d were both told they hold range %d (%c, %c)", i+1, s, b, a, x+1, hb, ha)
 					}
 				}
 			}
@@ -312,14 +319,14 @@ func (tr *lockTruth) run(steps []lockStep) (reqs []int, err error) {
 					continue
 				}
 				if _, lost := tr.w[a/2].lockState(key(a)); lost {
-					p[a] = lockProg{loose: true}
+					p[a] = lockProg{lost: true}
 					continue
 				}
 				l, err := tr.probe(ino, 1<<x)
 				if err != nil {
 					return reqs, err
 				}
-				if l == nil || p[a].told[x] == 'w' && (l.Owner != owner(a) || l.Type != wire2.LockWrite) {
+				if l == nil || has(a, x) == 'w' && (l.Owner != owner(a) || l.Type != wire2.LockWrite) {
 					return reqs, fmt.Errorf("step %d, %v: program %d was told it holds range %d (%c), the service has %+v", i+1, s, a, x+1, p[a].told[x], l)
 				}
 			}
@@ -379,7 +386,7 @@ func randomLockSteps(r *rand.Rand, n int, leases bool) []lockStep {
 		}
 		s.wait = (s.do == "read" || s.do == "write") && r.Intn(2) == 0
 		if r.Intn(4) == 0 {
-			s.at, s.fault = 1+r.Intn(2), netFault(1+r.Intn(int(netFaults)-1))
+			s.at, s.fault, s.on = 1+r.Intn(2), netFault(1+r.Intn(int(netFaults)-1)), r.Intn(2) == 0
 		}
 		out = append(out, s)
 	}
@@ -448,6 +455,309 @@ func TestLocksOfTwoMountsAgainstTheTruth(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An owner holds a range and asks for more, and neither that request nor the
+// one that takes it back has an answer: once the service answers again, others
+// have what the owner was not told it has, and it has what it held before.
+func TestLockRequestWithoutAnAnswerTakesNothing(t *testing.T) {
+	lk := func(typ uint32, start, end uint64) *fuse.FileLock {
+		return &fuse.FileLock{Typ: typ, Start: start, End: end}
+	}
+	for _, x := range []struct {
+		name      string
+		had, ask  *fuse.FileLock
+		try       *fuse.FileLock // another mount's
+		lost      bool           // the owner's lock is, as another reads there
+		reader    bool           // that one
+		tryBefore *fuse.FileLock // refused all the time: what the owner held
+	}{
+		{name: "another range", had: lk(fWrlck, 0, 9), ask: lk(fWrlck, 100, 109), try: lk(fWrlck, 100, 109), tryBefore: lk(fRdlck, 0, 9)},
+		{name: "a wider one", had: lk(fWrlck, 0, 9), ask: lk(fWrlck, 0, 19), try: lk(fWrlck, 10, 19), tryBefore: lk(fRdlck, 0, 9)},
+		{name: "a write lock over a read lock", had: lk(fRdlck, 0, 9), ask: lk(fWrlck, 0, 9), try: lk(fRdlck, 0, 9), tryBefore: lk(fWrlck, 0, 9)},
+		{name: "a read lock over a write lock", had: lk(fWrlck, 0, 9), ask: lk(fRdlck, 0, 9), try: lk(fWrlck, 10, 19), tryBefore: lk(fRdlck, 0, 9)},
+		{name: "a read lock over a write lock, and another reads", had: lk(fWrlck, 0, 9), ask: lk(fRdlck, 0, 9), try: lk(fRdlck, 0, 9), reader: true, lost: true, tryBefore: lk(fWrlck, 0, 9)},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			r, _, _ := realPair(t, nil)
+			a := mkLeases(t, r, "w", false)
+			ino, errno := r.LibCreateFile(1, "f", []byte("x"))
+			if errno != 0 {
+				t.Fatal(errno)
+			}
+			var mute atomic.Bool
+			a.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+				if q.Op == wire2.OLockEnd && mute.Load() {
+					return nil, syscall.ETIMEDOUT
+				}
+				r, errno := send(q)
+				if q.Op == wire2.OLock && mute.Load() {
+					return nil, syscall.ETIMEDOUT
+				}
+				return r, errno
+			}
+			h := openH(t, a, ino)
+			if errno := h.Setlk(bg, 1, x.had, 0); errno != 0 {
+				t.Fatal(errno)
+			}
+			mute.Store(true)
+			if errno := h.Setlk(bg, 1, x.ask, 0); errno != syscall.ETIMEDOUT {
+				t.Fatalf("a lock without an answer: %v", errno)
+			}
+			if x.reader {
+				if errno := r.setlk(bg, ino, 2, x.try, 0, false); errno != 0 {
+					t.Fatalf("the reader: %v", errno)
+				}
+			}
+			mute.Store(false)
+			waitFor(t, func() bool { return !(&lockTruth{w: [2]*Client{a}}).owes(lockKey{ino, 1, "p"}, 0) })
+			if errno := r.setlk(bg, ino, 2, x.try, 0, false); errno != 0 {
+				t.Errorf("another mount asks for what the owner was not told it has: %v", errno)
+			}
+			if errno := r.setlk(bg, ino, 3, x.tryBefore, 0, false); errno != syscall.EAGAIN {
+				t.Errorf("another mount asks for what the owner has: %v, want EAGAIN", errno)
+			}
+			want := map[bool]syscall.Errno{true: syscall.EIO}[x.lost]
+			if errno := hwrite(h, "x"); errno != want {
+				t.Errorf("a write of the owner: %v, want %v", errno, want)
+			}
+			if errno := h.Setlk(bg, 1, x.ask, 0); errno != want && (want != 0 || errno != syscall.EAGAIN) {
+				t.Errorf("the owner asks again: %v, want %v", errno, want)
+			}
+			closeH(h, 1)
+			r.dropLocks(ino, 2, "p")
+			if errno := r.setlk(bg, ino, 3, lk(fWrlck, 0, 1000), 0, false); errno != 0 {
+				t.Errorf("another mount asks for all of it when the owner has closed the file: %v", errno)
+			}
+		})
+	}
+}
+
+// A lock is granted, but what the mount has to save before it says so cannot be
+// saved: the program is told no, and has what it had before. That is no loss.
+func TestGrantThatFailsLeavesWhatWasHeld(t *testing.T) {
+	lk := func(typ uint32, start, end uint64) *fuse.FileLock {
+		return &fuse.FileLock{Typ: typ, Start: start, End: end}
+	}
+	for _, x := range []struct {
+		name string
+		had  []*fuse.FileLock // locks and unlocks before
+		ask  *fuse.FileLock
+		free *fuse.FileLock // another mount gets this then
+		kept *fuse.FileLock // and is refused this
+	}{
+		{"nothing", nil, lk(fWrlck, 0, 9), lk(fWrlck, 0, 99), nil},
+		{"nothing any more", []*fuse.FileLock{lk(fWrlck, 0, 9), lk(fUnlck, 0, 9)}, lk(fWrlck, 0, 9), lk(fWrlck, 0, 99), nil},
+		{"another range", []*fuse.FileLock{lk(fWrlck, 20, 29)}, lk(fWrlck, 0, 9), lk(fWrlck, 0, 9), lk(fRdlck, 20, 29)},
+		{"a read lock there", []*fuse.FileLock{lk(fRdlck, 0, 4)}, lk(fWrlck, 0, 9), lk(fWrlck, 5, 9), lk(fWrlck, 0, 4)},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			r, _, _ := realPair(t, nil)
+			a := mkLeases(t, r, "w", false)
+			ino, errno := r.LibCreateFile(1, "f", []byte("x"))
+			if errno != 0 {
+				t.Fatal(errno)
+			}
+			h, plain := openH(t, a, ino), openH(t, a, ino)
+			for _, l := range x.had {
+				if errno := h.Setlk(bg, 1, l, 0); errno != 0 {
+					t.Fatal(errno)
+				}
+			}
+			var refuse atomic.Bool
+			a.testCall = func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				if q.Op == wire2.OPublish && refuse.Load() {
+					return nil, syscall.EIO
+				}
+				return send()
+			}
+			if errno := hwrite(plain, "abc"); errno != 0 {
+				t.Fatal(errno)
+			}
+			// a change by another, so that the grant has something to look at
+			hr := openH(t, r, ino)
+			if errno := hwrite(hr, "zzzz"); errno != 0 || hr.Fsync(bg, 0) != 0 {
+				t.Fatal(errno)
+			}
+			refuse.Store(true)
+			if errno := h.Setlk(bg, 1, x.ask, 0); errno != syscall.EIO {
+				t.Fatalf("a lock before which something cannot be saved: %v, want EIO", errno)
+			}
+			refuse.Store(false)
+			if errno := hwrite(h, "ab"); errno != 0 {
+				t.Errorf("a write through the same open file: %v", errno)
+			}
+			if x.kept != nil {
+				if errno := r.setlk(bg, ino, 3, x.kept, 0, false); errno != syscall.EAGAIN {
+					t.Errorf("another mount asks for what was held before: %v, want EAGAIN", errno)
+				}
+			}
+			if errno := r.setlk(bg, ino, 2, x.free, 0, false); errno != 0 {
+				t.Errorf("another mount asks for the rest: %v", errno)
+			}
+			r.dropLocks(ino, 2, "p")
+			if errno := h.Setlk(bg, 1, x.ask, 0); errno != 0 {
+				t.Errorf("the lock once more: %v", errno)
+			}
+			closeH(h, 1)
+			if errno := r.setlk(bg, ino, 2, lk(fWrlck, 0, 99), 0, false); errno != 0 {
+				t.Errorf("another mount asks for all when the file is closed: %v", errno)
+			}
+		})
+	}
+}
+
+// An unlock has no answer, whether the service saw it or not: the program has
+// let go, and the service hears of it again, once however often it was asked.
+// What the owner kept stays locked.
+func TestUnlockWithoutAnAnswer(t *testing.T) {
+	for _, seen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seen %v", seen), func(t *testing.T) {
+			tr := newLockTruth(t, false)
+			a := tr.w[0]
+			ino, errno := tr.r.LibCreateFile(1, "f", []byte("x"))
+			if errno != 0 {
+				t.Fatal(errno)
+			}
+			var mute atomic.Bool
+			a.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+				if !mute.Load() {
+					return send(q)
+				}
+				if seen {
+					send(q)
+				}
+				return nil, syscall.ETIMEDOUT
+			}
+			h := openH(t, a, ino)
+			for _, step := range []struct {
+				typ   uint32
+				cells int
+			}{{fWrlck, 3}, {fUnlck, 1}, {fUnlck, 1}, {fUnlck, 1}, {fUnlck, 1}} {
+				mute.Store(step.typ == fUnlck)
+				if errno := h.Setlk(bg, 1, cellLock(step.cells, step.typ), 0); errno != 0 {
+					t.Fatalf("lock type %d of %d: %v", step.typ, step.cells, errno)
+				}
+			}
+			k := lockKey{ino, 1, "p"}
+			if n := len(a.locks.owed[k].qs); n > 2 {
+				t.Errorf("%d unlocks of the same range wait to be sent again", n)
+			}
+			if errno := h.Setlk(bg, 1, cellLock(1, fWrlck), 0); errno != syscall.ETIMEDOUT {
+				t.Errorf("a new lock before the unlock has an answer: %v", errno)
+			}
+			mute.Store(false)
+			if errno := a.pay(k); errno != 0 {
+				t.Fatal(errno)
+			}
+			if errno := tr.r.setlk(bg, ino, 2, cellLock(1, fWrlck), 0, false); errno != 0 {
+				t.Errorf("another mount asks for what was unlocked: %v", errno)
+			}
+			if errno := tr.r.setlk(bg, ino, 2, cellLock(2, fRdlck), 0, false); errno != syscall.EAGAIN {
+				t.Errorf("another mount asks for what is locked: %v, want EAGAIN", errno)
+			}
+			if errno := hwrite(h, "x"); errno != 0 {
+				t.Errorf("a write of the owner: %v", errno)
+			}
+		})
+	}
+}
+
+// One thread of a program unlocks, and before it hears the answer another one
+// has taken the lock anew: it is still noted as held.
+func TestUnlockBesideANewLock(t *testing.T) {
+	r, _, _ := realPair(t, nil)
+	a := mkLeases(t, r, "w", false)
+	ino, errno := r.LibCreateFile(1, "f", []byte("x"))
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	seen, hear := make(chan struct{}), make(chan struct{})
+	a.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+		r, errno := send(q)
+		if q.Op == wire2.OUnlock && q.LockOwner == 1 {
+			close(seen)
+			<-hear
+		}
+		return r, errno
+	}
+	h := openH(t, a, ino)
+	if errno := h.Setlk(bg, 1, cellLock(3, fWrlck), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	done := make(chan syscall.Errno)
+	go func() { done <- h.Setlk(bg, 1, cellLock(3, fUnlck), 0) }()
+	<-seen
+	if errno := h.Setlk(bg, 1, cellLock(1, fWrlck), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	close(hear)
+	if errno := <-done; errno != 0 {
+		t.Fatal(errno)
+	}
+	if l := cellLock(3, fWrlck); len(a.hasLocked(lockKey{ino, 1, "p"}, int64(l.Start), int64(l.End+1))) != 1 {
+		t.Error("the new lock is not noted")
+	}
+	if w := a.writeLock(h); w == nil {
+		t.Error("a write is not one under the new lock")
+	}
+}
+
+// Many owners have something owed: one that cannot be settled holds up none of
+// the others, and past maxOwed nobody takes a new lock until the service
+// answers again.
+func TestManyOwnersOweSomething(t *testing.T) {
+	defer func(n int) { maxOwed = n }(maxOwed)
+	maxOwed = 300
+	r, _, _ := realPair(t, nil)
+	a := mkLeases(t, r, "w", false)
+	ino, errno := r.LibCreateFile(1, "f", []byte("x"))
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	var mute atomic.Bool
+	var sent atomic.Int64
+	a.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+		if q.Op == wire2.OLock {
+			sent.Add(1)
+		}
+		if mute.Load() || q.Op == wire2.OLockEnd && q.LockOwner == 7 {
+			return nil, syscall.ETIMEDOUT
+		}
+		return send(q)
+	}
+	at := func(owner int, typ uint32) *fuse.FileLock {
+		return &fuse.FileLock{Typ: typ, Start: uint64(owner * 10), End: uint64(owner*10 + 9)}
+	}
+	ask := func(owner int) syscall.Errno { return a.setlk(bg, ino, uint64(owner), at(owner, fWrlck), 0, false) }
+	if errno := ask(1000); errno != 0 {
+		t.Fatal(errno)
+	}
+	mute.Store(true)
+	for o := 1; o <= maxOwed; o++ {
+		if errno := ask(o); errno != syscall.ETIMEDOUT {
+			t.Fatalf("owner %d: %v", o, errno)
+		}
+	}
+	before := sent.Load()
+	if errno := ask(2000); errno != syscall.ENOLCK || sent.Load() != before {
+		t.Errorf("one more: %v, and %d requests sent; want ENOLCK and none", errno, sent.Load()-before)
+	}
+	mute.Store(false)
+	t0 := time.Now()
+	owed := func() int { a.locks.mu.Lock(); defer a.locks.mu.Unlock(); return len(a.locks.owed) }
+	for owed() > 1 && time.Since(t0) < 20*time.Second {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if d := time.Since(t0); owed() != 1 || d > 8*time.Second { // its waits are 5 s at most
+		t.Errorf("%d owners still wait after %v, want only the one without an answer", owed(), d)
+	}
+	if errno := ask(2000); errno != 0 {
+		t.Errorf("a lock after that: %v", errno)
+	}
+	if errno := a.setlk(bg, ino, 1000, at(1000, fUnlck), 0, false); errno != 0 {
+		t.Errorf("an unlock: %v", errno)
 	}
 }
 
