@@ -12,7 +12,9 @@
 //
 // One thing end() does right: a client in the middle of an upload gets a reset,
 // so it knows that nobody takes the rest. A client whose program has closed gets
-// that here too, but not before it has everything (`Talk`).
+// that here too, but not before it has everything (`Talk`). And if the program
+// itself broke off, its client gets what arrived and then a reset, never our end:
+// an answer that was cut short must not look like a whole one (`lost`).
 //
 // Whether a slow reader is still taking bytes only the kernel knows: they have
 // left this process, and no event tells when they arrive. Its table of
@@ -84,10 +86,10 @@ type Share = { sandbox: string; waiting: number; read: number };
 /** `left`: what the kernel still had to deliver when it was asked last, our end counts as a byte. `missed`: how many times in a
  *  row its table did not list the paused socket. `sent`: what was read for nobody since the end, `run`: what of it has not
  *  faded yet, `at`: when the last of it came. `enough`: with more than that sent, it is reset once no more than `flies` is left, as that is on its way for sure.
- *  `out`: our end is out. `late`: see `LATE`. */
-type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number; enough: number; flies: number; out?: boolean; late: number; talk?: Talk };
-/** Nobody takes what it sends: a reset is what it gets, and never a normal end. */
-const due = (w: Waiting) => w.sent > w.enough;
+ *  `out`: our end is out. `late`: see `LATE`. `lost`: see endAfterDelivery(). */
+type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number; enough: number; flies: number; out?: boolean; late: number; talk?: Talk; lost?: boolean };
+/** A reset is what it gets, and never a normal end: nobody takes what it sends, or what it got is not all. */
+const due = (w: Waiting) => w.lost || w.sent > w.enough;
 const waiting = new Map<Socket<any>, Waiting>(), paused = new Set<Socket<any>>(), shares = new Map<string, Share>();
 /** How many wait now. */
 export const endsWaiting = () => waiting.size;
@@ -136,7 +138,7 @@ function look() {
 /** See `SOON_MS`. It counts how often it came, not the time: so a moment in which this process did nothing at all cuts nobody off. */
 function hurry() {
   soon = undefined;
-  for (const w of waiting.values()) if (w.out && due(w)) { w.late++; soon ??= clock.later(hurry, SOON_MS); }
+  for (const w of waiting.values()) if (due(w)) { if (w.out) w.late++; soon ??= clock.later(hurry, SOON_MS); }
   check();
 }
 
@@ -178,7 +180,7 @@ async function ask() {
     const left = table.get(w.inode);
     // Not listed any more: the other side has closed and has everything, or has reset. A paused socket does not say so itself.
     w.missed = left === undefined && whole && paused.has(socket) ? w.missed + 1 : 0;
-    if (w.left === Infinity) {
+    if (w.left === Infinity && !w.lost) {
       if (left! <= FEW) w.flies = left!;
       else if (!w.enough) { w.enough = w.talk!.answer(); end(socket); }   // it has yet to read, so it may answer that
     }
@@ -243,22 +245,23 @@ function full(who: string) {
 
 /** End a socket that all bytes were written to. `sandbox` is the id of the sandbox it belongs to: the places and what may be
  *  read for nobody are shared out by it. `who` is the other side, for the log. `talk`: if that is a client whose program has
- *  closed. `behind`: if the last words of the program had to wait for it, so it has yet to read a lot. */
-export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS, talk, behind }: { stallMs?: number; maxMs?: number; talk?: Talk; behind?: boolean } = {}): Ending {
+ *  closed. `behind`: if the last words of the program had to wait for it, so it has yet to read a lot. `lost`: if they were not
+ *  all it had to say, or nobody knows. Then it gets everything there is and a reset. */
+export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS, talk, behind, lost }: { stallMs?: number; maxMs?: number; talk?: Talk; behind?: boolean; lost?: boolean } = {}): Ending {
   const began = clock.now(), of = shares.get(sandbox) ?? { sandbox, waiting: 0, read: 0 };
-  const answers = talk && (behind || !talk.uploads(began) && began - talk.saidAt <= QUIET_MS), little = talk && talk.said <= FEW;
+  const answers = talk && (behind || !talk.uploads(began) && began - talk.saidAt <= QUIET_MS), little = talk && talk.said <= FEW && !lost;
   if (little && !answers) try { socket.end(); } catch {}   // that little is on its way, and end() brings the reset if it sends on
   else if (waiting.size >= ENDING_MAX || of.waiting >= ENDING_MAX_EACH) {
     full(of.waiting >= ENDING_MAX_EACH ? `${of.waiting} sockets of sandbox ${sandbox}` : `${ENDING_MAX} sockets`);
-    close(socket);
+    if (lost) socket.terminate(); else close(socket);
   } else try {
-    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? talk.answer() : 0, flies: little ? Infinity : 0, late: 0, talk });
+    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? talk.answer() : 0, flies: little ? Infinity : 0, late: 0, talk, lost });
     of.waiting++;
     shares.set(sandbox, of);
     timer ??= clock.later(look, LOOK_MS);
     if (pays(of)) hold(socket); else socket.resume();
     // What a client has sent by now is read between these two turns, if its socket was paused.
-    if (talk) setImmediate(() => setImmediate(end, socket)); else end(socket);
+    if (lost) soon ??= clock.later(hurry, SOON_MS); else if (talk) setImmediate(() => setImmediate(end, socket)); else end(socket);
   } catch { close(socket); }
   return {
     drop({ byteLength }) {
@@ -272,7 +275,7 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
       if (w.run > EACH_AT_ONCE || pays(w.of)) hold(socket);
       if (!due(w)) return;
       if (w.left <= w.flies) return close(socket);
-      if (w.out) soon ??= clock.later(hurry, SOON_MS);
+      soon ??= clock.later(hurry, SOON_MS);
       if (askedAt === undefined && now >= askAt) check();   // has it got everything by now?
     },
     closed() { forget(socket); },

@@ -14,7 +14,7 @@ import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
 import { createWsBudget, type WsBudget } from '../../edge/src/wsBudget';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
 import { acceptFor } from '../../edge/src/guestWebSocket';
-import { ENDING_MAX_EACH, endsWaiting } from '../../edge/src/endSocket';
+import { ENDING_MAX_EACH, endsWaiting, undelivered } from '../../edge/src/endSocket';
 import { ciReceiveBuffer, slowLinkSendBuffer } from '../../edge/src/receiveBuffer.fixture';
 
 const cleanups: Array<() => void> = [];
@@ -398,19 +398,20 @@ for (const [who, reads, wait, then] of [
   if (!reads) expect((sent - before) / (performance.now() - t0)).toBeLessThan(100_000);   // bytes per ms
 }, 20_000);
 
-test('the player sees a normal end only when the guest closed; an edge that lost bytes, or died, is a reset', async () => {
-  const seen: string[] = [];
+test('the player sees a normal end only when the guest closed; an edge that lost bytes, or died, is a reset behind all that had come', async () => {
+  const seen: unknown[] = [];
   for (const end of [(ws: any) => ws.close(1000, 'guest closed'), (ws: any) => ws.close(1011, 'client not reading'), (ws: any) => ws.terminate()]) {
     const e = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(r, s) { s.upgrade(r); return undefined as any; }, websocket: { open(ws) { ws.send(new Uint8Array(3)); setTimeout(end, 50, ws); }, message() {} } });
     cleanups.push(() => e.stop(true));
     const publicPort = await freePort();
     await ingress([{ sbxId: 'sbx_a', port: 25565, publicPort }], `ws://127.0.0.1:${e.port}/`).refresh();
-    seen.push(await new Promise<string>((resolve, reject) => {
-      Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { data() {}, close(_s, err: any) { resolve(err ? err.code : 'normal end'); } } }).catch(reject);
+    seen.push(await new Promise((resolve, reject) => {
+      let got = 0;
+      Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { data(_s, b) { got += b.byteLength; }, close(_s, err: any) { resolve([got, err ? err.code : 'normal end']); } } }).catch(reject);
     }));
   }
-  expect(seen).toEqual(['normal end', 'ECONNRESET', 'ECONNRESET']);
-});
+  expect(seen).toEqual([[3, 'normal end'], [3, 'ECONNRESET'], [3, 'ECONNRESET']]);
+}, 20_000);   // where the kernel has no table of what is left, each reset takes 5 s
 
 test('a client that writes 8 MiB and closes at once: the guest still receives every byte', async () => {
   const body = pattern(8 << 20);
@@ -606,10 +607,40 @@ test('a client whose guest closes or crashes in the middle of an upload sees a r
   expect(seen.length).toBe(34);
 }, 20_000);
 
-test('a client that still says a little when its guest has said something and gone sees a normal end', async () => {
+test('a client that still says a little when its guest has said something and closed sees a normal end, but not if the guest has crashed', async () => {
   const seen = await goneEarly([['in crumbs', 9_000, 100]], [['', 'bye'], ['hello, ', 'bye']]);
-  expect(seen).toEqual(seen.map(({ name }) => ({ name, all: true, end: 'normal end' })));
+  expect(seen).toEqual(seen.map(({ name }) => ({ name, all: true, end: name.endsWith('crash') ? 'reset' : 'normal end' })));
 }, 20_000);
+
+// As without us. Else an answer that was cut short would look like a whole one.
+for (const [how, goes] of Object.entries<(guest: Socket<any>) => void>({ 'crashes in the middle of its answer': (s) => s.terminate(), 'has not read all of the request when it closes': (s) => s.end() })) {
+  test.skipIf(process.platform !== 'linux')(`a guest that ${how}: the client gets all that had left the guest, and then a reset`, async () => {
+    const seen = [];
+    for (const [size, ms] of [[3, 0], [20_000, 0], [1 << 20, 0], [1 << 20, 200]] as const) {
+      if (ms) lateTable(ms);
+      const answer = pattern(size), publicPort = await freePort(), heard: Uint8Array[] = []; let guest!: Socket<any>, cut = false, saw = '';
+      const g = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { open(s) { guest = s; s.pause(); s.write(answer); }, data() {} } }), e = edge(g.port);
+      cleanups.push(() => g.stop(true));
+      const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`);
+      await ing.refresh();
+      slowLinkSendBuffer(publicPort);   // so most of a long answer waits in the control plane
+      const client = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+        open(s) { ciReceiveBuffer(s); s.pause(); s.write('a request'); },
+        data(s, b) { heard.push(b.slice()); if (s.write('ok') < 0) cut = true; },   // if that is the first to meet the reset, close() has no error
+        close(_s, err) { saw = err || cut ? 'reset' : 'normal end'; },
+      } });
+      await until('the guest has the request', () => !!guest);
+      while (await undelivered(guest) !== 0) await Bun.sleep(5);
+      await Bun.sleep(100);
+      goes(guest);
+      await Bun.sleep(100);
+      client.resume();
+      await until('the client sees an end', () => saw !== '');
+      seen.push([size, ms, Bun.hash(concat(heard)) === Bun.hash(answer), saw]);
+    }
+    expect(seen).toEqual(seen.map(([size, ms]) => [size, ms, true, 'reset']));
+  }, 20_000);
+}
 
 // A request of 40,000 bytes, an answer, and what the client still says behind that: is its connection reset?
 test('a client that had just sent a lot and says one more word when its guest has closed gets a reset behind the answer, unless that was as long', async () => {

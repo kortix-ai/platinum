@@ -6,6 +6,7 @@
 // It plugs into the WebSocket proxy as a PreparedWsProxy (wsProxy.ts): the guest
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
+import { constants } from 'node:os';
 import type { Socket } from 'bun';
 import { endAfterDelivery, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
@@ -222,7 +223,17 @@ export function isTcpExposure(exposures: Record<string, unknown>, port: number):
   return (exposures[String(port)] as { protocol?: string } | undefined)?.protocol === 'tcp';
 }
 
-type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean };
+/** `reset`: see `write`. */
+type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean; reset?: boolean };
+
+/** Writes what the guest takes, and returns how much that is. A guest that was reset has not said all it had to say. The kernel
+ *  tells that once, to whoever comes first: to close(), or to a write, and only a negative number says it then (Bun 1.4.2; -1 is
+ *  a socket that is closed). `EPIPE`: the guest had ended normally before, so all it said is here. */
+function write(guest: Socket<GuestState>, bytes: Uint8Array | string): number {
+  const n = guest.write(bytes);
+  if (n < -1 && n !== -constants.errno.EPIPE) guest.data.reset = true;
+  return Math.max(n, 0);
+}
 
 export function prepareTcpTunnel(
   target: TcpTunnelTarget,
@@ -266,7 +277,7 @@ export function prepareTcpTunnel(
           settled = true;
           // Read nothing until the client is attached: the kernel keeps the guest's first bytes.
           guest.pause();
-          if (opts.proxyLine) guest.write(opts.proxyLine);
+          if (opts.proxyLine) write(guest, opts.proxyLine);
           // The client finished: hand the guest what is still queued, then end.
           // Only `drain` ends a guest with bytes queued, and the client's
           // admission slot is already released (wsProxy close), so a guest that
@@ -285,9 +296,9 @@ export function prepareTcpTunnel(
           const writeToGuest = (bytes: Uint8Array) => {
             const st = guest.data;
             if (st.queue.length === 0) {
-              const n = guest.write(bytes);
+              const n = write(guest, bytes);
               if (n >= bytes.byteLength) return;
-              bytes = bytes.subarray(Math.max(n, 0));
+              bytes = bytes.subarray(n);
             }
             if (!charge(bytes.byteLength)) {
               log(`[edge-tcp] sandbox ${sandboxKey || '?'} is over its memory budget — closing`);
@@ -332,16 +343,17 @@ export function prepareTcpTunnel(
           const st = guest.data;
           while (st.queue.length) {
             const head = st.queue[0]!;
-            const n = guest.write(head);
-            if (n < head.byteLength) { const w = Math.max(n, 0); st.queue[0] = head.subarray(w); st.queued -= w; uncharge(w); return; }
+            const n = write(guest, head);
+            if (n < head.byteLength) { st.queue[0] = head.subarray(n); st.queued -= n; uncharge(n); return; }
             st.queue.shift(); st.queued -= head.byteLength; uncharge(head.byteLength);
           }
           if (st.ending) finish(guest);
         },
-        close(guest) {
+        close(guest, e?: Error & { code?: string }) {
           guestEnd?.closed();
           if (linger) clearTimeout(linger);
-          guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed');
+          guest.data.queue = []; guest.data.queued = 0; uncharge(charged);   // for good: Bun brings no message of a client that was closed
+          if (guest.data.reset || e && e.code !== 'EPIPE') endClient(1011, 'guest reset'); else endClient(1000, 'guest closed');
         },
         error(_guest, e) { endClient(1011, `guest error: ${e?.message ?? e}`); },
         connectError(_guest, e) {
