@@ -9,24 +9,37 @@
 //
 // Every check runs a real process against a database that refuses connections (127.0.0.1:1): the floor's line
 // is printed when it starts, before any statement, so no database is needed to see whether it did.
-import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { afterAll, describe, expect, test } from 'bun:test';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const API = join(import.meta.dir, '../..');
 const REPO = join(API, '../..');
 const FLOOR_LINE = '[db] pool floor';
+/** What db/client.ts prints on import, before any statement: proof the script reached it. */
+const CLIENT_LINE = '[db] prepared statements';
 
-/** The API's node.env as the us-east control plane carries it, on a database nobody answers. */
+const dirs: string[] = [];
+afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+
+/**
+ * The API's node.env as the us-east control plane carries it, on a database nobody answers. systemctl is a stub
+ * that does nothing: cas-sweep-tick starts the cas-gc unit inside its hour, and a test must never start a sweep.
+ */
 function scriptEnv(extra: Record<string, string> = {}): Record<string, string> {
   const work = mkdtempSync(join(tmpdir(), 'pool-floor-'));
+  dirs.push(work);
+  const bin = join(work, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'systemctl'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(bin, 'systemctl'), 0o755);
   return {
-    PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? work, TMPDIR: work,
+    PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: work, TMPDIR: work,
     DATABASE_URL: 'postgres://nobody:nothing@127.0.0.1:1/none',
     PT_DB_POOL_MIN: '16', PT_DB_POOL_MAX: '16', PT_DB_POOL_MONITOR: '0',
     // Where the sweeps keep state: a scratch directory, never the box's /var/lib.
-    STATE_DIRECTORY: work, PT_CAS_GC_STATE_FILE: join(work, 'cas-gc-state.json'),
+    STATE_DIRECTORY: work, PT_CAS_GC_STATE_FILE: join(work, 'cas-gc-state.json'), PT_CAS_GC_ENABLED: '0',
     ...extra,
   };
 }
@@ -57,6 +70,7 @@ describe('db/client', () => {
 
   test('the server starts it: startPoolFloor() warms PT_DB_POOL_MIN connections', async () => {
     const out = await run(importClient('c.startPoolFloor(); c.startPoolFloor();'), scriptEnv());
+    expect(out).toContain('IMPORTED');
     expect(out).toContain(`${FLOOR_LINE} 16 (PT_DB_POOL_MIN)`);
     // Once, however often it is called.
     expect(out.split(FLOOR_LINE).length - 1).toBe(1);
@@ -72,6 +86,20 @@ describe('db/client', () => {
     expect(budget(capped)).toBeDefined();
     expect(budget(capped)).toBe(budget(uncapped));
   }, 60_000);
+
+  test('the API server ignores PT_DB_SCRIPT_POOL_MAX, so a copy in node.env cannot shrink its pools', async () => {
+    // An entrypoint at <dir>/src/server.ts is what Bun.main reads for the server unit (bun run src/server.ts).
+    const env = scriptEnv({ PT_DB_SCRIPT_POOL_MAX: '4' });
+    mkdirSync(join(env.TMPDIR!, 'src'));
+    const main = join(env.TMPDIR!, 'src', 'server.ts');
+    writeFileSync(main, `await import(${JSON.stringify(join(API, 'src/db/client.ts'))});
+      const p = await import(${JSON.stringify(join(API, 'src/db/poolSize.ts'))});
+      console.log('IMPORTED request_max=' + p.requestPoolMax() + ' ');
+      process.exit(0);`);
+    const out = await run([main], env);
+    expect(out).toContain('IMPORTED request_max=16 ');
+    expect(out).toContain('PT_DB_SCRIPT_POOL_MAX=4 is in the API server\'s environment: ignored');
+  }, 60_000);
 });
 
 // Every bun script a unit on the control plane runs with node.env: the systemd units, and deploy-bundle.sh's
@@ -82,7 +110,7 @@ function scriptUnits(): Array<{ unit: string; script: string; text: string }> {
   for (const f of readdirSync(dir).filter((n) => n.endsWith('.service'))) {
     const text = readFileSync(join(dir, f), 'utf8');
     if (!/^EnvironmentFile=-?\/etc\/platinum\/node\.env$/m.test(text)) continue;
-    const m = text.match(/^ExecStart=.*\bbun (?:run )?(\S+\.ts)\s*$/m);
+    const m = text.match(/^ExecStart=.*\bbun (?:run )?(?:--?\S+ )*(\S+\.ts)\s*$/m);
     if (m) out.push({ unit: f, script: m[1]!, text });
   }
   const bundle = readFileSync(join(REPO, 'infra/deploy-bundle.sh'), 'utf8');
@@ -113,6 +141,11 @@ describe('the control plane\'s script units', () => {
   test('none of them starts a pool floor, run as the unit runs it with the API\'s node.env', async () => {
     const outs = await Promise.all(scripts.map(async (u) => ({ script: u.script, out: await run([u.script], scriptEnv()) })));
     for (const { script, out } of outs) expect({ script, floor: out.includes(FLOOR_LINE) }).toEqual({ script, floor: false });
+    // Not vacuous: these load db/client before they meet the dead database, so a floor started on import would show.
+    const loadsClient = ['scripts/alert-cron.ts', 'scripts/vol-sweep.ts', 'scripts/cas-sweep.ts', 'scripts/prebuild-browser-templates.ts'];
+    for (const { script, out } of outs.filter((o) => loadsClient.includes(o.script))) {
+      expect({ script, loaded: out.includes(CLIENT_LINE) }).toEqual({ script, loaded: true });
+    }
   }, 120_000);
 
   test('only the server, and the harnesses that stand in for it, call startPoolFloor', () => {

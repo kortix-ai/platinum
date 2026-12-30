@@ -59,13 +59,20 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //
 // A SCRIPT'S POOLS. PT_DB_SCRIPT_POOL_MAX caps the request and control pools of
 // a process that is not the API server: the script units (infra/systemd:
-// alert-cron, vol-sweep, cas-gc; deploy-bundle.sh's template prebuild) set it.
-// They load node.env, which sizes the API (PT_DB_POOL_MAX 12-24 on us-east), and
-// a script's pools have no reason to grow that far on a database that 100
-// connections serve. Its own variable, not PT_DB_POOL_MAX overridden: alert-cron
-// reads PT_DB_POOL_MAX to size db_conn_leak's threshold (db/poolSize.ts
-// controlPlaneDbConnections), so it must still read the API's number.
-const scriptPoolMax = Math.max(0, parseInt(process.env.PT_DB_SCRIPT_POOL_MAX ?? '0') || 0);
+// alert-cron, vol-sweep, cas-gc and its tick; deploy-bundle.sh's template
+// prebuild and telemetry schema steps) set it. They load node.env, which sizes
+// the API (PT_DB_POOL_MAX 12-24 on us-east), and a script's pools have no reason
+// to grow that far on a database that 100 connections serve. Its own variable,
+// not PT_DB_POOL_MAX overridden: alert-cron reads PT_DB_POOL_MAX to size
+// db_conn_leak's threshold (db/poolSize.ts controlPlaneDbConnections), so it
+// must still read the API's number. The API server ignores it (Bun.main is
+// src/server.ts), so a copy that lands in node.env cannot shrink the API's pools.
+const serverMain = /[\\/]src[\\/]server\.ts$/.test(Bun.main);
+const scriptPoolMaxSet = Math.max(0, parseInt(process.env.PT_DB_SCRIPT_POOL_MAX ?? '0') || 0);
+if (serverMain && scriptPoolMaxSet > 0) {
+  console.error(`[db] PT_DB_SCRIPT_POOL_MAX=${scriptPoolMaxSet} is in the API server's environment: ignored. It caps script units only; set it in their unit files, never in /etc/platinum.env or node.env`);
+}
+const scriptPoolMax = serverMain ? 0 : scriptPoolMaxSet;
 const capForScript = (n: number) => (scriptPoolMax > 0 ? Math.min(n, scriptPoolMax) : n);
 const poolRequested = capForScript(parseInt(process.env.PT_DB_POOL_MAX ?? '8'));
 
@@ -433,7 +440,8 @@ export function syncBackgroundPool(on: boolean): void {
 // start on import, so every script that imports this module held the API's
 // floor too, from node.env, whatever its own work needed. Prod us-east
 // 2026-12-29 22:02:19Z: alert-cron and vol-sweep started in the same second,
-// each opened PT_DB_POOL_MIN (16 on the NYC control plane, 12 on Ashburn), and
+// each opened PT_DB_POOL_MIN (16 on the NYC control plane; 12 on Ashburn, whose
+// alert-cron and vol-sweep journals logged "pool floor 12" every run), and
 // the regional database (max_connections 100, ~45 in normal use) refused a
 // status sample: "remaining connection slots are reserved for roles ...". A
 // script's pool opens what its statements use and closes it after idle_timeout.
