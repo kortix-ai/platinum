@@ -77,6 +77,17 @@ func (fd *fileData) spanFull(i int) bool {
 	return len(ss) == 1 && ss[0].a == 0 && ss[0].b >= l
 }
 
+// unfill: only the ranges this mount wrote are right in the cache's chunk i, the
+// rest is the version's (fill). An upload of it made ahead (wbehind.go) holds what
+// the rest was before. fd.mu held.
+func (fd *fileData) unfill(i int) {
+	if fd.unfilled == nil {
+		fd.unfilled = map[int]bool{}
+	}
+	fd.unfilled[i] = true
+	delete(fd.pre, i)
+}
+
 // noteWrite records a write (or truncate) of chunks [i0, i1]. fd.mu held.
 func (fd *fileData) noteWrite(i0, i1 int) {
 	fd.wseq++
@@ -607,10 +618,7 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 				fd.known[i] = names[i] // the version names exactly these bytes
 			}
 		} else if !full[i] {
-			if fd.unfilled == nil {
-				fd.unfilled = map[int]bool{}
-			}
-			fd.unfilled[i] = true // written again meanwhile: only the new ranges are ours
+			fd.unfill(i) // written again meanwhile: only the new ranges are ours
 		}
 	}
 	c.stats.publishes.Add(1)
@@ -640,10 +648,7 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 		c.notif.content(fd.ino)
 		for i := range fd.dirty {
 			if !fd.spanFull(i) {
-				if fd.unfilled == nil {
-					fd.unfilled = map[int]bool{}
-				}
-				fd.unfilled[i] = true
+				fd.unfill(i)
 			}
 		}
 	}
@@ -682,10 +687,8 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 				if fd.holes == nil {
 					fd.holes = map[int]bool{}
 				}
-				if fd.unfilled == nil {
-					fd.unfilled = map[int]bool{}
-				}
-				fd.dirty[i], fd.holes[i], fd.unfilled[i] = true, true, true
+				fd.dirty[i], fd.holes[i] = true, true
+				fd.unfill(i)
 			}
 		}
 	}

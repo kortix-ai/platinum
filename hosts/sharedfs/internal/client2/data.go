@@ -1049,11 +1049,8 @@ func (fd *fileData) writeLockedL(data []byte, off int64, counted, lazy bool) (in
 	if end > fd.size {
 		fd.size = end
 	}
-	if len(later) > 0 && fd.unfilled == nil {
-		fd.unfilled = map[int]bool{}
-	}
 	for _, i := range later {
-		fd.unfilled[i] = true
+		fd.unfill(i)
 	}
 	for i := i0; i <= i1; i++ {
 		if fd.unfilled[i] && fd.spanFull(i) {
@@ -1656,9 +1653,6 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 	if size > in.Size && in.Size%cs != 0 {
 		theirs-- // their last one goes on with zeros
 	}
-	if fd.unfilled == nil {
-		fd.unfilled = map[int]bool{}
-	}
 	if fd.holes == nil {
 		fd.holes = map[int]bool{}
 	}
@@ -1668,8 +1662,7 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 		switch {
 		case int64(i)*cs < size && fd.dirty[i] && !fd.holes[i]:
 			if !fd.spanFull(i) && !(fd.shasKnown && same(i)) {
-				fd.unfilled[i] = true
-				delete(fd.pre, i) // its write-behind upload holds the bytes before
+				fd.unfill(i)
 			}
 			continue
 		case i < theirs || int64(i)*cs >= size:
@@ -1678,7 +1671,8 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 			delete(fd.holes, i)
 			delete(fd.unfilled, i)
 		default:
-			fd.dirty[i], fd.holes[i], fd.unfilled[i] = true, true, true
+			fd.dirty[i], fd.holes[i] = true, true
+			fd.unfill(i)
 		}
 		delete(fd.spans, i)
 		delete(fd.pre, i)

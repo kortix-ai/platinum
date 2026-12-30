@@ -236,3 +236,31 @@ func TestCutByAnotherWhileASaveHasNoAnswer(t *testing.T) {
 		}
 	}
 }
+
+// A write that reaches the end of the file is uploaded ahead, with the rest of its
+// piece as the cache has it. If an earlier save is settled only then, the other
+// sandbox's bytes in that piece are in the version, not in the upload: a save under
+// a lease, which names whole pieces, does not name the upload.
+func TestUploadAheadOfALateAnswer(t *testing.T) {
+	for _, first := range []int64{3000, 2*cs + 3000} { // the save without an answer: in another piece, in the same
+		for _, refused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("first save at %d, refused %v", first, refused), func(t *testing.T) {
+				tr := newTruth(t, true)
+				if _, err := tr.run([]step{
+					{who: 1, do: "write", n: 3*cs + 5000},
+					{who: 1, do: "save"},
+					{do: "read", n: 1 << 30},
+					{do: "write", off: first, n: 60},
+					{do: "save", failAt: 1, refused: refused},
+					{who: 1, do: "write", off: 2 * cs, n: 100},
+					{who: 1, do: "save"},
+					{do: "write", off: 3*cs - 50, n: 5050},
+					{do: "lease"},
+					{do: "save"},
+				}); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+}
