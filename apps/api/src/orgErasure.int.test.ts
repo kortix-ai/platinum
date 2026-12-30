@@ -131,6 +131,8 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
   await pg`INSERT INTO app_sites (id, app_id, org_id) VALUES (${'site_' + orgId}, ${'app_' + orgId}, ${orgId})`;
   await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind) VALUES (${'ale_' + orgId}, ${'app_' + orgId}, ${orgId}, 'app_down')`;
   await pg`INSERT INTO app_alert_state (app_id, org_id, kind, state, since) VALUES (${'app_' + orgId}, ${orgId}, 'app_down', 'bad', now())`;
+  await pg`INSERT INTO app_crons (id, app_id, org_id, name, schedule, command) VALUES (${'crn_' + orgId}, ${'app_' + orgId}, ${orgId}, 'nightly', '0 0 * * *', '["true"]'::jsonb)`;
+  await pg`INSERT INTO app_cron_runs (id, cron_id, app_id, org_id, status, scheduled_at, timeout_s, output) VALUES (${'crr_' + orgId}, ${'crn_' + orgId}, ${'app_' + orgId}, ${orgId}, 'succeeded', now(), 300, 'sent 12 mails')`;
   await pg`INSERT INTO app_pull_requests (org_id, repository_id, number, installation_id) VALUES (${orgId}, 700, 1, 90)`;
   await pg`INSERT INTO app_projects (id, org_id, name) VALUES (${'prj_' + orgId}, ${orgId}, 'shop')`;
   await pg`INSERT INTO app_log_targets (id, org_id, slot, format, host, secret_enc) VALUES (${'alt_' + orgId}, ${orgId}, 1, 'jsonl', 'logs.example.test', '{"v": 2, "n": "x", "c": "x"}'::jsonb)`;
@@ -239,7 +241,7 @@ afterAll(async () => {
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${s.sandboxes})`;
       for (const t of ['sandbox_secret_bindings', 'sandbox_schedules', 'browser_recordings', 'browsers', 'orphan_backups',
                        'runner_installations', 'api_keys', 'webhook_deliveries', 'webhooks', 'agent_profiles', 'oidc_trusts', 'apps',
-                       'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'app_projects', 'app_log_targets', 'app_log_target_state', 'git_connections', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
+                       'app_sites', 'app_alert_events', 'app_alert_state', 'app_crons', 'app_cron_runs', 'app_pull_requests', 'app_projects', 'app_log_targets', 'app_log_target_state', 'git_connections', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
         await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [s.orgId]);
       }
       for (const t of ['app_vms', 'app_runtime']) await pg.unsafe(`DELETE FROM ${t} WHERE app_id = $1`, ['app_' + s.orgId]);
@@ -272,7 +274,7 @@ describe('org erasure (DPA Section 6)', () => {
       const inv = before[s.orgId];
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
                        'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'agent_profiles', 'oidc_trusts',
-                       'apps', 'app_deployments', 'app_vms', 'app_runtime', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'app_projects', 'app_log_targets', 'app_log_target_state', 'git_connections', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
+                       'apps', 'app_deployments', 'app_vms', 'app_runtime', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_crons', 'app_cron_runs', 'app_pull_requests', 'app_projects', 'app_log_targets', 'app_log_target_state', 'git_connections', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
                        'bauth_oauth_client', ...SIGN_INS, 'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
       }

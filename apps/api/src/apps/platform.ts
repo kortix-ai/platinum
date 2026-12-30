@@ -18,7 +18,7 @@ import type { RecordOwner } from '../api/sandboxes';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
 import { inGlobalHalf } from '../db/global';
-import { appDeployments, appVms, gitConnections, isSite } from './schema';
+import { appCronRuns, appDeployments, appVms, gitConnections, isSite } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { agentInfo, isUnknownOpError, pingInvm, procList, procLogs, procStart } from '../invmAgent';
@@ -44,7 +44,7 @@ import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
-import type { AppRow, DeploymentRow } from './state';
+import type { AppRow, CronRunRow, DeploymentRow } from './state';
 import { portVars } from './ports';
 import { traceVars } from './traceVars';
 import { firstVmId, type VmRow } from './vms';
@@ -190,13 +190,22 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
   };
 }
 
+/**
+ * The VM of a cron job's run: as a release command's, of the live release. It lives past a boot
+ * (apps/cron.ts CRON.bootMaxMs, 10 minutes) and the job's own time limit; the runner deletes it itself.
+ */
+export function cronVmCreateBody(app: Pick<AppRow, 'id' | 'slug'>, d: DeploymentRow, cfg: ReleaseConfig, run: Pick<CronRunRow, 'cronId' | 'timeoutS'>): Record<string, unknown> {
+  return { ...releaseVmCreateBody(app, d, cfg), ttl_seconds: run.timeoutS + 15 * 60, metadata: { app_id: app.id, app_cron: run.cronId } };
+}
+
 /** The body of a VM that serves, told where its traces go. A release command's VM is not: it has no row, so no key. */
 const withTraceVars = (body: Record<string, unknown>, cfg: ReleaseConfig, vmId: string): Record<string, unknown> =>
   (cfg.traces_to ? { ...body, envVars: { ...traceVars(cfg.traces_to, vmId), ...body.envVars as Record<string, string> } } : body);
 
-/** The release this VM is of: its command's or its first, which it names itself, or any that a row of app_vms gives it. */
+/** The release this VM is of: its command's or its first, which it names itself, or any that a row of app_vms or a cron job's run gives it. */
 const vmOfRelease = (sandboxId: string): SQL =>
-  sql`(${appDeployments.sandboxId} = ${sandboxId} OR ${appDeployments.releaseSandboxId} = ${sandboxId} OR ${appDeployments.id} = (SELECT v.deployment_id FROM app_vms v WHERE v.sandbox_id = ${sandboxId}))`;
+  sql`(${appDeployments.sandboxId} = ${sandboxId} OR ${appDeployments.releaseSandboxId} = ${sandboxId} OR ${appDeployments.id} = (SELECT v.deployment_id FROM app_vms v WHERE v.sandbox_id = ${sandboxId})
+    OR ${appDeployments.id} = (SELECT r.deployment_id FROM app_cron_runs r WHERE r.sandbox_id = ${sandboxId} LIMIT 1))`;
 
 /**
  * The app whose release made this sandbox, or null. Asked of its deployments
@@ -218,11 +227,17 @@ export async function appOfVm(s: { id: string; orgId: string; templateId: string
  * and one that comes late makes nothing: to a release it no longer holds, or
  * that has ended or been given back, or where `record` says the VM is not wanted.
  */
-async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
-  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner;
-}): Promise<string> {
+const makeVm = (app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: NewVm): Promise<string> =>
+  bootVm(app, releaseAuth(d, cfg), { ...vm, record: async (tx, sandboxId) => {
+    const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
+    return !!held && vm.record(tx, sandboxId);
+  } });
+
+type NewVm = { key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner };
+/** Make a VM of the app, or find the one made under `key`. Nothing is made where `record`, in the transaction that makes it, says no. */
+async function bootVm(app: AppRow, auth: AuthCtx, vm: NewVm): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
-  const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
+  const r = await loopback(sandboxesRoute, auth, 'POST', '/', {
     headers: { 'idempotency-key': vm.key },
     body: vm.body,
     vars: {
@@ -233,10 +248,7 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
       appMarks: chargedTo(app),
       // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
       noRoomAuditId: `aud_${vm.key}`,
-      recordOwner: (async (tx, sandboxId) => {
-        const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
-        return !!held && vm.record(tx, sandboxId);
-      }) satisfies RecordOwner,
+      recordOwner: vm.record,
     },
   });
   if (r.body?.code === 'owner_gone') throw new VmNotWanted();
@@ -439,6 +451,14 @@ export const platform = {
     return makeVm(app, d, cfg, { key: releaseVmKey(d), body: releaseVmCreateBody(app, d, cfg), refusedAs: 'release_failed', record: async (tx, sandboxId) =>
       (await tx.update(appDeployments).set({ releaseSandboxId: sandboxId })
         .where(and(eq(appDeployments.id, d.id), isNull(appDeployments.releaseSandboxId), isNull(appDeployments.releaseSentAt))).returning({ id: appDeployments.id })).length > 0,
+    });
+  },
+
+  /** Boot the VM of a cron job's run, or find the one already booted. The run names it from the moment it exists, and none is made for one that is over. */
+  createCronVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, run: CronRunRow, by: string | null): Promise<string> {
+    return bootVm(app, releaseAuth({ ...d, createdBy: by }, cfg), { key: `app-cron-${run.id}`, body: cronVmCreateBody(app, d, cfg, run), refusedAs: 'boot_failed', record: async (tx, sandboxId) =>
+      (await tx.update(appCronRuns).set({ sandboxId })
+        .where(and(eq(appCronRuns.id, run.id), eq(appCronRuns.status, 'running'), isNull(appCronRuns.sandboxId))).returning({ id: appCronRuns.id })).length > 0,
     });
   },
 

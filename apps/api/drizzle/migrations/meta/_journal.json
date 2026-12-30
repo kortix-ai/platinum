@@ -2073,6 +2073,13 @@
       "when": 1798545383398,
       "tag": "0307_app_autoscale",
       "breakpoints": true
+    },
+    {
+      "idx": 308,
+      "version": "7",
+      "when": 1798545443398,
+      "tag": "0308_app_crons",
+      "breakpoints": true
     }
   ]
 }

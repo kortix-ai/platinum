@@ -154,6 +154,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'app_alert_events', 'app_alert_state',
   // how each box of the region does with a target of log lines
   'app_log_target_state',
+  // an app's cron jobs and their runs: each run is a VM of a release
+  'app_crons', 'app_cron_runs',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
   // a browser's CAPTCHA solves: with the browser, and with the billing_events they charge
