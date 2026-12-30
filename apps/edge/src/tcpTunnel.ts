@@ -7,7 +7,7 @@
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
 import type { Socket } from 'bun';
-import { endAfterDelivery, type Ending } from './endSocket';
+import { endAfterDelivery, unfinished, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import { enqueue, type WsBudget } from './wsBudget';
 
@@ -255,6 +255,9 @@ export function prepareTcpTunnel(
       socket: {
         open(guest) {
           settled = true;
+          // Only what a client that finished has left with the kernel arrives without this process. Every other stream breaks off here.
+          // The client first: the reset is reported as the guest's close at once, and that would be a normal end for the client.
+          unfinished.set(guest, () => { if (!guestEnd || guest.data.queued) { endClient(1012, 'edge restarting'); guest.terminate(); } });
           // Read nothing until the client is attached: the kernel keeps the guest's first bytes.
           guest.pause();
           if (opts.proxyLine) guest.write(opts.proxyLine);
@@ -320,6 +323,7 @@ export function prepareTcpTunnel(
           guestEnd?.written();
         },
         close(guest) {
+          unfinished.delete(guest);
           guestEnd?.closed();
           guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed');
         },

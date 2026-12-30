@@ -50,8 +50,15 @@ export const PAUSED_MAX = 64;
  *  all that is read past `ALL_AT_ONCE`. */
 export const STEP_MS = PAUSE_MS / PAUSED_MAX, READ_MAX = 512 << 10;
 
-/** Tests put their own here. */
-export const clock = { now: () => performance.now(), later: (run: () => void, ms: number): unknown => setTimeout(run, ms) };
+/** Tests put their own here. No timer keeps the process alive: a socket that waits does that itself. */
+export const clock = { now: () => performance.now(), later: (run: () => void, ms: number): unknown => setTimeout(run, ms).unref() };
+
+/** How to break off each connection that is open. When this process exits, the kernel closes its sockets, and that looks like a
+ *  normal end to the other side: a stream that is not complete by then has to be reset. The owner of a socket puts it in here
+ *  when it opens, and takes it out when it has closed. */
+export const unfinished = new Map<Socket<any>, () => void>();
+/** The last thing to do before the exit. */
+export function breakOff() { for (const reset of unfinished.values()) try { reset(); } catch {} }
 
 /** What the socket's own `data`, `drain` and `close` handlers have to call from now on. `written`: its queue is empty. */
 export type Ending = { drop(bytes: Uint8Array): void; written(): void; closed(): void };

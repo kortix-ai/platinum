@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CP_TLS_NAME, loadOrMakeIdentity } from './cpTls';
-import { ALL_AT_ONCE, endAfterDelivery, ENDING_MAX_EACH, endsWaiting } from './endSocket';
+import { ALL_AT_ONCE, endAfterDelivery, ENDING_MAX_EACH, endsWaiting, unfinished } from './endSocket';
 import {
   prepareGuestWebSocket, handshakeRequest, acceptFor, ServerFrameReader, encodeClientFrame, closePayload,
   type GuestWsTarget, type FrameEvent,
@@ -353,7 +353,7 @@ function clientFrames(wire: Uint8Array) {
 // What a client sent just before it left is still on its way when the edge ends the guest's connection. Linux throws it
 // away if the guest says something then, unless the edge reads on.
 for (const tls of [false, true]) test.skipIf(process.platform !== 'linux')(`a client that sends and leaves${tls ? ', over TLS' : ''}: a guest that answers while it reads gets every message, the close, and a normal end`, async () => {
-  const messages = Array.from({ length: 64 }, () => crypto.getRandomValues(new Uint8Array(64 * 1024))), others = endsWaiting(), got: Uint8Array[] = [];
+  const messages = Array.from({ length: 64 }, () => crypto.getRandomValues(new Uint8Array(64 * 1024))), others = endsWaiting(), open = unfinished.size, got: Uint8Array[] = [];
   let end = '';
   const { leg, guest, budget, client, p } = await lateGuest(tls, {
     data(s, b) { got.push(b.slice()); s.write(frame(1, 'ok')); },
@@ -367,6 +367,7 @@ for (const tls of [false, true]) test.skipIf(process.platform !== 'linux')(`a cl
     expect(frames.map((f) => said(f.opcode, f.payload))).toEqual([...messages.map((m) => said(2, m)), said(8, closePayload(1000, 'client closed'))]);
     expect({ end, held: budget.diagnostics().heldBytes }).toEqual({ end: 'normal', held: 0 });
     expect(endsWaiting()).toBeLessThanOrEqual(others);   // the guest has closed, so nothing waits for it any more
+    expect(unfinished.size).toBeLessThanOrEqual(open);
   } finally { guest.stop(true); }
 });
 

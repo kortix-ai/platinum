@@ -16,6 +16,7 @@ import { gatePreviewRequest } from './previewGate';
 import { closeRevokedGrants, makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { PREVIEW_WS_SERVE_LIMITS } from './guestWebSocket';
 import { forwardWithWakeRetry, dialWithWakeRetry } from './wakeRetry';
+import { breakOff } from './endSocket';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEOUT_MS, EDGE_RESPONSE_IDLE_MS, EDGE_DRAIN_IDLE_TIMEOUT_S } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -465,8 +466,10 @@ if (directTcp) {
 
 // Drain buffered error events on shutdown, then exit (edge has no other
 // graceful-shutdown path; default signal handling would exit immediately).
+// Connections go on meanwhile. What they have not delivered by then is lost,
+// and both sides must see that: the exit alone looks like a normal end.
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, async () => { await flushSentry(); process.exit(0); });
+  process.on(sig, async () => { await flushSentry(); breakOff(); process.exit(0); });
 }
 
 // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused

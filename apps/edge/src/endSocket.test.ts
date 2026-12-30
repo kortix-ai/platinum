@@ -610,3 +610,19 @@ onLinux('a table that never comes: the limits hold without it', async () => {
   expect(read).toHaveBeenCalledTimes(1);
   expect(warn.mock.calls.flat().join()).toMatch(/sandbox a, reader: closed with an unknown number of bytes not delivered yet, 6 s after the last progress/);
 });
+
+// Its timers go on until a GiB that it has read for nobody has faded: 16 s.
+const idle = `
+import { endAfterDelivery } from './endSocket.ts';
+const program = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data(s) { s.end(); } } });
+let end;
+await Bun.connect({ hostname: '127.0.0.1', port: program.port, socket: {
+  open(s) { s.write('abc'); end = endAfterDelivery(s, 'a', 'reader'); end.drop({ byteLength: 1 << 30 }); },
+  data() {}, close() { end.closed(); program.stop(); },
+} });
+`;
+test('no timer keeps a process alive that has nothing else to do', async () => {
+  const child = Bun.spawn([process.execPath, '-e', idle], { cwd: import.meta.dir, stdout: 'inherit', stderr: 'inherit' });
+  cleanups.push(() => child.kill());
+  expect(await child.exited).toBe(0);
+}, 10_000);

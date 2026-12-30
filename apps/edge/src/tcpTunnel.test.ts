@@ -3,7 +3,7 @@
 // bytes reach a slow guest before the guest socket ends.
 import { test, expect, afterEach, describe } from 'bun:test';
 import type { ServerWebSocket, Socket } from 'bun';
-import { ENDING_MAX_EACH, endsWaiting } from './endSocket';
+import { ENDING_MAX_EACH, endsWaiting, unfinished } from './endSocket';
 import { isTcpExposure, isTcpTunnelRequest, makeTcpClaimVerifier, prepareTcpTunnel, proxyV1Line, signProxyClaim, signTcpClaim, trustedProxyV1Line, PROXY_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { PREVIEW_WS_BACKPRESSURE_BYTES, PREVIEW_WS_SERVE_LIMITS, prepareGuestWebSocket } from './guestWebSocket';
 import { callsTo, ciReceiveBuffer, slowLinkSendBuffer, smallSendBuffer } from './receiveBuffer.fixture';
@@ -38,7 +38,7 @@ test('a guest that is not listening rejects before the edge would answer 101', a
 
 // Local connections have the CI machines' receive buffer here, so that the 4 MiB are not simply with the guest's kernel already.
 test('the PROXY line comes first, then client bytes, and a client close still delivers its tail to a slow guest that answers', async () => {
-  const chunks: Uint8Array[] = []; let ended = false;
+  const chunks: Uint8Array[] = [], open = unfinished.size; let ended = false;
   const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: {
     open(s) { ciReceiveBuffer(s); s.pause(); setTimeout(() => s.resume(), 500); },
     data(s, b) { chunks.push(b.slice()); s.write('ok'); },
@@ -59,6 +59,7 @@ test('the PROXY line comes first, then client bytes, and a client close still de
   expect(ended).toBe(true);
   for (let i = 0; i < 40 && endsWaiting(); i++) await Bun.sleep(25);
   expect(endsWaiting()).toBe(0);   // the guest has closed, so nothing waits for it any more
+  expect(unfinished.size).toBeLessThanOrEqual(open);
 });
 
 test.skipIf(process.platform !== 'linux')('tunnels to two ports of a sandbox share its places among those that wait for their end', async () => {

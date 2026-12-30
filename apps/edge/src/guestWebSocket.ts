@@ -35,7 +35,7 @@
 // the edge answers its own client 101, so a guest that refuses is a 502.
 import type { Socket } from 'bun';
 import { createHash, randomBytes } from 'node:crypto';
-import { endAfterDelivery, END_STALL_MS, type Ending } from './endSocket';
+import { endAfterDelivery, END_STALL_MS, unfinished, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import { enqueue, type WsBudget } from './wsBudget';
 
@@ -669,6 +669,7 @@ export function prepareGuestWebSocket(
         open(g) {
           guest = g;
           if (settled) { g.terminate(); return; }
+          unfinished.set(g, () => { if (g.data.queued) g.terminate(); });   // without a queue only the close frame is missing, and that says it
           // Over TLS a write before the handshake is dropped (Bun writes 0): it goes in handshake().
           if (!target.tls) g.write(handshakeRequest(target, key));
         },
@@ -753,8 +754,9 @@ export function prepareGuestWebSocket(
           }
           guestEnd?.written();
         },
-        close() {
+        close(g) {
           clearTimeout(tlsTimer);
+          unfinished.delete(g);
           guestEnd?.closed();
           if (!settled) fail(new Error('guest WebSocket closed before acceptance'));
           eof = true;
