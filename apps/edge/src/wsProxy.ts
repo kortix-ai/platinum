@@ -9,6 +9,7 @@
 // Bun's WebSocket client: that client inflated and assembled whatever the guest
 // sent before the edge could look at it. guestWebSocket.ts says what it cost.
 import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type PreparedGuestWebSocket } from './guestWebSocket';
+import { EDGE_RESPONSE_HEAD_TIMEOUT_MS } from './rawHttpForward';
 import { edgeWsBudget, type WsBudget } from './wsBudget';
 
 export type WsProxyData = {
@@ -77,7 +78,7 @@ export function prepareWsProxy(data: WsProxyData, opts: PrepareWsOptions, signal
   }
   return prepareGuestWebSocket(
     target,
-    { maxMessageBytes: WS_GUEST_MAX_MESSAGE_BYTES },
+    { maxMessageBytes: WS_GUEST_MAX_MESSAGE_BYTES, answerMs: EDGE_RESPONSE_HEAD_TIMEOUT_MS },
     {
       log: opts.log,
       sandboxKey: opts.sandboxKey,

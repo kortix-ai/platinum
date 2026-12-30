@@ -4,12 +4,16 @@
 // and reach a TCP echo server standing in for the guest. Only the route lookup
 // is injected; every hop below it is the production code.
 import { test, expect, afterEach, spyOn } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Server, TCPSocketListener } from 'bun';
+import type { Server, Socket, TCPSocketListener } from 'bun';
+import { edgeLegDiagnostics } from './edgeTls';
 import { createTcpIngress, TCP_EXPOSURE_JSONPATH, type TcpBinding } from './tcpIngress';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState } from './tcpExpose';
+import { CP_TLS_NAME, loadOrMakeIdentity } from '../../edge/src/cpTls';
+import { acceptFor } from '../../edge/src/guestWebSocket';
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
 import { createWsBudget, type WsBudget } from '../../edge/src/wsBudget';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
@@ -56,7 +60,7 @@ function edge(guestPort: number, opts: { opening?: () => Promise<void>; budget?:
       const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guestPort }, { proxyLine, budget: opts.budget }).catch(() => null);
       if (!prepared) return new Response('guest down', { status: 502 });
       await opts.opening?.();
-      s.upgrade(req, { data: { upstreamUrl: 'tcp://guest', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } });
+      if (!s.upgrade(req, { data: { upstreamUrl: 'tcp://guest', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } })) prepared.close(1011, 'client upgrade failed');
       return undefined as any;
     },
     websocket: makeWsProxyHandlers({ pendingBufferBytes: 4 << 20, log: () => {} }) as any,
@@ -400,10 +404,10 @@ test('the player sees a normal end only when the guest closed; an edge that lost
   expect(seen).toEqual(['normal end', 'ECONNRESET', 'ECONNRESET']);
 });
 
-test('a client that writes 8 MiB and closes at once: the guest still receives every byte', async () => {
-  const body = pattern(8 << 20);
+for (const [size, lateMs] of [[8 << 20, 0], [8 << 20, 1500], [3, 1500]] as const) test(`a client that writes ${size} bytes and closes at once: the guest still receives every byte${lateMs ? ', also when the edge took its time to answer' : ''}`, async () => {
+  const body = pattern(size);
   const { g, got } = sinkGuest(1000);
-  const e = edge(g.port);
+  const e = edge(g.port, { opening: () => Bun.sleep(lateMs) });
   const publicPort = await freePort();
   const ing = ingress([{ sbxId: 'sbx_a', port: 5432, publicPort }], `ws://127.0.0.1:${e.port}/`);
   await ing.refresh();
@@ -458,6 +462,60 @@ test('an upload that is cut off reaches the guest as a reset; only one the playe
     exposureRemoved: { queued: true, guest: 'ECONNRESET', player: 'ECONNRESET' },
   });
 }, 20_000);
+
+test('while the edge does not answer: a player that leaves is forgotten; what another has said is charged, and when it cannot be delivered that player sees a reset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-ingress-')), { certPem: ca } = await loadOrMakeIdentity(dir);
+  let dials = 0;
+  const silent = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { open() { dials++; }, close() { dials--; }, data() {} } });
+  const budget = createWsBudget({ maxBytes: 1 << 20, maxPerSandboxBytes: 5 }), held = () => budget.diagnostics().heldBytes, failed = edgeLegDiagnostics().tlsFailed;
+  const publicPort = await freePort();
+  const ing = createTcpIngress({
+    hostname: '127.0.0.1', budget, log: () => {},
+    listBindings: async () => [{ sbxId: 'sbx_a', port: 25565, publicPort }],
+    resolve: async (sbxId) => ({ ok: true, url: `wss://127.0.0.1:${silent.port}/`, tls: { ca, serverName: CP_TLS_NAME }, headers: {}, sbxId, orgId: 'org_t', userId: null, internalOrg: false }),
+  });
+  cleanups.push(() => silent.stop(true), () => ing.stop(), () => rmSync(dir, { recursive: true }));
+  await ing.refresh();
+  const player = async (says: string, leaves = false) => {
+    const me = { end: '' };
+    await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+      open(s) { s.write(says); if (leaves) s.end(); }, data() {}, close(_s, e: any) { me.end = e ? e.code : 'normal end'; },
+    } });
+    return me;
+  };
+  const quiet = await player(''), said = await player('abc');
+  await until('what the second player said is charged', () => held() === 3);
+  const tooMuch = await player('abc');
+  await player('', true);
+  await until('the third and the fourth are gone', () => ing.stats().connections === 2 && dials === 2);
+  expect([quiet.end, said.end, tooMuch.end, held()]).toEqual(['', '', 'ECONNRESET', 3]);
+  silent.stop(true);
+  await until('both others see an end', () => !!quiet.end && !!said.end);
+  expect([quiet.end, said.end, ing.stats().connections, held()]).toEqual(['normal end', 'ECONNRESET', 0, 0]);
+  expect(edgeLegDiagnostics().tlsFailed - failed).toBe(2);   // only the dials that the edge itself has ended
+}, 20_000);
+
+test('an edge that has answered and reads nothing: the control plane goes on holding the player back', async () => {
+  const deaf = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data(s, b) {
+    s.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(/sec-websocket-key: (\S+)/i.exec(b.toString())![1]!)}\r\n\r\n`);
+    s.pause();
+  } } });
+  const budget = createWsBudget({ maxBytes: 1 << 30, maxPerSandboxBytes: 1 << 30 }), publicPort = await freePort();
+  const ing = createTcpIngress({
+    hostname: '127.0.0.1', budget, log: () => {},
+    listBindings: async () => [{ sbxId: 'sbx_a', port: 25565, publicPort }],
+    resolve: async (sbxId) => ({ ok: true, url: `ws://127.0.0.1:${deaf.port}/`, headers: {}, sbxId, orgId: 'org_t', userId: null, internalOrg: false }),
+  });
+  const block = new Uint8Array(1 << 20), pour = (s: Socket<any>) => { while (s.write(block) > 0); };
+  cleanups.push(() => deaf.stop(true), () => ing.stop());
+  await ing.refresh();
+  const player = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { open: pour, drain: pour, data() {} } });
+  cleanups.push(() => player.terminate());
+  await Bun.sleep(2000);
+  const { heldBytes } = budget.diagnostics();
+  expect(heldBytes).toBeGreaterThan(1 << 20);
+  expect(heldBytes).toBeLessThan(4 << 20);
+});
 
 test('one public port holds at most maxConnsPerPort connections; the next is closed before any lookup', async () => {
   const guest = echoGuest();

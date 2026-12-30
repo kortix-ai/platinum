@@ -18,7 +18,7 @@ import { createWsBudget, type WsBudget } from './wsBudget';
 import type { ClientSocket, WsProxyData } from './wsProxy';
 
 const MiB = 1024 * 1024;
-const LIMITS = { maxMessageBytes: 16 * MiB };
+const LIMITS = { maxMessageBytes: 16 * MiB, answerMs: 10_000 };
 const settle = (ms = 150) => new Promise((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 5000) {
   const end = Date.now() + ms;
@@ -257,6 +257,27 @@ test('the handshake is checked: a wrong accept, an extension nobody offered, a n
   await expect(prepareGuestWebSocket(T('/refuse'), LIMITS, { log: () => {} })).rejects.toThrow('guest answered 403');
   await expect(prepareGuestWebSocket({ ...T('/x'), port: 1 }, LIMITS, { log: () => {} })).rejects.toThrow('guest WebSocket');
 });
+
+test('a guest that takes the upgrade and does not answer it, or only begins to, is let go after its time', async () => {
+  const time = { ...LIMITS, answerMs: 200 };
+  await Promise.all([['/silent', ''], ['/begins', 'HTTP/1.1 101 Switching Protocols\r\n']].map(async ([path, says]) => {
+    scripts.set(path!, { script: () => {}, handshake: () => says! });
+    const leg = await prepareGuestWebSocket(R(path!), time, { log: () => {} }).catch((e) => e.message);
+    expect(leg).toBe('no answer to the WebSocket upgrade 200 ms after the dial');
+    await until(() => over.has(path));
+  }));
+});
+
+const once = `
+import { prepareGuestWebSocket } from './guestWebSocket.ts';
+const guest = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (req, srv) => { srv.upgrade(req); }, websocket: { message() {} } });
+(await prepareGuestWebSocket({ hostname: '127.0.0.1', port: guest.port, pathAndQs: '/', headers: {} }, { maxMessageBytes: 1024, answerMs: 60_000 })).close(1000);
+await guest.stop();
+`;
+test('a leg that is over leaves no timer behind: a process that has nothing else to do ends', async () => {
+  const child = Bun.spawn([process.execPath, '-e', once], { cwd: import.meta.dir, stdout: 'inherit', stderr: 'inherit' });
+  try { expect(await Promise.race([child.exited, settle(5000)])).toBe(0); } finally { child.kill(); }
+}, 10_000);
 
 test('the subprotocol the guest picked is reported (the client must be told "b", not the first it offered); one nobody offered is refused', async () => {
   const p = await prepareGuestWebSocket(T('/pick-b', { 'sec-websocket-protocol': 'a, b' }), LIMITS, { log: () => {} });

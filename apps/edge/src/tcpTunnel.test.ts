@@ -422,7 +422,7 @@ describe('a link slower than the guest: every byte arrives before the close, and
     });
     cleanups.push(() => edge.stop(true));
     slowLinkSendBuffer(edge.port!);
-    const limits = { maxMessageBytes: 8 << 20, pendingBufferBytes: 1 << 20 };
+    const limits = { maxMessageBytes: 8 << 20, answerMs: 10_000, pendingBufferBytes: 1 << 20 };
     const leg = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: edge.port!, pathAndQs: '/', headers: {} }, limits, { log: () => {} });
     const player = slowPlayer(Infinity);
     leg.attach(player as any);

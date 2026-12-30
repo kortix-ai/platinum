@@ -132,7 +132,7 @@ const cp = Bun.serve<any>({
     if (link && q.get('unguarded') !== '1') limitUpstream(up, link);
     try {
       data.prepared = await prepareGuestWebSocket({ hostname: '127.0.0.1', port, pathAndQs: up.pathname + up.search, headers: {} },
-        { maxMessageBytes: 64 << 20 }, { log: () => {} });
+        { maxMessageBytes: 64 << 20, answerMs: 10_000 }, { log: () => {} });
     } catch (e: any) {
       return new Response('edge refused the upgrade', { status: e?.status ?? 502 });
     }

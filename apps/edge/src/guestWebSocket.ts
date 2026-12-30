@@ -139,6 +139,8 @@ export function handshakeFailure(err: unknown): Error {
 export type GuestWsLimits = {
   /** The largest guest→client message relayed (PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES). */
   maxMessageBytes: number;
+  /** How long the other side may take to answer the upgrade: as long as for the head of any other answer. */
+  answerMs: number;
 };
 
 export type GuestWsOptions = {
@@ -525,11 +527,18 @@ export function prepareGuestWebSocket(
     let maxMs: number | undefined;   // what the guest gets at most to take its queue, if something is wrong
     let guestEnd: Ending | undefined;
     let reader: ServerFrameReader;
+    let tlsTimer: Timer | undefined, answerTimer: Timer | undefined;
 
-    const fail = (error: Error) => {
-      if (settled) return;
+    // Accepted, or failed: nothing waits any more.
+    const settle = () => {
       settled = true;
       signal?.removeEventListener('abort', abort);
+      clearTimeout(tlsTimer);
+      clearTimeout(answerTimer);
+    };
+    const fail = (error: Error) => {
+      if (settled) return;
+      settle();
       try { guest?.terminate(); } catch {}
       releaseAll();
       reject(error);
@@ -655,11 +664,11 @@ export function prepareGuestWebSocket(
       if (guestPaused) { guestPaused = false; try { guest?.resume(); } catch {} }
     };
 
-    // A TLS leg not verified this long after the dial (a dropped SYN, a peer that never answers the
-    // ClientHello) fails rather than waiting on the kernel's retries.
-    const tlsTimer = target.tls
-      ? setTimeout(() => fail(new Error(`edge TLS handshake not done ${EDGE_TLS_HANDSHAKE_TIMEOUT_MS} ms after the dial`)), EDGE_TLS_HANDSHAKE_TIMEOUT_MS)
-      : undefined;
+    // A dropped SYN, a peer that never answers the ClientHello, one that takes the upgrade and says
+    // nothing: each fails the leg, rather than waiting on the kernel's retries or for ever.
+    const failAfter = (ms: number, what: string) => setTimeout(() => fail(new Error(`${what} ${ms} ms after the dial`)), ms);
+    if (target.tls) tlsTimer = failAfter(EDGE_TLS_HANDSHAKE_TIMEOUT_MS, 'edge TLS handshake not done');
+    answerTimer = failAfter(limits.answerMs, 'no answer to the WebSocket upgrade');
     connect<GuestState>({
       hostname: target.hostname,
       port: target.port,
@@ -695,8 +704,7 @@ export function prepareGuestWebSocket(
             // The status travels with the error, so a caller can relay a refusal (403, 404, 503) as itself.
             if (problem) { fail(Object.assign(new Error(`guest WebSocket handshake refused: ${problem}`), { status: head?.status })); return; }
             accepted = true;
-            settled = true;
-            signal?.removeEventListener('abort', abort);
+            settle();
             const rest = Buffer.from(headBuf.slice(end + 4), 'latin1');
             headBuf = '';
             reader = new ServerFrameReader(limits.maxMessageBytes, onEvent, hold);
@@ -755,7 +763,6 @@ export function prepareGuestWebSocket(
           guestEnd?.written();
         },
         close(g) {
-          clearTimeout(tlsTimer);
           unfinished.delete(g);
           guestEnd?.closed();
           if (!settled) fail(new Error('guest WebSocket closed before acceptance'));
