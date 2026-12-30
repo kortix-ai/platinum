@@ -5,14 +5,16 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import type postgres from 'postgres';
 import { createHash, randomBytes } from 'node:crypto';
 import { ulid } from 'ulid';
-import { OPEN, appKeyRefusal, boundApp } from './appScope';
+import { EDITS, OPEN, appKeyRefusal, boundApp, editRefusal, sourceOutOfScope } from './appScope';
 import { K, patchOrgOverride, resetConfig, setConfig } from './config';
 import { terminalScopeAllowed } from './scopes';
+import { encrypt } from './secrets';
 import { cleanupOrg, makeOrg } from './test/factories';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { useFakeObjectStorage } from './test/objectStorage';
 
 process.env.PORT = '0';
+process.env.PT_SECRETS_KEY ??= 'a'.repeat(64);
 // The walk is one organization asking for more than it may in a second.
 process.env.PT_ORG_MUT_RATE = process.env.PT_ORG_MUT_BURST = '100000';
 const restoreStorage = useFakeObjectStorage();
@@ -21,6 +23,8 @@ let srv: { port: number; stop?: (force?: boolean) => void };
 let routes: { method: string; path: string }[] = [];
 const FLAGS = [K.APPS_ENABLED, K.AGENTS_ENABLED, K.BROWSERS_ENABLED, K.INFERENCE_ENABLED, K.RUNNERS_ENABLED, ...Object.entries(K).filter(([name]) => /^COMPAT_.*_ENABLED$/.test(name)).map(([, key]) => key)];
 let ORG = '', OTHER = '', write = '', read = '', full = '';
+/** A person of the organization, who made the keys. */
+const MAKER = { id: `usr_${ulid()}`, email: `maker-${ulid().toLowerCase()}@example.test` };
 const A = `app_${ulid()}`, B = `app_${ulid()}`, THEIRS = `app_${ulid()}`;
 
 /** What a compatible API reads its key from, in place of the Authorization header. */
@@ -31,8 +35,8 @@ const call = (token: string, method: string, path: string, body?: unknown, more:
 });
 async function keyOf(scopes: string[]): Promise<string> {
   const pub = `ak${randomBytes(5).toString('hex')}`, token = `pt_live_${pub}_${randomBytes(16).toString('hex')}`;
-  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name)
-           VALUES (${`key_${pub}`}, ${ORG}, ${`pt_live_${pub}`}, ${createHash('sha256').update(token).digest('hex')}, ${pg.json(scopes)}, 'app key test')`;
+  await pg`INSERT INTO api_keys (id, org_id, user_id, prefix, hash, scopes, name)
+           VALUES (${`key_${pub}`}, ${ORG}, ${MAKER.id}, ${`pt_live_${pub}`}, ${createHash('sha256').update(token).digest('hex')}, ${pg.json(scopes)}, 'app key test')`;
   return token;
 }
 const appOf = (org: string, id: string) => pg`INSERT INTO apps (id, org_id, slug, source, port)
@@ -42,6 +46,8 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   ORG = await makeOrg(pg); OTHER = await makeOrg(pg);
+  await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at) VALUES (${MAKER.id}, 'Maker', ${MAKER.email}, true, now(), now())`;
+  for (const org of [ORG, OTHER]) await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${`mem_${ulid()}`}, ${org}, ${MAKER.id}, 'owner', now())`;
   await appOf(ORG, A); await appOf(ORG, B); await appOf(OTHER, THEIRS);
   // What is off answers everybody alike, and shows nothing.
   for (const flag of FLAGS) await setConfig(flag, true, 'app-key-test');
@@ -59,6 +65,8 @@ afterAll(async () => {
   try {
     await pg`DELETE FROM api_keys WHERE org_id = ${ORG}`;
     await pg`DELETE FROM apps WHERE org_id IN (${ORG}, ${OTHER})`;
+    await pg`DELETE FROM git_connections WHERE org_id = ${ORG}`;
+    await pg`DELETE FROM bauth_user WHERE id = ${MAKER.id}`;
     await patchOrgOverride(ORG, { unset: ['apps'] }, 'app-key-test').catch(() => {});
     for (const flag of FLAGS) await resetConfig(flag, 'app-key-test').catch(() => {});
     await cleanupOrg(pg, ORG); await cleanupOrg(pg, OTHER);
@@ -69,6 +77,7 @@ afterAll(async () => {
 const at = (path: string, id: string) => path.replace(/:([A-Za-z_]+)(\{[^}]*\})?\??/g, (_, name) => (name === 'id' && path.startsWith('/v1/apps/') ? id : 'x1')).replaceAll('*', 'x1');
 /** The open routes that name no app, each with what this key and the one that only reads are answered there, and why it may be open. */
 const NAMES_NO_APP: Record<string, [write: number, read: number, why: string]> = {
+  'GET /v1/auth/me': [200, 200, 'which organization the key is of'],
   'GET /v1/apps': [200, 200, 'its own app alone: the next test'],
   'POST /v1/apps/static/presign': [200, 403, 'where to upload a site to: a key of the organization\'s store, and no app'],
   'POST /v1/templates/from-build/presign': [200, 403, 'where to upload a build to: the same'],
@@ -146,6 +155,99 @@ dbTest('it sees its app and no other, and changes it only when it may', async ()
     expect([400, 403]).toContain((await call(write, 'GET', path)).status);
   }
 }, 60_000);
+
+const REPO = 'https://github.com/acme/web';
+/** An app with something in every place that has a variable of it, or a credential. */
+async function filled(): Promise<{ id: string; release: string; connection: string }> {
+  const id = `app_${ulid()}`, release = `dpl_${ulid()}`, connection = `gc_${ulid()}`;
+  const env = { PLAIN: { value: 'a-plain-value' }, SECRET: { secret: encrypt('a-secret-value') } };
+  await pg`INSERT INTO git_connections (id, org_id, kind, name, token_enc) VALUES (${connection}, ${ORG}, 'pat', 'the-connection', ${pg.json(encrypt('a-token') as any)})`;
+  const source = { kind: 'git', repo: REPO, connection_id: connection };
+  await pg`INSERT INTO apps (id, org_id, slug, source, port, runtime_env, build_env, access_mode, access_secret_enc, previews)
+    VALUES (${id}, ${ORG}, ${id.replace('_', '-').toLowerCase()}, ${pg.json(source)}, 3000, ${pg.json(env as any)}, ${pg.json(env as any)}, 'password', ${pg.json(encrypt('an-access-secret') as any)},
+      ${pg.json({ on_since: null, on_by: null, repo: { repositoryId: 1, installationId: 1 }, address: REPO, connection_id: connection, runtime_env: env, build_env: env } as any)})`;
+  await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, env_snapshot, build_env) VALUES (${release}, ${id}, ${ORG}, 1, ${pg.json(source)}, 'superseded', ${pg.json(env as any)}, ${pg.json(env as any)})`;
+  return { id, release, connection };
+}
+
+dbTest('a key that only reads gets no value of a variable, and neither key a credential, or who made it', async () => {
+  const { id, release } = await filled(), reads = await keyOf([`app:${id}:read`]), writes = await keyOf([`app:${id}`]);
+  const shown: string[] = [];
+  for (const [method, path] of OPEN.filter(([method]) => method === 'GET')) {
+    const url = at(path, id).replace(/\/deployments\/x1/, `/deployments/${release}`);
+    for (const token of [reads, writes]) {
+      const r = await call(token, method, url), text = await r.text(), hook = JSON.parse(text || 'null')?.git_webhook;
+      // The secret of its webhook is one that deploys it, to whoever has it.
+      if (hook) expect(hook.secret).toBeNull();
+      for (const not of ['a-secret-value', 'a-token', 'an-access-secret', 'the-connection', MAKER.email, 'Maker']) expect({ path, not: text.includes(not) && not }).toEqual({ path, not: false });
+      if (token === reads) expect({ path, value: text.includes('a-plain-value') }).toEqual({ path, value: false });
+      else if (text.includes('a-plain-value')) shown.push(path);
+    }
+  }
+  expect(shown).toEqual(['/v1/apps', '/v1/apps/:id', '/v1/apps/:id/deployments', '/v1/apps/:id/deployments/:d', '/v1/apps/:id/previews']);
+  expect(((await (await call(reads, 'GET', `/v1/apps/${id}`)).json()) as any).runtime_env).toEqual({ PLAIN: { secret: false }, SECRET: { secret: true } });
+  expect(await (await call(writes, 'GET', '/v1/auth/me')).json()).toMatchObject({ orgId: ORG, activeOrg: { id: ORG }, userId: null, user: null, orgs: [], orgRole: null, orgLimit: null, app: { id, may: 'write' } });
+  expect(await (await call(full, 'GET', '/v1/auth/me')).json()).toMatchObject({ userId: MAKER.id, user: { email: MAKER.email }, orgRole: 'owner' });
+  expect(await (await call(full, 'GET', '/v1/auth/me')).json()).not.toHaveProperty('app');
+}, 60_000);
+
+dbTest('what it may change of its app, and what not', async () => {
+  const { id, release, connection } = await filled(), token = await keyOf([`app:${id}`]);
+  const row = async () => (await pg`SELECT * FROM apps WHERE id = ${id}`)[0]!, was = await row();
+  const refused = async (method: string, path: string, body: unknown) => {
+    const r = await call(token, method, `/v1/apps/${id}${path}`, body);
+    expect({ body, status: r.status, code: ((await r.json()) as any).code }).toEqual({ body, status: 403, code: 'insufficient_scope' });
+  };
+  for (const edit of [{ access_mode: 'public' }, { access_secret: 'another-secret' }, { previews: { enabled: true } }, { volumes: {} }, { name: 'x', volumes: null }]) await refused('PATCH', '', edit);
+  // A stored connection opens more than the one repository, and another app's is not its own.
+  const other = `gc_${ulid()}`;
+  await pg`INSERT INTO git_connections (id, org_id, kind, token_enc) VALUES (${other}, ${ORG}, 'pat', ${pg.json(encrypt('t') as any)})`;
+  for (const source of [{ kind: 'git', repo: 'https://github.com/acme/other', connection_id: connection }, { kind: 'git', repo: REPO, connection_id: other }]) {
+    await refused('PATCH', '', { source });
+    await refused('POST', '/deploy', { source });
+  }
+  expect(await row()).toEqual(was);
+  // Nor does a release from before give it back what the app has no more.
+  await pg`UPDATE app_deployments SET template_id = 'tpl_1' WHERE id = ${release}`;
+  await pg`UPDATE apps SET source = ${pg.json({ kind: 'image', image: 'web:1' })} WHERE id = ${id}`;
+  await refused('POST', '/rollback', { to_release: 1 });
+
+  const r = await call(token, 'PATCH', `/v1/apps/${id}`, { runtime_env: { MINE: { value: 'x' } }, env_mode: 'merge', cpu: 2, health_path: '/up' });
+  expect(r.status).toBe(200);
+  expect(await row()).toMatchObject({ cpu: 2, health_path: '/up', runtime_env: { ...was.runtime_env, MINE: { value: 'x' } } });
+}, 60_000);
+
+/** The fields of an edit that such a key is refused, and why. */
+const NOT_ITS_EDITS: Record<string, string> = {
+  access_mode: 'who may open the app is for a person', access_secret: 'the same',
+  previews: 'they are apps of their own',
+  volumes: 'they are the organization\'s',
+  project_id: 'a project is the organization\'s',
+  watch_paths: 'not decided: what a push deploys',
+  autoscale: 'not decided: the API takes none yet', health_cmd: 'the same', start_timeout_minutes: 'the same', release_timeout_minutes: 'the same',
+};
+test('every field of an edit is open to such a key or refused, on purpose', async () => {
+  const { PatchBody } = await import('./api/apps'), fields = Object.keys(PatchBody.shape);
+  expect(fields.filter((f) => !EDITS.has(f)).sort()).toEqual(Object.keys(NOT_ITS_EDITS).sort());
+  expect([...EDITS].filter((f) => !fields.includes(f))).toEqual([]);
+  for (const f of fields) expect([f, !!editRefusal({ scopes: ['app:app_1'] }, { [f]: null }), editRefusal({ scopes: ['apps:write'] }, { [f]: null })]).toEqual([f, f in NOT_ITS_EDITS, null]);
+});
+
+test('a stored connection is for the repository that the app has it for', () => {
+  const bound = { scopes: ['app:app_1'] }, token = { n: 'n', c: 'c' };
+  const git = (repo: string, more: object = {}) => ({ kind: 'git' as const, repo, ...more });
+  const has = git(REPO, { connection_id: 'gc_1', ref: 'main' });
+  const no = (next: any, was: any = has, restored = false) => !!sourceOutOfScope(bound, was, next, restored);
+  expect(no(git(REPO, { connection_id: 'gc_1', ref: 'next', subdir: 'web' }))).toBe(false);
+  expect(no(git('https://github.com/acme/public'))).toBe(false);
+  expect(no(git('https://github.com/acme/other', { token_enc: token }))).toBe(false);
+  expect(no({ kind: 'image', image: 'web:2' })).toBe(false);
+  expect([no(git('https://github.com/acme/other', { connection_id: 'gc_1' })), no(git(REPO, { connection_id: 'gc_2' })), no(has, git(REPO)), no(has, { kind: 'image', image: 'web:1' })]).toEqual([true, true, true, true]);
+  // The token of an earlier release was given for the repository of that release.
+  expect([no(git('https://github.com/acme/other', { token_enc: token }), git(REPO), true), no(git(REPO, { token_enc: token }), git(REPO), true)]).toEqual([true, false]);
+  expect(sourceOutOfScope({ scopes: ['apps:write'] }, has, git(REPO, { connection_id: 'gc_2' }))).toBeNull();
+  expect(sourceOutOfScope({}, has, git(REPO, { connection_id: 'gc_2' }))).toBeNull();
+});
 
 test('what such a key holds is read from its tokens alone', () => {
   const held = (...scopes: string[]) => boundApp(scopes);

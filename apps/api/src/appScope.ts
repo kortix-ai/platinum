@@ -7,13 +7,16 @@
 // the route, the compatible APIs beside /v1 do not know the key (compat/core/auth.ts), and scopeAllows (scopes.ts) knows
 // no such token, so what else asks it refuses the key. A new route is closed to these keys until it is added here on
 // purpose. appScope.full.int.test.ts asks it of every route there is.
-import { requiredScope } from './scopes';
+import type { AppSource } from './apps/schema';
+import { requiredScope, scopeAllows } from './scopes';
 
 /** What a key may do with the app that it names. `write` includes `read`. */
 export type AppGrant = 'read' | 'write';
 
 /** The routes that are open to a key bound to an app, written as the router has them. `:id` is the app. */
 export const OPEN: readonly (readonly [method: 'GET' | 'POST' | 'PATCH', path: string, needs: AppGrant])[] = [
+  // Which organization and app it is of, and nothing about who made it (api/auth.ts).
+  ['GET', '/v1/auth/me', 'read'],
   // The app that the key names, and no other (api/apps.ts).
   ['GET', '/v1/apps', 'read'],
   ['GET', '/v1/apps/:id', 'read'],
@@ -78,4 +81,45 @@ export function appKeyRefusal(app: { id: string; may: AppGrant }, method: string
   if (at >= 0 && asked[at] !== app.id) return { error: 'this API key is not bound to this app', code: 'app_out_of_scope' };
   if (route.needs === 'read' || app.may === 'write') return null;
   return { error: 'this API key may only read the app it is bound to', code: 'insufficient_scope', required: `app:${app.id || '<id>'}` };
+}
+
+type Caller = { scopes?: string[] | null };
+
+/** Whether this caller may change an app: any session, a key with apps:write, or one bound to this app that may. */
+export const mayChangeApp = ({ scopes }: Caller, id: string): boolean => {
+  const bound = boundApp(scopes);
+  return bound ? bound.id === id && bound.may === 'write' : !Array.isArray(scopes) || scopeAllows(scopes, 'apps', 'write');
+};
+
+/** Whether this caller is shown the values of an app's variables. A key that only reads the app gets their names. */
+export const seesValues = ({ scopes }: Caller, id: string): boolean => {
+  const bound = boundApp(scopes);
+  return !bound || (bound.id === id && bound.may === 'write');
+};
+
+/**
+ * What a key bound to an app may edit of it. Not here, so refused: who may open the app, its volumes, and its previews,
+ * which are apps of their own. A field that is new is refused as well, until it is added on purpose; the test of this file
+ * lists those that are refused, each with its reason.
+ */
+export const EDITS: ReadonlySet<string> = new Set([
+  'name', 'source', 'port', 'runtime_env', 'build_env', 'env_mode', 'health_path', 'health_allow_auth', 'release_cmd', 'start_cmd', 'ports',
+  'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'replicas',
+]);
+/** Why such a key may not make this edit, or null. */
+export function editRefusal({ scopes }: Caller, edit: object) {
+  const field = boundApp(scopes) && Object.keys(edit).find((k) => !EDITS.has(k));
+  return field ? { error: `an API key bound to an app cannot change its ${field}`, code: 'insufficient_scope', required: 'apps:write', field } : null;
+}
+
+/**
+ * Why such a key may not have the app built from `next`, or null. A connection to a git host is the organization's, and
+ * opens more than one repository. So the key uses the one that the app has, for the repository that the app has it for.
+ * A repository that needs none, or a token that the key sends itself, is its to choose; `restored`: the token is one
+ * that an earlier release had.
+ */
+export function sourceOutOfScope({ scopes }: Caller, was: AppSource, next: AppSource, restored = false) {
+  if (!boundApp(scopes) || next.kind !== 'git' || !(next.connection_id || (restored && next.token_enc))) return null;
+  const same = was.kind === 'git' && was.repo === next.repo && (next.connection_id ?? null) === (was.connection_id ?? null);
+  return same ? null : { error: 'an API key bound to an app can use a stored git connection only for the repository that the app has it for', code: 'insufficient_scope', required: 'apps:write' };
 }
