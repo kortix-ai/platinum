@@ -7,7 +7,7 @@
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
 import type { Socket } from 'bun';
-import { endAfterDelivery, unfinished, type Ending } from './endSocket';
+import { endAfterDelivery, unfinished, write, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import { dequeue, enqueue, type Queue, type WsBudget } from './wsBudget';
 
@@ -246,7 +246,7 @@ export function prepareTcpTunnel(
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    connect<Queue>({
+    connect<Queue & { reset?: boolean }>({
       hostname: target.hostname,
       port: target.port,
       data: { queue: [], queued: 0 },
@@ -258,7 +258,7 @@ export function prepareTcpTunnel(
           unfinished.set(guest, () => { if (!guestEnd || guest.data.queued) { endClient(1012, 'edge restarting'); guest.terminate(); } });
           // Read nothing until the client is attached: the kernel keeps the guest's first bytes.
           guest.pause();
-          if (opts.proxyLine) guest.write(opts.proxyLine);
+          if (opts.proxyLine) write(guest, opts.proxyLine);
           // The client finished: the guest gets what is still queued, then the end. The client's admission slot is
           // released by now (wsProxy close), so a guest that never reads must not keep its socket and the charged
           // bytes for good: endSocket.ts bounds how long it may take.
@@ -268,9 +268,9 @@ export function prepareTcpTunnel(
           const writeToGuest = (bytes: Uint8Array) => {
             const st = guest.data;
             if (st.queue.length === 0) {
-              const n = guest.write(bytes);
+              const n = write(guest, bytes);
               if (n >= bytes.byteLength) return;
-              bytes = bytes.subarray(Math.max(n, 0));
+              bytes = bytes.subarray(n);
             }
             if (!charge(bytes.byteLength)) {
               log(`[edge-tcp] sandbox ${sandboxKey || '?'} is over its memory budget — closing`);
@@ -311,13 +311,14 @@ export function prepareTcpTunnel(
           if (sent === 0) { log('[edge-tcp] client not reading — closing'); endClient(1011, 'client not reading'); guest.terminate(); }
         },
         drain(guest) {
-          uncharge(dequeue(guest.data, guest));
+          uncharge(dequeue(guest.data, (bytes) => write(guest, bytes)));
           if (!guest.data.queued) guestEnd?.written();
         },
-        close(guest) {
+        close(guest, e) {
           unfinished.delete(guest);
           guestEnd?.closed();
-          guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed');
+          guest.data.queue = []; guest.data.queued = 0; uncharge(charged);   // for good: Bun brings no message of a client that was closed
+          if (e || guest.data.reset) endClient(1011, 'guest reset'); else endClient(1000, 'guest closed');
         },
         error(_guest, e) { endClient(1011, `guest error: ${e?.message ?? e}`); },
         connectError(_guest, e) {

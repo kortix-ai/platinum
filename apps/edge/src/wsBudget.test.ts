@@ -1,4 +1,4 @@
-// What waits for a slow socket (guestWebSocket.ts, tcpTunnel.ts): whole, in order, and about as much memory as is charged for it.
+// What waits for a slow socket (guestWebSocket.ts, tcpTunnel.ts, the control plane's tcpIngress.ts): whole, in order, and about as much memory as is charged for it.
 import { expect, test } from 'bun:test';
 import { dequeue, enqueue, type Queue } from './wsBudget';
 
@@ -8,11 +8,11 @@ test('a queue gives back every byte in order. It never holds more than twice wha
   let seed = 1, room = 0, at = 0, out = 0;
   const upTo = (n: number) => (seed = (seed * 48271) % 2147483647) % (n + 1);   // the same in every run
   const wrong: string[] = [];
-  const socket = { write(bytes: Uint8Array) {
+  const write = (bytes: Uint8Array) => {
     const n = Math.min(bytes.byteLength, room); room -= n;
     for (const b of bytes.subarray(0, n)) if (b !== out++ % 251) wrong.push(`the byte at ${out - 1}`);
     return n || -1;
-  } };
+  };
   for (const [most, rounds] of [[1, 20], [100, 20], [5_000, 20], [300_000, 4]] as const) for (let round = 0; round < rounds; round++) {
     const q: Queue = { queue: [], queued: 0 };
     const look = () => {
@@ -24,10 +24,10 @@ test('a queue gives back every byte in order. It never holds more than twice wha
       enqueue(q, Uint8Array.from({ length: 1 + upTo(most - 1) }, () => at++ % 251)); look();
       if (step % 3 === 0) continue;   // more comes before the socket is asked
       const before = q.queued, takes = room = step % 3 === 2 ? upTo(before + 10) : 0;
-      if (dequeue(q, socket) !== Math.min(takes, before)) wrong.push('how much was taken');   // a socket that takes nothing says -1
+      if (dequeue(q, write) !== Math.min(takes, before)) wrong.push('how much was taken');   // a socket that takes nothing says -1
       look();
     }
-    room = Infinity; dequeue(q, socket);
+    room = Infinity; dequeue(q, write);
     if (q.queued || q.queue.length || out !== at) wrong.push('something is left');
   }
   expect(wrong.slice(0, 5)).toEqual([]);

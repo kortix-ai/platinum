@@ -14,14 +14,26 @@
 //
 // One thing end() does right: a client in the middle of an upload gets a reset,
 // so it knows that nobody takes the rest. A client whose program has closed gets
-// that here too, but not before it has everything (`Talk`).
+// that here too, but not before it has everything (`Talk`). And if the program
+// itself broke off, its client gets what arrived and then a reset, never our end:
+// an answer that was cut short must not look like a whole one (`lost`).
 //
 // Whether a slow reader is still taking bytes only the kernel knows: no event
 // tells when they arrive, and one that its owner could write has only moved from
 // here to there. Its table of connections says it, and that is a file: no native
 // call is needed.
 import { fstatSync, promises as files } from 'node:fs';
+import { constants } from 'node:os';
 import type { Socket } from 'bun';
+
+/** Writes what the socket takes, and returns how much that is. `reset`: the other side was reset. So not all it had to say is here,
+ *  and its end must not pass for a normal one. The kernel tells that once, to whoever comes first: to close(), or to a write, and
+ *  only a negative number says it then (Bun 1.4.2; -1 is a socket that is closed). `EPIPE`: it had ended normally before. */
+export function write(socket: Socket<{ reset?: boolean }>, bytes: Uint8Array | string): number {
+  const n = socket.write(bytes);
+  if (n < -1 && n !== -constants.errno.EPIPE) socket.data.reset = true;
+  return Math.max(n, 0);
+}
 
 /** The wait is over once nothing more was delivered for this long: a program with one CPU and 140 connections leaves one of them
  *  alone for up to 8 s. Not sooner, even if everything was: that says its kernel has it. The program may still be reading, and
@@ -110,10 +122,11 @@ type Share = Room & { sandbox: string; waiting: number; read: number };
 /** `has`: what is counted for it. `left`: the least that was still to be delivered when the kernel was asked, with the queue. Our
  *  end counts as a byte. `missed`: how many times in a row the kernel's table did not list the paused socket. `sent`: what was read
  *  for nobody since the end, `run`: what of it has not faded yet, `at`: when the last of it came. `enough`: with more than that
- *  sent, it is reset once no more than `flies` is left, as that is on its way for sure. `out`: our end is out. `late`: see `LATE`. */
-type Waiting = { who: string; of: Share; has: Room; queued(): number; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number; enough: number; flies: number; out?: boolean; late: number; talk?: Talk };
-/** Nobody takes what it sends: a reset is what it gets, and never a normal end. */
-const due = (w: Waiting) => w.sent > w.enough;
+ *  sent, it is reset once no more than `flies` is left, as that is on its way for sure. `out`: our end is out. `late`: see `LATE`.
+ *  `lost`: see endAfterDelivery(). */
+type Waiting = { who: string; of: Share; has: Room; queued(): number; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number; enough: number; flies: number; out?: boolean; late: number; talk?: Talk; lost?: boolean };
+/** A reset is what it gets, and never a normal end: nobody takes what it sends, or what it got is not all. */
+const due = (w: Waiting) => w.lost || w.sent > w.enough;
 const waiting = new Map<Socket<any>, Waiting>(), paused = new Set<Socket<any>>(), shares = new Map<string, Share>(), all: Room = { places: 0, queued: 0 };
 /** How many wait now. */
 export const endsWaiting = () => waiting.size;
@@ -163,7 +176,7 @@ function close(socket: Socket<any>) {
  *  has gone on since its program closed. */
 function end(socket: Socket<any>) {
   const w = waiting.get(socket), now = clock.now();
-  if (!w || w.queued() || due(w)) return;   // gone, or that is not the last byte yet, or a reset is what it gets
+  if (!w || w.out || w.queued() || due(w)) return;   // gone, or sent already, or that is not the last byte yet, or a reset is what it gets
   const wait = w.talk?.uploads(now) ? w.talk.heardAt + (w.sent ? QUIET_MS : Math.min(2 * w.talk.pause, QUIET_MS)) - now : 0;
   if (wait > 0) clock.later(() => end(socket), wait);
   else try { w.out = true; socket.shutdown(); } catch { close(socket); }   // without an argument: our side only
@@ -180,7 +193,7 @@ function look() {
 /** See `SOON_MS`. It counts how often it came, not the time: so a moment in which this process did nothing at all cuts nobody off. */
 function hurry() {
   soon = undefined;
-  for (const w of waiting.values()) if (w.out && due(w)) { w.late++; soon ??= clock.later(hurry, SOON_MS); }
+  for (const w of waiting.values()) if (due(w)) { if (w.out) w.late++; soon ??= clock.later(hurry, SOON_MS); }
   check();
 }
 
@@ -222,7 +235,7 @@ async function ask() {
     const left = table.get(w.inode)! + queued;   // NaN if it is not listed
     // Not listed any more: the other side has closed and has everything, or has reset. A paused socket does not say so itself.
     w.missed = !table.has(w.inode) && whole && paused.has(socket) ? w.missed + 1 : 0;
-    if (w.left === Infinity) {
+    if (w.left === Infinity && !w.lost) {
       if (left <= FEW) w.flies = left;
       else if (!w.enough) { w.enough = w.talk!.answer(); end(socket); }   // it has yet to read, so it may answer that
     }
@@ -288,16 +301,17 @@ function full(who: string) {
 /** End a socket behind all that was written to it, and behind what is still `queued()` for it: its owner goes on writing that from
  *  its `drain` handler. `sandbox` is the id of the sandbox it belongs to: the places and what may be read for nobody are shared
  *  out by it. `who` is the other side, for the log. `talk`: if that is a client whose program has closed. `behind`:
- *  if the last words of the program had to wait for it, so it has yet to read a lot. */
-export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { queued = () => 0, stallMs = END_STALL_MS, maxMs = END_MAX_MS, talk, behind }: { queued?(): number; stallMs?: number; maxMs?: number; talk?: Talk; behind?: boolean } = {}): Ending {
+ *  if the last words of the program had to wait for it, so it has yet to read a lot. `lost`: if they were not all it had to say, or
+ *  nobody knows. Then it gets everything there is and a reset. */
+export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { queued = () => 0, stallMs = END_STALL_MS, maxMs = END_MAX_MS, talk, behind, lost }: { queued?(): number; stallMs?: number; maxMs?: number; talk?: Talk; behind?: boolean; lost?: boolean } = {}): Ending {
   const began = clock.now(), of = shares.get(sandbox) ?? { sandbox, waiting: 0, places: 0, queued: 0, read: 0 };
-  const answers = talk && (behind || !talk.uploads(began) && began - talk.saidAt <= QUIET_MS), little = talk && talk.said <= FEW && !queued();
-  const w: Waiting = { who, of, has: { places: 0, queued: 0 }, queued, inode: '', began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? talk.answer() : 0, flies: little ? Infinity : 0, late: 0, talk };
+  const answers = talk && (behind || !talk.uploads(began) && began - talk.saidAt <= QUIET_MS), little = talk && talk.said <= FEW && !queued() && !lost;
+  const w: Waiting = { who, of, has: { places: 0, queued: 0 }, queued, inode: '', began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? talk.answer() : 0, flies: little ? Infinity : 0, late: 0, talk, lost };
   const written = () => {
     if (!waiting.has(socket)) return;
     if (!place(w)) return close(socket);
     // What a client has sent by now is read between these two turns, if its socket was paused.
-    if (talk) setImmediate(() => setImmediate(end, socket)); else end(socket);
+    if (lost) soon ??= clock.later(hurry, SOON_MS); else if (talk) setImmediate(() => setImmediate(end, socket)); else end(socket);
   };
   if (little && !answers) try { socket.end(); } catch {}   // that little is on its way, and end() brings the reset if it sends on
   else try {
@@ -327,7 +341,7 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
       if (w.run > EACH_AT_ONCE || pays(of)) hold(socket);
       if (!due(w)) return;
       if (w.left <= w.flies) return close(socket);
-      if (w.out) soon ??= clock.later(hurry, SOON_MS);
+      soon ??= clock.later(hurry, SOON_MS);
       if (askedAt === undefined && now >= askAt) check();   // has it got everything by now?
     },
     closed() { forget(socket); },

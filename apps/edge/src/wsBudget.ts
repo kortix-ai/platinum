@@ -152,10 +152,10 @@ export function enqueue(to: Queue, bytes: Uint8Array): void {
 }
 
 /** Writes what waits until the socket takes no more. Returns how much it took. */
-export function dequeue(from: Queue, socket: { write(bytes: Uint8Array): number }): number {
+export function dequeue(from: Queue, write: (bytes: Uint8Array) => number): number {
   const before = from.queued;
   while (from.queue.length) {
-    const head = from.queue[0]!, rest = head.subarray(Math.max(socket.write(head), 0));
+    const head = from.queue[0]!, rest = head.subarray(Math.max(write(head), 0));
     from.queued -= head.byteLength - rest.byteLength;
     if (!rest.byteLength) { from.queue.shift(); continue; }
     from.queue[0] = rest.byteLength < rest.buffer.byteLength / 2 ? rest.slice() : rest;

@@ -747,7 +747,7 @@ export function prepareGuestWebSocket(
           reader.push(bytes);
         },
         drain(g) {
-          hold(-dequeue(g.data, g));
+          hold(-dequeue(g.data, (bytes) => g.write(bytes)));
           if (!g.data.queued) guestEnd?.written();
         },
         close(g) {

@@ -472,3 +472,26 @@ test('a tunnel that loses bytes ends with a reset, never like a complete stream'
   finished.prepared.close(1000, 'client closed');
   expect((await finished.end()).guest).toBe('normal end');
 });
+
+// The kernel says only once that a guest was reset: to close(), or to a write that comes first.
+test('a guest that is reset in the middle of its answer: the client gets all that arrived and then an error, and nothing stays charged. One that had ended before gives a normal close', async () => {
+  const answer = new Uint8Array(100_000).fill(1), { createWsBudget } = await import('./wsBudget');
+  const saw = async (goes: (guest: Socket<any>, say: () => void) => unknown) => {
+    let guest!: Socket<any>, got = 0, closed: [number, string] | undefined;
+    const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { open(s) { guest = s; s.write(answer); }, data() {} } });
+    cleanups.push(() => l.stop(true));
+    const budget = createWsBudget({ maxBytes: 1 << 20, maxPerSandboxBytes: 1 << 20 });
+    const ws: any = { data: {}, send(b: Uint8Array) { return got += b.byteLength; }, close(code: number, reason: string) { closed ??= [code, reason]; } };
+    (await prepareTcpTunnel({ hostname: '127.0.0.1', port: l.port }, { log: () => {}, budget })).attach(ws);
+    while (got < answer.byteLength) await Bun.sleep(1);
+    await goes(guest, () => ws.data.upstream.send(new Uint8Array(10)));
+    while (!closed) await Bun.sleep(1);
+    return [got, ...closed, budget.diagnostics().heldBytes];
+  };
+  const reset = [answer.byteLength, 1011, 'guest reset', 0], normal = [answer.byteLength, 1000, 'guest closed', 0];
+  expect(await saw((guest) => guest.terminate())).toEqual(reset);
+  expect(await saw((guest, say) => { guest.terminate(); say(); })).toEqual(reset);
+  expect(await saw(async (guest, say) => { guest.pause(); say(); await Bun.sleep(20); guest.end(); })).toEqual(reset);   // it leaves something unread
+  expect(await saw((guest) => guest.end())).toEqual(normal);
+  if (process.platform === 'linux') expect(await saw((guest, say) => { guest.end(); say(); say(); })).toEqual(normal);   // the first brings a reset, the second meets it
+});

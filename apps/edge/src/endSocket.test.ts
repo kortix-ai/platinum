@@ -292,8 +292,8 @@ for (const [who, { end, quiet, ahead, behind, ...opts }] of Object.entries<{ qui
 }
 
 /** A client whose program closes now. `left`: what the kernel says is not delivered yet, of this client only. No timer runs by itself. */
-async function clientOf(said: number, { behind, ...how }: { quiet?: number; ahead?: number; pause?: number; behind?: boolean }, left: number) {
-  const { by, endsWaiting, breakOff, takes, forward, warn, Talk } = await byHand(), saw: string[] = [], kernel = { left, reads: 0, says: undefined as Promise<void> | undefined }; let client!: Socket<any>, ino = 0;
+async function clientOf(said: number, { behind, lost, ...how }: { quiet?: number; ahead?: number; pause?: number; behind?: boolean; lost?: boolean }, left: number) {
+  const { by, endsWaiting, breakOff, takes, forward, warn, Talk } = await byHand(), saw: string[] = [], kernel = { left, reads: 0, says: undefined as Promise<void> | undefined }; let client!: Socket<any>, ino = 0, ends = 0;
   const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { client = s; }, data() {}, end() { saw.push('end'); }, close(_s, e) { if (e) saw.push('reset'); } } });
   const read = spyOn(files, 'readFile').mockImplementation((async () => {
     kernel.reads++;
@@ -301,11 +301,20 @@ async function clientOf(said: number, { behind, ...how }: { quiet?: number; ahea
     return `\n 0: 0100007F:1F90 0100007F:B3C2 04 ${kernel.left.toString(16).toUpperCase().padStart(8, '0')}:00000000 01:00000014 00000000  1000        0 ${ino} 2\n`;
   }) as unknown as typeof files.readFile);
   cleanups.push(() => l.stop(true), () => read.mockRestore());
-  const me = await sender(l.port, 10, (s) => { ino = fstatSync((s as any).fd).ino; const e = by(s, 'a', 'client', { talk: talked(said, { ...how, now: 0, talk: new Talk() }), behind }); takes(1); return e; });
+  const me = await sender(l.port, 10, (s) => {
+    const plain = s.shutdown;
+    s.shutdown = () => { ends++; plain.call(s); };
+    ino = fstatSync((s as any).fd).ino;
+    const e = by(s, 'a', 'client', { talk: talked(said, { ...how, now: 0, talk: new Talk() }), behind, lost });
+    takes(1);
+    return e;
+  });
   const now = async (ms = 0) => { await Bun.sleep(50); await forward(ms); await Bun.sleep(20); return saw.join(); };
   await now();   // what it had sent by then was read
   return {
     kernel, endsWaiting, breakOff, takes, warn,
+    /** How often our end was sent. */
+    ends: () => ends,
     /** What the client has seen, and what `ms` later. */
     now,
     async says(bytes: number) { const all = me.dropped + bytes; client.write(block.subarray(0, bytes)); await until(() => me.dropped >= all || me.gone > 0); return now(); },
@@ -400,8 +409,29 @@ onLinux('a client in the middle of an upload that has our end already must not t
 onLinux('a client in the middle of an upload that has seen no end from us gets a reset, however late: also when its time is over', async () => {
   const c = await clientOf(SIZE, { ahead: FEW + 1, pause: 20 }, 1 << 20);
   c.kernel.says = never;
-  expect([await c.says(1), await c.now(END_STALL_MS)]).toEqual(['', '']);
-  expect(await c.now(500)).toBe('reset');
+  expect([await c.says(1), await c.now(END_STALL_MS - 100)]).toEqual(['', '']);
+  expect(await c.now(200)).toBe('reset');
+});
+
+onLinux('our end is sent once, also if the first look at the kernel says that the client may answer after all', async () => {
+  const c = await clientOf(SIZE, { quiet: QUIET_MS + 1 }, FEW + 1);
+  expect([await c.now(500), await c.says(UPLOAD), c.ends()]).toEqual(['end', 'end', 1]);
+});
+
+onLinux('a client whose program was reset never sees an end from us: it gets everything there is, however little the program had said and whatever the client says, and then a reset', async () => {
+  for (const [said, how] of [[SIZE, {}], [SIZE, { behind: true }], [SIZE, { ahead: FEW + 1, pause: 20 }], [FEW, {}], [FEW, { ahead: FEW + 1 }], [0, { quiet: QUIET_MS + 1 }]] as const) {
+    const c = await clientOf(said, { ...how, lost: true }, 1);
+    expect([said, how, await c.now(500), await c.says(1), await c.says(UPLOAD), await c.now(QUIET_MS)]).toEqual([said, how, '', '', '', '']);
+    c.kernel.left = 0;
+    expect([said, how, await c.now(50), c.ends()]).toEqual([said, how, 'reset', 0]);
+  }
+  // Nor does one that does not take it, or if the kernel says nothing: then it is over after the wait as well.
+  for (const says of [undefined, never]) {
+    const c = await clientOf(SIZE, { lost: true }, 1 << 20);
+    if (says) c.kernel.says = says;
+    expect([await c.now(END_STALL_MS - 100), await c.now(700), c.ends()]).toEqual(['', 'reset', 0]);
+    expect(c.warn.mock.calls.at(-1)!.join()).toMatch(new RegExp(`^\\[end-socket\\] sandbox a, client: closed with ${says ? 'an unknown number of' : 1 << 20} bytes not delivered yet, 15 s after the last progress, 15 s after its end$`));
+  }
 });
 
 onLinux('when this process exits, a client in the middle of an upload is reset, and no other one that waits for its end', async () => {
@@ -678,8 +708,8 @@ onLinux('as many paused sockets of each sandbox: the one that has sent more pays
 });
 
 onLinux('only so many sockets wait, a quarter of them for one sandbox, whatever its ports: one more is closed at once, and there is room again when the others have closed', async () => {
-  const held: Socket<any>[] = [];
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { held.push(s); }, data() {}, end() {} } });
+  const held: Socket<any>[] = []; let resets = 0;
+  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { held.push(s); }, data() {}, end() {}, close(_s, e) { if (e) resets++; } } });
   cleanups.push(() => l.stop(true));
   let ports = 0;
   const one = (sandbox: string) => sender(l.port, 10, (s) => endAfterDelivery(s, sandbox, `port ${ports++ % 4}`)), all: Awaited<ReturnType<typeof one>>[] = [];
@@ -689,7 +719,10 @@ onLinux('only so many sockets wait, a quarter of them for one sandbox, whatever 
   }
   await until(() => held.length === ENDING_MAX + 1);
   expect(all.filter((x) => x.gone).length).toBe(0);
-  expect((await one('e')).gone).toBeGreaterThan(0);
+  expect([(await one('e')).gone > 0, resets]).toEqual([true, 0]);
+  const cut = await sender(l.port, 10, (s) => endAfterDelivery(s, 'e', 'client', { talk: talked(10), lost: true }));
+  await until(() => resets > 0);
+  expect([cut.gone > 0, resets]).toEqual([true, 1]);   // not a normal end, even so
   // Over TLS, end() alone would wait for the other side for ever.
   const dir = mkdtempSync(join(tmpdir(), 'pt-end-')), id = loadOrMakeIdentity(dir);
   rmSync(dir, { recursive: true });
