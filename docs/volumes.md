@@ -260,7 +260,7 @@ What every mount of a Drive can count on:
 | Guarantee | What it means |
 | --- | --- |
 | Close-to-open | After a writer closes a file, every later `open` on any sandbox sees the new contents. |
-| Locks | `flock`, POSIX `fcntl` and OFD locks hold across every mount. The locks of a sandbox that stops answering expire with its lease. A sandbox that comes back after a pause gets its locks back if nobody changed the file. Otherwise its open files answer `EIO` until the program opens them again. |
+| Locks | `flock`, POSIX `fcntl` and OFD locks hold across every mount. The next holder of a lock sees what was written under it. Only `fsync` makes a write survive a crash. The locks of a sandbox that stops answering expire with its lease. A sandbox that comes back after a pause gets its locks back if nobody changed the file. Otherwise its open files answer `EIO` until the program opens them again. |
 | Writer limit | A Drive takes 10,000 live read/write mounts by default. Read-only mounts and stopped sandboxes do not count. |
 
 ## Commit and pull a Disk
