@@ -15,6 +15,7 @@ MARKERS = (
     '"Wake"',
     '"aria-label":"Access"',  # an app's settings; the word alone is in many places
     'label:"Access",hint:',  # and the form for a new app
+    'label:"Extra port",hint:',  # an extra port in that form
     "The app stops answering on it.",
     "Nobody can open it. For workers, bots and databases.",
     '"ap-urls"',  # the address of an extra port beside the app's own: it has no words of its own

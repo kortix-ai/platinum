@@ -138,7 +138,7 @@ export function Fields({ busy, children }: { busy: boolean; children: ReactNode 
 }
 
 /** Another port the app answers on, at an address of its own. */
-export function PortFields({ app, value, onChange }: { app: App; value: PortForm; onChange: (v: PortForm) => void }) {
+export function PortFields({ app, value, onChange }: { app: Pick<App, 'slug' | 'url'>; value: PortForm; onChange: (v: PortForm) => void }) {
   const bad = portNameProblem(value.name, app.slug), url = bad ? '' : portUrl(app, value.name);
   return (
     <>

@@ -9,11 +9,11 @@ import { InlineError } from '@/components/inline-error';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Field, InputGroup } from '@/components/ui/field';
-import { accessForm, accessPatch, accessProblem, afterDeployHref, envProblem, envValues, errText, fmtMem, fmtSleep, sleepProblem, sleepValue, slugFrom, slugProblem, SLUG_MAX, type AccessForm, type App, type EnvRow } from '@/lib/apps';
+import { accessForm, accessPatch, accessProblem, afterDeployHref, envProblem, envValues, errText, extraPortProblem, fmtMem, fmtSleep, nameTaken, portForm, portsValue, sleepProblem, sleepValue, slugFrom, slugProblem, SLUG_MAX, type AccessForm, type App, type EnvRow, type PortForm } from '@/lib/apps';
 import { go, hostOf, LinkButton, More, useApps } from './parts';
 import { Crumbs } from './app-page';
 import { EnvEditor } from './env-editor';
-import { AccessFields, BuildFields, Fields, healthPath, portProblem, RuntimeFields, SleepFields, SourceKind, type RuntimeForm } from './settings';
+import { AccessFields, BuildFields, Fields, healthPath, PortFields, portProblem, RuntimeFields, SleepFields, SourceKind, type RuntimeForm } from './settings';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 
 /** The port to begin with. A repository needs none: its Dockerfile says it, or else it is 3000. */
@@ -27,6 +27,7 @@ export function NewApp() {
   const [slug, setSlug] = useState<string | null>(null);   // null: follows the source
   const [run, setRun] = useState<RuntimeForm>({ port: PORT.git, health: '/', cpu: '2', ram: '2048', disk: String(DISK), vms: '1' });
   const [ownPort, setOwnPort] = useState(false);
+  const [extra, setExtra] = useState<PortForm>(() => portForm());
   const [env, setEnv] = useState<EnvRow[]>([]);
   const [build, setBuild] = useState<EnvRow[]>([]);
   const [sleep, setSleep] = useState<string | null>(null);   // null: always on
@@ -56,18 +57,18 @@ export function NewApp() {
     if (busy) return;
     setTried(true); setErr('');
     if (sourceProblem(source) || slugProblem(name) || (portProblem(run.port) && !portFree)) return;
-    const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || (access.mode === 'none' ? null : sleepProblem(sleep));
+    const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || (access.mode === 'none' ? null : extraPortProblem(extra, run.port, name) || sleepProblem(sleep));
     if (bad) { setErr(bad); return; }
     setBusy(true);
     try {
       const r = await api.post('/v1/apps', {
         slug: name, source: sourceOf(source), ...(portFree ? {} : { port: Number(run.port) }), health_path: healthPath(run.health), runtime_env: envValues(env), build_env: envValues(build),
-        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: diskGb, ...(Number(run.vms) > 1 ? { replicas: Number(run.vms) } : {}), ...(region ? { region } : {}), ...(sleep !== null && access.mode !== 'none' ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
+        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: diskGb, ...(Number(run.vms) > 1 ? { replicas: Number(run.vms) } : {}), ...(region ? { region } : {}), ...(extra.name && access.mode !== 'none' ? { ports: portsValue(extra) } : {}), ...(sleep !== null && access.mode !== 'none' ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
       }, { quiet: true });
       go(afterDeployHref(r.id, r));
     } catch (x: any) {
       setBusy(false);
-      if (x?.body?.code === 'slug_taken') setTaken(name); else setErr(errText(x));
+      if (nameTaken(x)) setTaken(name); else setErr(errText(x));
     }
   };
   return (
@@ -88,6 +89,7 @@ export function NewApp() {
         <RuntimeFields form={run} usual={{ disk: String(DISK) }} anyPort={source.kind === 'git'} onChange={(p) => { if (p.port !== undefined) setOwnPort(!!p.port); setRun((r) => ({ ...r, ...p })); }} />
         {regions.length > 1 && <Field label="Region"><PlatinumSelect className="input w-full" value={region} onChange={(e) => setRegion(e.target.value)}><option value="">Any region</option>{regions.map((r) => <option key={r.region} value={r.region}>{r.label || r.region}</option>)}</PlatinumSelect></Field>}
       </More>
+      {access.mode !== 'none' && <More label="Extra port" hint={extra.name && extra.port ? `${extra.name} :${extra.port}` : undefined}><PortFields app={{ slug: name, url: name && suffix ? `https://${name}${suffix}/` : '' }} value={extra} onChange={setExtra} /></More>}
       <More label="Access" hint={{ public: 'Public', password: 'Password', token: 'Token', none: 'No address' }[access.mode]}><AccessFields value={access} stored={false} onChange={setAccess} /></More>
       {access.mode !== 'none' && <More label="Sleep when idle" hint={sleepProblem(sleep) ? undefined : fmtSleep(sleepValue(sleep))}><SleepFields value={sleep} onChange={setSleep} /></More>}
       {source.kind === 'git' && <More label="Build"><BuildFields form={source} onChange={changeSource} />
