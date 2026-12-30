@@ -2,7 +2,6 @@ package nodefs
 
 import (
 	"sync"
-	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -38,7 +37,8 @@ import (
 // (lease_linux.go): so if the lease an open finds is the one held when the
 // guest's pages were last known to be the file's, every change since is
 // the guest's own, and the pages stay. sole is that lease's id. It is read
-// before the file is looked at, so the lease covers the look too.
+// before the file is looked at, so the lease covers the look too. (A guest that
+// changes the file and does not end the lease takes sole away: keepers_linux.go.)
 //
 // Changes made while a handle is open are what they were before this
 // cache existed: the host's FUSE_NOTIFY_INVAL_INODE to the other guests
@@ -88,7 +88,7 @@ type cacheHold struct {
 // says the guest may fill its cache from this handle and have it trusted
 // by a later open. The handle releases its hold when it closes.
 func (c *cacheState) opened(st *syscall.Stat_t, mayKeep bool) (h *cacheHold, keep, cacheable bool) {
-	h, keep, cacheable, _ = c.openedStore(st, mayKeep, false, 0)
+	h, keep, cacheable, _ = c.openedStore(st, mayKeep, false, under{})
 	return h, keep, cacheable
 }
 
@@ -101,9 +101,9 @@ func (c *cacheState) opened(st *syscall.Stat_t, mayKeep bool) (h *cacheHold, kee
 // the guest has no handle to read or write through, and no page locked,
 // until the store is in its kernel.
 //
-// sole is the lease the guest holds on the object's directory (soleLease),
+// asked is the lease the guest holds on the object's directory (soleLease),
 // read before the open.
-func (c *cacheState) openedStore(st *syscall.Stat_t, mayKeep, mayStore bool, sole uint64) (h *cacheHold, keep, cacheable, store bool) {
+func (c *cacheState) openedStore(st *syscall.Stat_t, mayKeep, mayStore bool, asked under) (h *cacheHold, keep, cacheable, store bool) {
 	now := stampOf(st)
 	ok := settled(st)
 	c.mu.Lock()
@@ -119,7 +119,8 @@ func (c *cacheState) openedStore(st *syscall.Stat_t, mayKeep, mayStore bool, sol
 	if store {
 		c.storing = make(chan struct{})
 	}
-	if c.around || st.Nlink != 1 {
+	sole := asked.lease
+	if !asked.holds() || c.around || st.Nlink != 1 {
 		sole = 0 // another name is under another directory's lease
 	}
 	same := mayKeep && c.valid && c.stamp == now
@@ -178,6 +179,12 @@ func (c *cacheState) spoiled() {
 	c.mu.Unlock()
 }
 
+func (c *cacheState) unkeep() {
+	c.mu.Lock()
+	c.sole = 0
+	c.mu.Unlock()
+}
+
 // storeDone ends the store an openedStore asked for. stale says the bytes
 // sent may not be the object's at the stamp recorded: the stamp is no
 // longer trusted, so the next open drops what the guest caches.
@@ -216,8 +223,9 @@ func (h *cacheHold) release() {
 //
 // They stay only if nobody but the guest can have changed the file since they
 // were dropped the last time: if it has held one and the same lease on the
-// directory (soleLease) from before that lock was asked for until now. Its own
-// changes are in its pages.
+// directory (soleLease) from before that lock was asked for until now, and no
+// guest changed the file past that lease (keepers_linux.go). Its own changes
+// are in its pages.
 //
 // Nothing the file says about itself may keep them, not its size and times
 // either. The volume client on this host shows its own unsaved bytes under its
@@ -225,20 +233,32 @@ func (h *cacheHold) release() {
 // in the times. And of another host's change it may for a moment show the times
 // and not yet the bytes, until a lock is granted that was asked for after it.
 type lockCache struct {
-	sole atomic.Uint64 // the lease the guest's pages are the file's under; 0 = none
+	mu   sync.Mutex
+	sole uint64 // the lease the guest's pages are the file's under; 0 = none
 }
 
 // stay: the guest's pages may stay now that it holds a lock. now is the lease
 // under which nobody else changes the file (file.sole).
-func (l *lockCache) stay(now uint64) bool { return now != 0 && now == l.sole.Load() }
+func (l *lockCache) stay(now under) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return now.lease != 0 && now.lease == l.sole
+}
 
 // dropped: the pages from before that lock are gone. asked is the lease as the
 // lock was asked for. One that came later does not count: the bytes the host
 // had read before may be older than it. A lease's id never comes again, so
 // whatever another grant notes meanwhile costs one drop too many at worst.
-func (l *lockCache) dropped(asked, now uint64) {
-	if now != asked {
-		now = 0
+func (l *lockCache) dropped(asked, now under) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.sole = 0; now.lease == asked.lease && asked.holds() {
+		l.sole = now.lease
 	}
-	l.sole.Store(now)
+}
+
+func (l *lockCache) unkeep() {
+	l.mu.Lock()
+	l.sole = 0
+	l.mu.Unlock()
 }

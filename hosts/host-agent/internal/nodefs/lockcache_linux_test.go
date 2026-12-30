@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -267,19 +268,53 @@ func TestLockGrantHearsLateOfTheLeasesEnd(t *testing.T) {
 func TestLockCacheKeepsPagesUnderOneLeaseOnly(t *testing.T) {
 	for _, c := range []struct {
 		asked, now, next uint64
+		others           int // changes by others: 1 before the pages are dropped, 2 after
 		stay             bool
 	}{
-		{7, 7, 7, true},
-		{7, 7, 8, false}, // another lease since
-		{7, 7, 0, false}, // none any more
-		{0, 0, 0, false},
-		{0, 7, 7, false}, // it came only while the lock was waited for
-		{7, 8, 8, false},
+		{7, 7, 7, 0, true},
+		{7, 7, 8, 0, false}, // another lease since
+		{7, 7, 0, 0, false}, // none any more
+		{0, 0, 0, 0, false},
+		{0, 7, 7, 0, false}, // it came only while the lock was waited for
+		{7, 8, 8, 0, false},
+		{7, 7, 7, 1, false},
+		{7, 7, 7, 2, false},
 	} {
 		var l lockCache
-		l.dropped(c.asked, c.now)
-		if got := l.stay(c.next); got != c.stay {
-			t.Errorf("dropped(%d, %d), then under lease %d: stay = %v", c.asked, c.now, c.next, got)
+		var others atomic.Uint64
+		change := func() { others.Add(1); l.unkeep() }
+		asked := under{lease: c.asked, others: &others}
+		if c.others == 1 {
+			change()
+		}
+		l.dropped(asked, under{lease: c.now})
+		if c.others == 2 {
+			change()
+		}
+		if got := l.stay(under{lease: c.next}); got != c.stay {
+			t.Errorf("%+v: stay = %v", c, got)
+		}
+	}
+}
+
+// The same for the pages of an open: a change while the file was looked at.
+func TestOpenKeepsNoPagesOfAFileChangedMeanwhile(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		var others atomic.Uint64
+		var c cacheState
+		st := syscall.Stat_t{Ino: 1, Nlink: 1, Mode: syscall.S_IFREG, Size: 16}
+		open := func(asked under) {
+			h, _, _, _ := c.openedStore(&st, true, false, asked)
+			h.release()
+		}
+		asked := under{lease: 7, others: &others}
+		if changed {
+			others.Add(1)
+			c.unkeep()
+		}
+		open(asked)
+		if kept := c.sole == 7; kept == changed {
+			t.Errorf("changed meanwhile: %v, and under the lease from now on: %v", changed, kept)
 		}
 	}
 }

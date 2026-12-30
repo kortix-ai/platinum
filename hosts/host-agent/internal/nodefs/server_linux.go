@@ -373,6 +373,7 @@ type Session struct {
 	namesOK         atomic.Bool // grants may list names (FeatureLeaseNames)
 	behindOK        atomic.Bool // FLUSHes may be answered by the relay (FeatureFlushBehind)
 	lt              atomic.Pointer[leaseTable]
+	noKeeper        bool // the session is over (keepers.mu)
 	leaseMu         sync.Mutex
 	leases          map[uint64]*dirLease
 	leaseByNode     map[uint64]*dirLease
@@ -1040,6 +1041,7 @@ func (s *Session) tearDown() {
 		s.hub.leave(s)
 		close(s.teardown)
 		s.endLeases()
+		s.endKeepers()
 		s.filesMu.Lock()
 		files, dirs := s.files, s.dirs
 		s.files, s.dirs = nil, nil

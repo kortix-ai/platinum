@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -60,6 +61,7 @@ const (
 	atAnswer               // the answer is made
 	atKept                 // the answer is kept, for want of a connection
 	atSent                 // the answer is on its way
+	atWritten              // a WRITE is made; the others who keep the page are to be told
 )
 
 type pc uint8 // what a program does
@@ -89,6 +91,7 @@ type mProg struct {
 	conn, dn, n uint8       // sentNote
 	placed      bool
 	looked      bool // a WRITE: the agent has seen to the page
+	told        bool // a lock: changedFile came since it was asked for
 }
 
 type mGuest struct {
@@ -158,12 +161,17 @@ type lockModel struct {
 	twice             bool // two additions under one lock (TestLockModelOwnWriteIsStillOpen)
 	sameCell          bool // every program adds to the first number
 	randomCells       bool
+	// A has the file open from before it came into its directory (oneHost): what
+	// it writes ends no lease of B, and no notification finds B's file.
+	oldName bool
 
 	// what is left out
 	noDrop, noConfirm   bool
 	noCheck, noPublish  bool
 	noPark, waitsPlaced bool
 	onlyNow             bool // the lease at the grant alone counts
+	untold, toldFirst   bool // changedFile is not called, or before the change
+	onlyNoted           bool // it does not count for a lock that is asked for just then
 }
 
 func (m *lockModel) host(g int) int {
@@ -228,10 +236,28 @@ func (g *mGuest) send(note int8) {
 	}
 }
 
-func (g *mGuest) cache() *lockCache {
-	l := new(lockCache)
-	l.sole.Store(uint64(g.sole))
-	return l
+func (g *mGuest) cache() *lockCache { return &lockCache{sole: uint64(g.sole)} }
+
+// under is what p's request goes by: lease, and told.
+func (p *mProg) under(lease uint8) under {
+	u := under{lease: uint64(lease), others: new(atomic.Uint64)}
+	if p.told {
+		u.others.Add(1)
+	}
+	return u
+}
+
+// changedFile: a program of guest gi has changed the file.
+func (w *world) changedFile(m *lockModel, gi int) {
+	g := &w.g[1-gi]
+	l := g.cache()
+	l.unkeep()
+	g.sole = uint8(l.sole)
+	for i := range w.p {
+		if p := &w.p[i]; i/2 != gi && p.r == rLock && !m.onlyNoted {
+			p.told = true
+		}
+	}
 }
 
 func (c *mClient) unsaved() bool { return c.dirty != [cells]bool{} }
@@ -519,7 +545,8 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 		case rRead:
 			does("is read for", func(w *world, p *mProg, g *mGuest) { p.val = w.c[h].view(); g.read = m.agent; answer(w, p, g, true) })
 		case rWrite:
-			if other := 1 - gi; m.host(other) == h && w0.g[other].lease != 0 {
+			past := m.oldName && gi == 0
+			if other := 1 - gi; m.host(other) == h && w0.g[other].lease != 0 && !past {
 				return // touch: that lease ends first
 			}
 			if other := 1 - gi; m.host(other) == h && int(w0.g[other].nn) == len(w0.g[other].notes) {
@@ -527,6 +554,13 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 			}
 			does("is written for", func(w *world, p *mProg, g *mGuest) {
 				w.c[h].own[p.cell], w.c[h].dirty[p.cell] = p.v+1, true
+				if past {
+					if m.toldFirst {
+						w.changedFile(m, gi)
+					}
+					p.at = atWritten
+					return
+				}
 				if o := &w.g[1-gi]; m.host(1-gi) == h { // changedInode
 					o.sent++
 					o.send(int8(o.sent))
@@ -543,9 +577,18 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 				})
 			}
 		}
+	case atWritten:
+		does("has the others told", func(w *world, p *mProg, g *mGuest) {
+			if !m.untold && !m.toldFirst {
+				w.changedFile(m, gi)
+			}
+			answer(w, p, g, true)
+		})
 	case atAway:
 		if g0.conn != 0 {
-			does("asks the service", func(_ *world, p *mProg, g *mGuest) { p.at, p.fd, p.asked = atService, g.fd, g.lease })
+			does("asks the service", func(_ *world, p *mProg, g *mGuest) {
+				p.at, p.fd, p.asked, p.told = atService, g.fd, g.lease, false
+			})
 		}
 	case atService:
 		switch {
@@ -576,7 +619,7 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 		does("looks at its pages", func(_ *world, p *mProg, g *mGuest) {
 			p.now = g.lease
 			p.at = atDrop
-			if m.noDrop || g.cache().stay(uint64(p.now)) {
+			if m.noDrop || g.cache().stay(p.under(p.now)) {
 				p.at = atAnswer
 			}
 			if p.placed && !m.noPark {
@@ -605,8 +648,8 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 				if m.onlyNow {
 					asked = p.now
 				}
-				l.dropped(uint64(asked), uint64(p.now))
-				g.sole = uint8(l.sole.Load())
+				l.dropped(p.under(asked), p.under(p.now))
+				g.sole = uint8(l.sole)
 				p.at = atAnswer
 			})
 		case lost && g0.conn != 0:
@@ -746,7 +789,7 @@ func (w *world) tidy() {
 				p.fd = 0
 			}
 			if !lock || p.at > atConfirm {
-				p.asked, p.now = 0, 0
+				p.asked, p.now, p.told = 0, 0, false
 			}
 			lease(&p.asked)
 			lease(&p.now)
@@ -967,6 +1010,8 @@ func TestLockModelEveryOrder(t *testing.T) {
 		{"all of that", true, lockModel{programs: 2, places: 1, adds: 1, leases: 1, cuts: 1, naps: 1, lates: 1}},
 		{"three programs, all but too late", true, lockModel{programs: 3, places: 1, adds: 1, sameCell: true, leases: 1, cuts: 1, naps: 1}},
 		{"two leases", true, lockModel{programs: 3, places: 1, adds: 1, leases: 2}},
+		{"open under an old name", false, lockModel{programs: 2, places: 1, adds: 2, oneHost: true, oldName: true, leases: 2}},
+		{"open under an old name, three programs", true, lockModel{programs: 3, places: 1, adds: 1, oneHost: true, oldName: true, leases: 1}},
 		{"one host, a lease", true, lockModel{programs: 3, places: 1, adds: 1, oneHost: true, leases: 1}},
 		{"one host, two by two", true, lockModel{programs: 4, places: 1, adds: 1, oneHost: true}},
 	} {
@@ -999,6 +1044,7 @@ func TestLockModelMissesEachPart(t *testing.T) {
 		{"a kept answer is not looked at again", "and has not", lockModel{programs: 2, places: 1, adds: 1, sameCell: true, cuts: 1, naps: 1, noCheck: true}},
 		{"unsaved bytes are not saved at a grant", "reads 0", lockModel{programs: 4, places: 4, adds: 1, noPublish: true}},
 		{"the lease as the lock was asked for does not count", "reads 0", lockModel{programs: 3, places: 3, adds: 1, leases: 1, onlyNow: true}},
+		{"a writer past the lease tells nobody", "reads", lockModel{programs: 2, places: 1, adds: 2, oneHost: true, oldName: true, leases: 1, untold: true}},
 		{"who waits for the guest keeps its place", "nobody gets on", lockModel{programs: 4, places: 1, adds: 1, tries: true, noPark: true}},
 		{"who waits for a lock takes a place", "nobody gets on", lockModel{programs: 3, places: 1, adds: 1, sameCell: true, waitsPlaced: true}},
 	} {
@@ -1038,11 +1084,13 @@ func TestLockModelOwnWriteIsStillOpen(t *testing.T) {
 
 // Longer runs, at random.
 func randomModel(rnd *rand.Rand) lockModel {
-	return lockModel{
+	m := lockModel{ // oldName: with oneHost only
 		programs: 3 + rnd.IntN(2), oneHost: rnd.IntN(4) == 0, tries: rnd.IntN(4) == 0, places: int8(1 + rnd.IntN(2)),
 		adds: int8(2 + rnd.IntN(4)), leases: uint8(rnd.IntN(6)), cuts: uint8(rnd.IntN(5)), naps: uint8(rnd.IntN(3)), lates: uint8(rnd.IntN(2)),
-		randomCells: rnd.IntN(2) == 0, sameCell: rnd.IntN(4) == 0,
+		randomCells: rnd.IntN(2) == 0, sameCell: rnd.IntN(4) == 0, oldName: rnd.IntN(2) == 0,
 	}
+	m.agent = m.leases > 0 && m.places > 1 // else what TestLockModelOwnWriteIsStillOpen shows
+	return m
 }
 
 func TestLockModelAtRandom(t *testing.T) {

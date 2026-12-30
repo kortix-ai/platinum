@@ -32,6 +32,7 @@ import (
 // an NFS server reboot without lock recovery.
 type file struct {
 	n     *node
+	id    fileID     // the file it is on: n's, but for an open of a replaced one
 	flags uint32     // the guest's open flags
 	hold  *cacheHold // the handle's place in n.cache; nil for O_APPEND
 
@@ -77,7 +78,7 @@ func newHostFile(fd int, root *rootRef) *hostFile {
 }
 
 func newFile(n *node, fd int, root *rootRef, flags uint32) *file {
-	f := &file{n: n, flags: flags}
+	f := &file{n: n, id: n.id(), flags: flags}
 	if writable(flags) && n.s.hub != nil {
 		f.wkey, f.counted = n.s.hub.obs.openedForWrite(fd)
 	}
@@ -269,6 +270,7 @@ func (f *file) Write(ctx context.Context, data []byte, off int64) (uint32, sysca
 		return 0, errno
 	}
 	w, errno := h.lf.Write(ctx, data, off)
+	f.n.s.changedFile(f.id)
 	if errno != 0 || int(w) < len(data) {
 		f.n.cache.spoiled()
 	}
@@ -337,7 +339,7 @@ func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 		if errno == 0 {
 			errno = f.gate(ctx, h, lk, wait)
 		}
-		var asked uint64
+		var asked under
 		if errno == 0 && lk.Typ != syscall.F_UNLCK {
 			asked = f.sole(h)
 		}
@@ -383,7 +385,7 @@ const lateNotes = 500 * time.Millisecond
 // fresh returns once the guest has no page of f older than the lock just
 // granted on h, or false if it does not say so until by, or h is closed. asked
 // is the lease as that lock was asked for (sole).
-func (f *file) fresh(h *hostFile, asked uint64, by time.Time) bool {
+func (f *file) fresh(h *hostFile, asked under, by time.Time) bool {
 	n := f.n
 	if f.cur.Load() != h || !n.gateDrop(by) {
 		return false
@@ -415,18 +417,18 @@ func (f *file) lose() {
 }
 
 // sole is the lease under which nobody but the guest changes f, and the guest
-// only through its pages; 0 = none. It is the one on f's directory, if f has no
-// name in another.
-func (f *file) sole(h *hostFile) uint64 {
-	lease := f.n.s.soleLease(parentOf(f.n.volPath()))
-	if lease == 0 || f.n.cache.bypassed() {
-		return 0
+// only through its pages. It is the one on f's directory, if f has no name in
+// another.
+func (f *file) sole(h *hostFile) under {
+	u := f.n.under(f.n.s.soleLease(parentOf(f.n.volPath())))
+	if u.lease == 0 || f.id != f.n.id() || f.n.cache.bypassed() {
+		return under{}
 	}
 	var st syscall.Stat_t
 	if h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(syscall.Fstat(fd, &st)) }) != 0 || st.Nlink != 1 {
-		return 0
+		return under{}
 	}
-	return lease
+	return u
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
@@ -470,6 +472,7 @@ func (f *file) Setattr(ctx context.Context, in *fuse.SetAttrIn, out *fuse.AttrOu
 		return errno
 	}
 	errno = h.lf.Setattr(ctx, in, out)
+	f.n.s.changedFile(f.id)
 	if errno == 0 {
 		out.SetTimeout(f.n.s.attrTimeout(out.Mode))
 		f.n.s.changedInode(f.n.volPath(), nil)
@@ -488,6 +491,7 @@ func (f *file) Allocate(ctx context.Context, off uint64, size uint64, mode uint3
 		return errno
 	}
 	errno = h.lf.Allocate(ctx, off, size, mode)
+	f.n.s.changedFile(f.id)
 	if errno == 0 {
 		f.n.s.changedInode(f.n.volPath(), nil)
 	}
