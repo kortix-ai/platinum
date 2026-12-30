@@ -36,6 +36,8 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
   port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  /** How many VMs it is to run on, each of that size. */
+  replicas?: number;
   /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
   size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;

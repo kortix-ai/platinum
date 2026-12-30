@@ -208,6 +208,7 @@ form.ap-form { gap: 24px; margin-inline: auto; }
 .ap-two { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 .ap-two-even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .ap-three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.ap-four { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, .9fr); }
 .ap-kind { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .ap-kind button { display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 14px; border: 1px solid var(--dx-line-strong); font-size: 14px; color: var(--dx-muted); transition: border-color 150ms ease, color 150ms ease; }
 .ap-kind button:hover { color: var(--dx-text); }
@@ -351,5 +352,5 @@ html.pt-boot-light .ap-vol-warn { color: #a14e00; }
 }
 @media (max-width: 560px) {
   .ap-two:not(.ap-two-even) { grid-template-columns: minmax(0, 1fr); }
-  .ap-three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ap-three, .ap-four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

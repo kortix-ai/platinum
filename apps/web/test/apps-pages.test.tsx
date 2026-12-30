@@ -16,6 +16,25 @@ const picked = (node: any) => [...node.querySelectorAll('.ap-presets button')].f
 /** The app's reads, answered by `app`; everything else reads empty. */
 const reads = (app: () => Promise<any> | any, more: (p: string) => any = () => undefined) => async (p: string) => more(p) ?? (p === '/v1/apps/app_1' ? app() : p.includes('/v1/volumes') ? { volumes: [], next_cursor: null } : p.includes('/metrics') ? { points: [] } : []);
 
+test('the number of VMs is saved without a deploy, sent for a new app only when it is more than one, and not shown when the API has none', async () => {
+  const sent: any[] = [], app = { ...APP, cpu: 2, ramMb: 2048, diskGb: 4, replicas: 1 };
+  await mount({ get: reads(() => app), patch: async (_: string, body: any) => { sent.push(body); return { ...app, ...body, redeploy_queued: false }; } }, page('settings'), async ({ press, type, text, field }) => {
+    await type('VMs', '');
+    assert.equal(field('VMs').value, '', 'the field stays while it is typed in');
+    assert.doesNotMatch(text(), /Discard/);
+    await type('VMs', '3');
+    assert.match(text(), /applies at once, without a redeploy/);
+    await press(/^Save$/);
+    assert.deepEqual(sent, [{ replicas: 3 }]);
+  });
+  await mount({ get: reads(() => APP) }, page('settings'), async ({ text }) => assert.doesNotMatch(text(), /VMs/));
+  for (const n of ['1', '4']) await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); return { id: 'app_1' }; } }, <NewApp />, async ({ node, press, type }) => {
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await type('VMs', n);
+    await act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+  });
+  assert.deepEqual(sent.slice(1).map((b) => b.replicas), [undefined, 4]);
+});
+
 test('a new app takes no edits while it is being created, and takes them again when that failed', async () => {
   const create = held(), sent: any[] = [];
   await mount({ get: async () => [], post: (_: string, body: any) => { sent.push(body); return create.promise; } }, <NewApp />, async ({ node, press, type }) => {

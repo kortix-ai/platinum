@@ -19,6 +19,7 @@ MARKERS = (
     "Folder in the volume",
     "From the Dockerfile",
     " vCPU (default)",
+    "ap-three ap-four",  # the number of VMs, beside the size
     "Release command",
     "Start command",
     '"Use port "',
