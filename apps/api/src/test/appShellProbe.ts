@@ -165,7 +165,7 @@ say('access', Object.fromEntries(await Promise.all(Object.entries({
 const { mayStillOpen, openerOf } = await import('../apps/shellAccess');
 const app2 = await person(), CLIENT = `client_shell_${process.pid}`;
 await pg`INSERT INTO bauth_oauth_client ${pg({ id: CLIENT, client_id: CLIENT, redirect_uris: [] as string[] })}`;
-const token = ['{}', JSON.stringify({ sid: app2.session, azp: CLIENT, exp: 1 }), 'x'].map((x) => Buffer.from(x).toString('base64url')).join('.');
+const token = ['{}', JSON.stringify({ sid: app2.session, azp: CLIENT, iat: 1, exp: 1, scope: 'apps:write' }), 'x'].map((x) => Buffer.from(x).toString('base64url')).join('.');
 const o = openerOf({ oauth: true, userId: app2.user, apiKeyId: `oauth:${CLIENT}`, orgId: ORG, role: 'org' }, token), oauth = [await mayStillOpen(o, ORG), await mayStillOpen(o, OTHER)];
 await pg`UPDATE bauth_oauth_client SET disabled = true WHERE id = ${CLIENT}`;
 oauth.push(await mayStillOpen(o, ORG));
