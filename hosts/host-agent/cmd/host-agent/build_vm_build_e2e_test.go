@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,14 +185,19 @@ func TestBuildVME2EBuildFails(t *testing.T) {
 	})
 }
 
-// A step that says nothing but works is alive to the control plane, and one that stands
-// still is not, in a VM as beside one. With PT_BUILD_VM_E2E=usual the builds of a host
-// without VMs are asked.
+// stopBuild stops podman and what it runs steps with. A step that only sleeps is not
+// enough: podman looks after it all the time, which counts as work with or without a VM.
+const stopBuild = `for p in /proc/[0-9]*; do read -r c < $p/comm; case "$c" in podman|exe|crun|runc) kill -STOP ${p#/proc/};; esac; done 2>/dev/null; true`
+
+// A step that says nothing but works is alive to the control plane, and a build that
+// stands still is not, in a VM as beside one. With PT_BUILD_VM_E2E=usual the builds of a
+// host without VMs are asked, which must have no other podman.
 func TestBuildVME2EStandsStill(t *testing.T) {
-	const quiet, still = 130, "RUN echo now still; sleep 1000\n"
+	const quiet, still = 70, "RUN echo now still; sleep 1000\n"
 	files := map[string]string{"Dockerfile": buildVMTestBase +
 		fmt.Sprintf("RUN echo now quiet; end=$(($(date +%%s)+%d)); while [ $(date +%%s) -lt $end ]; do sleep 0.3; done\n", quiet) + still}
 	var build func(ctx context.Context) error
+	var stop func() error
 	if os.Getenv("PT_BUILD_VM_E2E") == "usual" {
 		old, oldFetch := dataRoot, fetchBuildContext
 		oldClient := s3Client
@@ -203,8 +209,20 @@ func TestBuildVME2EStandsStill(t *testing.T) {
 			_, err := buildTemplateFromContext(ctx, "tpl_still", "", "vmtest", "key", "", "", nil, nil, buildEnv{}, 0, 0, filepath.Join(dataRoot, "templates", "vmtest", "rootfs.ext4"))
 			return err
 		}
+		stop = func() error { return exec.Command("sh", "-c", stopBuild).Run() }
 	} else {
 		inVM, _ := buildVMBuilds(t)
+		var vm atomic.Value
+		boot := buildVMOps.boot
+		t.Cleanup(func() { buildVMOps.boot = boot })
+		buildVMOps.boot = func(id string, cid uint32, ipIdx, rootDiskGb int) error {
+			vm.Store(id)
+			return boot(id, cid, ipIdx, rootDiskGb)
+		}
+		stop = func() error {
+			_, err := buildVMOps.call(context.Background(), vm.Load().(string), buildVMReq{Op: "proc_start", Cmd: []string{"sh", "-c", stopBuild}})
+			return err
+		}
 		build = func(ctx context.Context) error {
 			_, _, err := inVM(ctx, buildVMRequest{TemplateID: "tpl_still"}, files)
 			return err
@@ -230,6 +248,9 @@ func TestBuildVME2EStandsStill(t *testing.T) {
 		}
 		if strings.Contains(p.Chunk, "\nnow still") || strings.HasPrefix(p.Chunk, "now still") {
 			stoodStill = time.Now()
+			if err := stop(); err != nil {
+				t.Error(err)
+			}
 		}
 		t.Logf("%4.0f s: progress %v, %d bytes", time.Since(t0).Seconds(), p.Progress, len(p.Chunk))
 		if stoodStill.IsZero() {
@@ -251,7 +272,7 @@ func TestBuildVME2EStandsStill(t *testing.T) {
 		t.Errorf("a quiet step that works: %d heartbeats in a row without progress", worst)
 	}
 	if found == 0 {
-		t.Fatalf("a step that stands still looks alive: %v", err)
+		t.Fatalf("a build that stands still looks alive: %v", err)
 	}
 	t.Logf("stood still: 4 heartbeats in a row without progress after %s", found.Round(time.Second))
 }
