@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "request-db-revocation-metrics",
   "pr": 999999,
-  "commit": "837e2384e4a23b80be7bc76ebd2f905441a9c89b",
+  "commit": "a3983e234479e58d756a1faa7de933f72f9950d4",
   "claim": "Opt-in metrics distinguish 2 request DB client phases and 3 revocation read outcomes without changing admission.",
   "metrics": [
     {
@@ -11,7 +11,7 @@
       "after": 2,
       "n": 1,
       "where": "local",
-      "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_metrics --parallel 1 --out output/pr/giga-local-commit.jsonl (run 20261230T183823-1d8783)"
+      "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_metrics --parallel 1 --out output/pr/giga-candidate.jsonl (run 20261230T183823-1d8783)"
     },
     {
       "name": "observer CPU for 100000 hook calls disabled/enabled",
@@ -30,7 +30,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:5432/platinum_test bun-1.4.2 test src/db/requestTiming.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Driver observer disabled: queue test expected 2 observations, received 0. Final restored run 5 pass, 24 expectations."
+      "without_change": "Driver observer disabled: queue test expected 2 observations, received 0. Final restored run 6 pass, 28 expectations, including logical prepared-plan retry and disable/re-enable."
     },
     {
       "id": "apps/api/src/sandboxProxy.revocation.test.ts",
@@ -43,7 +43,7 @@
     {
       "id": "verify/giga/checks_meta.py::meta.reliability_metrics",
       "kind": "giga",
-      "command": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_metrics --parallel 1 --out output/pr/giga-local-commit.jsonl",
+      "command": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_metrics --parallel 1 --out output/pr/giga-candidate.jsonl",
       "result": "pass",
       "fails_without_change": false
     }
@@ -51,10 +51,10 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "837e2384e4a23b80be7bc76ebd2f905441a9c89b",
+      "commit": "a3983e234479e58d756a1faa7de933f72f9950d4",
       "result": "pass",
       "detail": "Actual local CP with owned migrated PostgreSQL 15: Giga 1 pass, 0 fail/error/skip; operator scrape 200 and anonymous/junk 401; enabled 1, both client phases (2 series), 0 sandboxes. Hosted Dev candidate proof not claimed.",
-      "source": "run 20261230T183823-1d8783, output/pr/giga-local-commit.jsonl; local server boot from committed code"
+      "source": "run 20261230T184411-a433b3, output/pr/giga-candidate.jsonl; restarted actual local server manifest and Giga header both identify git:a3983e234479"
     }
   ],
   "not_measured": [
