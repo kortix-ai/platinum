@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -160,4 +161,86 @@ for (k,) in c.execute("SELECT k FROM t"): print(k)`
 	if lost > 0 || len(acked) != 40 {
 		t.Fatalf("%d of %d acknowledged commits lost (%d acknowledged of 40)", lost, len(acked), len(acked))
 	}
+}
+
+// A guest that was away for long is back, and asks for a lock on the -shm file
+// again while the host still closes the descriptors of before. The end of those
+// must not end the turn it has now.
+func TestShmGateStaysWithAGuestThatIsBack(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	needFuse(t)
+	root := t.TempDir()
+	p := filepath.Join(root, "db-shm")
+	if err := os.WriteFile(p, make([]byte, 32768), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := mountGuest(t, newTestHub(Config{Linger: 200 * time.Millisecond}), Options{Root: root})
+	fd, host := mustOpen(t, g.path("db-shm"), unix.O_RDWR), mustOpen(t, p, unix.O_RDWR)
+	defer unix.Close(fd)
+	defer unix.Close(host)
+	lock := func() error {
+		return unix.FcntlFlock(uintptr(fd), unix.F_SETLK, &unix.Flock_t{Type: unix.F_RDLCK, Start: 128, Len: 1})
+	}
+	turnIsTaken := func() bool {
+		lk := unix.Flock_t{Type: unix.F_WRLCK, Start: gateByte, Len: 1}
+		if err := unix.FcntlFlock(uintptr(host), unix.F_OFD_GETLK, &lk); err != nil {
+			t.Fatal(err)
+		}
+		return lk.Type != unix.F_UNLCK
+	}
+	if err := lock(); err != nil || !turnIsTaken() {
+		t.Fatalf("the first lock: %v", err)
+	}
+
+	closing, goOn := make(chan struct{}), make(chan struct{})
+	hold := func() { closing <- struct{}{}; <-goOn }
+	testSuspendHook.Store(&hold)
+	defer testSuspendHook.Store(nil)
+	g.link.down.Store(true)
+	g.link.kill(false)
+	<-closing
+	g.link.down.Store(false)
+	waitFor(t, "the guest", 5*time.Second, g.sess.Attached)
+	if err := lock(); err != nil {
+		t.Fatal(err)
+	}
+	close(goOn)
+	for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if !turnIsTaken() {
+			t.Fatal("another guest could use the file beside this one")
+		}
+	}
+	unix.Close(fd)
+	waitFor(t, "the end of the turn", 5*time.Second, func() bool { return !turnIsTaken() })
+}
+
+// A lock was on its way to a descriptor that is closed by now: it takes no turn,
+// as nothing would end that.
+func TestShmGateIsNotTakenOnAClosedDescriptor(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	needFuse(t)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "db-shm"), make([]byte, 32768), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := mountGuest(t, newTestHub(Config{Linger: 200 * time.Millisecond}), Options{Root: root})
+	fd := mustOpen(t, g.path("db-shm"), unix.O_RDWR)
+	defer unix.Close(fd)
+	g.sess.filesMu.Lock()
+	var f *file
+	for f = range g.sess.files {
+	}
+	g.sess.filesMu.Unlock()
+	h := f.cur.Load()
+	g.link.down.Store(true)
+	g.link.kill(false)
+	waitFor(t, "the end of the descriptor", 5*time.Second, func() bool { return f.cur.Load() != h })
+	if errno := f.gateTry(h); errno != syscall.EBADF || f.n.gate.held {
+		t.Fatalf("%v, and the turn is taken: %v", errno, f.n.gate.held)
+	}
+	g.link.down.Store(false)
 }

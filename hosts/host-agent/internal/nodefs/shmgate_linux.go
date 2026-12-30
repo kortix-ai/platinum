@@ -46,8 +46,8 @@ const gateByte = 1 << 62
 type shmGate struct {
 	mu    sync.Mutex
 	held  bool
-	fd    int                // the host fd holding the gate lock, while held
-	users map[*file]struct{} // this guest's handles that took a lock on the file
+	fd    int                 // the host fd holding the gate lock, while held
+	users map[*file]*hostFile // this guest's handles that took a lock on the file, and on which host fd
 	// turn counts the times this guest took the gate; clean is the last of
 	// them that found its older pages dropped (gateDrop).
 	turn, clean uint64
@@ -58,12 +58,12 @@ func (n *node) isShm() bool {
 	return !n.IsRoot() && strings.HasSuffix(path.Base(n.rel()), "-shm")
 }
 
-// gateEnter makes f one of the gate's users, taking the gate for this
-// guest first if it does not hold it. wait: retry until the gate is free
-// (or ctx ends) instead of answering EAGAIN.
-func (f *file) gateEnter(ctx context.Context, wait bool) syscall.Errno {
+// gateEnter makes f one of the gate's users for a lock on its host fd h,
+// taking the gate for this guest first if it does not hold it. wait: retry
+// until the gate is free (or ctx ends) instead of answering EAGAIN.
+func (f *file) gateEnter(ctx context.Context, h *hostFile, wait bool) syscall.Errno {
 	for {
-		errno := f.gateTry()
+		errno := f.gateTry(h)
 		if errno != syscall.EAGAIN || !wait {
 			return errno
 		}
@@ -75,11 +75,14 @@ func (f *file) gateEnter(ctx context.Context, wait bool) syscall.Errno {
 	}
 }
 
-func (f *file) gateTry() syscall.Errno {
+func (f *file) gateTry(h *hostFile) syscall.Errno {
 	n := f.n
 	g := &n.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if f.cur.Load() != h {
+		return syscall.EBADF // closed meanwhile, and the lock would go with it
+	}
 	if !g.held {
 		fd := -1
 		errno := n.withFd(func(pfd int, st *syscall.Stat_t) syscall.Errno {
@@ -108,19 +111,21 @@ func (f *file) gateTry() syscall.Errno {
 		g.turn++
 	}
 	if g.users == nil {
-		g.users = map[*file]struct{}{}
+		g.users = map[*file]*hostFile{}
 	}
-	g.users[f] = struct{}{}
+	g.users[f] = h
 	return 0
 }
 
 // gateLeave: f no longer counts (it closed, or its host fd and so its locks
-// went with a dormant session); the last user's leave releases the gate.
+// went with a dormant session); the last user's leave releases the gate. It
+// still counts if it took a lock on the host fd it has now: the guest was back
+// before the old one was closed.
 func (f *file) gateLeave() {
 	g := &f.n.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, ok := g.users[f]; !ok {
+	if h, ok := g.users[f]; !ok || h == f.cur.Load() {
 		return
 	}
 	delete(g.users, f)

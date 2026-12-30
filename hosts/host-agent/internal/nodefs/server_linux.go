@@ -1249,6 +1249,9 @@ func (s *Session) removeDir(d *dirStream) {
 	}
 }
 
+// testSuspendHook, when set (tests), runs before the host fds are closed.
+var testSuspendHook atomic.Pointer[func()]
+
 // suspendFiles closes the host fd of every open file (releasing its locks)
 // and directory, and leaves each to be reopened by path on its next use. freed
 // is called as soon as no file has a lock of before, which is known sooner than
@@ -1271,6 +1274,9 @@ func (s *Session) suspendFiles(freed func()) {
 		old[i] = f.cur.Swap(nil)
 	}
 	freed()
+	if h := testSuspendHook.Load(); h != nil {
+		(*h)()
+	}
 	for i, f := range files {
 		if h := old[i]; h != nil {
 			h.lf.Release(context.Background())

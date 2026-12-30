@@ -315,11 +315,11 @@ func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flag
 
 // gate takes the -shm gate for this guest before a lock on an SQLite
 // shared-memory file (shmgate_linux.go).
-func (f *file) gate(ctx context.Context, lk *fuse.FileLock, wait bool) syscall.Errno {
+func (f *file) gate(ctx context.Context, h *hostFile, lk *fuse.FileLock, wait bool) syscall.Errno {
 	if lk.Typ == syscall.F_UNLCK || f.n.s.opts.ReadOnly || !f.n.isShm() {
 		return 0
 	}
-	return f.gateEnter(ctx, wait)
+	return f.gateEnter(ctx, h, wait)
 }
 
 // setlk takes or releases a lock on the host fd, and returns once the guest
@@ -335,7 +335,7 @@ func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 			done()
 		}
 		if errno == 0 {
-			errno = f.gate(ctx, lk, wait)
+			errno = f.gate(ctx, h, lk, wait)
 		}
 		var asked uint64
 		if errno == 0 && lk.Typ != syscall.F_UNLCK {
