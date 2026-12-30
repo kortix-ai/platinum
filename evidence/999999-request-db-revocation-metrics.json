@@ -11,7 +11,7 @@
       "after": 2,
       "n": 1,
       "where": "local",
-      "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_metrics --parallel 1 --out output/pr/giga-candidate.jsonl (run 20261230T183823-1d8783)"
+      "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_metrics --parallel 1 --out output/pr/giga-candidate.jsonl (run 20261230T184411-a433b3)"
     },
     {
       "name": "observer CPU for 100000 hook calls disabled/enabled",
