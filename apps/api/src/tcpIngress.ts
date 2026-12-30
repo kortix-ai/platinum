@@ -181,7 +181,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
         // wss:// is the edge's pinned TLS port (edgeTls.ts): `u.tls` names its certificate and name.
         { hostname: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || (url.protocol === 'wss:' ? 443 : 80)), pathAndQs: (url.pathname || '/') + url.search, headers, host: headers.host,
           ...(u.tls ? { tls: u.tls } : {}) },
-        { maxMessageBytes: EDGE_MAX_MESSAGE_BYTES, pendingBufferBytes: MAX_QUEUED },
+        { maxMessageBytes: EDGE_MAX_MESSAGE_BYTES },
         { budget: deps.budget ?? sandboxProxyWsBudget, sandboxKey: c.binding.sbxId, log: (l) => log(l.replace('[edge-ws]', `[tcp-ingress] :${c.binding.publicPort}`)) },
       );
     } catch (e: any) {
