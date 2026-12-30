@@ -53,7 +53,9 @@ dbTest('a statement cancelled while it waited behind another keeps its own reply
   try {
     await pg`select 1`;                                                   // one open connection
     const head = answer(pg.unsafe(`select 'head' as head, pg_sleep(1)::text as s`));
-    const mine = pg.unsafe(`select 'two' as two`);
+    // Slow itself, so the CancelRequest (sent once it is in flight, aimed at the
+    // backend) lands on it and never on a caller behind it.
+    const mine = pg.unsafe(`select 'two' as two, pg_sleep(0.5)::text as s`);
     const minesAnswer = answer(mine);                                     // pipelined behind the head: taken, not running
     await Bun.sleep(100);
     expect((mine as any).state).not.toBeNull();
@@ -62,8 +64,8 @@ dbTest('a statement cancelled while it waited behind another keeps its own reply
     const fourth = answer(pg.unsafe(`select 'four' as four`));
     expect(await head).toBe('[{"head":"head","s":""}]');
     // Its own reply, or its own cancel: never another caller's.
-    expect(['[{"two":"two"}]', 'error 57014']).toContain(await minesAnswer);
-    expect(await third).toBe('[{"three":"three"}]');                      // stock driver: [{"two":"two"}]
+    expect(['[{"two":"two","s":""}]', 'error 57014']).toContain(await minesAnswer);
+    expect(await third).toBe('[{"three":"three"}]');                      // stock driver: the cancelled statement's reply
     expect(await fourth).toBe('[{"four":"four"}]');                       // stock driver: [{"three":"three"}]
     expect(await answer(pg`select 5 as five`)).toBe('[{"five":5}]');
   } finally { await pg.end({ timeout: 1 }); }

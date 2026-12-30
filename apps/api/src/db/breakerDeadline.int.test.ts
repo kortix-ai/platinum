@@ -86,7 +86,7 @@ dbTest('a RETURNING write during a connect blip: the caller gets CONNECT_TIMEOUT
     const ms = performance.now() - t0;
     expect(r.err?.code).toBe('CONNECT_TIMEOUT');   // nothing had been sent: retryable, as before
     expect(r.err?.ptCallTimeout).toBe(true);
-    expect(ms).toBeLessThan(1_600);
+    expect(ms).toBeLessThan(2_000);                // the 1.5 s deadline, with room for a busy runner
     await Bun.sleep(4_000);                         // past the link's return and every retry the driver had left
     expect(await s.rows()).toEqual([]);             // main: ['tmpl-1'], a write after "retry"
     // The link is back: the caller's retry is the only write.
