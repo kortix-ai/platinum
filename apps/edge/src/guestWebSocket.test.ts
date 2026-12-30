@@ -1,12 +1,19 @@
 // The guest leg of a preview WebSocket (guestWebSocket.ts), against real guests:
 // Bun.serve where a well-behaved server does, a raw Bun.listen socket where the
 // guest has to misbehave in ways Bun.serve will not.
-import { test, expect, afterAll } from 'bun:test';
+import { test, expect, afterAll, spyOn } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CP_TLS_NAME, loadOrMakeIdentity } from './cpTls';
+import { ENDING_MAX_EACH, endsWaiting } from './endSocket';
 import {
   prepareGuestWebSocket, handshakeRequest, acceptFor, ServerFrameReader, encodeClientFrame, closePayload,
   type GuestWsTarget, type FrameEvent,
 } from './guestWebSocket';
+import { ciReceiveBuffer } from './receiveBuffer.fixture';
+import { prepareTcpTunnel } from './tcpTunnel';
 import { createWsBudget, type WsBudget } from './wsBudget';
 import type { ClientSocket, WsProxyData } from './wsProxy';
 
@@ -289,6 +296,112 @@ test('a client close reaches the guest with its code; a guest close reaches the 
   await until(() => d.closed !== null);
   expect(d.closed).toEqual([4001, 'relayed policy']);
 });
+
+// A guest on a raw socket that shakes hands, says `first`, and then looks at nothing for 100 ms: by then the client has left.
+// `pour`: what it does whenever it can write from then on.
+type Raw = import('bun').Socket<unknown>;
+async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw): void; data?(s: Raw, b: Buffer): void; close?(e?: Error & { code?: string }): void; allowHalfOpen?: boolean }) {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-leg-')), id = tls ? loadOrMakeIdentity(dir) : undefined;
+  rmSync(dir, { recursive: true });
+  let head = '', up = false, awake = false;
+  const leg = { gone: false, read: 0 };
+  const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: then.allowHalfOpen, ...(id && { tls: { cert: id.certPem, key: id.keyPem } }), socket: {
+    open(s) { ciReceiveBuffer(s); },
+    data(s, b) {
+      if (up) return then.data?.(s, b);
+      head += b.toString('latin1'); up = head.endsWith('\r\n\r\n');
+      if (!up) return;
+      s.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(/sec-websocket-key: (\S+)/i.exec(head)![1]!)}\r\n\r\n`);
+      if (then.first) s.write(then.first);
+      s.pause(); setTimeout(() => { awake = true; s.resume(); then.pour?.(s); }, 100);
+    },
+    drain(s) { if (awake) then.pour?.(s); },
+    end() {},
+    close(_s, e) { then.close?.(e); },
+  } });
+  const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({ ...o, socket: { ...o.socket,
+    data(s, b) { leg.read += b.byteLength; o.socket.data!(s, b); }, close(s, e) { leg.gone = true; o.socket.close!(s, e); } } })) as typeof Bun.connect;
+  const budget = watchedBudget(), client = fakeClient();
+  const p = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: guest.port, pathAndQs: '/', headers: {}, ...(id && { tls: { ca: id.certPem, serverName: CP_TLS_NAME } }) },
+    LIMITS, { log: () => {}, budget, sandboxKey: 's', connect });
+  p.attach(client);
+  return { leg, guest, budget, client, p };
+}
+
+/** Client→server frames of whole messages, unmasked: what a guest makes of them. */
+function clientFrames(wire: Uint8Array) {
+  const all: Array<{ opcode: number; payload: Uint8Array }> = [], view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
+  for (let at = 0; at < wire.byteLength;) {
+    expect([wire[at]! & 0xf0, wire[at + 1]! & 0x80]).toEqual([0x80, 0x80]);   // whole, no extension, masked
+    const short = wire[at + 1]! & 0x7f, n = short < 126 ? short : short === 126 ? view.getUint16(at + 2) : Number(view.getBigUint64(at + 2));
+    const key = at + (short < 126 ? 2 : short === 126 ? 4 : 10), body = wire.slice(key + 4, key + 4 + n);
+    expect(body.byteLength).toBe(n);
+    for (let i = 0; i < n; i++) body[i]! ^= wire[key + (i & 3)]!;
+    all.push({ opcode: wire[at]! & 0x0f, payload: body });
+    at = key + 4 + n;
+  }
+  return all;
+}
+
+// What a client sent just before it left is still on its way when the edge ends the guest's connection. Linux throws it
+// away if the guest says something then, unless the edge reads on.
+for (const tls of [false, true]) test.skipIf(process.platform !== 'linux')(`a client that sends and leaves${tls ? ', over TLS' : ''}: a guest that answers while it reads gets every message, the close, and a normal end`, async () => {
+  const messages = Array.from({ length: 64 }, () => crypto.getRandomValues(new Uint8Array(64 * 1024))), others = endsWaiting(), got: Uint8Array[] = [];
+  let end = '';
+  const { leg, guest, budget, client, p } = await lateGuest(tls, {
+    data(s, b) { got.push(b.slice()); s.write(frame(1, 'ok')); },
+    close(e) { end = e ? e.code ?? e.message : 'normal'; },
+  });
+  try {
+    for (const m of messages) (client.data.upstream as WebSocket).send(m);
+    p.close(1000, 'client closed');
+    await until(() => end !== '' && leg.gone);
+    const frames = clientFrames(Buffer.concat(got)), said = (o: number, p: Uint8Array) => `${o} ${Bun.hash(p)}`;
+    expect(frames.map((f) => said(f.opcode, f.payload))).toEqual([...messages.map((m) => said(2, m)), said(8, closePayload(1000, 'client closed'))]);
+    expect({ end, held: budget.diagnostics().heldBytes }).toEqual({ end: 'normal', held: 0 });
+    expect(endsWaiting()).toBeLessThanOrEqual(others);   // the guest has closed, so nothing waits for it any more
+  } finally { guest.stop(true); }
+});
+
+test('a guest that never closes its side and sends for ever: its memory is given back at once, it is not read at full speed, and it is let go after the wait, over TLS too', async () => {
+  const half = frame(2, new Uint8Array(60_000)).subarray(0, 30_000), flood = new Uint8Array(MiB);
+  const pour = (s: Raw) => { while (s.write(flood) === flood.byteLength); };
+  const legs = await Promise.all([false, true].map((tls) => lateGuest(tls, { allowHalfOpen: true, first: half, pour })));
+  // One that never reads either: what it did not get is in the log, with the name of its sandbox.
+  const stuck = await lateGuest(false, { allowHalfOpen: true, pour(s) { s.pause(); } }), warn = spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    (stuck.client.data.upstream as WebSocket).send(new Uint8Array(MiB));
+    stuck.p.close(1000, 'client closed');
+    for (const l of legs) {
+      await until(() => l.budget.diagnostics().heldBytes > 0);   // the first half of a message
+      l.p.close(1000, 'client closed');
+      expect(l.budget.diagnostics().heldBytes).toBe(0);
+    }
+    const t0 = performance.now();
+    await until(() => [...legs, stuck].every((l) => l.leg.gone), 14_000);
+    for (const l of legs) expect([l.leg.gone, l.leg.read / (performance.now() - t0) < 100_000]).toEqual([true, true]);   // bytes per ms
+    expect(stuck.leg.gone).toBe(true);
+    expect(warn.mock.calls.flat().join('\n')).toMatch(new RegExp(`^\\[end-socket\\] sandbox s, WebSocket to 127\\.0\\.0\\.1:${stuck.guest.port}: closed with .+ bytes not delivered yet`, 'm'));
+  } finally { warn.mockRestore(); for (const l of [...legs, stuck]) l.guest.stop(true); }
+}, 20_000);
+
+test.skipIf(process.platform !== 'linux')('previews and TCP tunnels of a sandbox share its places among those that wait for their end', async () => {
+  await until(() => endsWaiting() === 0, 14_000);
+  const quiet = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: {   // shakes hands, and never closes its side
+    data(s, b) {
+      const key = /sec-websocket-key: (\S+)/i.exec(b.toString('latin1'))?.[1];
+      if (key) s.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(key)}\r\n\r\n`);
+    },
+    end() {},
+  } });
+  try {
+    const at = { hostname: '127.0.0.1', port: quiet.port }, opts = { sandboxKey: 's', log: () => {} };
+    const legs = await Promise.all(Array.from({ length: ENDING_MAX_EACH + 20 }, (_, i) =>
+      i % 2 ? prepareTcpTunnel(at, opts) : prepareGuestWebSocket({ ...at, pathAndQs: '/', headers: {} }, LIMITS, opts)));
+    for (const l of legs) l.close(1000, '');
+    expect(endsWaiting()).toBe(ENDING_MAX_EACH);
+  } finally { quiet.stop(true); }
+}, 20_000);
 
 test('a guest gone without a close frame is a 1006 for relayClose to name', async () => {
   scripts.set('/vanish', { script: (_w, end) => setTimeout(end, 30) });

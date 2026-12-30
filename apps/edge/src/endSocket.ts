@@ -67,10 +67,12 @@ function forget(socket: Socket<any>) {
   tidy(w.of);
 }
 
-/** Done with it, whatever happens here: the others that wait must not notice. A paused TLS socket does not close. */
+/** Done with it, whatever happens here: the others that wait must not notice. This is what end() alone does for a plain
+ *  socket. Over TLS that waits for the other side, and if that one never closes, nothing can cut it any more (Bun 1.4.2).
+ *  Nor does a paused TLS socket close. */
 function close(socket: Socket<any>) {
   forget(socket);
-  try { socket.resume(); socket.end(); } catch { try { socket.terminate(); } catch {} }
+  try { socket.resume(); socket.shutdown(); socket.end(); } catch { try { socket.terminate(); } catch {} }
 }
 
 let timer: unknown;
