@@ -448,7 +448,19 @@ func (fd *fileData) reopenIdle() {
 
 // ensureCurrent adopts a newer observed version unless we hold dirty data
 // (our publish will be the newer one: last publish wins). fd.mu held.
+//
+// Without a version here, appended bytes that are pending are laid behind the
+// newest one. That may have those of an append whose answer is not here: one
+// that is out is waited for (read), one without an answer is asked for again.
 func (fd *fileData) ensureCurrent() error {
+	if !fd.have && fd.appending {
+		return syscall.EAGAIN
+	}
+	if !fd.have && fd.unk != nil {
+		if errno := fd.resolveUnknown(); errno != 0 {
+			return errno
+		}
+	}
 	fd.reopenIdle()
 	fd.tmu.Lock()
 	t := fd.target
@@ -747,6 +759,9 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 	defer fd.mu.Unlock()
 	var end int64
 	for try := 0; ; try++ {
+		if !fd.have {
+			fd.waitAppend()
+		}
 		if err := fd.ensureCurrent(); err != nil {
 			return 0, err
 		}
