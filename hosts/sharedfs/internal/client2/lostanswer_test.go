@@ -1,0 +1,158 @@
+package client2
+
+import (
+	"bytes"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
+)
+
+// A save is done, its answer is lost, and its program is told of the error. Then
+// another mount writes the same place, and is told that it is saved. When the
+// first program saves once more, its old bytes used to go out as a new save, over
+// the other's. The save without an answer is asked for again as it was, and the
+// service answers what became of it. Only one that was never done is done then.
+func TestASaveWithoutAnAnswerIsNotDoneTwice(t *testing.T) {
+	big := 2*int(cs) + 5000
+	for _, tc := range []struct {
+		name     string
+		size     int
+		whole    bool // saves name whole pieces
+		cut      int  // the program cuts the file to this first (0: not, -1: to nothing)
+		refused  bool // the save never got there
+		then     int  // what the program writes before it saves again: at this place (0: nothing)
+		theirs   bool // the other's bytes are to stay
+		noSaving bool // nobody saves again: the mount does it by itself
+	}{
+		{name: "in the inode", size: 3000, theirs: true},
+		{name: "in the inode, more is written", size: 3000, then: 2000, theirs: true},
+		{name: "in the inode, the same place is written again", size: 3000, then: 100},
+		{name: "in the inode, never done", size: 3000, refused: true},
+		{name: "in the inode, cut", size: 3000, cut: 1500, theirs: true},
+		{name: "in the inode, cut to nothing", size: 3000, cut: -1, theirs: true},
+		{name: "in the inode, cut to nothing, never done", size: 3000, cut: -1, refused: true},
+		{name: "pieces", size: big, theirs: true},
+		{name: "pieces, more is written to the same one", size: big, then: 2000, theirs: true},
+		{name: "pieces, more is written to another one", size: big, then: int(cs) + 9, theirs: true},
+		{name: "pieces, more is written behind the end", size: big, then: big + 100, theirs: true},
+		{name: "pieces, the same place is written again", size: big, then: 100},
+		{name: "pieces, never done", size: big, refused: true},
+		{name: "pieces, cut", size: big, cut: big - 700, theirs: true},
+		{name: "pieces, cut to nothing", size: big, cut: -1, theirs: true},
+		{name: "pieces, closed", size: big, theirs: true, noSaving: true},
+		{name: "whole pieces", size: big, whole: true, theirs: true},
+		{name: "whole pieces, more is written to the same one", size: big, whole: true, then: 2000, theirs: true},
+		{name: "whole pieces, more is written to another one", size: big, whole: true, then: int(cs) + 9, theirs: true},
+		{name: "whole pieces, more is written behind the end", size: big, whole: true, then: big + 100, theirs: true},
+		{name: "whole pieces, the same place is written again", size: big, whole: true, then: 100},
+		{name: "whole pieces, never done", size: big, whole: true, refused: true},
+		{name: "whole pieces, cut", size: big, whole: true, cut: big - 700, theirs: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, mk := realPair(t, nil)
+			var tap *callTap
+			a := mkLeases(t, r, "a", false, func(c *Client) { tap = newCallTap(c) })
+			b := mkLeases(t, r, "b", false)
+			a.noMerge.Store(tc.whole)
+			ino := create(t, r, "f")
+			want := rnd(tc.size)
+			writeAll(t, r, ino, 0, want)
+			waitFor(t, func() bool { return bytes.Equal(readAll(t, a, "f"), want) && bytes.Equal(readAll(t, b, "f"), want) })
+			ha := openH(t, a, ino)
+			write := func(p []byte, at int) {
+				t.Helper()
+				if _, errno := ha.Write(bg, p, int64(at)); errno != 0 {
+					t.Fatal(errno)
+				}
+				if at+len(p) > len(want) {
+					want = append(want, make([]byte, at+len(p)-len(want))...)
+				}
+				copy(want[at:], p)
+			}
+			if tc.cut != 0 {
+				want = want[:max(0, tc.cut)]
+				if err := ha.fd.truncate(int64(len(want))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(bytes.Repeat([]byte("a"), 50), 100)
+
+			saves := 0
+			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				if q.Op != wire2.OPublish {
+					return send()
+				}
+				if saves++; saves > 1 {
+					return nil, syscall.ETIMEDOUT // the service is away for a while
+				}
+				if !tc.refused {
+					if _, errno := send(); errno != 0 {
+						t.Errorf("the save: %v", errno)
+					}
+				}
+				return nil, syscall.ETIMEDOUT
+			})
+			if errno := ha.Fsync(bg, 0); errno != syscall.ETIMEDOUT {
+				t.Fatalf("a save without an answer: %v", errno)
+			}
+			if !tc.refused {
+				waitFor(t, func() bool { return bytes.Equal(readAll(t, b, "f"), want) })
+			}
+
+			theirs := bytes.Repeat([]byte("b"), 20)
+			writeAll(t, b, ino, 120, theirs) // b is told that it is saved
+			if tc.theirs {
+				copy(want[120:], theirs)
+			}
+			if tc.then > 0 {
+				write(bytes.Repeat([]byte("c"), 60), tc.then)
+			}
+			if got, errno := ha.fd.readAt(0, len(want)); errno != nil || !bytes.Equal(got[100:120], want[100:120]) {
+				t.Errorf("before it is known, the mount reads (%v) %q", errno, got[100:150])
+			}
+			if errno := ha.Fsync(bg, 0); errno != syscall.ETIMEDOUT { // no new save goes out before
+				t.Errorf("the service is away, and a save says %v", errno)
+			}
+			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				return send()
+			})
+			if tc.noSaving {
+				ha.fd.mu.Lock()
+				ha.fd.dropOpen()
+				ha.fd.writers--
+				ha.fd.mu.Unlock()
+				for t0, dirty := time.Now(), true; dirty; time.Sleep(10 * time.Millisecond) {
+					ha.fd.mu.Lock()
+					dirty = ha.fd.isDirty()
+					ha.fd.mu.Unlock()
+					if time.Since(t0) > 20*time.Second {
+						t.Fatal("nobody asks what became of it")
+					}
+				}
+			} else if errno := ha.Fsync(bg, 0); errno != 0 {
+				t.Fatalf("the second save: %v", errno)
+			}
+			if got := readAll(t, mk("then"), "f"); !bytes.Equal(got, want) {
+				t.Errorf("the file: %s\n[100, 150): %q", diff(got, want), got[100:150])
+			}
+			for t0 := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+				got := readAll(t, a, "f")
+				if bytes.Equal(got, want) {
+					break
+				}
+				if time.Since(t0) > 10*time.Second {
+					t.Fatalf("the mount itself reads: %s\n[100, 150): %q", diff(got, want), got[100:150])
+				}
+			}
+		})
+	}
+}
+
+// readAt is n bytes of the file at off, as the mount has them.
+func (fd *fileData) readAt(off int64, n int) ([]byte, error) {
+	b := make([]byte, n)
+	k, err := fd.read(b, off)
+	return b[:k], err
+}

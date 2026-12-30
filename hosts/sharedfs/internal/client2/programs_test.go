@@ -147,7 +147,7 @@ func TestMergePublishLooksAgainAfterItsWait(t *testing.T) {
 	saved := make(chan error)
 	fd.mu.Lock()
 	for range mergeDepth {
-		fd.flights = append(fd.flights, &mflight{})
+		fd.flights = append(fd.flights, &mflight{out: true})
 	}
 	go func() {
 		fd.mu.Lock()

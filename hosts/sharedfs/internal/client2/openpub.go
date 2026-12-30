@@ -15,9 +15,9 @@ import "time"
 // file while it uploads, and a large streaming write (a tarball, a dd) would
 // stall on it; those are published at close as before.
 //
-// An append without an answer is asked again here too, also when its file is
-// closed by then: metad remembers for a limited time only that it did it
-// (metad TrimOps), and would do it once more.
+// An append or a save without an answer is asked for again here too, also when
+// its file is closed by then: metad remembers for a limited time only what it did
+// (metad TrimOps).
 
 const (
 	openPubAfter     = 2 * time.Second
@@ -44,7 +44,9 @@ func (c *Client) openPublisher() {
 		seen := make(map[*fileData]time.Time, len(since))
 		for _, fd := range files {
 			fd.mu.Lock()
-			due := (fd.writers > 0 || fd.unk != nil) && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && len(fd.flights) == 0 && len(fd.dirty) <= openPubMaxChunks
+			ask, out := fd.asks()
+			few := len(fd.dirty) <= openPubMaxChunks
+			due := (fd.writers > 0 && few || ask) && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && !out
 			fd.mu.Unlock()
 			if !due {
 				continue
@@ -57,7 +59,11 @@ func (c *Client) openPublisher() {
 				seen[fd] = t0
 				continue
 			}
-			if errno := fd.publish(); errno != 0 {
+			save := fd.publish
+			if !few {
+				save = fd.askAgain
+			}
+			if errno := save(); errno != 0 {
 				c.vlogf("open publish ino=%d: %v", fd.ino, errno)
 				seen[fd] = t0 // try again next tick
 			}
