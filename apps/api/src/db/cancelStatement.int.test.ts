@@ -166,6 +166,7 @@ dbTest('a transaction whose queued statement was cancelled never commits, even w
   const pg = postgres(url, { max: 1, prepare: false, onnotice() {} });
   const t = await scratchTable('pt_cancel_queued');
   try {
+    await pg`select 1`;                                                 // the connection is open: the body runs at once
     let queued: any;
     // The body does not wait for its statements: COMMIT goes into the queue
     // right behind them, before the cancel.
@@ -217,6 +218,7 @@ dbTest('a transaction ending in commitWithTail whose queued statement was cancel
   const pg = postgres(url, { max: 1, prepare: false, onnotice() {} });
   const t = await scratchTable('pt_cancel_before_tail');
   try {
+    await pg`select 1`;                                                 // the connection is open: the body runs at once
     let queued: any;
     const tx = pg.begin((tx: any) => {
       tx`insert into ${tx(t.table)} select ${1}::int from pg_sleep(0.5)`.catch(() => {});
@@ -241,6 +243,7 @@ dbTest('a tail statement cancelled while it waited after COMMIT fails alone: the
   const pg = postgres(url, { max: 1, prepare: false, onnotice() {} });
   const t = await scratchTable('pt_cancel_in_tail');
   try {
+    await pg`select 1`;                                                 // the connection is open: the body runs at once
     let queued: any;
     let done: any;
     const tx = pg.begin(async (tx: any) => {
