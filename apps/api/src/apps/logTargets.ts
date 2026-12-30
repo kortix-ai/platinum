@@ -15,11 +15,12 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts } from '../db/schema';
 import { decryptWithAad, encryptWithAad } from '../secrets';
-import { LOG_TARGETS, LOG_TARGET_SECRETS, type ReadAt, type TargetAnswer, type TargetList, type TargetSecrets, type TargetState, type To } from '../telemetry/logExport';
+import { LOG_TARGETS, LOG_TARGET_SECRETS, LOG_TARGET_TEST, type ReadAt, type TargetAnswer, type TargetList, type TargetSecrets, type TargetState, type To, type Tried } from '../telemetry/logExport';
+import { EXPORT_REQUEST_MS } from '../telemetry/limits';
 import { FEED_EVERY_MS, toProcess } from './logFeed';
 import { appLogTargetState, appLogTargets, apps } from './schema';
 
-type TargetRow = typeof appLogTargets.$inferSelect;
+export type TargetRow = typeof appLogTargets.$inferSelect;
 const DAY_MS = 24 * 3600_000;
 
 // ── where a target is, at rest ─────────────────────────────────────────────────────────────────────────────────────
@@ -123,18 +124,36 @@ async function secretsOf(ids: string[]): Promise<TargetSecrets['targets']> {
 /** Targets whose addresses and headers go at once: each is under 30 KB, and the route takes 1 MiB. */
 const SECRETS = 30;
 
-export type Say = <T>(route: string, what: object) => Promise<T>;
-const say: Say = (route, what) => toProcess(route, what, FEED_EVERY_MS);
+export type Say = <T>(route: string, what: object, timeoutMs?: number) => Promise<T>;
+const say: Say = (route, what, timeoutMs = FEED_EVERY_MS) => toProcess(route, what, timeoutMs);
 
 /**
  * One round. Answers what was told, and what the process said of it. An address is read after the answer whose ticket goes
- * with it, never before: the process sends to it on the word of that (telemetry/exportOrder.ts).
+ * with it, never before: the process sends to it on the word of that (telemetry/exportOrder.ts). That of `also` is told
+ * whether it was asked for or not.
  */
-export async function feedTargets(to: Say = say): Promise<{ list: TargetList; answer: TargetAnswer }> {
-  const list = await targetList(), answer = await to<TargetAnswer>(LOG_TARGETS, list);
-  for (let i = 0; i < answer.need.length; i += SECRETS) await to(LOG_TARGET_SECRETS, { ticket: answer.ticket, targets: await secretsOf(answer.need.slice(i, i + SECRETS)) } satisfies TargetSecrets);
+export async function feedTargets(to: Say = say, also: string[] = []): Promise<{ list: TargetList; answer: TargetAnswer }> {
+  const list = await targetList(), answer = await to<TargetAnswer>(LOG_TARGETS, list), need = [...new Set([...also, ...answer.need])];
+  for (let i = 0; i < need.length; i += SECRETS) await to(LOG_TARGET_SECRETS, { ticket: answer.ticket, targets: await secretsOf(need.slice(i, i + SECRETS)) } satisfies TargetSecrets);
   return { list, answer };
 }
+/**
+ * Sends one line to a target now, from this box. Throws where that cannot be. The process sends it as it sends any other,
+ * so only where its list says: it is told anew first, as the target may have been made or changed a second ago.
+ */
+export async function tryTarget(t: Pick<TargetRow, 'id' | 'rev'>, to: Say = say): Promise<Tried> {
+  const now = (await feedTargets(to, [t.id])).list.targets.find((x) => x.id === t.id && x.rev === t.rev);
+  if (!now) throw new Error('the target was changed');
+  // A request with lines of it may be under way, and ends first.
+  return to<Tried>(LOG_TARGET_TEST, { id: t.id, version: now.version }, 2 * EXPORT_REQUEST_MS + 2_000);
+}
+/**
+ * The `rev` after a change: one more, or the seconds since the year began in which this was built, whichever is more. So a
+ * database that was put back to an earlier day seldom counts to a number again that was there before with something else
+ * under it, which a box may still speak of. Seldom and not never, as many changes in a row get ahead of the clock: nothing
+ * that matters goes by it alone (`version`, `change`, isOff). An integer holds the seconds until 2094.
+ */
+export const nextRev = sql<number>`greatest(${appLogTargets.rev} + 1, extract(epoch from now() - '2026-01-01T00:00:00Z'::timestamptz)::int)`;
 
 // ── how each does ──────────────────────────────────────────────────────────────────────────────────────────────────
 /**
@@ -193,9 +212,39 @@ export async function forgetStates(list: TargetList, now = Date.now()): Promise<
   return (await db.delete(appLogTargetState).where(and(lt(appLogTargetState.seenAt, new Date(now - GONE_MS)), keep)).returning({ id: appLogTargetState.targetId })).length;
 }
 
+export type Standing = {
+  status: 'ok' | 'failing' | 'off' | 'no_data'; since: Date | null; http_status: number | null; error: string | null;
+  last_sent_at: Date | null; sent_lines: number; sent_bytes: number; dropped_lines: number; waiting_bytes: number; oldest_waiting_at: Date | null;
+};
+type StateRow = typeof appLogTargetState.$inferSelect;
+
+/** How a target does, of what the boxes of this region said of it. */
+export function standing(t: Pick<TargetRow, 'rev' | 'updatedAt'>, said: StateRow[], now = Date.now()): Standing {
+  const latest = (of: StateRow[]) => of.reduce<StateRow | undefined>((a, b) => (a && a.seenAt >= b.seenAt ? a : b), undefined);
+  // What a box says of the target as it was before a change is no news of how it does now. What it counted stays true.
+  const current = said.filter((s) => (s.status === 'off' ? isOff(t, s) : s.rev === t.rev));
+  const failing = latest(current.filter((s) => s.status === 'failing' && now - s.seenAt.getTime() < 2 * ALIVE_MS
+    // Another box has taken over the reading since, and gets through.
+    && !current.some((o) => o.status === 'ok' && o.sentAt && o.sentAt > s.since)));
+  const s = latest(current.filter((x) => x.status === 'off')) ?? failing ?? latest(current.filter((x) => x.status === 'ok'));
+  const sum = (of: 'sentLines' | 'sentBytes' | 'droppedLines' | 'waitingBytes') => said.reduce((n, x) => n + x[of], 0);
+  const time = (of: 'sentAt' | 'oldestAt', pick: (...ms: number[]) => number) => { const all = said.flatMap((x) => x[of]?.getTime() ?? []); return all.length ? new Date(pick(...all)) : null; };
+  return {
+    status: s?.status ?? 'no_data', since: s?.since ?? null, http_status: s?.httpStatus ?? null, error: s?.error ?? null,
+    last_sent_at: time('sentAt', Math.max), sent_lines: sum('sentLines'), sent_bytes: sum('sentBytes'), dropped_lines: sum('droppedLines'),
+    waiting_bytes: sum('waitingBytes'), oldest_waiting_at: time('oldestAt', Math.min),
+  };
+}
+export async function standings(targets: TargetRow[]): Promise<Map<string, Standing>> {
+  const said = targets.length ? await db.select().from(appLogTargetState).where(inArray(appLogTargetState.targetId, targets.map((t) => t.id))) : [];
+  return new Map(targets.map((t) => [t.id, standing(t, said.filter((s) => s.targetId === t.id))]));
+}
+
 const FORGET_EVERY_MS = 3600_000;
+/** Is there a telemetry process here that reads the logs of apps, and could send them on? */
+export const logTargetsOn = (): boolean => !!process.env.PT_TELEMETRY_WRITE_URL;
 export function startLogTargets(isLeader: () => boolean): void {
-  if (!process.env.PT_TELEMETRY_WRITE_URL) return;
+  if (!logTargetsOn()) return;
   let feeding = false, said = '', forgotAt = 0;
   const round = async () => {
     const { list, answer } = await feedTargets();

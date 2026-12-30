@@ -111,6 +111,7 @@ import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback 
 import { appProjectsRoute } from './api/appProjects';
 import { runHook } from './api/appDeployHook';
 import { appAlertsRoute } from './api/observe/alerts';
+import { appLogTargetsRoute } from './api/appLogTargets';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
@@ -2556,6 +2557,9 @@ app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 // Ahead of appsRoute, so `projects` is never read as an app's id.
 app.route('/v1/apps/projects', appProjectsRoute);
+
+// Before the apps: there `log-targets` would be read as the id of one.
+app.route('/v1/apps/log-targets', appLogTargetsRoute);
 app.route('/v1/apps', appsRoute);
 app.route('/v1/apps', appAlertsRoute);
 // EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for
