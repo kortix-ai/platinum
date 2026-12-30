@@ -528,7 +528,6 @@ func sharedfsStartSlot(volumeID, slot string) error {
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// Its own session: an agent restart (KillMode=process) leaves it serving.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	_ = os.Remove(sharedfsServedFile(volumeID, slot)) // from here on it is no proof for the client before
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start the shared-volume client of %s: %w", volumeID, err)
 	}
