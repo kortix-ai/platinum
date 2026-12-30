@@ -54,7 +54,14 @@
   {
    "id": "verify/giga/checks_volume_quiet_save.py::volume.quiet_save",
    "kind": "giga",
-   "command": "python3 verify/giga/giga.py run --target dev --check volume.quiet_save",
+   "command": "python3 driver calling checks_volume_quiet_save.quiet_save(core.Ctx(core.Target.load('dev'), run)) with Vols naming the volumes pdev-krtx6351-* and without its sweep of older giga volumes",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/test_volume_quiet_save.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_volume_quiet_save",
    "result": "pass",
    "fails_without_change": false
   }
@@ -62,9 +69,9 @@
  "eval": [
   {
    "kind": "live-dev",
-   "commit": "0525c125dd0c978271f98223af161ad309fece56",
-   "detail": "The body of volume.quiet_save run twice against Development, which ran main without this change: 16 of 16 saves landed on the head in 226-420 ms beside 98 writes of two other volumes. It proves the check, not the change.",
-   "source": "a driver that calls checks_volume_quiet_save.quiet_save with this run's own volume names, 2026-12-30 19:02 UTC",
+   "commit": "d19f649dea7949ed5d29f4087eec9c9ca080cdc8",
+   "detail": "volume.quiet_save's function run twice against Development, which ran main 0dd14b012 without this change: 16 of 16 saves landed on the head in 237-541 ms beside 60 writes of two other volumes. It shows that the check works, not that the change does.",
+   "source": "python3 driver calling checks_volume_quiet_save.quiet_save(core.Ctx(core.Target.load('dev'), run)) with Vols naming the volumes pdev-krtx6351-* and without its sweep of older giga volumes, 2026-12-30",
    "result": "pass"
   },
   {
@@ -76,6 +83,10 @@
   }
  ],
  "not_measured": [
+  {
+   "what": "the registered entry point, giga.py run --check volume.quiet_save",
+   "why": "its first step deletes older giga-* volumes of the shared Development org, which this session did not create; the pre-prod gate runs it on the lane"
+  },
   {
    "what": "the save on Development with this change",
    "why": "Development runs main; the same slots.ts run is repeated after the merge deploys there"
