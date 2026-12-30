@@ -8,6 +8,7 @@ import {
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment, type Step,
   accessProblem, cmdWords, cmdLine, cmdProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
   needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
+  extraPortProblem, portUrl,
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
 import { draftOf, settingsPatch } from '../app/dashboard/_apps/settings';
@@ -120,11 +121,12 @@ describe('who can open it', () => {
     assert.deepEqual(patch(app, { mode: 'password', secret: '' }).body, {}, 'left blank: the stored one stays');
     assert.deepEqual(patch(app, { mode: 'password', secret: 'swordfish' }).body, { access_secret: 'swordfish' });
     assert.deepEqual(patch(app, { mode: 'public', secret: 'swordfish' }).body, { access_mode: 'public' });
+    assert.deepEqual(patch(app, { mode: 'none', secret: 'swordfish' }).body, { access_mode: 'none' });
     assert.deepEqual(patch({ ...app, access_mode: undefined }, { mode: 'token', secret: 'swordfish' }).body, {}, 'an API that does not know it');
   });
   test('a secret is needed once, is 8 to 512 characters, and a token must fit in a header', () => {
     const says = (mode: AccessForm['mode'], secret: string | null, stored = false) => accessProblem({ mode, secret }, stored);
-    assert.equal(says('public', ''), null); assert.equal(says('password', '', true), null); assert.match(says('token', '')!, /Enter a token/);
+    assert.equal(says('public', ''), null); assert.equal(says('none', null), null); assert.equal(says('password', '', true), null); assert.match(says('token', '')!, /Enter a token/);
     assert.match(says('password', '1234567')!, /8 to 512/); assert.match(says('password', 'x'.repeat(513))!, /8 to 512/);
     assert.equal(says('password', ' pass wörd '), null); assert.equal(says('token', 'to ken~42'), null);
     for (const t of [' token-42', 'token-42 ', 'tökentöken', 'token\t4242']) assert.ok(says('token', t), t);
@@ -184,6 +186,26 @@ describe('start and release command', () => {
     assert.ok(!names({ ...of('skipped'), source: { kind: 'static', bundle_s3_key: 'k' } }, true).includes('release'), 'a static site has nowhere to run one');
     assert.ok(!names(of('skipped')).includes('release')); assert.ok(!names(of('pending', 'queued')).includes('release')); assert.ok(!names(d({ status: 'live' }), true).includes('release'), 'an older API');
     assert.deepEqual(['[release] $ npm run fail', '[release] exited 0', '[release] exited 1'].map(lineTone), ['step', 'step', 'error']);
+  });
+});
+
+describe('extra port', () => {
+  const app: App = { id: 'a', slug: 'shop', state: 'running', port: 80, url: 'https://shop.apps.test/', ports: { admin: 9000 } };
+  test('changing it redeploys, clearing it sends null, and leaving it alone sends nothing', () => {
+    const patch = (a: App, name: string, port: string) => settingsPatch(a, { ...draftOf(a), extra: { name, port } });
+    assert.deepEqual(draftOf(app).extra, { name: 'admin', port: '9000' });
+    assert.deepEqual(settingsPatch(app, draftOf(app)).body, {});
+    assert.deepEqual(patch(app, 'admin', '9001'), { body: { ports: { admin: 9001 } }, deploys: true });
+    assert.deepEqual(patch({ ...app, ports: {} }, 'admin', '9000').body, { ports: { admin: 9000 } });
+    assert.deepEqual(patch(app, '', '').body, { ports: null });
+    assert.deepEqual(patch({ ...app, ports: undefined }, 'admin', '1').body, {}, 'an API that does not know it');
+  });
+  test('its name goes behind the app\'s own, and what the API refuses is said before it is sent', () => {
+    assert.equal(portUrl(app, 'admin'), 'https://shop--admin.apps.test/'); assert.equal(portUrl(app, ''), ''); assert.equal(portUrl({ url: '' }, 'admin'), '');
+    const problem = (name: string, port: string) => extraPortProblem({ name, port }, '80', 'shop');
+    assert.equal(problem('', ''), null); assert.equal(problem('admin', '9000'), null); assert.equal(problem('a'.repeat(57), '9000'), null);
+    for (const [name, port, why] of [['', '9000', /Name the extra port/], ['admin', '', /from 1 to 65535/], ['admin', '70000', /from 1 to 65535/], ['admin', '80', /80 is the main port/],
+      ['a--b', '9000', /single hyphens/], ['a_b', '9000', /single hyphens/], ['a'.repeat(58), '9000', /at most 57 characters/]] as const) assert.match(problem(name, port)!, why);
   });
 });
 
@@ -283,6 +305,8 @@ describe('the dev tools mock', () => {
     assert.deepEqual([open.access_mode, open.has_access_secret, open.redeploy_queued], ['public', false, false]);
     assert.equal(patch({ access_mode: 'token' }).body.code, 'access_secret_required');
     assert.equal(patch({ access_mode: 'token', access_secret: 'long-enough' }).has_access_secret, true);
+    const none = patch({ access_mode: 'none' });
+    assert.deepEqual([none.access_mode, none.has_access_secret, none.url], ['none', false, '']);
   });
   test('a release command runs before the start, stops a deploy that it fails, and a cancel says it may have run', () => {
     const real = Date.now; let now = real(); Date.now = () => now;

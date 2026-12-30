@@ -116,6 +116,23 @@ dbTest('a Railpack build whose host was lost is taken over only by a host that h
   expect(next.map((c: any) => [c.host_id, c.builder])).toEqual([[rolled, 'railpack']]);
 });
 
+dbTest('a build with a store of its own whose host was lost is taken over by a host that has such stores, last by one that had no room', async () => {
+  const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(20 * MIN_MS) });
+  const able = await host({ state: 'ready', lastHeartbeat: agoDate(30_000), region: 'fr-par' });
+  const full = await host({ state: 'ready', lastHeartbeat: agoDate(10_000), region: 'fr-par' });
+  await host({ state: 'ready', lastHeartbeat: new Date(), region: 'fr-par' });   // fresher, and cannot
+  await pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"ownStoreV":1}'::jsonb WHERE id IN (${able}, ${full})`;
+  const t = await tpl({ state: 'building', hostId: deadHost, region: 'fr-par' });
+  const cmd = await makeHostCommand(pg!, { hostId: deadHost, templateId: t }, { op: 'template.build_from_git' });
+  const says = { store: 'own', dockerfile: 'as it was', noRoomOn: [full] };
+  await pg!`UPDATE host_commands SET payload = payload || ${pg!.json(says)} WHERE id = ${cmd}`;
+
+  await reconcileWedgedTemplateBuilds();
+
+  const next = await pg!`SELECT host_id, payload FROM host_commands WHERE payload->>'templateId' = ${t} AND id <> ${cmd}`;
+  expect(next.map((c: any) => [c.host_id, c.payload])).toEqual([[able, expect.objectContaining(says)]]);
+});
+
 dbTest('a build that carried variables fails instead of running elsewhere without them, and they are scrubbed', async () => {
   const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(20 * MIN_MS) });
   await host({ state: 'ready', lastHeartbeat: new Date(), region: 'fr-par' });

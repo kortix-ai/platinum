@@ -312,7 +312,7 @@ jobs:
         # script's exit code through tee.
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           # Guard: a glob/rename slip that matches ZERO files must red this
           # BLOCKING lane, not pass vacuously.
           n=$(find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | wc -l)
@@ -331,7 +331,7 @@ jobs:
         # test/embed.test.ts fails when that copy is behind this source.
         run: |
           set -o pipefail
-          bun install --frozen-lockfile
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" --frozen-lockfile
           bun test 2>&1 | tee "$RUNNER_TEMP/pi-worker.log"
       - name: restricted CDP managed-policy e2e (real Chromium, a private mount namespace)
         if: matrix.shard == 1
@@ -454,10 +454,10 @@ jobs:
         with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: install
         working-directory: apps/api
-        run: bun install
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
       - name: install packages/pi-worker (the local provisioner runs its worker from source)
         working-directory: packages/pi-worker
-        run: bun install --frozen-lockfile
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" --frozen-lockfile
       - name: migrate the test DB
         working-directory: apps/api
         # Integration tests run against the REAL schema (INSERT INTO
@@ -496,9 +496,10 @@ jobs:
       - name: Start ClickHouse (a real telemetry store, src/telemetry/testStore.ts)
         run: |
           # Host networking, as MinIO above; a user who may make users, as the owner login of a real store is.
+          # The digest is the linux/amd64 image's: by the index's, docker fetches the attestation too, which the mirror misses at times.
           docker run -d --name telemetry --label platinum.ci.service=1 --network host --memory 3g \
             -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD=platinum-int-telemetry -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
-            mirror.gcr.io/clickhouse/clickhouse-server:26.3@sha256:60aadc8d1d0a0ca166512d0d89e1f80d253101c423586405d99118bb5576e5c4 \
+            mirror.gcr.io/clickhouse/clickhouse-server:26.3@sha256:e174e418f7f4cfe3d95e3fbd19d86da00bb985c525172300d0de7ae07ae55aa7 \
             -- --http_port=18123 --tcp_port=19010 >/dev/null
           for _ in $(seq 120); do curl -sf http://localhost:18123/ping >/dev/null && break; sleep 0.5; done
           curl -sf "$PT_INT_TELEMETRY_URL/?query=SELECT%201" >/dev/null || { docker logs telemetry 2>&1 | tail -20; exit 1; }
@@ -559,7 +560,7 @@ jobs:
         working-directory: apps/edge
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
       - name: upload test log
         if: failure()
@@ -586,7 +587,7 @@ jobs:
         working-directory: apps/runner-cache
         run: |
           set -o pipefail
-          bun install --frozen-lockfile
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" --frozen-lockfile
           bunx tsc --noEmit
           bun run test 2>&1 | tee "$RUNNER_TEMP/runner-cache-tests.log"
       - name: upload test log
@@ -634,7 +635,7 @@ jobs:
         working-directory: packages/sdk-ts
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun test 2>&1 | tee "$RUNNER_TEMP/sdk-tests.log"
       - name: sdk-py unit tests
         working-directory: packages/sdk-py
@@ -675,12 +676,12 @@ jobs:
       # dist) — build it first, then run the tools + anti-drift fragment suite.
       - name: build sdk-ts
         working-directory: packages/sdk-ts
-        run: bun install && bun run build
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" && bun run build
       - name: mcp unit tests
         working-directory: packages/mcp
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun test 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
       - name: upload test log
         if: failure()
@@ -713,15 +714,15 @@ jobs:
       # looks like a failure of whichever command the test happened to run.
       - name: build sdk-ts
         working-directory: packages/sdk-ts
-        run: bun install && bun run build
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" && bun run build
       - name: install mcp
         working-directory: packages/mcp
-        run: bun install
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
       - name: cli unit tests
         working-directory: packages/cli
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           # One bun process per file: a file cannot upset the ones after it. No timings are kept for these files.
           find . -name '*.test.ts' -not -path '*/node_modules/*' | sort | TEST_DURATIONS='' TEST_SHARD="${{ matrix.shard }}/2" \
             bash ../../apps/api/scripts/test-files.sh "$RUNNER_TEMP/cli" 2 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
@@ -748,7 +749,7 @@ jobs:
         working-directory: packages/mastra
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run typecheck 2>&1 | tee "$RUNNER_TEMP/mastra-tests.log"
           bun test 2>&1 | tee -a "$RUNNER_TEMP/mastra-tests.log"
       - name: upload test log
@@ -774,7 +775,7 @@ jobs:
         working-directory: packages/ci-gitlab
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run typecheck 2>&1 | tee "$RUNNER_TEMP/ci-gitlab-tests.log"
           bun test 2>&1 | tee -a "$RUNNER_TEMP/ci-gitlab-tests.log"
       - name: upload test log
@@ -800,7 +801,7 @@ jobs:
         working-directory: packages/ci-buildkite
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run typecheck 2>&1 | tee "$RUNNER_TEMP/ci-buildkite-tests.log"
           bun test 2>&1 | tee -a "$RUNNER_TEMP/ci-buildkite-tests.log"
       - name: upload test log
@@ -831,7 +832,7 @@ jobs:
         working-directory: apps/web
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun test test 2>&1 | tee "$RUNNER_TEMP/web-tests.log"
       - name: upload test log
         if: failure()
@@ -1360,7 +1361,9 @@ jobs:
             --summary "$RUNNER_TEMP/cov/summary.md" \
             --all-sources src \
             --parts \
-            "$RUNNER_TEMP/parts/api-unit.info" \
+            "$RUNNER_TEMP/parts/api-unit-1.info" \
+            "$RUNNER_TEMP/parts/api-unit-2.info" \
+            "$RUNNER_TEMP/parts/api-unit-3.info" \
             "$RUNNER_TEMP/parts/api-int-1.info" \
             "$RUNNER_TEMP/parts/api-int-2.info" ||
             { echo "::error::apps/api coverage merge failed (a missing part, or below MIN_COVERAGE; see above)"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }

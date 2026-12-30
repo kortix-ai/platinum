@@ -8,7 +8,8 @@
 //                    route hint, wakes a stopped VM through /resume when the
 //                    hint allows it, and answers as the app in that VM would;
 //   the guest agent  for the release command, which it "runs" as releaseCmds says,
-//                    and for what it and its image can do (caps).
+//                    for what it and its image can do (caps), and for whether an app
+//                    that is not asked over HTTP is well (inside).
 //
 // So nothing here proves a build or a boot. It proves what the control plane
 // asks for, in what order, and what it does with every answer.
@@ -47,6 +48,9 @@ export class Rig {
   releaseCmds = new Map<string, ReleaseCmdPlan>();
   /** What the agent in a VM says it and its image can do; an error: it does not answer. */
   caps: string[] | Error = ['vol1', 'vol1.nodefs', 'vol1.await'];
+  /** What it says of an app that is not asked over HTTP, and each time it was asked. */
+  inside: import('./health').Inside = { is: 'well' };
+  looks: { sandboxId: string; health: import('./health').Health }[] = [];
   /** Release commands run, oldest first. */
   ran: { sandboxId: string; cmd: string[] }[] = [];
   /** What the host's edge answers for a VM it no longer has, whatever the hint says of it. */
@@ -61,7 +65,11 @@ export class Rig {
   answer: (sandboxId: string, req: Request) => number = () => 200;
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
-  private askGuest: import('./platform').Platform['guestCaps'] | null = null;
+  private guest: Partial<import('./platform').Platform> | null = null;
+  /** Whether a program asked to end has. */
+  ends: (sandboxId: string) => boolean | Promise<boolean> = () => true;
+  /** The VMs whose program was asked, each time it was. */
+  readonly asked: string[] = [];
   private agent: ReturnType<typeof setInterval> | null = null;
   private working: Promise<void> | null = null;
   private buildsStarted = new Map<string, number>();
@@ -103,19 +111,23 @@ export class Rig {
   async up(): Promise<void> {
     await this.upHost(await makeOrg(this.pg));
     const { appsRoute } = await import('../api/apps');
+    const { appProjectsRoute } = await import('../api/appProjects');
     const { appAlertsRoute } = await import('../api/observe/alerts');
     const { apiOnError } = await import('../apiOnError');
     const { K, setConfig } = await import('../config');
     await setConfig(K.APPS_ENABLED, true, 'apps-rig');
     this.api = new Hono();
     this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
+    this.api.route('/projects', appProjectsRoute);
     this.api.route('/', appsRoute);
     this.api.route('/', appAlertsRoute);
     this.api.onError(apiOnError);
     const { __setAppsPlatformForTests } = await import('./worker');
     // On the platform itself, so that a test which stands in for more of it keeps this.
     const { platform } = await import('./platform');
-    this.askGuest = platform.guestCaps;
+    this.guest = { guestCaps: platform.guestCaps, programEnded: platform.programEnded, inside: platform.inside };
+    platform.programEnded = async (id) => { this.asked.push(id); return this.ends(id); };
+    platform.inside = async (sandboxId, health) => { this.looks.push({ sandboxId, health }); return this.inside; };
     platform.guestCaps = async () => { if (this.caps instanceof Error) throw this.caps; return this.caps; };
     __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
   }
@@ -123,7 +135,7 @@ export class Rig {
   async down(): Promise<void> {
     if (this.agent) clearInterval(this.agent);
     await this.working;
-    if (this.askGuest) (await import('./platform')).platform.guestCaps = this.askGuest;
+    if (this.guest) Object.assign((await import('./platform')).platform, this.guest);
     (await import('./worker')).__setAppsPlatformForTests(null);
     await this.edge?.stop(true);
     const { K, resetConfig } = await import('../config');
@@ -141,7 +153,7 @@ export class Rig {
         await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${this.org})`;
       }
       await t`DELETE FROM host_commands WHERE host_id = ANY(${[this.host, ...this.more]})`;
-      for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
+      for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'app_projects', 'app_log_targets', 'app_log_target_state', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
       await t`DELETE FROM host_recent_reservations WHERE host_id = ANY(${[this.host, ...this.more]})`;
       await t`DELETE FROM hosts WHERE id = ANY(${[this.host, ...this.more]})`;
       await t`DELETE FROM credit_accounts WHERE org_id = ${this.org}`;

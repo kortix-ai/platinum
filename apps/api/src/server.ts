@@ -108,7 +108,10 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { APP_WEBHOOK_PATH } from './apps/github';
 import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback } from './api/apps';
+import { appProjectsRoute } from './api/appProjects';
+import { runHook } from './api/appDeployHook';
 import { appAlertsRoute } from './api/observe/alerts';
+import { appLogTargetsRoute } from './api/appLogTargets';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
@@ -127,6 +130,7 @@ import { startCommitStatuses } from './apps/commitStatus';
 import { startPreviews } from './apps/previewPass';
 import { startAppsAlerts } from './apps/alerts';
 import { startLogFeed } from './apps/logFeed';
+import { startLogTargets } from './apps/logTargets';
 import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
@@ -2111,6 +2115,8 @@ app.get('/v1/runners/readyz', async (c) => {
 // X-Hub-Signature-256 HMAC over the raw body, verified in the handler; 404s
 // when flags.apps_enabled is off. Remove this line with the apps feature.
 app.post('/v1/apps/:id/git-push', handleGitPush);
+// An app's deploy hook, PUBLIC like the push above: the secret in its address is the credential, checked in the handler.
+app.post('/v1/apps/:id/deploy-hook/run', runHook);
 // GitHub App install redirect target — PUBLIC (GitHub calls it after a user
 // installs the App; the org is carried in a signed state param, verified in the
 // handler). 404s when apps / the App are unconfigured.
@@ -2549,6 +2555,11 @@ app.route('/v1/deploy', deployRoute);
 // lines + the import + the apps/ module + api/apps.ts + the migration to remove.
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// Ahead of appsRoute, so `projects` is never read as an app's id.
+app.route('/v1/apps/projects', appProjectsRoute);
+
+// Before the apps: there `log-targets` would be read as the id of one.
+app.route('/v1/apps/log-targets', appLogTargetsRoute);
 app.route('/v1/apps', appsRoute);
 app.route('/v1/apps', appAlertsRoute);
 // EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for
@@ -3017,6 +3028,7 @@ app.get('/metrics', async (c) => {
   };
   // flags.create_reserve_setwise (scheduler.ts reservationSetwise): the reservation batches applied as one statement.
   const reserveSetwise = (await import('./scheduler')).reservationSetwiseCounters();
+  const capacityFolds = (await import('./scheduler')).capacityFoldStats;
   // flags.delete_pool_share (deletePoolShare.ts): deletes holding a slot, waiting for one, and those that waited.
   const dps = await import('./deletePoolShare');
   const lines = [
@@ -3404,6 +3416,15 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_delete_pool_share_wait_ms_total Milliseconds those that waited for a slot waited, in all, per kind.`,
     `# TYPE platinum_delete_pool_share_wait_ms_total counter`,
     ...(['delete', 'report'] as const).map((k) => `platinum_delete_pool_share_wait_ms_total{instance="${HEALTH_INSTANCE_ID}",slot="${k}"} ${Math.round(dps.deletePoolShareStats[k].waitedMs)}`),
+    `# HELP platinum_capacity_giveback_folds_total Folds of delete reports' given-back room into their host's counters, one statement per host per batch (hosts.capacity_giveback_setwise), by process.`,
+    `# TYPE platinum_capacity_giveback_folds_total counter`,
+    `platinum_capacity_giveback_folds_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.folds}`,
+    `# HELP platinum_capacity_giveback_folded_total Given-back rows those folds took, one per delete report, by process.`,
+    `# TYPE platinum_capacity_giveback_folded_total counter`,
+    `platinum_capacity_giveback_folded_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.rows}`,
+    `# HELP platinum_capacity_giveback_fold_failures_total Folds that failed (their rows stay for the next fold or capacity recompute), by process.`,
+    `# TYPE platinum_capacity_giveback_fold_failures_total counter`,
+    `platinum_capacity_giveback_fold_failures_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.failed}`,
     `# HELP platinum_create_gate_batch_failures_total Batch transactions that failed (each gate then ran alone, or answered as a lost one), by gate.`,
     `# TYPE platinum_create_gate_batch_failures_total counter`,
     `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,
@@ -4047,6 +4068,8 @@ startPreviews(() => regionLeader.isLeader());
 startAppsAlerts(() => regionLeader.isLeader());
 // Which VMs' logs the telemetry process beside it reads (apps/logFeed.ts). Nothing without a store.
 startLogFeed(() => regionLeader.isLeader());
+// Where the lines go beside the store, if their owner named a place (apps/logTargets.ts). Every control plane tells the process on its own box.
+startLogTargets(() => regionLeader.isLeader());
 // What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
 startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());

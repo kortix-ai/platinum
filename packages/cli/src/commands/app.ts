@@ -10,6 +10,7 @@ import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
+import { appLogTarget } from './appLogTarget';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -24,10 +25,22 @@ const COLS: Column[] = [
   { key: 'id' },
 ];
 
+/** Every app of the organization, newest first. An API from before the list had pages gives the newest 200 at most. */
+async function allApps(ctx: Ctx): Promise<any[]> {
+  const all: any[] = [];
+  for (let cursor = ''; ;) {
+    const page = await ctx.client.get(`/v1/apps?limit=200${cursor && `&cursor=${encodeURIComponent(cursor)}`}`);
+    if (Array.isArray(page)) return page;
+    all.push(...page.apps);
+    if (!page.next_cursor) return all;
+    cursor = page.next_cursor;
+  }
+}
+
 const list = defineCommand({
   meta: { name: 'list', description: 'List apps.' },
   args: { ...GLOBAL_ARGS },
-  run: handler(async (ctx) => render(await ctx.client.get('/v1/apps'), ctx.output, COLS)),
+  run: handler(async (ctx) => render(await allApps(ctx), ctx.output, COLS)),
 });
 const get = defineCommand({
   meta: { name: 'get', description: 'Show one app.' },
@@ -87,6 +100,7 @@ function warnIfRan(r: { release_cmd_may_have_run?: boolean } | null | undefined)
 const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and wait until it is live' } } as const;
 
 const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
+const WATCH_ARG = { 'watch-path': { type: 'string', repeatable: true, description: 'With --repo: a folder or file, from the top of the repository, that a push has to change to be deployed. Repeatable (at most 20). None: every push deploys' } } as const;
 const VOLUME_ARG = { volume: { type: 'string', alias: 'v', repeatable: true, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable. Writing needs a shared volume' } } as const;
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
@@ -95,32 +109,39 @@ const RUNTIME_ARGS = {
   'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
   'release-cmd': { type: 'string', description: 'Command run with sh -c before each release serves, e.g. "npm run migrate"; a failure stops the release' },
   'start-cmd': { type: 'string', description: 'Command the app starts with, run with sh -c, in place of its image\'s own, e.g. "node worker.js"' },
+  'extra-port': { type: 'string', description: 'Also answer on another port, at an address of its own: NAME=PORT, e.g. admin=9000. One at most' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
   ...SLEEP_ARG, ...VOLUME_ARG,
-  access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
+  access: { type: 'string', description: 'Who may open the URL: public (default), password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 
-/** The commands of an app, and what an API that has not got one does not support. */
-const COMMANDS = [['release_cmd', 'release commands'], ['start_cmd', 'start commands']] as const;
+/** Settings that came later, and what an API from before one does not support. */
+const LATER = [['release_cmd', 'release commands'], ['start_cmd', 'start commands'], ['ports', 'an extra port']] as const;
+/** The address of each port beside the main one. */
+const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null | undefined): void => {
+  for (const [name, url] of Object.entries(app?.port_urls ?? {})) note(ctx, `  ${name}: ${url}`);
+};
 
 /**
  * Create an app and queue its first release from what `source` makes.
  *
- * An app with an access rule, a release command or a start command is created empty,
- * and `source` is not even called before the answer shows it: an API from before one
- * ignores it, and would put the app online for anyone, without its migration, or
- * running something else. An app whose first release could not be queued is deleted
+ * An app with an access rule or a setting of LATER is created empty, and `source`
+ * is not even called before the answer shows it: an API from before one ignores it,
+ * and would put the app online for anyone, without its migration, running something
+ * else, or without its other address. An app whose first release could not be queued is deleted
  * again; it never ran.
+ *
+ * One with no port is made in one request: only a server that knows all of these takes it.
  */
 async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
-  if (settings.access_secret === undefined && COMMANDS.every(([k]) => settings[k] === undefined)) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+  if (settings.port === undefined || (settings.access_secret === undefined && LATER.every(([k]) => settings[k] === undefined))) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
   const app = await ctx.client.post('/v1/apps', settings);
   try {
     if (settings.access_secret !== undefined && (app.access_mode !== settings.access_mode || app.has_access_secret !== true)) {
       throw new CliError('this server does not support --access, so nothing was deployed', 'update the server, or leave --access out for an app anyone can open');
     }
-    for (const [k, what] of COMMANDS) {
+    for (const [k, what] of LATER) {
       if (settings[k] !== undefined && !isDeepStrictEqual(app[k], settings[k])) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
     const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source() });
@@ -139,21 +160,25 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     slug: { type: 'positional', required: true, description: 'DNS label (lowercase, hyphens)' },
     ...SOURCE_ARGS,
-    port: { type: 'string', required: true, description: 'Port the app listens on (0.0.0.0)' },
-    ...RUNTIME_ARGS, region: { type: 'string' },
+    port: { type: 'string', description: 'Port the app listens on (0.0.0.0). With --repo it can be left out: the EXPOSE of its Dockerfile, else 3000' },
+    ...WATCH_ARG, ...RUNTIME_ARGS, region: { type: 'string' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
+    if (args.port === undefined && source.kind !== 'git') throw new CliError('which port does the app listen on?', 'give --port 80; only an app from a repository can leave it out');
+    if (args['watch-path'] && !args.repo) throw new CliError('--watch-path goes with --repo: only an app from a repository is deployed by a push');
     const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
+    if (args['watch-path'] && r.watch_paths === undefined) note(ctx, paint.yellow('•') + ' this server does not support --watch-path: every push deploys the app');
+    sayPorts(ctx, r);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
 
 /** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
  *  there is told before anything is uploaded. */
@@ -171,7 +196,7 @@ async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts>
 }
 
 /** Options that configure a process: a static site runs none. */
-const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
 /** The API asks an app for a port until it has a source that needs none. */
 const UNUSED_PORT = 80;
 /** What an app deploys from, for a refusal to replace it. */
@@ -198,7 +223,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   // What it deploys from: all that will be sent of it but the upload's key.
   const from = args.static ? { kind: 'static', ...(args.spa ? { spa: true } : {}) } : { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
   let settings = settingsOf(args, file.env);
-  const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
+  const app = (await allApps(ctx)).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
   if (app) {
     settings = settingsOfExisting(args, file.env);
     // Left empty by a first deploy that was interrupted.
@@ -210,8 +235,8 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     const secret = Object.keys(file.env).find((k) => app.runtime_env?.[k]?.secret && !(settings.runtime_env as any)[k].secret);
     if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
     // An API from before access rules would put the new code online for anyone, one from before release
-    // commands without its migration, one from before start commands running something else, and none says that it left a setting out.
-    for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep', volumes: 'volumes in an app', ...Object.fromEntries(COMMANDS) })) {
+    // commands without its migration, one from before start commands running something else, one from before extra ports without the address, and none says that it left a setting out.
+    for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep', volumes: 'volumes in an app', ...Object.fromEntries(LATER) })) {
       if (settings[k] !== undefined && app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
     // Who can open it is as asked already: there is no secret to ask for, and the variable's is for a rule that a flag names.
@@ -220,13 +245,13 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
       delete settings.access_secret;
     }
   }
-  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile ?? '');
+  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile ?? '', Object.values((settings.ports ?? {}) as Record<string, number>));
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', dockerfile === null ? 'give --port 3000' : 'give --port 3000, or add EXPOSE to the Dockerfile');
   if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
   // All that will be sent; of an app that exists, what differs is.
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', source: 'dockerfile' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', ports: 'extra-port', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
@@ -257,9 +282,10 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     if (names.length) r = await ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source });
     if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? {} : { source });
   }
-  const now = app ?? r;
+  const now = app ?? r, access = settings.access_mode ?? now.access_mode;
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
-  if (now.url) note(ctx, `  ${now.url}`);
+  if (now.url && access !== 'none') note(ctx, `  ${now.url}`);
+  sayPorts(ctx, r.port_urls ? r : now);
   render(r, ctx.output);
 }
 
@@ -267,7 +293,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
       + 'With --static its files are served as they are, with no VM. '
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
@@ -325,37 +351,45 @@ const SET_ARGS = {
   port: { type: 'string', description: 'Port the app listens on' },
   'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
   ...SLEEP_ARG,
+  'watch-path': { ...WATCH_ARG['watch-path'], description: 'A folder or file, from the top of the app\'s repository, that a push has to change to be deployed. Repeatable (at most 20); replaces every one the app has' },
+  'clear-watch-paths': { type: 'boolean', description: 'Deploy on every push again' },
   volume: { ...VOLUME_ARG.volume, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable; replaces every mount the app has' },
   'clear-volumes': { type: 'boolean', description: 'Remove every volume mount' },
   'release-cmd': RUNTIME_ARGS['release-cmd'],
   'clear-release-cmd': { type: 'boolean', description: 'Run no command before a release' },
   'start-cmd': RUNTIME_ARGS['start-cmd'],
   'clear-start-cmd': { type: 'boolean', description: 'Start with the image\'s own command again' },
-  access: { type: 'string', description: 'Who may open the URL: public, password or token' },
+  'extra-port': RUNTIME_ARGS['extra-port'],
+  'clear-extra-port': { type: 'boolean', description: 'Answer on the main port only' },
+  access: { type: 'string', description: 'Who may open the URL: public, password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command or start command deploy again; a name, --sleep-after or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command, start command or extra port deploy again; a name, --sleep-after, --watch-path or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
+    if (args['watch-path'] && args['clear-watch-paths']) throw new CliError('--watch-path and --clear-watch-paths: give one');
     if (args['release-cmd'] !== undefined && args['clear-release-cmd']) throw new CliError('--release-cmd and --clear-release-cmd: give one');
     if (args['start-cmd'] !== undefined && args['clear-start-cmd']) throw new CliError('--start-cmd and --clear-start-cmd: give one');
+    if (args['extra-port'] !== undefined && args['clear-extra-port']) throw new CliError('--extra-port and --clear-extra-port: give one');
     const body: Record<string, unknown> = checkSettings({
-      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}),
+      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}),
     });
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
-    // Asked first: one from before a command would save the rest of the edit, and deploy it without that command.
-    const commands = COMMANDS.filter(([k]) => k in body), app = commands.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
-    for (const [k, what] of commands) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
+    // Asked first: one from before one of these would save the rest of the edit, and deploy it without.
+    const later = LATER.filter(([k]) => k in body), app = later.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
+    for (const [k, what] of later) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
+    if (args['watch-path'] && r?.watch_paths === undefined) throw new CliError('this server does not support --watch-path: every push still deploys the app', 'update the server');
     // The push webhook's secret is bound to the mounts (apps.ts gitWebhookSecret). The answer does not say whether
     // these are new ones: the same mounts again keep the secret.
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
+    if (body.ports) sayPorts(ctx, r);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
-    const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'access_mode', 'access_secret'].includes(k));
+    const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.
     if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
@@ -474,6 +508,7 @@ const open = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
+    if (app.access_mode === 'none') throw new CliError('the app has no address: its access is none', `to give it one: pt app set ${args.id} --access public`);
     if (!app.url) throw new CliError('app has no URL yet', 'deploy it first, or check `pt app get`');
     note(ctx, paint.dim('opening ') + shownLink(app.url));
     openUrl(app.url, { quiet: ctx.quiet });
@@ -508,6 +543,7 @@ function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns 
 }
 const DOMAIN_COLS: Column[] = [
   { key: 'hostname' }, stateCol('status'),
+  { key: 'redirect_to', header: 'redirects to', get: (d) => d.redirect_to ?? '-' },
   { key: 'reason', header: 'dns', get: (d) => d.reason?.code ?? '-' },
   { key: 'verified_at', header: 'verified', get: (d) => (d.verified_at ? String(d.verified_at).slice(0, 19).replace('T', ' ') : '-') }, { key: 'id' },
 ];
@@ -553,6 +589,17 @@ const domainVerify = defineCommand({
     }
   }),
 });
+const domainRedirect = defineCommand({
+  meta: { name: 'redirect', description: 'Send visitors of one of the app\'s domains to another, with the same path and query (308).' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID, to: { type: 'positional', required: false, description: 'A verified domain of the app, e.g. www.example.com' }, off: { type: 'boolean', description: 'Serve the app on it again' } },
+  run: handler(async (ctx, args) => {
+    const did = resourceIdSegment(args.domain, 'domain id');
+    if (!args.to === !args.off) throw new CliError(args.to ? '--off takes no hostname' : 'needs the hostname to redirect to', 'pt app domain redirect APP_ID DOMAIN_ID www.example.com, or --off');
+    const d = await ctx.client.patch(`/v1/apps/${args.id}/domains/${did}`, { redirect_to: args.off ? null : args.to });
+    note(ctx, paint.green('✓') + (d.redirect_to ? ` ${d.hostname} redirects to ${d.redirect_to}` : ` ${d.hostname} serves the app`));
+    render(d, ctx.output);
+  }),
+});
 const domainRm = defineCommand({
   meta: { name: 'rm', description: 'Remove a custom domain from the app.' },
   args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID },
@@ -565,7 +612,7 @@ const domainRm = defineCommand({
 });
 const domain = defineCommand({
   meta: { name: 'domain', description: 'Serve the app on your own domains.' },
-  subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, rm: domainRm, delete: domainRm },
+  subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, redirect: domainRedirect, rm: domainRm, delete: domainRm },
 });
 
 /* ── traces ─────────────────────────────────────────────────────────────── */
@@ -757,6 +804,60 @@ const alert = defineCommand({
   subCommands: { ls: alertList, list: alertList, set: alertSet, reset: alertReset },
 });
 
+/* ── templates ──────────────────────────────────────────────────────────── */
+type Template = { id: string; name: string; about: string; docs: string; access_mode: string; asks: { key: string; ask: string }[]; note: string | null };
+/** The templates of the server, which may be from before there were any. */
+const templatesOf = async (ctx: Ctx): Promise<Template[]> => (await ctx.client.get('/v1/apps/templates').catch((e) => {
+  throw e?.status === 404 ? new CliError('this server has no app templates yet', 'update the server') : e;
+})).templates;
+
+const templateList = defineCommand({
+  meta: { name: 'ls', description: 'List programs that are ready to run as an app.' },
+  args: { ...GLOBAL_ARGS },
+  run: handler(async (ctx) => render(await templatesOf(ctx), ctx.output, [
+    { key: 'id' }, { key: 'about' }, { key: 'access_mode', header: 'opened with', get: (t) => (t.access_mode === 'public' ? 'its link' : `its ${t.access_mode}`) },
+    { key: 'asks', header: 'needs', get: (t) => t.asks.map((a: Template['asks'][number]) => a.key).join(', ') || '-' },
+  ])),
+});
+const templateDeploy = defineCommand({
+  meta: { name: 'deploy', description: 'Make an app from a template and deploy it. From then on it is an app like any other.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Which one, from `pt app template ls`' },
+    slug: { type: 'positional', required: true, description: 'The new app\'s name, a DNS label (lowercase, hyphens)' },
+    secret: { type: 'string', repeatable: true, description: 'What the template needs, "K=V,K2=V2". Repeatable. Left out, it is asked for without showing it' },
+    region: { type: 'string' },
+    'access-secret': RUNTIME_ARGS['access-secret'],
+    ...WAIT_ARG,
+  },
+  run: handler(async (ctx, args) => {
+    const t = (await templatesOf(ctx)).find((x) => x.id === args.id);
+    if (!t) throw new CliError(`there is no template ${args.id}`, 'see `pt app template ls`');
+    const given = Object.fromEntries(Object.entries(parseEnv(args.secret, 'secret')).map(([k, v]) => [k, v.value]));
+    const other = Object.keys(given).filter((k) => !t.asks.some((a) => a.key === k));
+    if (other.length) throw new CliError(`--secret: ${t.id} does not ask for ${other.join(', ')}`, `set other variables once the app is there: pt app env APP_ID --set`);
+    for (const { key, ask } of t.asks) {
+      if (!given[key] && process.stdin.isTTY && !ctx.noInput) given[key] = (await promptHidden(`${termSafe(key)} (not echoed). ${termSafe(ask)}: `)).trim();
+      if (!given[key]) throw new CliError(`${t.id} needs ${key}: ${termSafe(ask)}`, `give --secret ${key}=…, or leave it out in a terminal to be asked`);
+    }
+    const secret = args['access-secret'] ?? (isProtected(t.access_mode) ? process.env.PT_APP_ACCESS_SECRET || undefined : undefined);
+    const body = { slug: args.slug, env: given, ...(args.region ? { region: args.region } : {}), ...(secret ? { access_secret: secret } : {}) };
+    const r = await ctx.client.post(`/v1/apps/templates/${resourceIdSegment(t.id, 'template')}/deploy`, body);
+    note(ctx, paint.green('✓') + ` created ${r.slug} from ${t.id} → ${r.id}${r.url ? ` at ${r.url}` : ''}`);
+    // Before anything that can fail or be interrupted, and with -q too: the server does not say these again. As JSON they are in the answer.
+    const once = { ...r.generated.env, ...(r.generated.access_secret ? { [`the ${t.access_mode} that opens it`]: r.generated.access_secret } : {}) };
+    if (ctx.output === 'table' && Object.keys(once).length) {
+      process.stderr.write(`${paint.yellow('!')} keep these, they are not shown again:\n${Object.entries(once).map(([k, v]) => `  ${termSafe(k)}: ${termSafe(String(v))}\n`).join('')}`);
+    } else if (ctx.output !== 'table') render(r, ctx.output);
+    if (t.note) note(ctx, `  ${termSafe(t.note)}`);
+    await queued(ctx, args, r.id, r.deployment, 'deploying');
+  }),
+});
+const template = defineCommand({
+  meta: { name: 'template', description: 'Programs that are ready to run as an app.' },
+  subCommands: { ls: templateList, list: templateList, deploy: templateDeploy },
+});
+
 /* ── previews of pull requests ──────────────────────────────────────────── */
 
 type PullRequest = {
@@ -783,6 +884,36 @@ const PAUSED: Record<string, string> = {
 };
 /** An older server and an organization that has no apps give the same answer. */
 const orNoPreviews = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no previews of pull requests yet, or this organization has no apps') : e; };
+
+const hookCreate = defineCommand({
+  meta: { name: 'create', description: 'Make the app\'s deploy hook: one POST to it deploys the app. Its key is a secret, shown once.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, replace: { type: 'boolean', description: 'End the hook the app has, and make another' } },
+  run: handler(async (ctx, args) => {
+    const { deploy_hook: has } = await ctx.client.get(`/v1/apps/${args.id}`);
+    if (has === undefined) throw new CliError('this server has no deploy hooks yet', 'update the server');
+    if (has && !args.replace) throw new CliError(`the app has a deploy hook, made ${String(has.created_at).slice(0, 19).replace('T', ' ')}`, '--replace makes another, and that one stops working at once');
+    const r = await ctx.client.post(`/v1/apps/${args.id}/deploy-hook`, {});
+    const at = new URL(ctx.apiUrl.replace(/\/+$/, '') + r.path), url = at.origin + at.pathname, key = at.searchParams.get('key');
+    if (ctx.output !== 'table') return render({ url, key, created_at: r.created_at }, ctx.output);
+    note(ctx, paint.green('✓') + ' this deploys the app:');
+    process.stdout.write(termSafe(`curl -X POST -H "Authorization: Bearer ${key}" ${url}`) + '\n');
+    note(ctx, paint.dim('  the key is a secret, shown this once: whoever has it can deploy the app'));
+    note(ctx, paint.dim('  a tool that can only call an address takes it there, in place of the header: ?key=KEY'));
+  }),
+});
+const hookRm = defineCommand({
+  meta: { name: 'rm', description: 'Remove the app\'s deploy hook. Its address stops working at once.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.del(`/v1/apps/${args.id}/deploy-hook`);
+    note(ctx, paint.green('✓') + ` ${args.id} has no deploy hook now`);
+    if (ctx.output !== 'table') render(r, ctx.output);
+  }),
+});
+const hook = defineCommand({
+  meta: { name: 'hook', description: 'The app\'s deploy hook: a secret address that deploys it, for a tool without an API key.' },
+  subCommands: { create: hookCreate, rm: hookRm, delete: hookRm },
+});
 
 const previewList = defineCommand({
   meta: { name: 'ls', description: 'List the pull requests that have a preview, wait for one, or had theirs deleted. A preview is an app: `pt app logs`, `open` and `rm` take its id.' },
@@ -838,7 +969,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, rm, delete: rm,
+    domain, traces, trace, alert, preview, template, hook, 'log-target': appLogTarget, rm, delete: rm,
   },
 });
 

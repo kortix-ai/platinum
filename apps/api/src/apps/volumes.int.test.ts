@@ -775,13 +775,13 @@ test('a key confined to some volumes may mount only those', async () => {
 test('a subdir stored without its leading slash is sent to the VM with one', async () => {
   const { vmCreateBody } = await import('./platform');
   const cfg = { port: 80, health_path: '/', health_allow_auth: false, cpu: null, ram_mb: null, disk_gb: null, region: null, volumes: { '/s': { volume: 'vol_A', read_only: true, subdir: 'public' } } };
-  expect(vmCreateBody({ id: 'app_x' }, { templateId: 'tpl_x', envSnapshot: null }, cfg).volumes).toEqual({ '/s': { volume: 'vol_A', read_only: true, subdir: '/public' } });
+  expect(vmCreateBody({ id: 'app_x', slug: 'x' }, { templateId: 'tpl_x', envSnapshot: null }, cfg).volumes).toEqual({ '/s': { volume: 'vol_A', read_only: true, subdir: '/public' } });
 });
 
 test('the VM of an app is created exposing no port: its preview address would let a visitor past the app\'s password', async () => {
   const { vmCreateBody } = await import('./platform');
   const cfg = { port: 8080, health_path: '/', health_allow_auth: false, cpu: 2, ram_mb: 2048, disk_gb: 10, region: 'eu', volumes: { '/s': { volume: 'vol_A' } } };
-  const body = vmCreateBody({ id: 'app_x' }, { templateId: 'tpl_x', envSnapshot: null }, cfg);
+  const body = vmCreateBody({ id: 'app_x', slug: 'x' }, { templateId: 'tpl_x', envSnapshot: null }, cfg);
   expect(body.volumes).toBeDefined();
   expect(Object.keys(body).filter((k) => /expos|port/i.test(k))).toEqual([]);
 });
