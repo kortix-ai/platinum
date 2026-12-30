@@ -158,6 +158,20 @@ class Breaker {
   }
 }
 
+export type BreakerHealth =
+  | { separate: false }
+  | { separate: true; circuit: 'closed' | 'open'; open_s: number };
+/**
+ * A breaker's state as GET /health shows it (db/global.ts globalDbHealth); null =
+ * no separate database behind a breaker. `open_s`: seconds since it tripped with no
+ * call answered since (0 when closed).
+ */
+export function breakerHealth(s: BreakerState | null, now: number): BreakerHealth {
+  if (!s) return { separate: false };
+  if (!s.open || s.openedAt === null) return { separate: true, circuit: 'closed', open_s: 0 };
+  return { separate: true, circuit: 'open', open_s: Math.max(0, Math.round((now - s.openedAt) / 1000)) };
+}
+
 // Query methods that change how the answer is shaped and return the query itself.
 const CHAINABLE = ['values', 'raw', 'simple', 'describe', 'execute'] as const;
 

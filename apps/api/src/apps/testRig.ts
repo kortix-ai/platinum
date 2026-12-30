@@ -26,7 +26,7 @@ process.env.PT_WEBHOOK_ALLOW_PRIVATE ||= '1';
 type Pg = ReturnType<typeof intPg>;
 export type BuildPlan = { ms?: number; fail?: string; log?: string };
 /** What the app in a VM answers, by the RELEASE variable of its environment ('*' = any). */
-export type AppPlan = { status?: number; down?: boolean; hang?: boolean };
+export type AppPlan = { status?: number; down?: boolean; hang?: boolean; /** The one port it listens on. */ on?: number };
 /** What a release command does, by the command joined with spaces ('*' = any). */
 export type ReleaseCmdPlan = { exit?: number; out?: string; err?: string; throws?: string; until?: Promise<unknown> };
 
@@ -251,7 +251,7 @@ export class Rig {
       if (now.status !== 200) return refuse('not-running');
     }
     const plan = this.answers.get(String((s?.env_vars as any)?.RELEASE ?? '')) ?? this.answers.get('*') ?? {};
-    if (plan.down) return refuse('upstream-unreachable', 502);
+    if (plan.down || (plan.on && plan.on !== parsed.port)) return refuse('upstream-unreachable', 502);
     if (plan.hang) await Bun.sleep(30_000);
     const fwd = buildForwardHeaders(req.headers, hint.publicHost ?? host, parsed, '203.0.113.9');
     // received: the headers as the control plane sent them, before this edge's own stripping.

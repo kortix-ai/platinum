@@ -8,6 +8,7 @@ import {
   type Metrics, type Config,
 } from './alert-cron';
 import { controlPlaneDbConnections } from '../src/db/poolSize';
+import { dbCapacityCheck } from '../src/dbCapacityAlert';
 
 const cfg: Config = {
   stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
@@ -19,7 +20,7 @@ const cfg: Config = {
   buildWindowMin: 30, buildFailThreshold: 1,
   billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
   billingUnsettledWarnSec: 900,
-  dbConnLeakAt: 34, billingUnsettledCritSec: 3600,
+  dbConnLeakAt: 34, dbVcpus: { global: 1 }, billingUnsettledCritSec: 3600,
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36, casSweepStaleHours: 48,
@@ -1078,6 +1079,58 @@ describe('run', () => {
     const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
       { ...deps().deps, replication: async () => { throw new Error('boom'); } });
     expect(broken).toHaveLength(0);
+  });
+
+  // 2026-12-29: one us-east process refused every global-database call for 2 h 46 min,
+  // ~1,650 settlement rows waited up to 3.2 h, and nothing paged.
+  test('the global database breaker and outbox alerts page through run(); never on a tick the database is down', async () => {
+    const page = { key: 'global_db_unreachable', severity: 'critical' as const, count: 1,
+      message: 'the control plane on cp has refused every global-database call for 165+ min (circuit open)' };
+    let calls = 0;
+    const globalDb = async () => { calls += 1; return [page]; };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, globalDb });
+    expect(alerts.map((a) => a.key)).toEqual(['global_db_unreachable']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(calls).toBe(1);
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, globalDb });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, globalDb: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  // 2026-12-29 22:02:19Z: us-east's database refused a connection for want of slots, and the global
+  // one had averaged 97% CPU for 72 h. Neither was measured, so neither paged.
+  test('a database out of connection slots pages through run(); never on a tick the database is down', async () => {
+    let calls = 0;
+    const saved: unknown[] = [];
+    const dbCapacity = (s: any, c: typeof webhookCfg) => { calls += 1; return dbCapacityCheck(s, {
+      label: 'us-east', vcpus: c.dbVcpus, now: () => Date.UTC(2026, 11, 29, 22, 2, 19),
+      sample: async () => Array.from({ length: 5 }, () => ({ maxConn: 100, reserved: 3, used: 89, onCpu: 0 })),
+      load: async () => ({ connSince: null, busy: [] }), save: async (_s, _l, st) => { saved.push(st); },
+    }); };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, dbCapacity });
+    expect(alerts.map((a) => `${a.key} ${a.severity}`)).toEqual(['db_connections_high:us-east critical']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(alerts[0]!.message).toContain('89 of 97 connection slots in use (91%');
+    expect(calls).toBe(1);
+    expect(saved).toHaveLength(1);
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, dbCapacity });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, dbCapacity: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  test("readConfig: production's databases have their vCPUs for db_busy; PT_ALERT_DB_VCPUS adds or overrides", () => {
+    expect(readConfig({ PT_ENV: 'production' }).dbVcpus).toEqual({ global: 1, 'us-east': 0.25 });
+    expect(readConfig({ PT_ENV: 'production', PT_ALERT_DB_VCPUS: 'us-east=0.5' }).dbVcpus).toEqual({ global: 1, 'us-east': 0.5 });
+    expect(readConfig({ PT_ENV: 'staging' }).dbVcpus).toEqual({});
+    expect(readConfig({ PT_ALERT_DB_VCPUS: 'global=0.125' }).dbVcpus).toEqual({ global: 0.125 });
   });
 
   test('volume S3 API and shared volume file API alerts page through run() with the configured limits', async () => {

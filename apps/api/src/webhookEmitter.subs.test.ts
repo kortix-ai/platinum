@@ -44,6 +44,14 @@ test('a write through the API evicts: the next read sees the new row', async () 
   expect(executes).toBe(2);
 });
 
+test('a read under way while a write evicts is not kept', async () => {
+  const before = enabledSubscriptions('org_a');
+  invalidateWebhookSubs('org_a');
+  expect(await before).toEqual([]);
+  rows = [{ id: 'wh_1', url: 'https://example.com/h', events: ['*'] }];
+  expect(await enabledSubscriptions('org_a')).toEqual(rows);
+});
+
 test('a database error is not cached', async () => {
   const good = rows;
   mock.module('./db/client', () => ({

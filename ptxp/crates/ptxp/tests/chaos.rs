@@ -252,6 +252,35 @@ fn damaged_files_are_kept_aside_and_never_stop_a_command() {
     );
 }
 
+/// A login this user cannot read (2026-12-29: the volume files API wrote
+/// a box's credentials as root): the error names the file, whose it is and
+/// the fix, not only "not signed in".
+#[test]
+fn an_unreadable_login_says_whose_it_is_and_the_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new();
+    let cred = h.config().join("credentials");
+    std::fs::write(&cred, "default = pt_live_chaostest_x\n").unwrap();
+    std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&cred).is_ok() {
+        return; // root reads anything: nothing to see
+    }
+    let r = run_bin(
+        std::path::Path::new(env!("CARGO_BIN_EXE_ptxp")),
+        &h,
+        &api(Mode::Ok).url,
+        &["whoami", "--plain"],
+        &[("PLATINUM_API_KEY", "")],
+        Duration::from_secs(30),
+    );
+    std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(r.code, Some(1), "{r:?}");
+    let last = tail(&r.stderr, 3);
+    assert!(last.contains("not signed in"), "{last}");
+    assert!(last.contains(&format!("credentials unreadable: {} owned by", cred.display())), "{last}");
+    assert!(last.contains("sudo chown"), "and the fix: {last}");
+}
+
 /// `ptxp doctor` while Platinum cannot be reached: this computer's rows
 /// still print (and repair), the box is one row with its fix.
 #[test]

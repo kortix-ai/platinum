@@ -35,6 +35,7 @@
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
+- `apps.metrics` refuses an empty `vm`. It was dropped, and the answer was of all the app's VMs.
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at
   once. It used to reconnect five times and then say that the stream kept dropping. Other 5xx answers are still retried.
 

@@ -50,7 +50,11 @@ export type DeployStep = {
   finished_at: string | null;
 };
 export type DeployErrorCode = 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
-export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
+export type DeployError = {
+  code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null;
+  /** The port the app listens on in place of the one it is set to, when that is why its health check failed. */
+  listens_on?: number;
+};
 export type DeployCommit = {
   sha: string; branch: string | null; message: string | null; author: string | null;
   /** The repository it is in, which its address does not say for good: another can be given that. Absent: not known. */
@@ -96,6 +100,9 @@ export type ReleaseConfig = {
    * whom it lets in on the main one. No health check asks them. Absent: none.
    */
   ports?: Record<string, number>;
+  /** How many minutes its VMs may take to start, and its release command to run (apps/limits.ts, which has the usual ones). Absent: those. */
+  start_timeout_minutes?: number;
+  release_timeout_minutes?: number;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
@@ -109,6 +116,14 @@ export type AppAccessMode = 'public' | 'password' | 'token' | 'none';
  * kernels count it, of mem_own_limit_mb: absent unless each of them reported it.
  */
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null; mem_own_mb?: number; mem_own_limit_mb?: number };
+
+/** The platform keeps the app's CPU under `cpu` percent with `min` to `max` VMs, by moving `replicas` (apps/autoscale.ts). */
+export type AppAutoscale = { min: number; max: number; cpu: number };
+/**
+ * What became of that, times as ISO text. `last`: the last change it made. `waits`: why it adds no VM now, though one is
+ * needed. `adding`: since when those of a step up are on their way. `gave_up`: when some of them never came.
+ */
+export type AppAutoscaleNote = { last?: { at: string; from: number; to: number; reason: string }; waits?: string; adding?: string; gave_up?: string };
 
 /** What an app can be alerted about (apps/alertRules.ts). */
 export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'memory' | 'disk';
@@ -221,8 +236,13 @@ export const apps = pgTable('apps', {
   healthCmd: jsonb('health_cmd').$type<string[] | null>(),
   // Its ports beside `port`, by name (ReleaseConfig.ports). Null = none. Changing them never rebuilds.
   ports: jsonb('ports').$type<Record<string, number> | null>(),
+  // How long a release may take to start, and its command to run (ReleaseConfig). Null = the usual time.
+  startTimeoutMinutes: integer('start_timeout_minutes'),
+  releaseTimeoutMinutes: integer('release_timeout_minutes'),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
   replicas: integer('replicas').notNull().default(1),
+  // The range in which the platform moves `replicas` by itself. Null = it does not.
+  autoscale: jsonb('autoscale').$type<AppAutoscale>(),
   // The live release + its VM. app_vms says what serves; this names one of them
   // for control planes from before that table. current_sandbox_id is denormalized so the CP
   // proxy resolves the slug → VM in one JOIN. Both null until the first deploy
@@ -295,6 +315,8 @@ export const appDeployments = pgTable('app_deployments', {
   // Set in the statement that takes the one run of the release command, before
   // it is sent: from here it may have run, whatever becomes of the release.
   releaseSentAt: timestamp('release_sent_at', { withTimezone: true }),
+  // The command's name in its VM, once the VM has said that it runs: whoever has the release next goes on waiting for it.
+  releaseProcess: text('release_process'),
   envSnapshot: jsonb('env_snapshot').$type<Record<string, AppEnvValue>>(),
   buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue | string>>(),
   config: jsonb('config').$type<ReleaseConfig>(), // null on releases from before the column
@@ -383,6 +405,8 @@ export const appRuntime = pgTable('app_runtime', {
   metrics: jsonb('metrics').$type<AppMetricPoint[]>().notNull().default([]),
   // More than one VM: app_vms says what serves, and how each is (apps/vms.ts).
   perVm: boolean('per_vm').notNull().default(false),
+  // What the platform last did about the number of VMs: one value, written over. Null = it never did anything.
+  autoscale: jsonb('autoscale').$type<AppAutoscaleNote>(),
 });
 
 // One VM of an app (apps/vms.ts), from before it is made until it is deleted.

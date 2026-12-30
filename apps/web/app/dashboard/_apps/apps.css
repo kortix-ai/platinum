@@ -18,7 +18,7 @@
 .ap-foot { margin: 12px 0 0; font-size: 12px; color: var(--dx-muted); }
 .ap-link { color: var(--dx-text); font-size: 13px; text-underline-offset: 4px; text-decoration: underline; text-decoration-color: var(--dx-line-strong); }
 .ap-link:hover { text-decoration-color: currentColor; }
-:is(.ap-link, .ap-url, .ap-row-link, .ap-row-url, .ap-live-title, .ap-crumbs a, .ap-more summary, .ap-log-more):focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+:is(.ap-link, .ap-url, .ap-row-link, .ap-row-url, .ap-live-title, .ap-crumbs a, .ap-more summary, .ap-why summary, .ap-log-more):focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 
 /* header */
 .ap-crumbs { display: flex; min-width: 0; font-size: 13px; line-height: 20px; color: var(--dx-muted); white-space: nowrap; overflow: hidden; }
@@ -123,6 +123,9 @@
 .ap-row-age { text-align: right; white-space: nowrap; }
 .ap-row-act { position: relative; z-index: 1; min-width: 32px; min-height: 32px; }
 .ap-row .ap-meta { flex-wrap: nowrap; max-width: 100%; white-space: nowrap; overflow: hidden; }
+/* Beside a commit's message, which gives way when the line is too long, a branch and an author keep their width up to a quarter of it. */
+.ap-row-main > .ap-meta:has(> .truncate) { width: 100%; }
+.ap-row-main > .ap-meta > .truncate ~ .ap-meta-item { flex: none; max-width: min(26ch, 25%); }
 
 /* alerts: a switch, what sets it off, how it is now; its settings open under it */
 .ap-alert { border-bottom: 1px solid var(--dx-line); }
@@ -228,6 +231,14 @@ form.ap-form { gap: 24px; margin-inline: auto; }
 .ap-secret { display: flex; align-items: center; gap: 4px; max-width: 420px; }
 .ap-header { max-width: 420px; }
 .ap-secret > :first-child { flex: 1; min-width: 0; }
+.ap-why { min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.ap-why summary { display: flex; align-items: baseline; gap: 8px; list-style: none; cursor: pointer; }
+.ap-why summary::-webkit-details-marker { display: none; }
+.ap-why summary svg { flex: none; transition: transform 150ms ease; }
+.ap-why[open] summary svg { transform: rotate(90deg); }
+.ap-why summary code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ap-why[open] summary code { white-space: pre-wrap; }
+.ap-why pre { max-height: 240px; margin: 4px 0 0 20px; overflow-y: auto; font-family: var(--font-mono); white-space: pre-wrap; }
 .ap-more { border-top: 1px solid var(--dx-line); padding-top: 4px; }
 .ap-more + .ap-more { margin-top: -20px; }
 .ap-more summary { display: flex; align-items: center; gap: 10px; min-height: 44px; list-style: none; font-size: 14px; color: var(--dx-text); cursor: pointer; }

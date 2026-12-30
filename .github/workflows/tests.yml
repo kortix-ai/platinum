@@ -289,7 +289,7 @@ jobs:
     # Three shards: one runner took 711 s for the ~885 files (2026-12-06, #4126), the longest job of
     # every API pull request's CI by ~5 min. scripts/test-files.sh deals the files longest first over
     # the shards' slots (scripts/test-durations.txt), so every file runs in exactly one shard, as
-    # api-int's two shards do. The managed-policy and network e2e steps run in shard 1 only.
+    # in api-int. The managed-policy and network e2e steps run in shard 1 only.
     timeout-minutes: 12
     strategy:
       fail-fast: false
@@ -403,11 +403,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-  # Two shards, each with its own Postgres and MinIO. One service database takes
+  # Three shards, each with its own Postgres and MinIO. One service database takes
   # at most 4 files at a time (slot leases), so more runners is the only way to
-  # more parallelism: one runner ran 2095 file-seconds in 641 s. test-files.sh
-  # deals the files longest first over both shards' slots
-  # (scripts/test-durations.txt); every file runs in exactly one shard.
+  # more parallelism: two ran 5,200 to 6,200 file-seconds in up to 15 min, the
+  # limit (2026-12-30). test-files.sh deals the files longest first over the
+  # shards' slots (scripts/test-durations.txt); every file runs in exactly one shard.
   api-int:
     needs: changes
     if: needs.changes.outputs.api == 'true'
@@ -416,7 +416,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
@@ -520,7 +520,7 @@ jobs:
           # runs alone after the others.
           [ "$GITHUB_EVENT_NAME" != pull_request ] || export TEST_COVERAGE_DIR="$RUNNER_TEMP/cov"
           find src scripts -name '*.int.test.ts' | sort | \
-            TEST_SHARD="${{ matrix.shard }}/2" \
+            TEST_SHARD="${{ matrix.shard }}/3" \
             TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
@@ -1330,7 +1330,7 @@ jobs:
       - if: steps.verdict.outputs.prove_go == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: 'tests-proof-go-${{ needs.changes.outputs.go_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
-      # The PR's apps/api coverage comment, from the lcov that api-unit and both
+      # The PR's apps/api coverage comment, from the lcov that the api-unit and
       # api-int shards wrote as they ran (quality.yml's api-coverage re-ran every
       # file for it; it now runs only nightly and on dispatch). Here rather than
       # in a job of its own: no extra runner or queue on the way to the verdict.
@@ -1365,7 +1365,8 @@ jobs:
             "$RUNNER_TEMP/parts/api-unit-2.info" \
             "$RUNNER_TEMP/parts/api-unit-3.info" \
             "$RUNNER_TEMP/parts/api-int-1.info" \
-            "$RUNNER_TEMP/parts/api-int-2.info" ||
+            "$RUNNER_TEMP/parts/api-int-2.info" \
+            "$RUNNER_TEMP/parts/api-int-3.info" ||
             { echo "::error::apps/api coverage merge failed (a missing part, or below MIN_COVERAGE; see above)"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }
           cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: upload merged lcov
