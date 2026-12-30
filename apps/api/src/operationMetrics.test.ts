@@ -29,3 +29,18 @@ test('actual Hono request scopes only fixed operations, including denied request
   await app.request('/v1/sandboxes/private-synthetic/expose', { method: 'POST' });
   expect(operationStageSeconds.count(labels('expose', 'api_total'))).toBe(0);
 });
+
+
+test('fire-and-forget work inherited from a completed request is not a request stage', async () => {
+  syncReliabilityMetrics(true); operationStageSeconds.reset();
+  const app = new Hono(); app.use('*', operationMetrics);
+  let done: Promise<void> = Promise.resolve();
+  app.post('/v1/sandboxes/:id/expose', (c) => {
+    done = Bun.sleep(20).then(() => { const o = requestQueryObserver('request', () => true)(); o?.assigned(); o?.done('ok'); });
+    return c.json({ ok: true });
+  });
+  await app.request('/v1/sandboxes/synthetic/expose', { method: 'POST' });
+  await done;
+  expect(operationStageSeconds.count(labels('expose', 'api_total'))).toBe(1);
+  expect(operationStageSeconds.count(labels('expose', 'db_driver_wait'))).toBe(0);
+});

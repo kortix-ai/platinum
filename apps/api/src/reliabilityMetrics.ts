@@ -66,7 +66,7 @@ export function reliabilityMetricsLines(): string[] {
 type Operation = 'expose' | 'volume_attach';
 type Stage = 'api_total' | 'db_driver_wait' | 'db_assigned_round_trip' | 'storage_gateway_round_trip' | 'host_command_wait';
 type Outcome = 'ok' | 'error' | 'deadline';
-const scope = new AsyncLocalStorage<Operation>();
+const scope = new AsyncLocalStorage<{ operation: Operation; active: boolean }>();
 export const operationStageSeconds = new Histogram('platinum_operation_stage_seconds',
   'Fixed operations: API entry to answer; actual DB Query phases, storage gateway RPC and host-command completion wait. Stages overlap and are NOT an additive wall-clock decomposition; gateway/host waits include their DB/network work.',
   [0.001, 0.005, 0.025, 0.1, 0.5, 1, 2, 5, 20, 60]);
@@ -75,8 +75,8 @@ export const operationStageSeconds = new Histogram('platinum_operation_stage_sec
 export type OperationStart = { operation: Operation; start: ReliabilityStart };
 export function operationStart(): OperationStart | null {
   if (!reliabilityMetricsEnabled()) return null;
-  const operation = scope.getStore(), start = reliabilityStart();
-  return operation && start ? { operation, start } : null;
+  const context = scope.getStore(), start = reliabilityStart();
+  return context?.active && start ? { operation: context.operation, start } : null;
 }
 export function noteOperationStage(mark: OperationStart | null, stage: Stage, outcome: Outcome, seconds?: number): void {
   if (!mark || !reliabilityMetricsEnabled()) return;
@@ -93,11 +93,12 @@ export const operationMetrics: MiddlewareHandler = async (c, next) => {
   const operation: Operation | null = /^\/v1\/sandboxes\/[^/]+\/expose$/.test(path) ? 'expose'
     : /^\/v1\/sandboxes\/[^/]+\/volumes\/[^/]+$/.test(path) ? 'volume_attach' : null;
   if (!operation) return next();
-  return scope.run(operation, async () => {
+  const context = { operation, active: true };
+  return scope.run(context, async () => {
     const mark = operationStart();
     let outcome: Outcome = 'error';
     try { await next(); outcome = c.res.status < 400 ? 'ok' : 'error'; }
-    finally { noteOperationStage(mark, 'api_total', outcome); }
+    finally { noteOperationStage(mark, 'api_total', outcome); context.active = false; }
   });
 };
 
