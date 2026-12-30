@@ -70,8 +70,8 @@ type fileData struct {
 	// wrote (spans, and those of flights), not the rest of the chunk
 	// (merge.go)
 	unfilled map[int]bool
-	// wseq counts writes and truncates; wlast: the last one per dirty chunk
-	// (and when), so a publish out with fd.mu released can tell the chunks
+	// wseq counts writes and truncates; wlast: those of each dirty chunk that
+	// no publish carries, so one out with fd.mu released can tell the chunks
 	// written again meanwhile (merge.go)
 	wseq  uint64
 	wlast map[int]wmark

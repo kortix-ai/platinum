@@ -14,6 +14,10 @@ import "time"
 // Only files with at most openPubMaxChunks dirty chunks: a publish holds the
 // file while it uploads, and a large streaming write (a tarball, a dd) would
 // stall on it; those are published at close as before.
+//
+// An append without an answer is asked again here too, also when its file is
+// closed by then: metad remembers for a limited time only that it did it
+// (metad TrimOps), and would do it once more.
 
 const (
 	openPubAfter     = 2 * time.Second
@@ -40,7 +44,7 @@ func (c *Client) openPublisher() {
 		seen := make(map[*fileData]time.Time, len(since))
 		for _, fd := range files {
 			fd.mu.Lock()
-			due := fd.writers > 0 && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && len(fd.flights) == 0 && len(fd.dirty) <= openPubMaxChunks
+			due := (fd.writers > 0 || fd.unk != nil) && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && len(fd.flights) == 0 && len(fd.dirty) <= openPubMaxChunks
 			fd.mu.Unlock()
 			if !due {
 				continue
