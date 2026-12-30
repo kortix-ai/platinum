@@ -345,12 +345,15 @@ func TestSavesAtTheSameTimeAgainstTheTruth(t *testing.T) {
 	}
 	bad := 0
 	for seed := first; seed < first+seeds; seed++ {
-		s := newSameTime(t, int64(seed))
-		if s.run(); s.bad != nil {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { // what it stored goes with it
+			s := newSameTime(t, int64(seed))
+			if s.run(); s.bad == nil {
+				return
+			}
 			if bad++; bad <= 3 {
 				t.Errorf("seed %d: %v\n    %s", seed, s.bad, strings.Join(s.l.log, "\n    "))
 			}
-		}
+		})
 	}
 	t.Logf("%d of %d runs with a finding", bad, seeds)
 	if bad > 0 {
