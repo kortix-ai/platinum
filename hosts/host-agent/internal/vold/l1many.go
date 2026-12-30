@@ -35,21 +35,15 @@ func (l *L1) EnsureMany(ctx context.Context, org string, shas []string, fetch fu
 	others := make([]*l1Call, len(shas))
 	var mine []int
 	for i, sha := range shas {
-		key := l1Key(org, sha)
-		if l.lookup(key) != nil {
+		switch c, claimed := l.claim(l1Key(org, sha), true); {
+		case c == nil:
 			res[i].Local = true
-			continue
-		}
-		l.mu.Lock()
-		if o := l.flight[key]; o != nil {
-			others[i] = o
-		} else {
-			c := &l1Call{done: make(chan struct{}), batch: true, since: time.Now()}
-			l.flight[key] = c
+		case claimed:
 			calls[i] = c
 			mine = append(mine, i)
+		default:
+			others[i] = c
 		}
-		l.mu.Unlock()
 	}
 
 	var mu sync.Mutex

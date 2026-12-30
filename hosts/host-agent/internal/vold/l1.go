@@ -523,6 +523,27 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 	return l.ensure(ctx, org, sha, fetch, false)
 }
 
+// claim says who fetches a block: nobody, as it is in the cache (c is nil),
+// this caller (mine: it ends c), or another, whose fetch c is in flight. The
+// second look is under the lock: a fetch that landed after the first one has
+// stored its block and left flight.
+func (l *L1) claim(key string, batch bool) (c *l1Call, mine bool) {
+	if l.lookup(key) != nil {
+		return nil, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e := l.entries[key]; e != nil && !e.unchecked {
+		return nil, false
+	}
+	if c = l.flight[key]; c != nil {
+		return c, false
+	}
+	c = &l1Call{done: make(chan struct{}), batch: batch, since: time.Now()}
+	l.flight[key] = c
+	return c, true
+}
+
 // ensure is Ensure; demand is a guest's read, which does not wait out a
 // batch that claimed its block.
 func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error), demand bool) ([]byte, error) {
@@ -532,12 +553,11 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 	// itself: the other may have used a narrower fetch (a readahead reads S3
 	// only, and a fast-acked block is not there yet).
 	for joined := 0; ; joined++ {
-		if l.lookup(key) != nil {
+		other, mine := l.claim(key, false)
+		if other == nil {
 			return nil, nil
 		}
-		l.mu.Lock()
-		if other := l.flight[key]; other != nil {
-			l.mu.Unlock()
+		if !mine {
 			var grace <-chan time.Time
 			if demand && other.batch {
 				t := time.NewTimer(l.joinGrace(other))
@@ -559,9 +579,7 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 				return nil, ctx.Err()
 			}
 		}
-		c = &l1Call{done: make(chan struct{})}
-		l.flight[key] = c
-		l.mu.Unlock()
+		c = other
 		break
 	}
 

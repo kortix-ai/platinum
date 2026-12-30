@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -141,6 +143,47 @@ func TestL1ChecksATornBlockBesideReadersAndAFastAck(t *testing.T) {
 	}
 }
 
+// logged is called with every line that is logged.
+type logged func(line string)
+
+func (f logged) Write(p []byte) (int, error) { f(string(p)); return len(p), nil }
+
+// A block another reader stores between a caller's look for it and its turn to
+// fetch it is not fetched again, asked for alone or among many. Here that is
+// while the caller says that the copy it had found is torn.
+func TestL1FetchesABlockStoredMeanwhileOnce(t *testing.T) {
+	defer log.SetOutput(log.Writer())
+	ctx, raw := context.Background(), bytes.Repeat([]byte{7}, BlockSize)
+	for _, many := range []bool{false, true} {
+		dir := t.TempDir()
+		sha := storeTorn(t, dir, raw)
+		rebootHost(t, dir)
+		l, fetches := openScanned(t, dir), 0
+		ensure := func() (err error) {
+			fetch := func(context.Context) ([]byte, error) { fetches++; return raw, nil }
+			if !many {
+				_, err = l.Ensure(ctx, "org", sha, fetch)
+				return err
+			}
+			return l.EnsureMany(ctx, "org", []string{sha}, func(ctx context.Context, _ []int, done func(int, []byte, error)) {
+				got, err := fetch(ctx)
+				done(0, got, err)
+			})[0].Err
+		}
+		log.SetOutput(logged(func(line string) {
+			if !strings.Contains(line, sha) {
+				return
+			}
+			if err := ensure(); err != nil { // the other reader
+				t.Error(err)
+			}
+		}))
+		if err := ensure(); err != nil || fetches != 1 {
+			t.Errorf("many=%v: %d fetches, err=%v", many, fetches, err)
+		}
+	}
+}
+
 // A block that cannot be read at the moment is not served, and not thrown
 // away: it may be the only copy. One whose file is gone is absent.
 func TestL1KeepsABlockItCannotReadNow(t *testing.T) {
@@ -159,6 +202,10 @@ func TestL1KeepsABlockItCannotReadNow(t *testing.T) {
 	f.Close() // every read of it fails
 	if l.lookup(l1Key("org", sha)) != nil {
 		t.Fatal("a block that was not read counts as checked")
+	}
+	away := errors.New("the store is away")
+	if _, err := l.Ensure(context.Background(), "org", sha, func(context.Context) ([]byte, error) { return nil, away }); err != away {
+		t.Fatalf("a block that was not read is not fetched: %v", err)
 	}
 	l.mu.Lock()
 	e.f = nil
