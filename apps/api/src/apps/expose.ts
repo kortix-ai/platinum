@@ -22,9 +22,10 @@ const exposed = (buildLog: string): number[][] => [...buildLog.matchAll(EXPOSE)]
 /**
  * The port to give the app, and the line of its log that says so; null when the Dockerfile names none. Of several it is
  * the first of the last EXPOSE: the last stage is what runs, and `platinum app deploy` takes the same one from a folder.
+ * Not one of `beside`: those the app has beside its main one, each at an address of its own.
  */
-export function exposedPort(buildLog: string): { port: number; said: string } | null {
-  const all = exposed(buildLog), port = all.at(-1)?.[0];
+export function exposedPort(buildLog: string, beside: number[] = []): { port: number; said: string } | null {
+  const all = exposed(buildLog).map((ports) => ports.filter((p) => !beside.includes(p))).filter((ports) => ports.length > 0), port = all.at(-1)?.[0];
   if (port === undefined) return null;
   const others = [...new Set(all.flat())].filter((p) => p !== port);
   const why = others.length ? `from the last EXPOSE in its Dockerfile, which also names ${others.slice(0, 5).join(', ')}${others.length > 5 ? ' and more' : ''}` : `from EXPOSE in its Dockerfile`;

@@ -238,6 +238,7 @@ import { edgeListenPort, edgeAuthority } from './edgePort';
 import { appsTlsAsk, edgeTlsAsk, tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
 import { buildInfo, healthHandler } from './health';
+import { globalDbHealth } from './db/global';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
@@ -1625,7 +1626,7 @@ app.get('/internal/tls-ask', tlsAsk);
 app.get('/internal/apps/tls-ask', appsTlsAsk);
 app.get('/internal/edge/tls-ask', edgeTlsAsk);
 
-app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION)));
+app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION), () => ({ global_db: globalDbHealth() })));
 
 // /health proves the DB answers a SELECT. It does NOT prove the DB accepts
 // WRITES, and those are not the same failure: a node in recovery (or one with

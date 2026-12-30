@@ -6,6 +6,7 @@ import { AppsTab, OfOrg } from '../app/dashboard/_apps/AppsTab';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
+import { AppUrl } from '../app/dashboard/_apps/parts';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
 import { API_ORIGIN } from '../lib/site';
 import { previewsBlocked } from '../lib/appPreviews';
@@ -121,6 +122,32 @@ test('a new app is given a password or a token with its create; one that will no
     await press(/^Docker image$/); await type('Image', 'nginx:1.27');
     await act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
     assert.deepEqual([sent.length, Object.keys(sent[3]).filter((k) => /access/.test(k))], [4, []], 'left alone');
+  });
+});
+
+test('a new app is given an extra port with its create; what will not do is said, and nothing is sent', async () => {
+  const sent: any[] = [];
+  const post = async (_: string, body: any) => { sent.push(body); throw { body: { code: 'slug_taken', error: "'shop--admin' is the name of an app already; give the port another name than 'admin'" } }; };
+  await mount({ get: async (p: string) => (p === '/v1/apps' ? [{ slug: 'docs', url: 'https://docs.apps.test/' }] : []), post }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    const box = [...node.querySelectorAll('details')].find((d: any) => /^Extra port/.test(d.textContent)), [name, port] = box.querySelectorAll('input');
+    const fill = (f: any, v: string) => act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(f), 'value')!.set!.call(f, v); f.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    await fill(name, 'admin'); await deploy();
+    assert.match(text(), /Enter the extra port, from 1 to 65535/);
+    await fill(port, '8080'); await deploy();
+    assert.match(text(), /8080 is the main port already/); assert.equal(sent.length, 0);
+    await fill(port, '9000');
+    assert.match(text(), /https:\/\/nginx--admin\.apps\.test\//); assert.match(box.querySelector('summary').textContent, /admin :9000$/);
+    await deploy();
+    // The address is another app's name: that is the port's, and not marked on the name of the app.
+    assert.deepEqual(sent[0].ports, { admin: 9000 }); assert.match(text(), /give the port another name than 'admin'/); assert.doesNotMatch(text(), /That name is taken/);
+    await fill(name, ''); await fill(port, ''); await deploy();
+    assert.ok(!('ports' in sent[1]));
+    // Without an address it has no second one either.
+    await fill(name, 'admin'); await fill(port, '9000'); await press(/^No address$/);
+    assert.ok(![...node.querySelectorAll('details')].some((d: any) => /^Extra port/.test(d.textContent)));
+    await deploy(); assert.ok(!('ports' in sent[2]));
   });
 });
 
@@ -582,8 +609,40 @@ test('an app without a size shows the one it gets, marked as the default, and on
   assert.deepEqual(await seen({}), ['Default', 'Default', '', 'Default']);
 });
 
+test('the extra port is saved from Settings with its address in sight, and is not there with an API that has none', async () => {
+  let app: App = { ...APP }; const sent: any[] = [], heads = (node: any) => [...node.querySelectorAll('.ap-form h2')].map((h: any) => h.textContent);
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node }) => assert.ok(!heads(node).includes('Extra port')));
+  app = { ...APP, ports: {}, port_urls: {} };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text }) => {
+    assert.ok(heads(node).includes('Extra port')); assert.ok(!text().includes('shop--'));
+    const [name, port] = node.querySelectorAll('input[placeholder="admin"], input[placeholder="9000"]');
+    const fill = (box: any, value: string) => act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), 'value')!.set!.call(box, value); box.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await fill(name, 'admin'); await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /Enter the extra port, from 1 to 65535/);
+    await fill(port, '9000');
+    assert.match(text(), /https:\/\/shop--admin\.apps\.test\//); assert.match(text(), /Whoever can open the app can open this address too/);
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ ports: { admin: 9000 } }]);
+});
+
+test('the address of an extra port is a link beside the app\'s own, on the list by its name, under Domains with a copy button and on the live release', async () => {
+  const live = { id: 'dpl_1', seq: 1, status: 'live', source: APP.source } as any, two = { ports: { admin: 9000 }, port_urls: { admin: 'https://shop--admin.apps.test/' } };
+  const own = 'https://shop.apps.test/', second = 'https://shop--admin.apps.test/', APPS = { ...APP, currentDeploymentId: 'dpl_1', deployments: [live] };
+  const links = (node: any) => [...node.querySelectorAll('a[target="_blank"]')].map((a: any) => [a.textContent.replace(' (opens in a new tab)', ''), a.getAttribute('href')]);
+  const show = async (app: App, ui: any, run: (node: any, text: string) => void) => mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? app : p.endsWith('/deployments/dpl_1') ? live : p.endsWith('/logs?cursor=0') ? { text: '', done: true } : []) }, ui, async ({ node, text, settle }) => { await settle(); run(node, text()); });
+  const release = <AppPage key="app_1" route={{ page: 'deployment', id: 'app_1', deployment: 'dpl_1' } as any} />;
+  await show({ ...APPS, ...two }, page('overview'), (node, text) => { assert.deepEqual(links(node), [['shop.apps.test', own], ['shop--admin.apps.test', second]]); assert.match(text, /shop--admin\.apps\.testPort 9000/); });
+  await show({ ...APPS, ...two }, release, (node) => assert.deepEqual(links(node), [['Visit shop.apps.test', own], ['Visit admin', second]]));
+  await show(APPS, <AppUrl app={{ ...APPS, ...two }} className="" brief />, (node) => assert.deepEqual(links(node), [['shop.apps.test', own], ['admin', second]]));
+  // Nothing behind it: said, and no link. An app without one, an API that has none, and a site that kept one: as before.
+  await show({ ...APPS, ...two, state: 'stopped' }, page('overview'), (node, text) => { assert.deepEqual(links(node), []); assert.match(text, /shop--admin\.apps\.test/); });
+  for (const app of [APPS, { ...APPS, ports: {}, port_urls: {} }, { ...APPS, ...two, source: { kind: 'static', bundle_s3_key: 'k' } as const }]) await show(app, page('overview'), (node) => assert.deepEqual(links(node), [['shop.apps.test', own]]));
+});
+
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
-  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, ports: {}, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text, type }) => {
     assert.match(text(), /Deployed from a folder with pt app deploy/);

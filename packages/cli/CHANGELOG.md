@@ -33,6 +33,8 @@
 - `pt app hook create ID` makes an app's deploy hook, a secret address that deploys it, and prints it once as a `curl` line;
   `--replace` ends the one it has, and `pt app hook rm ID` removes it.
 - `pt app create NAME --repo URL` needs no `--port`: the app takes the one its Dockerfile exposes, else 3000.
+- `--extra-port admin=9000` on `pt app create`, `pt app deploy <folder>` and `pt app set` has an app answer on another port too, at
+  an address of its own, which `pt` prints. `pt app set --clear-extra-port` takes it off. A server that cannot do it yet is told apart in the same way.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

@@ -96,7 +96,7 @@ dbTest('a preview is deployed with its own variables, and nothing of its app get
   // Its token reads the one repository, and nothing else that the connection was given.
   expect(asked).toEqual([{ path: '/app/installations/90/access_tokens', repository_ids: [700], permissions: { contents: 'read' } }]);
   const { PT_APP_CMD, ...env } = vm!.env_vars;
-  expect(env).toEqual({ PORT: '3000', DATABASE_URL: 'for previews', KEY: 'a key for previews', PT_PREVIEW_PR: '12', PT_PREVIEW_URL: url, PT_APP_URL: url });
+  expect(env).toEqual({ PORT: '3000', DATABASE_URL: 'for previews', KEY: 'a key for previews', PT_PREVIEW_PR: '12', PT_PREVIEW_URL: url, PT_APP_URL: url, PT_APP_URL_ADMIN: `https://${previewSlug(of, 12)}--admin.apps.sbx.test` });
   expect(PT_APP_CMD).toContain('server.js');
   expect(live.config).toEqual({ port: 3000, health_path: '/ok', health_allow_auth: true, cpu: 2, ram_mb: 1024, disk_gb: 3, region: 'fr-par', sleep_after_minutes: 15, start_cmd: ['node', 'server.js'], health_cmd: ['ask'], ports: { admin: 9000 }, app_url: url });
   expect([rig.ran, (await rig.vms()).length]).toEqual([[], 1]);

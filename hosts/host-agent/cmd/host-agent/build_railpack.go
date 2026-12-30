@@ -615,7 +615,7 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	out, err = r.run(railpackBuildArgs(r.name, repoDir, planDir, envDir, outDir, app, vars)...)
 	logs += "\n---- railpack (build) ----\n" + redactSecrets(string(out))
 	if err != nil {
-		return logs, railpackBuildError(err, logs)
+		return logs, railpackBuildError(err, logs, filepath.Join(planDir, "info.json"))
 	}
 
 	// Nothing of the build may still run while its archive is read, and nothing
@@ -753,15 +753,35 @@ func railpackPlanError(err error, infoFile string) error {
 // buildkitStepExit is buildctl's last word on a step that exited non-zero.
 var buildkitStepExit = regexp.MustCompile(`(?m)^(?:error|ERROR): failed to solve: process .* did not complete successfully: exit code: (\d+)\s*$`)
 
-func railpackBuildError(err error, logs string) error {
+// buildkitNoSource is its last word on a path to copy that no step made.
+var buildkitNoSource = regexp.MustCompile(`(?m)^(?:error|ERROR): failed to solve: .*failed to calculate checksum of ref \S+: "([^"\n]+)": not found\s*$`)
+
+func railpackBuildError(err error, logs, infoFile string) error {
 	if errors.As(err, &errBuildMemory{}) {
 		return err
+	}
+	if dir := railpackSiteDir(infoFile); dir != "" {
+		if m := buildkitNoSource.FindStringSubmatch(logs); m != nil && m[1] == dir {
+			return fmt.Errorf("%s: the build made no folder %q, which Railpack was to serve. If it writes the site to another folder, name that one in the build variable RAILPACK_SPA_OUTPUT_DIR",
+				railpackFailedPrefix, cutText(strings.TrimPrefix(dir, "/app/"), 200))
+		}
 	}
 	m := buildkitStepExit.FindStringSubmatch(logs)
 	if m == nil || m[1] == "137" { // killed, by us or a limit that is not the build's own
 		return fmt.Errorf("railpack build: %w", err)
 	}
 	return fmt.Errorf("%s: a step exited with status %s", railpackFailedPrefix, m[1])
+}
+
+// railpackSiteDir is the folder of a single-page app that Railpack planned to
+// serve, or "". It reads a config file for its name, and takes dist without one.
+func railpackSiteDir(infoFile string) string {
+	var info struct{ Metadata map[string]string }
+	b, err := readRegularNoFollow(infoFile, 16<<20)
+	if err != nil || json.Unmarshal(b, &info) != nil || info.Metadata["nodeIsSPA"] != "true" || info.Metadata["staticOutputDir"] == "" {
+		return ""
+	}
+	return path.Clean(info.Metadata["staticOutputDir"])
 }
 
 func cutText(s string, max int) string {

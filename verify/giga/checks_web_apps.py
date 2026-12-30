@@ -15,8 +15,10 @@ MARKERS = (
     '"Wake"',
     '"aria-label":"Access"',  # an app's settings; the word alone is in many places
     'label:"Access",hint:',  # and the form for a new app
+    'label:"Extra port",hint:',  # an extra port in that form
     "The app stops answering on it.",
     "Nobody can open it. For workers, bots and databases.",
+    '"ap-urls"',  # the address of an extra port beside the app's own: it has no words of its own
     "Folder in the volume",
     "From the Dockerfile",
     " vCPU (default)",
@@ -26,6 +28,7 @@ MARKERS = (
     "Release command",
     "Start command",
     '"Use port "',
+    "Whoever can open the app can open this address too.",
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",

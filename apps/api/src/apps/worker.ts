@@ -480,11 +480,12 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
 async function portFound(d: DeploymentRow, app: AppRow, logs: string): Promise<ReturnType<typeof exposedPort>> {
   if (!takesPort(app)) return null;
   // The stream is a window: an EXPOSE before a long step has left it, and is in what was kept.
-  const found = exposedPort(`${(await readLog(d.id)).build}\n${logs}`);
-  if (!found) return null;
+  const log = `${(await readLog(d.id)).build}\n${logs}`;
+  if (!exposedPort(log)) return null;
   try {
     return await act(app.id, async (x) => {
-      if (!takesPort(x.app)) return null;
+      const found = takesPort(x.app) ? exposedPort(log, Object.values(x.app.ports ?? {})) : null;
+      if (!found) return null;
       if (x.app.port !== found.port) await x.save({ port: found.port, portTaken: found.port });
       return found;
     }, { preview: true });

@@ -30,6 +30,8 @@
 - `apps.deployHook`: make the secret address that deploys an app (`create`, which shows its key this once), and remove it
   (`remove`). `apps.get` says when it was made.
 - `apps.create` needs no `port` for an app from a git repository: it takes the one its Dockerfile exposes, else 3000.
+- `ports` on `apps.create` and `apps.update`: a port beside the main one, by name (`{ admin: 9000 }`). The app answers on it at
+  an address of its own, which `apps.get` shows in `port_urls`. `null` takes it off. An API that cannot set it yet refuses it with a 400.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.

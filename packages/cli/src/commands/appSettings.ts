@@ -54,6 +54,13 @@ export function appVolumes(flags: string[]): Mounts {
 /** Decimal digits, or NaN for the check below to refuse: Number() reads "", 1e2 and 0x10 too. */
 const digits = (s: string) => (/^\d+$/.test(s) ? Number(s) : NaN);
 
+/** NAME=PORT. */
+function extraPort(given: string): Record<string, number> {
+  const [name, port, more] = given.split('=');
+  if (!name || port === undefined || more !== undefined) throw new CliError(`--extra-port ${JSON.stringify(given)}: write it as NAME=PORT, e.g. admin=9000`);
+  return { [name]: digits(port) };
+}
+
 /** For an app that exists: it has its rule, so a secret nobody asked to set (the variable's) is not for it. */
 export function settingsOfExisting(args: Record<string, any>, env: Record<string, string> = {}): Record<string, unknown> {
   const body = settingsOf(args, env);
@@ -75,6 +82,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   if (args['watch-path']) body.watch_paths = args['watch-path'];
   if (args.volume) body.volumes = appVolumes(args.volume);
   for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
+  if (args['extra-port'] !== undefined) body.ports = extraPort(args['extra-port']);
   if (args.region !== undefined) body.region = args.region;
   if (args.access !== undefined) body.access_mode = args.access;
   // The variable is for a rule that needs it: `--access public` and `none` leave it alone, no --access at all is refused below.
@@ -90,6 +98,14 @@ const variables = (what: string) => (env: EnvIn): string | null => {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return `${what}: a variable's name takes letters, digits and _, and does not start with a digit`;
     const long = upTo(`${what}: a variable's name`, 256)(k) ?? upTo(`${what}: a variable's value`, 64 * 1024)(value);
     if (long) return long;
+  }
+  return null;
+};
+const extraPorts = (v: Record<string, number> | null, body: Record<string, unknown>): string | null => {
+  for (const [name, port] of Object.entries(v ?? {})) {
+    if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) return '--extra-port: its name is part of the address: lowercase letters and digits, with single hyphens between them';
+    if (port === body.port) return `--extra-port: ${port} is the main port already`;
+    return whole('--extra-port: the port', 1, 65535)(port);
   }
   return null;
 };
@@ -140,7 +156,7 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   watch_paths: (v: string[]) => (v.length > 20 ? `--watch-path: at most 20, and these are ${v.length}` : v.map(upTo('a --watch-path', 200)).find(Boolean) ?? null),
   region: upTo('the region', 64),
-  release_cmd: shellLine('--release-cmd'), start_cmd: shellLine('--start-cmd'),
+  release_cmd: shellLine('--release-cmd'), start_cmd: shellLine('--start-cmd'), ports: extraPorts,
   runtime_env: variables('runtime variables'), build_env: variables('build variables'), volumes: mounts,
   access_mode: (v, body) => (!isAccess(v) ? '--access is public, password, token or none'
     : isProtected(v) && body.access_secret === undefined ? `--access ${v} needs the ${v}: give --access-secret, or set PT_APP_ACCESS_SECRET` : null),

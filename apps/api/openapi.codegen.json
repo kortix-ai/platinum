@@ -8089,6 +8089,13 @@
               "url": {
                 "type": "string"
               },
+              "port_urls": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The address of each further port it serves, by the name of the port. A preview has the ports that its app had when it was last deployed."
+              },
               "state": {
                 "type": "string",
                 "description": "As an app's."
@@ -8117,6 +8124,7 @@
               "id",
               "slug",
               "url",
+              "port_urls",
               "state",
               "health",
               "live_sha",
