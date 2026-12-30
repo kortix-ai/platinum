@@ -32,6 +32,8 @@
 - `apps.create` needs no `port` for an app from a git repository: it takes the one its Dockerfile exposes, else 3000.
 - `ports` on `apps.create` and `apps.update`: a port beside the main one, by name (`{ admin: 9000 }`). The app answers on it at
   an address of its own, which `apps.get` shows in `port_urls`. `null` takes it off. An API that cannot set it yet refuses it with a 400.
+- `autoscale` on `apps.create` and `apps.update`: a range (`{ min, max, cpu }`) in which the platform chooses `replicas` by the app's
+  CPU load. `apps.get` shows it, the last change and its reason (`autoscale_last`), and what is in its way now (`autoscale_waits`).
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
