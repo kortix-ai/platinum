@@ -772,6 +772,9 @@ const HeartbeatBody = z.object({
   // snapshots kept the cache (snapshotTemplates[].pageCacheKept). Sent with volV
   // on every beat; a beat with volV and without it drops it (a rolled-back agent).
   templatePageCacheV: z.number().int().min(0).max(1_000_000).optional(),
+  // Template builds run in VMs on this host: 1 when they can, 0 when not now (host-agent
+  // build_vm_room.go). Only from a host set to it; register drops the key (buildVmHosts.ts).
+  vmBuildV: z.number().int().min(0).max(1_000_000).optional(),
   // Whether this host forwards guest IPv6 (host-agent guestip6.go): on, the
   // uplink it leaves by, or why it is off. Observability only.
   guestIPv6: z.object({
@@ -3034,7 +3037,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.vmBuildV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -3091,6 +3094,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // that has it (seedBaker.ts pageCacheRebakeStep).
       if (body.templatePageCacheV !== undefined) md.templatePageCacheV = body.templatePageCacheV;
       else if (body.volV !== undefined) delete md.templatePageCacheV;
+      // Falls to 0 when a VM fails there, and is never deleted here: without the key the
+      // region's builds would go to any host again.
+      if (body.vmBuildV !== undefined) md.vmBuildV = body.vmBuildV;
       if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
       // Absent (an older agent) leaves the last value alone; null clears it.
       if (body.guestInput !== undefined) {

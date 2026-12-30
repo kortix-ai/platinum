@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,8 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
+	"time"
 )
 
 // The tools disk of a build VM: this agent itself, which runs the build there, and
@@ -51,9 +52,12 @@ func buildsFile(env, name string) string {
 
 var buildToolsMu sync.Mutex
 
+// buildToolsStage starts the name of a tools disk that is being made.
+const buildToolsStage = ".build-tools-"
+
 // ensureBuildTools is the disk with what this host has now, built when any of it
 // changed. The name is a hash of the content, and there is only ever one.
-func ensureBuildTools() (string, error) {
+func ensureBuildTools(ctx context.Context) (string, error) {
 	buildToolsMu.Lock()
 	defer buildToolsMu.Unlock()
 	tools, err := buildTools()
@@ -61,14 +65,19 @@ func ensureBuildTools() (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(dataRoot, "builds")
-	disk, err := buildToolsPath(dir, tools)
+	// Nobody else makes one now, so these are of an agent that was ended while it did.
+	half, _ := filepath.Glob(filepath.Join(dir, buildToolsStage+"*"))
+	for _, p := range half {
+		_ = os.RemoveAll(p)
+	}
+	disk, err := buildToolsPath(ctx, dir, tools)
 	if err != nil {
 		return "", err
 	}
 	if _, err := os.Stat(disk); err == nil {
 		return disk, nil
 	}
-	stage, err := os.MkdirTemp(dir, ".build-tools-")
+	stage, err := os.MkdirTemp(dir, buildToolsStage)
 	if err != nil {
 		return "", err
 	}
@@ -76,18 +85,20 @@ func ensureBuildTools() (string, error) {
 	copies := map[string]string{}
 	for name, from := range tools {
 		copies[name] = filepath.Join(stage, name)
-		if err := copyFileTo(from, copies[name], 0o755); err != nil {
+		if err := copyFileTo(ctx, from, copies[name], 0o755); err != nil {
 			return "", fmt.Errorf("build tools: %w", err)
 		}
 	}
 	// Of the copies: a file may have been replaced since.
-	if disk, err = buildToolsPath(dir, copies); err != nil {
+	if disk, err = buildToolsPath(ctx, dir, copies); err != nil {
 		return "", err
 	}
 	tmp := stage + ".sqfs"
 	defer os.Remove(tmp)
-	if out, err := exec.Command("mksquashfs", stage, tmp, "-noappend", "-no-compression", "-no-xattrs",
-		"-all-root", "-root-mode", "755", "-quiet", "-no-progress").CombinedOutput(); err != nil {
+	mk := exec.CommandContext(ctx, "mksquashfs", stage, tmp, "-noappend", "-no-compression", "-no-xattrs",
+		"-all-root", "-root-mode", "755", "-quiet", "-no-progress")
+	mk.WaitDelay = time.Second
+	if out, err := mk.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build tools: mksquashfs: %w (%s)", err, lastLine(string(out)))
 	}
 	old, _ := filepath.Glob(filepath.Join(dir, "build-tools-*.sqfs"))
@@ -103,9 +114,12 @@ func ensureBuildTools() (string, error) {
 }
 
 // buildToolsPath names the disk that holds files.
-func buildToolsPath(dir string, files map[string]string) (string, error) {
+func buildToolsPath(ctx context.Context, dir string, files map[string]string) (string, error) {
 	all := sha256.New()
 	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if ctx.Err() != nil {
+			return "", context.Cause(ctx)
+		}
 		sum, err := fileSHA256(files[name])
 		if err != nil {
 			return "", fmt.Errorf("build tools: %w", err)
@@ -115,7 +129,9 @@ func buildToolsPath(dir string, files map[string]string) (string, error) {
 	return filepath.Join(dir, "build-tools-"+hex.EncodeToString(all.Sum(nil))[:16]+".sqfs"), nil
 }
 
-func copyFileTo(from, to string, mode os.FileMode) (err error) {
+// copyFileTo copies a file until ctx ends. In parts, each of which the kernel copies, or
+// shares where the file system can.
+func copyFileTo(ctx context.Context, from, to string, mode os.FileMode) (err error) {
 	src, err := os.Open(from)
 	if err != nil {
 		return err
@@ -126,20 +142,29 @@ func copyFileTo(from, to string, mode os.FileMode) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, dst.Close()) }()
-	_, err = io.Copy(dst, src)
-	return err
+	const part = 32 << 20
+	for {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if _, err := io.CopyN(dst, src, part); err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
 }
 
 // putBuildTools gives the VM with this jail its own copy, which goes to the VM's user.
-func putBuildTools(jail string) error {
-	disk, err := ensureBuildTools()
+func putBuildTools(ctx context.Context, jail string) error {
+	disk, err := ensureBuildTools(ctx)
 	if err != nil {
 		return err
 	}
-	// Not in the background class: that waits behind whole sandbox disks, and this is over
-	// at once.
-	if out, _, _, err := runReflink("build-tools", false, "cp", "--reflink=auto", "--", disk, filepath.Join(jail, "build-tools.ro.raw")); err != nil {
-		return fmt.Errorf("build tools: %w: %s", err, strings.TrimSpace(string(out)))
+	// Not in the queue of whole sandbox disks (runReflink): it is some 100 MiB, and a
+	// cancelled build must not wait there.
+	if err := copyFileTo(ctx, disk, filepath.Join(jail, "build-tools.ro.raw"), 0o600); err != nil {
+		return fmt.Errorf("build tools: %w", err)
 	}
 	return nil
 }

@@ -204,6 +204,235 @@ func TestFollowBuildVM(t *testing.T) {
 	}
 }
 
+// The steps the host does itself are progress, and a download as long as it brings bytes.
+func TestTheHostsOwnStepsAreProgress(t *testing.T) {
+	f := newFakeBuildVM(t)
+	hostForBuildVMs(t)
+	buildVMChecked.ok.Store(true)
+	var mu sync.Mutex
+	var beats []bool
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct{ Progress bool }
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		beats = append(beats, p.Progress)
+		mu.Unlock()
+	}))
+	defer cp.Close()
+	oldURL, oldPoll, oldBeat, oldFetch := cpURL, buildLogPollInterval, buildHeartbeatInterval, fetchBuildContext
+	defer func() {
+		cpURL, buildLogPollInterval, buildHeartbeatInterval, fetchBuildContext = oldURL, oldPoll, oldBeat, oldFetch
+	}()
+	cpURL, buildLogPollInterval, buildHeartbeatInterval = cp.URL, 5*time.Millisecond, 100*time.Millisecond
+	// The heartbeats from here on, once there are n.
+	next := func(n int) []bool {
+		mu.Lock()
+		from := len(beats)
+		mu.Unlock()
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			mu.Lock()
+			got := append([]bool(nil), beats[from:]...)
+			mu.Unlock()
+			if len(got) >= n {
+				return got
+			}
+		}
+		t.Error("no heartbeat")
+		return nil
+	}
+	count := func(all []bool) (yes int) {
+		for _, b := range all {
+			if b {
+				yes++
+			}
+		}
+		return yes
+	}
+	fetchBuildContext = func(_ context.Context, _, to string) error {
+		part, err := os.Create(to + ".tmp")
+		if err != nil {
+			return err
+		}
+		defer part.Close()
+		_ = part.Truncate(1 << 30) // a download in ranges: as long as it will be from the start
+		stop, stopped := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			for at := int64(1 << 29); ; at += 64 << 10 {
+				select {
+				case <-stop:
+					return
+				case <-time.After(10 * time.Millisecond):
+					_, _ = part.WriteAt(bytes.Repeat([]byte("x"), 64<<10), at)
+					_ = part.Sync()
+				}
+			}
+		}()
+		if got := next(6); count(got) < len(got)-1 {
+			t.Errorf("a download that goes on: %v", got)
+		}
+		close(stop)
+		<-stopped
+		next(2)
+		if got := next(4); count(got) != 0 {
+			t.Errorf("one that stands still: %v", got)
+		}
+		return os.Rename(to+".tmp", to)
+	}
+	f.ready = func() bool {
+		if got := next(4); count(got) != 1 {
+			t.Errorf("a VM that starts, and takes long: %v", got)
+		}
+		return false
+	}
+	if _, err := buildTemplateInVM(context.Background(), buildVMRequest{Op: "template.build_from_context", TemplateID: "tpl_x"}, "key", filepath.Join(dataRoot, "x")); err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// A cancel while the host makes the tools ends that too: the only slot is free at once.
+func TestACancelEndsTheMakingOfTheTools(t *testing.T) {
+	newFakeBuildVM(t)
+	hostForBuildVMs(t)
+	buildVMChecked.ok.Store(true)
+	made := filepath.Join(dataRoot, "started")
+	mksquashfs(t, "touch "+made+"; sleep 60")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			if _, err := os.Stat(made); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	t0 := time.Now()
+	if _, err := buildTemplateInVM(ctx, buildVMRequest{Op: "template.build_from_spec"}, "", filepath.Join(dataRoot, "x")); !errors.Is(err, errBuildCancelled) {
+		t.Errorf("err = %v", err)
+	}
+	if took := time.Since(t0); took > 20*time.Second || len(buildGate) != 0 {
+		t.Errorf("it had the slot for %s, %d taken", took, len(buildGate))
+	}
+
+	// Nor does the VM's copy wait behind the disks of sandboxes.
+	mksquashfs(t, `echo disk > "$2"`)
+	for range reflinkGate.cap {
+		if !reflinkGate.acquireWithin(false, time.Second) {
+			t.Fatal("no slot")
+		}
+		defer reflinkGate.release(false)
+	}
+	jail := t.TempDir()
+	t0 = time.Now()
+	if err := putBuildTools(context.Background(), jail); err != nil || time.Since(t0) > 10*time.Second {
+		t.Errorf("%v after %s", err, time.Since(t0))
+	}
+	if b, _ := os.ReadFile(filepath.Join(jail, "build-tools.ro.raw")); string(b) != "disk\n" {
+		t.Errorf("the VM's tools are %q", b)
+	}
+}
+
+// What an agent that was ended while it made the tools left goes with the next look.
+func TestHalfMadeToolsGo(t *testing.T) {
+	hostForBuildVMs(t)
+	dir := filepath.Join(dataRoot, "builds")
+	half := func() {
+		_ = os.MkdirAll(filepath.Join(dir, buildToolsStage+"1", "x"), 0o755)
+		_ = os.WriteFile(filepath.Join(dir, buildToolsStage+"1.sqfs"), nil, 0o600)
+	}
+	for _, when := range []string{"made", "there already"} {
+		half()
+		disk, err := ensureBuildTools(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left, _ := filepath.Glob(filepath.Join(dir, buildToolsStage+"*")); len(left) != 0 {
+			t.Errorf("%s: left %v", when, left)
+		}
+		if _, err := os.Stat(disk); err != nil {
+			t.Errorf("%s: %v", when, err)
+		}
+	}
+}
+
+// Only a whole result that says it worked makes a template.
+func TestOnlyAWholeResultIsABuild(t *testing.T) {
+	if _, err := exec.LookPath("mkfs.ext4"); err != nil {
+		t.Skip("needs e2fsprogs")
+	}
+	follow := followBuildVM("")
+	defer follow.stop()
+	for said, want := range map[string]string{
+		`{"Logs":"all","OK":true}`: "",
+		"":                         "without its result",
+		`{"Logs":"al`:              "without its result",
+		"null":                     "without its result",
+		`{"Logs":"all"}`:           "without its result",
+		`{"Logs":"all","OK":true,"Error":"step 3"}`: "step 3",
+	} {
+		dir := t.TempDir()
+		disk, dst := filepath.Join(dir, buildVMOut), filepath.Join(dir, "rootfs.ext4")
+		if err := newDisk(disk, 16<<20); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("mkfs.ext4", "-q", "-F", disk).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		_, err := buildVMOutcome([]byte(said), takeBuild(context.Background(), []byte(said), disk, dst), 64, follow)
+		if (err == nil) != (want == "") || !strings.Contains(fmt.Sprint(err), want) {
+			t.Errorf("%q: %v", said, err)
+		}
+		if _, there := os.Stat(dst); (there == nil) != (want == "") {
+			t.Errorf("%q: a template: %v", said, there == nil)
+		}
+	}
+}
+
+// In the guest only what the build started counts as its work.
+func TestOnlyTheBuildsWorkIsProgressInTheGuest(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs /proc")
+	}
+	defer func() { inBuildVM = nil; forgetBuildProgress("tpl_g") }()
+	inBuildVM = &buildVMGuest{init: os.Getpid(), notBuild: map[int]bool{os.Getpid(): true}}
+	burn := func() {
+		for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); {
+		}
+	}
+	still := exec.Command("sleep", "60")
+	if err := still.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = still.Process.Kill(); _ = still.Wait() }()
+	time.Sleep(200 * time.Millisecond)
+	buildMadeProgress("tpl_g")
+	if burn(); buildMadeProgress("tpl_g") {
+		t.Error("what this agent does is the build's work")
+	}
+	busy := exec.Command("sh", "-c", "while :; do :; done")
+	if err := busy.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Process.Kill(); _ = busy.Wait() }()
+	if time.Sleep(200 * time.Millisecond); !buildMadeProgress("tpl_g") {
+		t.Error("a build that works is one that hangs")
+	}
+}
+
+// Without an object store a build beside VMs says so before anything else, as ever.
+func TestWithoutAnObjectStore(t *testing.T) {
+	old, oldRoot := s3Client, dataRoot
+	t.Cleanup(func() { s3Client, dataRoot = old, oldRoot })
+	s3Client, dataRoot = nil, t.TempDir()
+	t.Setenv("PATH", dataRoot) // it prunes
+	t.Setenv("PT_BUILD_VM", "")
+	logs, err := buildTemplateFromContext(context.Background(), "", "", "x", "key", "", "", nil, nil, buildEnv{}, 0, 0, filepath.Join(dataRoot, "x"))
+	if logs != "" || err == nil || err.Error() != "S3 not configured on this host" {
+		t.Errorf("%q, %v", logs, err)
+	}
+}
+
 // What a build came to, from the guest's last word or from what became of its VM. The
 // guest is not trusted to keep a token out of it.
 func TestBuildVMOutcome(t *testing.T) {
@@ -219,7 +448,7 @@ func TestBuildVMOutcome(t *testing.T) {
 		err             error
 		log, fails, not string
 	}{
-		{"it worked", said(buildVMResult{Logs: "all " + token}), nil, "all password=<REDACTED>", "", "hunter2"},
+		{"it worked", said(buildVMResult{Logs: "all " + token, OK: true}), nil, "all password=<REDACTED>", "", "hunter2"},
 		{"a step failed", nil, exit(said(buildVMResult{Logs: "log " + token, Error: "step 3: " + token})), "log password=<REDACTED>", "step 3: password=<REDACTED>", "hunter2"},
 		{"no memory", nil, exit(said(buildVMResult{Logs: "x", Error: "killed", OutOfMemory: true})), "x", buildMemoryPrefix, "killed"},
 		{"no disk", nil, exit(said(buildVMResult{Logs: "No space left on device", Error: "exit 1"})), "No space", "of which it can use 64 GiB: exit 1", "\x00"},
@@ -239,14 +468,11 @@ func TestBuildVMOutcome(t *testing.T) {
 func TestHostThatBuildsInVMs(t *testing.T) {
 	t.Setenv("PT_BUILD_VM", "1")
 	t.Setenv(buildRootlessEnv, "1")
-	if railpackCapability() != buildVMCapability() || ownStoreCapability() != buildVMCapability() {
-		t.Errorf("railpackV %d, ownStoreV %d", railpackCapability(), ownStoreCapability())
-	}
 	if _, _, err := startBuilder(context.Background(), "tpl_r", "nixpacks"); err == nil {
 		t.Error("a builder this agent does not know is not refused")
 	}
 	withAgentUID(t, 0)
-	if registryLoginCapability() != buildVMCapability() {
+	if registryLoginCapability() != registryLoginWireVersion {
 		t.Errorf("registryLoginV %d", registryLoginCapability())
 	}
 	if s, df, err := startBuildStore(ownStore, ownStoreFence+"docker/Dockerfile", nil); s != nil || df != "docker/Dockerfile" || err != nil {

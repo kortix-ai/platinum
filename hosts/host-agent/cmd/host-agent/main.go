@@ -1576,7 +1576,7 @@ func main() {
 	// so uncapped buildah I/O can't starve the boot's virtio-blk reads (the
 	// new-project first-session failure, 2026-07-08). See buildio.go.
 	go func() { defer guard("buildPauseWatcher"); runBuildPauseWatcher() }()
-	go func() { defer guard("buildVMCheck"); checkBuildVMAtStart(ctx) }()
+	go func() { defer guard("buildVMCheck"); keepBuildVMChecked(ctx) }()
 
 	// 5. Command poll loop
 	go func() {
@@ -1823,6 +1823,7 @@ func register() (string, error) {
 		// Its builds run in VMs (build_vm_room.go), or, at 0, would. The control plane
 		// drops the key at every register as well, and sends the builds of a region with
 		// such a host to no other (buildVmHosts.ts).
+		// Here it is 0 until a VM was tried; the heartbeat says when it can.
 		body["metadata"].(map[string]any)["vmBuildV"] = buildVMCapability()
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -2032,6 +2033,9 @@ func heartbeatLoop(ctx context.Context) {
 		body["peering"] = peerStatsSnapshot()
 		body["guestIPv6"] = guestIP6Snapshot()
 		body["guestInput"] = guestInputSnapshot()
+		if buildInVM() {
+			body["vmBuildV"] = buildVMCapability()
+		}
 		// Flood guard: on or off, and whether drop mode really drops (only for
 		// sources anti-spoof pins) or is log-only, and why (floodguard.go).
 		body["floodGuard"] = floodStatusSnapshot()

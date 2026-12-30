@@ -112,7 +112,7 @@ const railpackWireVersion = 1
 // (requireBuildEgressGuard): they may not be yet when the agent registers.
 func railpackCapability() int {
 	if buildInVM() {
-		return min(buildVMCapability(), railpackWireVersion)
+		return railpackWireVersion // when it can build at all (vmBuildV)
 	}
 	if g, _ := buildGuardConfig(); !buildRootless() || !useBuildSlice() || g.Mode != l2iso.ModeEnforce {
 		return 0

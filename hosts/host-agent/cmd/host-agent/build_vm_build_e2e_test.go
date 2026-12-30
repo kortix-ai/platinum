@@ -18,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 const buildVMTestBase = "FROM mirror.gcr.io/library/debian:12-slim\n"
@@ -46,20 +48,12 @@ func buildVMBuilds(t *testing.T) (build func(ctx context.Context, req buildVMReq
 		_, _ = w.Write([]byte("{}"))
 	}))
 	t.Cleanup(cp.Close)
-	oldURL, oldFetch, oldOK := cpURL, fetchBuildContext, buildVMChecked.ok
-	cpURL, buildVMChecked.ok = cp.URL, true // checked by TestBuildVME2ECheck
-	t.Cleanup(func() { cpURL, fetchBuildContext, buildVMChecked.ok = oldURL, oldFetch, oldOK })
+	oldURL, oldFetch, oldOK := cpURL, fetchBuildContext, buildVMChecked.ok.Swap(true) // checked by TestBuildVME2ECheck
+	cpURL = cp.URL
+	t.Cleanup(func() { cpURL, fetchBuildContext = oldURL, oldFetch; buildVMChecked.ok.Store(oldOK) })
 
 	return func(ctx context.Context, req buildVMRequest, files map[string]string) (string, string, error) {
-		var tgz bytes.Buffer
-		zw := gzip.NewWriter(&tgz)
-		tw := tar.NewWriter(zw)
-		for name, body := range files {
-			_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg})
-			_, _ = tw.Write([]byte(body))
-		}
-		_, _ = tw.Close(), zw.Close()
-		fetchBuildContext = func(_ context.Context, _, to string) error { return os.WriteFile(to, tgz.Bytes(), 0o600) }
+		fetchBuildContext = func(_ context.Context, _, to string) error { return os.WriteFile(to, contextOf(files), 0o600) }
 		if req.Op == "" {
 			req.Op = "template.build_from_context"
 		}
@@ -71,6 +65,18 @@ func buildVMBuilds(t *testing.T) (build func(ctx context.Context, req buildVMReq
 		t.Logf("built in %s: %v", time.Since(t0).Round(time.Millisecond), err)
 		return rootfs, logs, err
 	}, func() string { mu.Lock(); defer mu.Unlock(); return posts.String() }
+}
+
+func contextOf(files map[string]string) []byte {
+	var tgz bytes.Buffer
+	zw := gzip.NewWriter(&tgz)
+	tw := tar.NewWriter(zw)
+	for name, body := range files {
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte(body))
+	}
+	_, _ = tw.Close(), zw.Close()
+	return tgz.Bytes()
 }
 
 // noDiskHolds has every build VM's disks searched for the secrets when the VM is dead.
@@ -176,6 +182,78 @@ func TestBuildVME2EBuildFails(t *testing.T) {
 			t.Errorf("err = %v\n%s", err, logs)
 		}
 	})
+}
+
+// A step that says nothing but works is alive to the control plane, and one that stands
+// still is not, in a VM as beside one. With PT_BUILD_VM_E2E=usual the builds of a host
+// without VMs are asked.
+func TestBuildVME2EStandsStill(t *testing.T) {
+	const quiet, still = 130, "RUN echo now still; sleep 1000\n"
+	files := map[string]string{"Dockerfile": buildVMTestBase +
+		fmt.Sprintf("RUN echo now quiet; end=$(($(date +%%s)+%d)); while [ $(date +%%s) -lt $end ]; do sleep 0.3; done\n", quiet) + still}
+	var build func(ctx context.Context) error
+	if os.Getenv("PT_BUILD_VM_E2E") == "usual" {
+		old, oldFetch := dataRoot, fetchBuildContext
+		oldClient := s3Client
+		t.Cleanup(func() { dataRoot, fetchBuildContext, s3Client = old, oldFetch, oldClient })
+		dataRoot, s3Client = "/var/platinum/data", &s3.Client{}
+		fetchBuildContext = func(_ context.Context, _, to string) error { return os.WriteFile(to, contextOf(files), 0o600) }
+		initLaunchMode()
+		build = func(ctx context.Context) error {
+			_, err := buildTemplateFromContext(ctx, "tpl_still", "", "vmtest", "key", "", "", nil, nil, buildEnv{}, 0, 0, filepath.Join(dataRoot, "templates", "vmtest", "rootfs.ext4"))
+			return err
+		}
+	} else {
+		inVM, _ := buildVMBuilds(t)
+		build = func(ctx context.Context) error {
+			_, _, err := inVM(ctx, buildVMRequest{TemplateID: "tpl_still"}, files)
+			return err
+		}
+	}
+	b := &railpackBuild{}
+	b.ctx, b.cancel = context.WithTimeout(context.Background(), 10*time.Minute)
+	defer b.cancel()
+	var mu sync.Mutex
+	none, worst, t0 := 0, 0, time.Now()
+	var stoodStill time.Time
+	var found time.Duration
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Chunk    string
+			Progress bool
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		defer mu.Unlock()
+		if none++; p.Progress {
+			none = 0
+		}
+		if strings.Contains(p.Chunk, "\nnow still") || strings.HasPrefix(p.Chunk, "now still") {
+			stoodStill = time.Now()
+		}
+		t.Logf("%4.0f s: progress %v, %d bytes", time.Since(t0).Seconds(), p.Progress, len(p.Chunk))
+		if stoodStill.IsZero() {
+			worst = max(worst, none)
+		} else if none == 4 && found == 0 {
+			found = time.Since(stoodStill)
+			cancelTemplateBuild("tpl_still")
+			b.cancel()
+		}
+	}))
+	defer cp.Close()
+	old := cpURL
+	cpURL = cp.URL
+	defer func() { cpURL = old }()
+	err := build(b.ctx)
+	mu.Lock()
+	defer mu.Unlock()
+	if worst > 1 {
+		t.Errorf("a quiet step that works: %d heartbeats in a row without progress", worst)
+	}
+	if found == 0 {
+		t.Fatalf("a step that stands still looks alive: %v", err)
+	}
+	t.Logf("stood still: 4 heartbeats in a row without progress after %s", found.Round(time.Second))
 }
 
 // Two builds asked for at the same time: one waits for the other, and each makes its own template.

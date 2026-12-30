@@ -633,11 +633,13 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 	return bakeImage(nil, templateID, localTag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink, extra...)
 }
 
+var errNoS3 = errors.New("S3 not configured on this host")
+
 // fetchBuildContext downloads an uploaded build context. A var for the guest of a
 // build VM (build_vm_guest.go), which has no storage keys.
 var fetchBuildContext = func(ctx context.Context, key, to string) error {
 	if s3Client == nil {
-		return errors.New("S3 not configured on this host")
+		return errNoS3
 	}
 	_, err := s3Client.Download(ctx, key, to)
 	return err
@@ -667,6 +669,9 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 	defer store.end()
 	if err := store.make(maxSizeMb); err != nil {
 		return err.Error(), err
+	}
+	if s3Client == nil && inBuildVM == nil {
+		return "", errNoS3
 	}
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err

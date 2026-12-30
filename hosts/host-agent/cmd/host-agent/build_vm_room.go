@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
@@ -82,15 +83,17 @@ func buildVMReserveMb() int {
 	return buildVMSlots * (buildVMRamGiB()<<10 + buildVMOverheadMb)
 }
 
-// buildVMCapability is buildVMWireVersion on a host that builds in VMs and has all
-// it takes, else 0. The control plane drops the key at every register, so it can
-// fall.
+// buildVMCapability is buildVMWireVersion on a host that builds in VMs once one of them
+// did a build's work there, and as long as it lacks nothing; else 0. It is in every
+// heartbeat, so it rises and falls within one. The key itself stays, and with it the
+// region's builds on such hosts (apps/api buildVmHosts.ts).
 func buildVMCapability() int {
-	if !buildInVM() {
+	if !buildInVM() || !buildVMChecked.ok.Load() {
 		return 0
 	}
 	if err := buildVMLacks(); err != nil {
-		log.Printf("[build-vm] this host cannot build in VMs, and builds no other way: %v", err)
+		log.Printf("[build-vm] this host cannot build in VMs any more, and builds no other way: %v", err)
+		buildVMChecked.ok.Store(false)
 		return 0
 	}
 	return buildVMWireVersion
@@ -122,11 +125,14 @@ func buildVMRootGb(maxSizeMb int) int {
 	return min(max(4*maxSizeMb/1024+8, 64), 256)
 }
 
+// buildVMStatfs is a var for the tests.
+var buildVMStatfs = dataDiskStatfs
+
 // buildVMRoom refuses a build whose disks this host may not have the space for:
 // all that rootGb and a template of outBytes can take, and what is kept free. One
 // build runs at a time, so there is no other to count.
 func buildVMRoom(rootGb int, outBytes int64) error {
-	avail, total, ok := dataDiskStatfs()
+	avail, total, ok := buildVMStatfs()
 	if !ok {
 		return errors.New("the free space of the data disk is not known")
 	}
@@ -147,20 +153,21 @@ var (
 
 var errBuildVMDiskFull = errors.New("the host ran short of disk space, so the build was ended")
 
-// buildVMChecked is whether a VM did a build's work here since the agent started.
+// buildVMChecked is whether a VM did a build's work here since the agent started. It is
+// not any more when the host lacks a part, or a VM fails before a build is in it.
 var buildVMChecked struct {
-	sync.Mutex
-	ok bool
+	sync.Mutex // one check at a time
+	ok         atomic.Bool
+	said       string // what the last check failed with
 }
 
-// ensureBuildVMWorks starts a VM that does what every build does, once: it reads a
-// disk, writes one, and the host reads that one in its jail. Until that worked every
-// build tries it again, and is refused when it does not.
+// ensureBuildVMWorks has a VM do what every build does (checkBuildVM), once. Until that
+// worked every build tries it again, and is refused when it does not.
 func ensureBuildVMWorks(ctx context.Context) error {
 	c := &buildVMChecked
 	c.Lock()
 	defer c.Unlock()
-	if c.ok {
+	if buildVMCapability() != 0 {
 		return nil
 	}
 	err := buildVMLacks()
@@ -168,44 +175,47 @@ func ensureBuildVMWorks(ctx context.Context) error {
 		err = checkBuildVM(ctx)
 	}
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && err.Error() != c.said {
+			c.said = err.Error()
 			captureErr(err, "build_vm.check", nil)
 		}
 		return fmt.Errorf("this host cannot build in a VM now: %w", err)
 	}
-	c.ok = true
+	c.said = ""
+	c.ok.Store(true)
 	return nil
 }
 
-// checkBuildVM is ensureBuildVMWorks' VM. A var for the tests.
+// buildVMCheckOp is the request of checkBuildVM to its guest.
+const buildVMCheckOp = "check"
+
+// checkBuildVM starts a VM as a build does, with the same disks, tools and command. The
+// guest gets all of it in place and writes its disk, and the host takes that one. A var
+// for the tests.
 var checkBuildVM = func(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	t0 := time.Now()
-	const out = "build-out.raw"
+	if err := ensureGuestModulesForBuild(); err != nil {
+		return err
+	}
 	err := runBuildVM(ctx, buildVMJob{
 		RootDiskGb: buildVMRootGb(1),
-		Disks: func(_ context.Context, jail string) error {
-			f, err := os.OpenFile(filepath.Join(jail, out), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-			if err != nil {
+		Disks: func(ctx context.Context, jail string) error {
+			if err := putBuildTools(ctx, jail); err != nil {
 				return err
 			}
-			defer f.Close()
-			return f.Truncate(16 << 20)
+			return newDisk(filepath.Join(jail, buildVMOut), 16<<20)
 		},
-		Cmd: []string{"sh", "-c", `for b in /sys/block/vd*; do
-			[ "$(cat "$b/serial")" != pt-build-out ] || exec mkfs.ext4 -q "/dev/${b##*/}" >&2; done; echo "no disk" >&2; exit 1`},
-		Collect: func(ctx context.Context, jail string, _ []byte) error {
-			said, err := guestFS(filepath.Join(jail, out), "dumpe2fs", "-h", filepath.Join(jail, out)).readOnly().until(ctx).combinedOutput()
-			if err != nil {
-				return fmt.Errorf("read its disk: %w: %.200s", err, said)
-			}
-			return nil
+		Cmd:   buildVMCmd,
+		Stdin: buildVMRequest{Op: buildVMCheckOp}.forGuest,
+		Collect: func(ctx context.Context, jail string, said []byte) error {
+			return takeBuild(ctx, said, filepath.Join(jail, buildVMOut), filepath.Join(jail, "checked.ext4"))
 		},
 	})
 	var ended *buildVMExit
 	if errors.As(err, &ended) {
-		return fmt.Errorf("%w: %.200s", err, ended.Result)
+		return fmt.Errorf("%w: %.300s", err, ended.Result)
 	}
 	if err == nil {
 		log.Printf("[build-vm] checked: a VM starts, writes its disk and is gone in %s", time.Since(t0).Round(time.Millisecond))
@@ -213,14 +223,43 @@ var checkBuildVM = func(ctx context.Context) error {
 	return err
 }
 
-// checkBuildVMAtStart finds a broken host before a build does.
-func checkBuildVMAtStart(ctx context.Context) {
+// Vars for the tests.
+var (
+	buildVMCheckEvery = 5 * time.Second
+	// The pause after a check that failed, twice as long after each up to the second.
+	buildVMCheckAgain, buildVMCheckAgainMax = time.Minute, 10 * time.Minute
+)
+
+// keepBuildVMChecked finds a broken host before a build does, and a mended one.
+func keepBuildVMChecked(ctx context.Context) {
 	if !buildInVM() {
 		return
 	}
-	buildGate <- struct{}{}
-	defer releaseBuildSlot()
-	if err := ensureBuildVMWorks(ctx); err != nil {
-		log.Printf("[build-vm] %v", err)
+	again := buildVMCheckAgain
+	for {
+		pause := buildVMCheckEvery
+		if buildVMCapability() == 0 {
+			select {
+			case buildGate <- struct{}{}: // as a build, of which there is one at a time
+			case <-ctx.Done():
+				return
+			}
+			err := ensureBuildVMWorks(ctx)
+			releaseBuildSlot()
+			if err != nil {
+				log.Printf("[build-vm] %v", err)
+				pause, again = again, 2*again
+				if again > buildVMCheckAgainMax {
+					again = buildVMCheckAgainMax
+				}
+			} else {
+				again = buildVMCheckAgain
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pause):
+		}
 	}
 }

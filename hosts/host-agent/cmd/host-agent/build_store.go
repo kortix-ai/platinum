@@ -68,7 +68,7 @@ var ownStoreConf = "/etc/pt-builder/own-store.conf"
 // ownStoreCapability is ownStoreWireVersion on a host set up for it, else 0.
 func ownStoreCapability() int {
 	if buildInVM() {
-		return min(buildVMCapability(), ownStoreWireVersion)
+		return ownStoreWireVersion // when it can build at all (vmBuildV)
 	}
 	if !buildRootless() || !useBuildSlice() {
 		return 0

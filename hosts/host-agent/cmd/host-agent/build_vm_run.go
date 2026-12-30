@@ -96,13 +96,19 @@ type buildVMJob struct {
 	Collect func(ctx context.Context, jail string, result []byte) error
 }
 
-// buildVMExit is a build command that ended with something else than 0.
+// buildVMExit is a build command that ended with something else than 0, or that did not
+// say it worked.
 type buildVMExit struct {
 	Code   int
 	Result []byte
 }
 
-func (e *buildVMExit) Error() string { return fmt.Sprintf("the build ended with exit code %d", e.Code) }
+func (e *buildVMExit) Error() string {
+	if e.Code == 0 {
+		return "the build ended without its result"
+	}
+	return fmt.Sprintf("the build ended with exit code %d", e.Code)
+}
 
 var errBuildVMDied = errors.New("the build's VM stopped before the build ended")
 

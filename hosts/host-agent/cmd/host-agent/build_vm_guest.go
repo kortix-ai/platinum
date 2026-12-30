@@ -28,6 +28,10 @@ const buildVMSubcommand = "build-in-vm"
 type buildVMGuest struct {
 	say    func(buildVMSays)
 	memory string // a directory that is never on a disk
+	// The processes that were there before the build: this one, and the in-VM agent, which
+	// works each time the host asks for the log. What they do is not the build's work.
+	notBuild map[int]bool
+	init     int // what the containers of a build are children of
 }
 
 var inBuildVM *buildVMGuest
@@ -70,7 +74,7 @@ func runBuildVMGuest() {
 	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("-1000"), 0)
 	killed := oomKills()
 	logs, err := buildInGuest(os.Stdin, os.Stdout)
-	res := buildVMResult{Logs: logs}
+	res := buildVMResult{Logs: logs, OK: err == nil}
 	if err != nil {
 		res.Error, res.OutOfMemory = err.Error(), oomKills() > killed
 	}
@@ -94,7 +98,10 @@ func buildInGuest(stdin io.Reader, stdout io.Writer) (logs string, err error) {
 		return "", fmt.Errorf("build VM: read the request: %w", err)
 	}
 	out := json.NewEncoder(stdout)
-	inBuildVM = &buildVMGuest{say: func(s buildVMSays) { _ = out.Encode(s) }, memory: "/run/pt-build"}
+	inBuildVM = &buildVMGuest{say: func(s buildVMSays) { _ = out.Encode(s) }, memory: "/run/pt-build", notBuild: map[int]bool{}, init: 1}
+	for _, pid := range descendantPIDs(inBuildVM.init) {
+		inBuildVM.notBuild[pid] = true
+	}
 	if err := prepareBuildGuest(inBuildVM.memory); err != nil {
 		return "", fmt.Errorf("build VM: %w", err)
 	}
@@ -108,6 +115,8 @@ func buildInGuest(stdin io.Reader, stdout io.Writer) (logs string, err error) {
 		railpack = &railpackBuild{leaf: rootlessBuildCgroup(), ctx: ctx} // a name; nothing makes it here
 	}
 	switch req.Op {
+	case buildVMCheckOp:
+		return checkBuildGuest(rootfs)
 	case "template.build_from_context":
 		fetchBuildContext = func(_ context.Context, _, to string) error { return copyContextDisk(to, req.ContextBytes) }
 		return buildTemplateFromContext(ctx, req.TemplateID, "", req.TemplateName, "the context disk", req.Dockerfile, req.Entrypoint, railpack, nil, req.Env, req.SizeMb, req.MaxSizeMb, rootfs)
@@ -124,6 +133,16 @@ func buildInGuest(stdin io.Reader, stdout io.Writer) (logs string, err error) {
 		return buildTemplateFromSpec(req.TemplateID, "", req.TemplateName, req.BaseImage, req.Steps, req.Entrypoint, req.SizeMb, req.MaxSizeMb, rootfs)
 	}
 	return "", fmt.Errorf("build VM: cannot do %q", req.Op)
+}
+
+// checkBuildGuest does a little of what every build does, for checkBuildVM.
+func checkBuildGuest(rootfs string) (string, error) {
+	for _, does := range [][]string{{"podman", "info"}, {"mkfs.ext4", "-q", rootfs}} {
+		if said, err := exec.Command(does[0], does[1:]...).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("%s: %w: %.200s", does[0], err, said)
+		}
+	}
+	return "", nil
 }
 
 // prepareBuildGuest puts everything where the build functions and

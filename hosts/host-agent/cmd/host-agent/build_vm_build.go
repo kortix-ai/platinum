@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -77,7 +78,11 @@ type buildVMResult struct {
 	Logs, Error string
 	// It failed, and the guest had killed one of its processes for memory.
 	OutOfMemory bool
+	// It worked. A result that is cut short, or none, does not say so.
+	OK bool
 }
+
+func (r buildVMResult) good() bool { return r.OK && r.Error == "" }
 
 // buildVMSays is one line of the guest's output: some of the log, or that a build
 // that is quiet does work.
@@ -119,34 +124,44 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 	defer cancel()
 	follow := followBuildVM(req.TemplateID)
 	defer follow.stop()
-	const out = "build-out.raw"
 	var said []byte
+	hostsOwn := true // nothing of the customer's had a part in it yet
 	err = runBuildVM(ctx, buildVMJob{
 		RootDiskGb: rootGb,
 		Disks: func(ctx context.Context, jail string) error {
-			if err := putBuildTools(jail); err != nil {
+			follow.step(nil)
+			if err := putBuildTools(ctx, jail); err != nil {
 				return err
 			}
 			if contextS3Key != "" {
+				hostsOwn = false
+				follow.step(func() int64 { return bytesIn(jail) })
 				n, err := putBuildContext(ctx, contextS3Key, jail)
 				if err != nil {
 					return err
 				}
-				req.ContextBytes = n
+				req.ContextBytes, hostsOwn = n, true
 			}
-			return newDisk(filepath.Join(jail, out), int64(capMb)<<20)
+			follow.step(nil) // the VM's start
+			return newDisk(filepath.Join(jail, buildVMOut), int64(capMb)<<20)
 		},
 		Cmd: buildVMCmd,
 		Stdin: func(ctx context.Context) ([]byte, error) {
+			hostsOwn = false
+			follow.step(nil)
 			buildSlotAt.Store(req.TemplateID, time.Now()) // its VM's start is not the build's work (acquireBuildSlot)
 			return req.forGuest(ctx)
 		},
 		Log: follow.write,
 		Collect: func(ctx context.Context, jail string, result []byte) error {
+			follow.step(nil)
 			said = result
-			return takeRootfs(ctx, filepath.Join(jail, out), rootfsPath)
+			return takeBuild(ctx, result, filepath.Join(jail, buildVMOut), rootfsPath)
 		},
 	})
+	if err != nil && hostsOwn && ctx.Err() == nil && !errors.Is(err, errBuildVMDiskFull) {
+		buildVMChecked.ok.Store(false) // keepBuildVMChecked, or the next build, looks again
+	}
 	switch {
 	case errors.As(err, new(*buildVMExit)):
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -155,6 +170,32 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 		err = errBuildCancelled
 	}
 	return buildVMOutcome(said, err, rootGb, follow)
+}
+
+// buildVMOut is the disk the template is written to, in the VM's jail.
+const buildVMOut = "build-out.raw"
+
+// takeBuild takes the template of a build that says it worked.
+func takeBuild(ctx context.Context, said []byte, disk, dst string) error {
+	var res buildVMResult
+	if json.Unmarshal(said, &res) != nil || !res.good() {
+		return &buildVMExit{Result: said}
+	}
+	return takeRootfs(ctx, disk, dst)
+}
+
+// bytesIn is what the files of dir hold. A file that is written in any order is made as
+// long as it will be first, so its length says nothing.
+func bytesIn(dir string) (n int64) {
+	files, _ := os.ReadDir(dir)
+	for _, f := range files {
+		if st, err := f.Info(); err == nil {
+			if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+				n += int64(sys.Blocks) * 512
+			}
+		}
+	}
+	return n
 }
 
 // buildVMOutcome is what a build function returns, of a build whose guest said this at
@@ -267,6 +308,10 @@ type buildVMLog struct {
 	text  []byte // not sent yet
 	tail  []byte // the end of all of it
 	moves bool
+	// Of a step the host does itself: what it has done so far, and the most it had at an
+	// earlier look.
+	did  func() int64
+	most int64
 
 	done, sent chan struct{}
 }
@@ -298,7 +343,16 @@ func followBuildVM(templateID string) *buildVMLog {
 				continue
 			}
 			l.text, l.moves = nil, false
+			did, most := l.did, l.most
 			l.mu.Unlock()
+			if quiet && !moves && did != nil {
+				if n := did(); n > most {
+					moves = true
+					l.mu.Lock()
+					l.most = n
+					l.mu.Unlock()
+				}
+			}
 			beat = time.Now()
 			switch {
 			case sink == nil:
@@ -310,6 +364,15 @@ func followBuildVM(templateID string) *buildVMLog {
 		}
 	}()
 	return l
+}
+
+// step says that the host starts its next step of the build, which is progress. One that
+// can go on for longer than the control plane waits for progress says with did how much it
+// has done, and moves as long as that grows.
+func (l *buildVMLog) step(did func() int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.moves, l.did, l.most = true, did, 0
 }
 
 func (l *buildVMLog) stop() { close(l.done); <-l.sent }
