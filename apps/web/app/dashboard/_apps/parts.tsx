@@ -4,7 +4,7 @@
 // release line, deployment rows, empty and error states).
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type AnchorHTMLAttributes, type ReactNode } from 'react';
-import { ArrowSquareOut, CaretRight, CircleNotch, CheckCircle, Circle, ClockCounterClockwise, Cloud, CopySimple, DotsThree, FileArchive, GitBranch, GitCommit, Lightning, Lock, MinusCircle, Rocket, SlidersHorizontal, User, WarningCircle, XCircle } from '@phosphor-icons/react';
+import { ArrowSquareOut, CaretRight, CircleNotch, CheckCircle, Circle, ClockCounterClockwise, Cloud, CopySimple, DotsThree, FileArchive, GitBranch, GitCommit, Lightning, LinkSimple, Lock, MinusCircle, Rocket, SlidersHorizontal, User, WarningCircle, XCircle } from '@phosphor-icons/react';
 import { Button as BaseButton } from '@/components/base/button';
 import { GithubMark } from '@/components/github-mark';
 import { Badge } from '@/components/ui/feedback';
@@ -12,7 +12,7 @@ import { Button, type ButtonVariant } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
   afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, fromFolder, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
-  shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type StepStatus, type Tone,
+  shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type SkippedPush, type StepStatus, type Tone,
 } from '@/lib/apps';
 
 /* ── context, address, polling ────────────────────────────────────────────── */
@@ -305,7 +305,7 @@ export function SourceMark({ source, size = 16 }: { source?: AppSource | null; s
   if (source?.kind === 'git') return /github\.com/i.test(source.repo) ? <GithubMark size={size} /> : <GitBranch size={size} aria-hidden />;
   return fromFolder(source) ? <FileArchive size={size} aria-hidden /> : <DockerMark size={size} />;
 }
-const TRIGGER_ICON: Record<string, typeof User> = { create: Rocket, manual: User, push: GitCommit, env: SlidersHorizontal, rollback: ClockCounterClockwise };
+const TRIGGER_ICON: Record<string, typeof User> = { create: Rocket, manual: User, push: GitCommit, env: SlidersHorizontal, rollback: ClockCounterClockwise, hook: LinkSimple };
 export function Trigger({ name }: { name?: string | null }) {
   if (!name) return null;
   const Icon = TRIGGER_ICON[name] ?? Lightning;
@@ -341,6 +341,7 @@ export function DeployRows({ app, rows, actions }: { app: App; rows: Deployment[
   const serving = app.state !== 'stopped';
   return (
     <ul className="ap-rows">
+      {app.skipped_push && <LeftOut push={app.skipped_push} source={app.source} />}
       {rows.map((d) => (
         <li key={d.id} className="ap-row ap-row-dpl">
           <StatusIcon d={d} serving={serving} />
@@ -363,6 +364,25 @@ export function DeployRows({ app, rows, actions }: { app: App; rows: Deployment[
         </li>
       ))}
     </ul>
+  );
+}
+
+/** The last push, when it touched none of the app's watch paths: why nothing was deployed. */
+function LeftOut({ push, source }: { push: SkippedPush; source?: AppSource | null }) {
+  const href = commitUrl(source, push.sha), title = push.message || shortSha(push.sha);
+  return (
+    <li className="ap-row ap-row-dpl">
+      <StepIcon status="skipped" />
+      <span className="ap-row-main">
+        {href ? <a className="ap-row-link" href={href} target="_blank" rel="noopener noreferrer">{title}<NewTab /></a> : <span className="ap-row-link">{title}</span>}
+        <span className="ap-meta"><span>No watched file changed</span><span className="ap-author font-mono">{shortSha(push.sha)}</span></span>
+      </span>
+      <span className="ap-row-state">Skipped</span>
+      <span className="ap-row-trigger ap-meta"><Trigger name="push" /></span>
+      <span className="ap-row-time" />
+      <span className="ap-row-age"><Ago at={push.at} /></span>
+      <span className="ap-row-act" />
+    </li>
   );
 }
 

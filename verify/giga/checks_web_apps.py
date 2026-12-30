@@ -12,6 +12,7 @@ MARKERS = (
     "It writes the Dockerfile and deploys for you.",
     "No GitHub account connected",
     "Sleep when idle",
+    '"Wake"',
     '"aria-label":"Access"',  # an app's settings; the word alone is in many places
     'label:"Access",hint:',  # and the form for a new app
     "The app stops answering on it.",
@@ -19,6 +20,9 @@ MARKERS = (
     "Folder in the volume",
     "From the Dockerfile",
     " vCPU (default)",
+    "No watched file changed",
+    "ap-three ap-four",  # the number of VMs, beside the size
+    "Create deploy hook",
     "Release command",
     "Start command",
     '"Use port "',
@@ -35,6 +39,7 @@ MARKERS = (
     "No recent data",
     "An open pull request gets one with its next push.",
     "There is no monthly maximum.",
+    " healthy`",  # of the VMs of an app, how many
 )
 
 

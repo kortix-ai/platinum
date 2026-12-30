@@ -111,6 +111,7 @@ import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback 
 import { appProjectsRoute } from './api/appProjects';
 import { runHook } from './api/appDeployHook';
 import { appAlertsRoute } from './api/observe/alerts';
+import { appLogTargetsRoute } from './api/appLogTargets';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
@@ -129,6 +130,7 @@ import { startCommitStatuses } from './apps/commitStatus';
 import { startPreviews } from './apps/previewPass';
 import { startAppsAlerts } from './apps/alerts';
 import { startLogFeed } from './apps/logFeed';
+import { startLogTargets } from './apps/logTargets';
 import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
@@ -2555,6 +2557,9 @@ app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 // Ahead of appsRoute, so `projects` is never read as an app's id.
 app.route('/v1/apps/projects', appProjectsRoute);
+
+// Before the apps: there `log-targets` would be read as the id of one.
+app.route('/v1/apps/log-targets', appLogTargetsRoute);
 app.route('/v1/apps', appsRoute);
 app.route('/v1/apps', appAlertsRoute);
 // EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for
@@ -4063,6 +4068,8 @@ startPreviews(() => regionLeader.isLeader());
 startAppsAlerts(() => regionLeader.isLeader());
 // Which VMs' logs the telemetry process beside it reads (apps/logFeed.ts). Nothing without a store.
 startLogFeed(() => regionLeader.isLeader());
+// Where the lines go beside the store, if their owner named a place (apps/logTargets.ts). Every control plane tells the process on its own box.
+startLogTargets(() => regionLeader.isLeader());
 // What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
 startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
