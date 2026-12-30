@@ -10,9 +10,9 @@
 //
 // Every listener sets reusePort, like the API's own :3000, so the blue and green
 // colours both bind it during a swap. The dying colour stops its listeners
-// first (stopTcpIngress, from gracefulShutdown); connections it already holds
-// end when it exits, so a deploy drops open TCP sessions. Clients reconnect to
-// the new colour on the same address.
+// first (stopTcpIngress, from gracefulShutdown); connections it still holds when
+// it exits are reset, so a deploy drops open TCP sessions, and none of them looks
+// complete. Clients reconnect to the new colour on the same address.
 import type { Socket, TCPSocketListener } from 'bun';
 import { sql } from './db/client';
 import { PT_REGION } from './cpRegion';
@@ -329,6 +329,8 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     refresh,
     /** Stop accepting; held connections live until the process exits. */
     stop() { stopped = true; for (const { listener } of listeners.values()) listener.stop(false); listeners.clear(); },
+    /** The last thing before that exit. The kernel would close them, and that looks like a complete stream to a player. */
+    breakOff() { for (const c of conns) close(c, 'control plane restarting', true); },
     stats: () => ({ listeners: listeners.size, connections: conns.size }),
   };
 }
@@ -389,7 +391,8 @@ export async function listBindingsFromDb(): Promise<TcpBinding[]> {
 let instance: ReturnType<typeof createTcpIngress> | null = null;
 const REFRESH_MS = Number(process.env.PT_TCP_INGRESS_REFRESH_MS ?? 10_000);
 
-export function startTcpIngress(): void {
+/** `deps`: tests stand in for the database here. */
+export function startTcpIngress(deps: Partial<TcpIngressDeps> = {}): void {
   if (instance || process.env.PT_TCP_INGRESS === '0') return;
   instance = createTcpIngress({
     listBindings: listBindingsFromDb,
@@ -397,7 +400,9 @@ export function startTcpIngress(): void {
     reserve: (u) => reserveRequest(u.sbxId, u.orgId, u.userId, u.internalOrg),
     maxConnsPerPort: Number(process.env.PT_TCP_MAX_CONNS_PER_PORT ?? 256),
     maxConnsPerIp: Number(process.env.PT_TCP_MAX_CONNS_PER_IP ?? 64),
+    ...deps,
   });
+  process.on('exit', instance.breakOff);   // whatever ends this process
   const tick = () => instance?.refresh().catch((e) => console.error('[tcp-ingress] refresh failed:', e?.message ?? e));
   tick();
   setInterval(tick, REFRESH_MS).unref?.();

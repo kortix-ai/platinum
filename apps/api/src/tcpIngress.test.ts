@@ -404,6 +404,46 @@ test('the player sees a normal end only when the guest closed; an edge that lost
   expect(seen).toEqual(['normal end', 'ECONNRESET', 'ECONNRESET']);
 });
 
+// A deploy replaces the control plane, and the kernel closes what it still has open. That must not look like a complete stream.
+test.skipIf(process.platform !== 'linux')('the control plane is replaced: a download that still runs ends in a reset, and so does a quiet connection. One that is over and only not read yet arrives whole', async () => {
+  const body = pattern(1 << 20), publicPort = await freePort(), told: Record<string, number> = {};
+  const more = (ws: any) => { while (ws.data.what === 'runs' && ws.send(body) > 0); };   // until it is held back
+  const e = Bun.serve<{ what: string }>({ hostname: '127.0.0.1', port: 0, fetch(r, s) { s.upgrade(r, { data: { what: '' } }); return undefined as any; }, websocket: {
+    message(ws, m) { ws.data.what = String(m); ws.send(new Uint8Array(3)); more(ws); if (ws.data.what === 'is over') { ws.send(body); ws.close(1000, 'guest closed'); } },
+    drain: more, close(ws, code) { told[ws.data.what] = code; },
+  } });
+  cleanups.push(() => e.stop(true));
+  const cp = Bun.spawn([process.execPath, '-e', `
+    import { startTcpIngress } from './tcpIngress';
+    process.on('SIGTERM', () => process.exit(0));
+    startTcpIngress({ hostname: '127.0.0.1', reserve: undefined, listBindings: async () => [{ sbxId: 'sbx_a', port: 80, publicPort: ${publicPort} }],
+      resolve: async (sbxId) => ({ ok: true, url: 'ws://127.0.0.1:${e.port}/', headers: { 'x-pt-tcp': '1' }, sbxId, orgId: 'org_t', userId: null, internalOrg: false }) });
+  `], { cwd: import.meta.dir, stdout: 'pipe', stderr: 'inherit' });
+  cleanups.push(() => cp.kill(9));
+  const out = cp.stdout.getReader();
+  for (let log = ''; !log.includes(`listening :${publicPort}`);) { const { value, done } = await out.read(); if (done) throw new Error(`it has not started: ${log}`); log += Buffer.from(value); }
+  let gone = false;   // until then each player stops after its first bytes
+  const players = await Promise.all(['runs', 'is quiet', 'is over'].map(async (what) => {
+    const cs: Uint8Array[] = [], saw = { what, end: '', cs };
+    const socket = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+      open(s) { ciReceiveBuffer(s); s.write(what); }, data(s, b) { cs.push(b.slice()); if (!gone) s.pause(); }, close(_s, err: any) { saw.end = err ? err.code : 'normal end'; },
+    } });
+    return Object.assign(saw, { socket });
+  }));
+  // 4: its end is with the kernel, behind what the player has no room for.
+  const over = () => ['tcp', 'tcp6'].some((t) => readFileSync(`/proc/net/${t}`, 'latin1').split('\n').some((row) => parseInt(/:(\w+) \w+:\w+ 04 /.exec(row)?.[1] ?? '', 16) === publicPort));
+  await until('all three have begun and one is over', () => players.every((p) => p.cs.length) && over());
+  cp.kill('SIGTERM');
+  expect(await cp.exited).toBe(0);
+  gone = true;
+  for (const { socket } of players) socket.resume();
+  await until('every player sees an end', () => players.every((p) => p.end !== ''));
+  expect(players.map((p) => p.end)).toEqual(['ECONNRESET', 'ECONNRESET', 'normal end']);
+  expect(Bun.hash(concat(players[2]!.cs))).toBe(Bun.hash(concat([new Uint8Array(3), body])));
+  await until('the edge has heard of all', () => Object.keys(told).length === 3);
+  expect(told).toEqual({ runs: 1011, 'is quiet': 1011, 'is over': 1000 });
+}, 30_000);
+
 for (const [size, lateMs] of [[8 << 20, 0], [8 << 20, 1500], [3, 1500]] as const) test(`a client that writes ${size} bytes and closes at once: the guest still receives every byte${lateMs ? ', also when the edge took its time to answer' : ''}`, async () => {
   const body = pattern(size);
   const { g, got } = sinkGuest(1000);
