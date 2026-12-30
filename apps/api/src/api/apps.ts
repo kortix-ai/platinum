@@ -45,6 +45,7 @@ import { isPreviewSlug } from '../apps/previewName';
 import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
 import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, appsPage, deploymentsPage, parseCursor } from '../apps/list';
+import { ProjectGone } from '../apps/projects';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -253,7 +254,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, autoscale: _autoscale, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, autoscale: _autoscale, healthCmd: _healthCmd, alerts: _alerts, projectId, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -264,6 +265,7 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     source: maskSource(a.source),
     // Empty when it has no address.
     url: a.accessMode === 'none' ? '' : appUrl(a.slug),
+    project_id: projectId,
     runtime_env: maskEnv(runtimeEnv),
     // What a VM of its next release gets, by the same call: cpu, ramMb and diskGb with the usual size for each that is null.
     // A static site has no VM.
@@ -695,8 +697,8 @@ const StartCmdZ = z.array(execWord(4096)).min(1).max(64)
 /** What a deploy takes from the app as it is. Given here it was ignored, and the caller was not told. */
 const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; change that with PATCH /v1/apps/:id` }).optional();
 
-/** A control plane from before projects would take one and forget it. */
-const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
+/** The project it is in (apps/projects.ts); null = none. */
+const ProjectIdZ = z.string().min(1).max(64).nullable().optional();
 
 /**
  * A release can be asked by a command whether it is well, but not every control plane does that yet, and one that does
@@ -744,7 +746,7 @@ const CreateBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
-  project_id: NoProjectYetZ,
+  project_id: ProjectIdZ,
   health_cmd: NoHealthCmdYetZ,
   start_timeout_minutes: NoLimitYetZ,
   release_timeout_minutes: NoLimitYetZ,
@@ -793,7 +795,7 @@ const PatchBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
-  project_id: NoProjectYetZ,
+  project_id: ProjectIdZ,
   health_cmd: NoHealthCmdYetZ,
   start_timeout_minutes: NoLimitYetZ,
   release_timeout_minutes: NoLimitYetZ,
@@ -837,7 +839,7 @@ async function portNameTaken(slug: string, ports: Record<string, number> | null 
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews']);
+const NOT_IN_RELEASE = new Set(['name', 'project_id', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews']);
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
@@ -902,6 +904,7 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
     if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
+    if (e instanceof ProjectGone) return c.json({ error: e.message, code: 'project_not_found' }, 404);
     if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
@@ -980,7 +983,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
     // not there is the answer to this request, not a release that fails a
     // moment later; refused, there is no app, and its slug is free.
     d = await createApp({
-      id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
+      id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null, projectId: body.project_id ?? null,
       source: source ?? { kind: 'image', image: '' },
       buildEnv: sealEnv(body.build_env),
       runtimeEnv: sealEnv(body.runtime_env),
@@ -1237,6 +1240,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const previews = body.previews && await editedPreviews(x, source ?? app.source, body.previews, { bound, merge, by: auth.userId ?? null });
       await x.save({
         ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.project_id !== undefined ? { projectId: body.project_id } : {}),
         ...(source ? { source } : {}),
         ...(body.port !== undefined ? { port: body.port, portTaken: null } : {}),
         // What was left out was by the paths it had: the next push is looked at anew.

@@ -1,6 +1,6 @@
 // Projects: apps of an organization that belong together, a site with its API and its worker, say.
 // Read and written through dbGlobal only, where apps are (db/ownership.ts).
-import { and, asc, count, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, count, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { dbGlobal } from '../db/global';
 import { appProjects, apps } from './schema';
@@ -47,13 +47,18 @@ export const saveProject = async (tx: Tx, p: ProjectRow, patch: Partial<Pick<Pro
 
 /** An app of a project, as the project shows it. */
 export type AppIn = { id: string; slug: string; name: string | null; projectId: string | null };
-/** The apps of an organization that are in the project. */
-export const appsIn = (orgId: string, id: string, on: Pick<Tx, 'select'>): Promise<AppIn[]> =>
+/** The apps of an organization that are in a project, or those in `id` only. */
+export const appsIn = (orgId: string, id?: string, on: Pick<Tx, 'select'> = dbGlobal): Promise<AppIn[]> =>
   on.select({ id: apps.id, slug: apps.slug, name: apps.name, projectId: apps.projectId }).from(apps)
-    .where(and(eq(apps.orgId, orgId), isNull(apps.deletedAt), eq(apps.projectId, id))).orderBy(asc(apps.slug));
+    .where(and(eq(apps.orgId, orgId), isNull(apps.deletedAt), id ? eq(apps.projectId, id) : isNotNull(apps.projectId))).orderBy(asc(apps.slug));
 
-/** A project with no app in it: deleting one deletes no app, and changes none. No app can be put in one here yet, but
- *  a control plane of the next release, which runs beside this one while it is rolled out, can have. */
+/** For an app that is put in it: the project is one of `orgId`, and is not deleted before `g` ends. Throws ProjectGone. */
+export async function holdProject(g: Tx, orgId: string, id: string): Promise<void> {
+  const [p] = id.includes('\0') ? [] : await g.select({ id: appProjects.id }).from(appProjects).where(and(eq(appProjects.id, id), eq(appProjects.orgId, orgId))).for('key share').limit(1);
+  if (!p) throw new ProjectGone();
+}
+
+/** A project with no app in it: deleting one deletes no app, and changes none. */
 export const deleteProject = (orgId: string, id: string): Promise<void> => onProject(orgId, id, async (p, tx) => {
   const left = await appsIn(orgId, p.id, tx);
   if (left.length) throw new ProjectHasApps(left);
