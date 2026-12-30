@@ -44,6 +44,40 @@ class FeaturesGate(unittest.TestCase):
         self.assertEqual(r.reverted_prs(['Revert "Revert \"feat: x (#12)\" (#13)" (#14)', "fix: y (#15)", "feat: Revert something (#16)"]), {13})
         self.assertFalse(r.FEATURE_TITLE.match(subjects[0]))
 
+    def test_a_revert_titled_its_own_way_takes_its_feature_out(self):
+        # 2026-12-30: #5573 `revert: the home page's moving 3D block scenes` took #5341 back, evidence and code; every
+        # gate after it failed "#5341 no evidence". The evidence it deleted names the PR, the code it changed is #5341's.
+        import os, subprocess, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            def git(*a):
+                return subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)
+            def commit(subject, **files):
+                for name, body in files.items():
+                    p = os.path.join(d, name.replace("__", "/"))
+                    if body is None:
+                        os.remove(p)
+                    else:
+                        os.makedirs(os.path.dirname(p), exist_ok=True)
+                        open(p, "w").write(body)
+                git("add", "-A")
+                git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", subject)
+                return git("rev-parse", "HEAD").stdout.strip()
+            git("init", "-q")
+            base = commit("base", web__page="old", api__x="x")
+            commit("feat(web): moving pictures (#5341)", web__page="new", **{"evidence__5341-pics.json": "{}"})
+            commit("feat(api): y (#5400)", api__x="y", **{"evidence__5400-y.json": '{"tests": []}'})
+            # a revert that drops another PR's evidence but none of its code takes nothing back
+            commit("revert: tidy (#5500)", **{"evidence__5400-y.json": None})
+            head = commit("revert: the home page's moving pictures (#5573)", web__page="old", **{"evidence__5341-pics.json": None})
+            files = set(git("ls-tree", "--name-only", head, "evidence/").stdout.split())
+            self.assertEqual(r.reverted_by_evidence(git, base, head, files), {5341})
+            self.assertEqual(sorted(r.release_features(d, base, head)), [5400])
+            # brought back by a later commit: it ships again, and needs its proof again
+            head = commit("feat(web): moving pictures again (#5600)", web__page="new", **{"evidence__5341-pics.json": "{}"})
+            files = set(git("ls-tree", "--name-only", head, "evidence/").stdout.split())
+            self.assertEqual(r.reverted_by_evidence(git, base, head, files), set())
+            self.assertIn(5341, r.release_features(d, base, head))
+
 
 class FeatureOrgChecks(unittest.TestCase):
     """A release feature's check that needs lane org B runs again as lane-ns; its result stands (37c92f358 gate)."""
