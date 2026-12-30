@@ -134,6 +134,7 @@ def mcp_replicas(ctx):
             if err or r.get("deployment") or now.get("replicas") != n:
                 raise Fail(f"app_deploy with replicas {n}: {text[:300]}; app_get shows {now.get('replicas')}")
 
+
 @check("apps.mcp_ports", "mcp", kind="correctness", cost="light", serial=True)
 def mcp_ports(ctx):
     """Over MCP an app is made with a port beside its main one and shows its address; one made without shows none, and one whose other port is the main one is not made. The apps have no source: nothing is deployed, so this needs no VM."""
@@ -156,3 +157,24 @@ def mcp_ports(ctx):
         if not err or _named(apps, slug):
             raise Fail(f"app_deploy with the main port as the other one answered {text[:300]}")
         ctx.metric("apps_mcp_ports_steps", done + 1)
+
+
+@check("apps.mcp_autoscale", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_autoscale(ctx):
+    """Over MCP an app is given a range of VMs and shows it; a number is refused while the range is on, and ends it when sent with autoscale: null. The app has no source: nothing is deployed, so this needs no VM."""
+    with apps_on(ctx) as apps:
+        slug = _name(ctx)
+        err, text, a = _mcp(ctx, "app_deploy", slug=slug, port=80, autoscale={"min": 2, "max": 4})
+        _named(apps, slug)
+        if err:
+            raise Fail(f"app_deploy of a new app with a range answered {text[:300]}")
+        on = {"min": 2, "max": 4, "cpu": 70}
+        for n, (edit, refused, want) in enumerate((({}, False, (2, on)), ({"replicas": 3}, True, (2, on)), ({"autoscale": None, "replicas": 3}, False, (3, None)))):
+            if edit:
+                err, text, _ = _mcp(ctx, "app_deploy", app_id=a["app_id"], **edit)
+                if err != refused or (refused and "autoscale: null" not in text):
+                    raise Fail(f"app_deploy with {edit} answered {text[:300]}")
+            _, _, shown = _mcp(ctx, "app_get", app_id=a["app_id"])
+            if (shown.get("replicas"), shown.get("autoscale", "not shown")) != want:
+                raise Fail(f"after {edit} app_get shows {shown.get('replicas')} VM(s) and the range {shown.get('autoscale', 'not shown')}, want {want}")
+            ctx.metric("apps_mcp_autoscale_steps", n + 1)
