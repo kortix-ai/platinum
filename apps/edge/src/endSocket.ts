@@ -47,8 +47,8 @@ export const PAUSED_MAX = 64;
  *  that time as may be paused. With each of them fades as much of what was read as Bun reads at a time: 64 MiB/s, and that is
  *  all that is read past `ALL_AT_ONCE`. */
 export const STEP_MS = PAUSE_MS / PAUSED_MAX, READ_MAX = 512 << 10;
-/** A client goes on answering what it reads when its program has closed. One that sends more than this is in the middle of an
- *  upload. */
+/** A client goes on answering what it reads when its program has closed. One that sends more than the program has said in all, or
+ *  more than this, is in the middle of an upload. But `FEW` is always an answer. */
 export const UPLOAD = 64 << 10;
 /** One that had just sent more than this has nothing to answer: it is in the middle of an upload, or through with it. A connection
  *  begins with a larger window, so as little as this is on its way at once, and arrives before a reset that is sent now. */
@@ -72,6 +72,8 @@ export class Talk {
   }
   /** Is it in the middle of an upload, or was it just before? */
   uploads(now: number) { return this.ahead > FEW && now - this.heardAt < QUIET_MS; }
+  /** How much it may send when the program has closed. */
+  answer() { return Math.min(UPLOAD, Math.max(FEW, this.said)); }
 }
 
 /** What the socket's own `data` and `close` handlers have to call from now on. */
@@ -81,7 +83,7 @@ export type Ending = { drop(bytes: Uint8Array): void; closed(): void };
 type Share = { sandbox: string; waiting: number; read: number };
 /** `left`: what the kernel still had to deliver when it was asked last, our end counts as a byte. `missed`: how many times in a
  *  row its table did not list the paused socket. `sent`: what was read for nobody since the end, `run`: what of it has not
- *  faded yet, `at`: when the last of it came. `enough`: with more than that sent, it is reset once no more than `flies` is left.
+ *  faded yet, `at`: when the last of it came. `enough`: with more than that sent, it is reset once no more than `flies` is left, as that is on its way for sure.
  *  `out`: our end is out. `late`: see `LATE`. */
 type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number; enough: number; flies: number; out?: boolean; late: number; talk?: Talk };
 /** Nobody takes what it sends: a reset is what it gets, and never a normal end. */
@@ -113,11 +115,12 @@ function close(socket: Socket<any>) {
 }
 
 /** Our end, behind the last byte. A client in the middle of an upload must not see one: it could be through with that before the
- *  reset comes, and take our end for the answer to it. So it has to be silent for twice its longest pause first. */
+ *  reset comes, and take our end for the answer to it. So it has to be silent for twice its longest pause first, and quiet if it
+ *  has gone on since its program closed. */
 function end(socket: Socket<any>) {
   const w = waiting.get(socket), now = clock.now();
   if (!w || due(w)) return;
-  const wait = w.talk?.uploads(now) ? w.talk.heardAt + Math.min(2 * w.talk.pause, QUIET_MS) - now : 0;
+  const wait = w.talk?.uploads(now) ? w.talk.heardAt + (w.sent ? QUIET_MS : Math.min(2 * w.talk.pause, QUIET_MS)) - now : 0;
   if (wait > 0) clock.later(() => end(socket), wait);
   else try { w.out = true; socket.shutdown(); } catch { close(socket); }   // without an argument: our side only
 }
@@ -177,7 +180,7 @@ async function ask() {
     w.missed = left === undefined && whole && paused.has(socket) ? w.missed + 1 : 0;
     if (w.left === Infinity) {
       if (left! <= FEW) w.flies = left!;
-      else if (!w.enough) { w.enough = UPLOAD; end(socket); }   // it has yet to read, so it may answer that
+      else if (!w.enough) { w.enough = w.talk!.answer(); end(socket); }   // it has yet to read, so it may answer that
     }
     if (left! > w.flies) w.late = 0;
     if (left !== undefined && left < w.left) { w.left = left; w.movedAt = now; }
@@ -243,13 +246,13 @@ function full(who: string) {
  *  closed. `behind`: if the last words of the program had to wait for it, so it has yet to read a lot. */
 export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS, talk, behind }: { stallMs?: number; maxMs?: number; talk?: Talk; behind?: boolean } = {}): Ending {
   const began = clock.now(), of = shares.get(sandbox) ?? { sandbox, waiting: 0, read: 0 };
-  const answers = talk && (behind || !talk.uploads(began) && began - talk.saidAt <= QUIET_MS);
-  if (talk && !answers && talk.said <= FEW) try { socket.end(); } catch {}   // that little is on its way, and end() brings the reset if it sends on
+  const answers = talk && (behind || !talk.uploads(began) && began - talk.saidAt <= QUIET_MS), little = talk && talk.said <= FEW;
+  if (little && !answers) try { socket.end(); } catch {}   // that little is on its way, and end() brings the reset if it sends on
   else if (waiting.size >= ENDING_MAX || of.waiting >= ENDING_MAX_EACH) {
     full(of.waiting >= ENDING_MAX_EACH ? `${of.waiting} sockets of sandbox ${sandbox}` : `${ENDING_MAX} sockets`);
     close(socket);
   } else try {
-    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? UPLOAD : 0, flies: 0, late: 0, talk });
+    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? talk.answer() : 0, flies: little ? Infinity : 0, late: 0, talk });
     of.waiting++;
     shares.set(sandbox, of);
     timer ??= clock.later(look, LOOK_MS);
@@ -268,6 +271,7 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
       talk?.client(byteLength);
       if (w.run > EACH_AT_ONCE || pays(w.of)) hold(socket);
       if (!due(w)) return;
+      if (w.left <= w.flies) return close(socket);
       if (w.out) soon ??= clock.later(hurry, SOON_MS);
       if (askedAt === undefined && now >= askAt) check();   // has it got everything by now?
     },

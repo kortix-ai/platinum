@@ -163,6 +163,7 @@ async function clientOf(said: number, { behind, ...how }: { quiet?: number; ahea
   };
 }
 
+const never = new Promise<void>(() => {});
 onLinux('a client is reset as soon as it has sent more than an answer, if the rest for it is on its way for sure. Else it gets that first', async () => {
   for (const rest of [FEW, FEW + 1]) {
     const c = await clientOf(SIZE, { ahead: FEW }, rest);
@@ -175,14 +176,33 @@ onLinux('a client is reset as soon as it has sent more than an answer, if the re
   }
 });
 
+onLinux('a client may answer as much as its program has said in all: 10 KiB at least, 64 KiB at most. More is an upload', async () => {
+  for (const [said, may] of [[1, FEW], [FEW + 1, FEW + 1], [UPLOAD, UPLOAD], [UPLOAD + 1, UPLOAD]] as const) {
+    const c = await clientOf(said, {}, 0);
+    expect([said, await c.says(may), await c.says(1)]).toEqual([said, 'end', 'end,reset']);
+  }
+});
+
+onLinux('a client that sends more than an answer to a few words is reset at once: they are on their way, so the kernel is not asked, nor waited for', async () => {
+  for (const said of [FEW, FEW + 1]) {
+    let c = await clientOf(said, {}, 1 << 20);
+    expect([await c.says(said), await c.says(1), c.kernel.reads > 0]).toEqual(['end', said > FEW ? 'end' : 'end,reset', said > FEW]);
+    c = await clientOf(said, {}, 1 << 20);
+    c.kernel.says = never;
+    expect([await c.now(500), await c.says(said), await c.says(1), c.kernel.reads]).toEqual(['end', 'end', said > FEW ? 'end' : 'end,reset', 1]);
+  }
+});
+
 for (const [who, how] of Object.entries({ 'a client that had just sent a lot': { ahead: FEW + 1 }, 'the client of a program that had been quiet': { quiet: QUIET_MS + 1 } })) {
   onLinux(`${who} has nothing to answer: a word brings the reset, but not before it has the rest`, async () => {
     let c = await clientOf(SIZE, how, FEW);
     expect([await c.now(), await c.says(1)]).toEqual(['end', 'end,reset']);
-    c = await clientOf(SIZE, how, FEW + 1);
-    expect([await c.now(), await c.says(UPLOAD), await c.says(1)]).toEqual(['end', 'end', 'end']);   // it may answer that
-    c.kernel.left = 0;
-    expect(await c.now(100)).toBe('end,reset');
+    for (const said of [SIZE, 2 * FEW]) {
+      c = await clientOf(said, how, FEW + 1);
+      expect([await c.now(), await c.says(Math.min(said, UPLOAD)), await c.says(1)]).toEqual(['end', 'end', 'end']);   // it may answer that
+      c.kernel.left = 0;
+      expect([said, await c.now(100)]).toEqual([said, 'end,reset']);
+    }
   });
   onLinux(`${who} is closed at once if its program has said little in all`, async () => {
     for (const said of [0, FEW, FEW + 1]) {
@@ -196,22 +216,21 @@ for (const [who, how] of Object.entries({ 'a client that had just sent a lot': {
   });
 }
 
-onLinux('a client that was just sending sees no end before it is silent for twice its longest pause, a second at most, and none at all if it goes on', async () => {
+onLinux('a client that was just sending sees no end before it is silent for twice its longest pause, a second at most. If it goes on it has to be quiet, or sees none at all', async () => {
   const how = { ahead: FEW + 1, pause: 20 };
   let c = await clientOf(SIZE, how, 0);
   expect([await c.now(38), await c.now(1)]).toEqual(['', 'end']);
   c = await clientOf(SIZE, how, 0);
   expect([await c.now(38), await c.says(1)]).toEqual(['', 'reset']);
   c = await clientOf(SIZE, how, FEW + 1);
-  expect([await c.now(38), await c.says(1)]).toEqual(['', '']);   // its longest pause was 39 ms now
-  expect([await c.now(77), await c.now(1)]).toEqual(['', 'end']);
+  expect([await c.now(38), await c.says(1)]).toEqual(['', '']);   // it has yet to read, so it may answer
+  expect([await c.now(QUIET_MS - 1), await c.now(1)]).toEqual(['', 'end']);
   c = await clientOf(SIZE, { ...how, pause: QUIET_MS - 1 }, 0);
   expect([await c.now(QUIET_MS - 2), await c.now(1)]).toEqual(['', 'end']);
   c = await clientOf(SIZE, { ...how, ahead: FEW }, 0);
   expect(await c.now()).toBe('end');   // this one had only answered
 });
 
-const never = new Promise<void>(() => {});
 onLinux('a client in the middle of an upload that has our end already must not take it for the answer: the reset does not wait for a kernel that says nothing', async () => {
   const c = await clientOf(SIZE, {}, 1 << 20), { kernel } = c, late = Promise.withResolvers<void>();
   expect([await c.says(UPLOAD), await c.says(1)]).toEqual(['end', 'end']);

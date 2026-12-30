@@ -383,9 +383,9 @@ for (const [who, reads, wait, then] of [
   ['takes its answer', true, 3_000, 'reset as soon as it has that'],
   ['does not take its answer', false, 14_000, 'not read at full speed, and let go after the wait'],
 ] as const) test(`a client that sends for ever and ${who} holds no place on the port, and is ${then}`, async () => {
-  const flood = new Uint8Array(1 << 20), e = edge(burstGuest(pattern(1 << 20)).port);
-  const publicPort = await freePort();
-  const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`);
+  const flood = new Uint8Array(1 << 20), publicPort = await freePort();
+  // A stub that sends all of its answer. A guest that closes is reset by the flood, now and then with a part of that not sent yet.
+  const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(pattern(1 << 20), 50).url);
   await ing.refresh();
   let sent = 0, gone = false;
   const pour = (s: any) => { for (let n = 1; n > 0;) { n = s.write(flood); sent += Math.max(n, 0); } };
@@ -588,13 +588,14 @@ test('a client whose guest closes or crashes in the middle of an upload sees a r
   const seen = [
     ...await goneEarly([['as fast as it can', 32 << 20], ['slowly', 8 << 20, 64 << 10]], [['', ''], ['', 'too large'], ['hello, ', ''], ['hello, ', 'too large'], ['', PAGE], [PAGE, '']]),
     ...await goneEarly([['in crumbs', 40_000, 100]], [['', ''], ['hello, ', ''], [PAGE, '']]),
+    ...await goneEarly([['in crumbs', 15_000, 100]], [['', 'bye'], ['hello, ', 'bye']]),   // no answer is as long as that
   ];
   expect(seen).toEqual(seen.map(({ name }) => ({ name, all: true, end: 'reset' })));
-  expect(seen.length).toBe(30);
+  expect(seen.length).toBe(34);
 }, 20_000);
 
 test('a client that still says a little when its guest has said something and gone sees a normal end', async () => {
-  const seen = await goneEarly([['in crumbs', 15_000, 100]], [['', 'bye'], ['hello, ', 'bye']]);
+  const seen = await goneEarly([['in crumbs', 9_000, 100]], [['', 'bye'], ['hello, ', 'bye']]);
   expect(seen).toEqual(seen.map(({ name }) => ({ name, all: true, end: 'normal end' })));
 }, 20_000);
 
@@ -651,15 +652,17 @@ test('a client that still sends when the guest has answered and closed gets the 
 }, 20_000);
 
 test('the answer of the edge, the words of the guest and its end arrive together, and the client has already sent something', async () => {
-  const seen: string[][] = [];
-  for (const [says, size] of [['welcome', 10], ['welcome', 1 << 20], ['', 10]] as const) {
-    const e = abruptEdge(Buffer.from(says), 200), publicPort = await freePort();
-    await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], e.url).refresh();
-    const { heard, end } = await uploads(publicPort, size);
-    seen.push([new TextDecoder().decode(heard), end]);
+  if (process.platform === 'linux') lateTable(500);   // what the kernel says is not needed to see that a client uploads
+  const cases = [];
+  // As much as the guest has said can be an answer to it, and 10 KiB in any case.
+  for (const [says, size, end] of [['welcome', 10, 'normal end'], ['welcome', 10 << 10, 'normal end'], ['welcome', (10 << 10) + 1, 'reset'], ['welcome', 1 << 20, 'reset'], [PAGE, 20 << 10, 'normal end'], [PAGE, (20 << 10) + 1, 'reset'], ['', 10, 'reset']] as const) {
+    const publicPort = await freePort();
+    await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(Buffer.from(says), 200).url).refresh();
+    cases.push({ publicPort, says, size, end });
   }
-  expect(seen).toEqual([['welcome', 'normal end'], ['welcome', 'reset'], ['', 'reset']]);
-});
+  const seen = await Promise.all(cases.map(async ({ publicPort, says, size }) => { const { heard, end } = await uploads(publicPort, size); return [new TextDecoder().decode(heard) === says, end]; }));
+  expect(seen).toEqual(cases.map(({ end }) => [true, end]));
+}, 20_000);
 
 for (const [who, uploading, end] of [['', false, 'normal end'], [' in the middle of an upload', true, 'reset']] as const) {
   test(`a client that ends its side${who} when its guest has closed still gets all that the guest had sent, and a ${end}`, async () => {
