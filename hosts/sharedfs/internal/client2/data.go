@@ -342,13 +342,17 @@ func (fd *fileData) isLost() bool {
 // Its open handles fail with EIO; the cache file goes with the last close.
 func (fd *fileData) markLost() {
 	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	fd.markLostLocked()
+}
+
+func (fd *fileData) markLostLocked() {
 	fd.lost = true
 	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	if fd.opens == 0 {
 		fd.dropCache()
 	}
-	fd.mu.Unlock()
 }
 
 // observe records a (possibly newer) inode version; cheap, never blocks on IO.
@@ -1345,7 +1349,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 	alen := len(buf)
 	mt := fd.mtime
 	req := wire2.Req{Op: wire2.OAppend, Ino: fd.ino, Size: int64(alen), Mtime: mt, Data: buf}
-	req.ID = c.k.nextID.Add(1)
+	req.ID, req.First = c.k.nextID.Add(1), c.knownHead()
 	fd.appending = true
 	fd.mu.Unlock()
 	var r *wire2.Resp
@@ -1362,6 +1366,8 @@ func (fd *fileData) appendRound() syscall.Errno {
 	switch {
 	case e != 0:
 		return e
+	case forgot(r):
+		return fd.forgotten(alen, r)
 	case (errno == syscall.EIO || errno == syscall.ETIMEDOUT) && r == nil, errno == syscall.EBUSY:
 		// EBUSY: this copy was shed, but an earlier copy of the same id
 		// (resent after EUNKNOWN or a reconnect) may have committed: an
@@ -1994,7 +2000,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return e
 		}
 		if fd.appendOnly {
-			req.ID = c.k.nextID.Add(1)
+			req.ID, req.First = c.k.nextID.Add(1), c.knownHead()
 		}
 		if mergeFull {
 			req.BaseVer = fd.ver
@@ -2006,6 +2012,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			fd.unk, fd.unkLen = &cp, len(fd.appendBuf)
 			c.logf("publish ino=%d: outcome unknown (no response); will resend request %d", fd.ino, req.ID)
 			return errno
+		}
+		if forgot(r) && fd.appendOnly {
+			return fd.forgotten(len(fd.appendBuf), r)
 		}
 	}
 	if errno == syscall.ESTALE && (req.BaseRoot != "" || (mergeFull && req.BaseVer != 0)) {
@@ -2269,6 +2278,29 @@ func (fd *fileData) dropCached(f cacheFile, off, n int64) {
 	}
 }
 
+// forgot: metad cannot say any more whether it applied the request (wire2.EFORGOT).
+func forgot(r *wire2.Resp) bool { return r != nil && r.Errno == wire2.EFORGOT }
+
+// forgotten: metad cannot say any more whether the append of the first alen
+// pending bytes is in the file. Sent under a new id it could be there twice. So
+// it is reported, and the open files of this inode fail with EIO until they are
+// closed, like those of a lost lease (loss.go). fd.mu held.
+func (fd *fileData) forgotten(alen int, r *wire2.Resp) syscall.Errno {
+	c := fd.c
+	c.reportLoss(0, 0, []lostEntry{{0, wire2.Req{Op: wire2.OAppend, Ino: fd.ino, Size: int64(alen), WallNs: fd.mtime}}},
+		fmt.Sprintf("%d appended bytes, in the file or not: %s", alen, r.Detail))
+	fd.unk = nil
+	fd.markLostLocked()
+	c.mu.Lock()
+	if c.files[fd.ino] == fd {
+		delete(c.files, fd.ino) // the next open reads what is there
+	}
+	delete(c.inodes, fd.ino)
+	c.mu.Unlock()
+	c.notif.content(fd.ino)
+	return syscall.EIO
+}
+
 // resolveUnknown resends the unknown-outcome append publish with its own
 // request id. Committed (then or now): those bytes are in the file, keep only
 // what was appended since. ESTALE: it never committed (a committed request
@@ -2284,8 +2316,12 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	if e != 0 {
 		return e
 	}
+	fd.unk.Since = fd.unk.First
 	r, errno := c.call(*fd.unk)
 	done()
+	if forgot(r) {
+		return fd.forgotten(fd.unkLen, r)
+	}
 	switch errno {
 	case 0: // committed, then or now
 		fd.unk = nil

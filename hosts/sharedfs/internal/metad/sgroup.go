@@ -400,6 +400,11 @@ func (v *Volume) sharedTxn(rtx Tx, os []*sgOp) (any, error) {
 			out.resp, out.after = &pr, false
 			continue
 		}
+		if fr := v.k.forgotten(tx, o.req); fr != nil {
+			fr.At = head()
+			out.resp = fr
+			continue
+		}
 		if o.req.Dl != 0 && time.Now().UnixNano() > o.req.Dl {
 			out.resp = &wire2.Resp{Errno: wire2.ETIMEDOUT, Detail: "client deadline passed: not applied", At: head()}
 			continue

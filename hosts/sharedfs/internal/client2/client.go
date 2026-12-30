@@ -246,6 +246,7 @@ type Client struct {
 	doneStamp string
 	unsettled string        // highest acked stamp a settle gave up on (smu)
 	acked     string        // highest commit stamp metad answered this client with (smu; Head)
+	helloHead string        // the volume's head as the last connection began (smu; knownHead)
 	caught    string        // the stream has applied the log through here (smu; proof.go)
 	evGen     atomic.Uint64 // bumped per applied event: reads that raced one are not cached
 	// fillMu orders cache fills against event application: the applier
@@ -829,6 +830,14 @@ func (c *Client) Head() string {
 	c.smu.Lock()
 	defer c.smu.Unlock()
 	return max(c.acked, c.doneStamp)
+}
+
+// knownHead is the newest log position this client has heard of (wire2.Req.First).
+func (c *Client) knownHead() string {
+	st := c.k.stamp.Load().(string)
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	return max("0", st, c.acked, c.doneStamp, c.helloHead) // "0": before every position
 }
 
 // settle waits until the stream applied the event of our own mutation (and

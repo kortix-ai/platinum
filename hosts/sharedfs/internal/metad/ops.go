@@ -482,6 +482,9 @@ func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, in
 			pr.Stamp = stampHex(prev[:stampLen])
 			return nil, noop(&pr)
 		}
+		if fr := v.k.forgotten(tx, req); fr != nil {
+			return nil, &errnoErr{r: fr}
+		}
 		// the client gave up at Dl: never commit after it (every attempt,
 		// FDB retries included, checks; an attempt that starts before it
 		// commits or aborts within FDB's 5 s transaction limit)
