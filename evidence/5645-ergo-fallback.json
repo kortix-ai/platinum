@@ -64,6 +64,13 @@
    "result": "pass",
    "detail": "inference unit suites 139 pass, 0 fail; inference integration suites 20 pass, 0 fail; tsc --noEmit exit 0",
    "source": "cd apps/api && bun test src/api/inference src/inference; bunx tsc --noEmit"
+  },
+  {
+   "kind": "ci",
+   "commit": "b80dc1787384868c15179293f57a1ac25a901c9f",
+   "result": "pass",
+   "detail": "the PR's full Tests run: 20 of 20 jobs, 29,841 pass, 0 fail, 323 skip",
+   "source": "https://github.com/kortix-ai/platinum/actions/runs/52856258708"
   }
  ],
  "not_measured": [
