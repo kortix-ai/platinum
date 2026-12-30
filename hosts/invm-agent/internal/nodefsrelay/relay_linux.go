@@ -890,7 +890,6 @@ func (r *Relay) Close() error {
 		unix.Unmount(r.target, unix.MNT_DETACH)
 		r.wg.Wait()
 		unix.Close(r.dev)
-		unix.Munmap(r.own.noByte)
 		r.rmu.Lock()
 		r.retained = nil
 		r.rmu.Unlock()

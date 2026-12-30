@@ -2,9 +2,15 @@ package nodefsrelay
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"net"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -321,5 +327,102 @@ func TestWritesWithoutAReadAreNotLookedAt(t *testing.T) {
 	}
 	if st := g.r.Writes(); st.Checked > 1 { // the first: the file was read before
 		t.Errorf("%d writes looked at", st.Checked)
+	}
+}
+
+// The kernel cannot be asked for its page, or keeps it: that is tried again, and
+// a program is not told that its write is done while the page from before it can
+// be read.
+func TestAPageThatIsNotDropped(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	is := func(code uint32) func([]byte) bool {
+		return func(m []byte) bool { return binary.LittleEndian.Uint32(m[4:]) == code }
+	}
+	question, drop := is(notifyRetrieve), is(binary.LittleEndian.Uint32(invalInode(0)[4:]))
+	for _, c := range []struct {
+		name  string
+		which func([]byte) bool
+		err   error // nil: as if it were done
+		times int
+		fails bool
+	}{
+		{"cannot be asked at first", question, unix.ENOMEM, 3, false},
+		{"cannot be asked", question, unix.ENOMEM, 1 << 30, true},
+		{"cannot be told at first", drop, unix.ENOMEM, 3, false},
+		{"keeps the page at first", drop, nil, 3, false},
+		{"keeps the page", drop, nil, 1 << 30, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := newOwnWriteGuest(t, 4096)
+			var n atomic.Int64
+			g.r.own.testNotify = func(m []byte) (error, bool) {
+				if !c.which(m) || n.Add(1) > int64(c.times) {
+					return nil, false
+				}
+				return c.err, true
+			}
+			g.f.hold(true)
+			mine := bytes.Repeat([]byte("n"), 4096)
+			var err error
+			wrote := background(func() { _, err = unix.Pwrite(g.writer, mine, 0) })
+			w := g.f.next(t, opWrite)
+			g.drop(0, 4096)
+			read := background(func() { g.read(g.reader, 0, 4096) })
+			rd := g.f.next(t, opRead)
+			g.f.mu.Lock()
+			old := g.f.at(rd)
+			g.f.held = false
+			g.f.answerRead(rd, old)
+			g.f.answerWrite(w)
+			g.f.mu.Unlock()
+			g.await(read, "the read")
+			g.await(wrote, "the write")
+			if want := map[bool]error{true: unix.EIO}[c.fails]; err != want {
+				t.Errorf("the write: %v, want %v", err, want)
+			}
+			if got := g.read(g.writer, 0, 4096); err == nil && !bytes.Equal(got, mine) {
+				t.Errorf("the write is done, and the program reads %q", got[:8])
+			}
+			if n.Load() < int64(min(c.times, askTries)) {
+				t.Errorf("tried %d times", n.Load())
+			}
+		})
+	}
+}
+
+// Mounts that fail leave no mapping behind.
+func TestAFailedMountKeepsNothing(t *testing.T) {
+	maps := func() int {
+		b, err := os.ReadFile("/proc/self/smaps")
+		if err != nil {
+			t.Skip(err)
+		}
+		n := 0
+		for _, l := range strings.Split(string(b), "\n") {
+			if f := strings.Fields(l); len(f) == 5 && f[1] == "---p" && f[4] == "0" { // anonymous, and not to be read
+				lo, hi, _ := strings.Cut(f[0], "-")
+				a, _ := strconv.ParseUint(lo, 16, 64)
+				z, _ := strconv.ParseUint(hi, 16, 64)
+				if z-a < 1<<20 {
+					n += int(z-a) / pageSize
+				}
+			}
+		}
+		return n
+	}
+	try := func() {
+		if _, err := Mount(Options{Target: t.TempDir(), Dial: func(context.Context) (net.Conn, error) { return nil, unix.ECONNREFUSED }}); err == nil {
+			t.Fatal("mounted without a server")
+		}
+	}
+	try()
+	was := maps()
+	for range 50 {
+		try()
+	}
+	if now := maps(); now >= was+50 {
+		t.Errorf("%d pages before 50 mounts that failed, %d after them", was, now)
 	}
 }
