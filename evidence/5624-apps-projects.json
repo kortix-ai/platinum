@@ -1,0 +1,121 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-projects",
+  "pr": 5624,
+  "commit": "0759107708a0119b6935105364196087f5c46dde",
+  "claim": "Apps that belong together can be put in a project, from the API, the TypeScript SDK, the command line and MCP, and a project with an app in it cannot be deleted.",
+  "metrics": [
+    {
+      "name": "rounds of 20 where putting an app in a project and deleting that project were both taken",
+      "unit": "rounds",
+      "before": 1,
+      "after": 0,
+      "n": 20,
+      "where": "local",
+      "source": "Measured in #5252 on the head it had then: the test that does both at once in apps/api/src/apps/projects.int.test.ts, on a real Postgres. Before: the same code without the lock on the project, where the test stopped at the first such round"
+    },
+    {
+      "name": "live checks of projects that pass: with the API, the command line, the SDK and MCP",
+      "unit": "checks",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "apps.projects, apps.cli_project, apps.sdk_ts_projects and apps.mcp_projects on a control plane of this commit on a build machine, with Postgres and no VM host. Before: the same four with the sources of main b70d1cb6a2, where each failed at its first step"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: POST /v1/apps with a project_id is a 400, not available yet"
+    },
+    {
+      "id": "apps/api/src/apps/projects.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projects.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: 1 of its 7 tests passes"
+    },
+    {
+      "result": "pass",
+      "fails_without_change": true,
+      "id": "verify/giga/checks_apps_projects_cli.py::apps.cli_project",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_project",
+      "without_change": "with the sources of main b70d1cb6a2: pt exits 1, unknown command \"project\""
+    },
+    {
+      "result": "pass",
+      "fails_without_change": true,
+      "id": "verify/giga/checks_apps_projects_sdk.py::apps.sdk_ts_projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_projects",
+      "without_change": "with the sources of main b70d1cb6a2: the script exits 1, for apps.projects is undefined"
+    },
+    {
+      "result": "pass",
+      "fails_without_change": true,
+      "id": "verify/giga/checks_apps_projects_mcp.py::apps.mcp_projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_projects",
+      "without_change": "with the sources of main b70d1cb6a2: the tool app_project_save is not found"
+    },
+    {
+      "result": "pass",
+      "fails_without_change": true,
+      "id": "packages/cli/test/app-project.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app-project.test.ts",
+      "without_change": "with the sources of main b70d1cb6a2: 0 pass, 5 fail"
+    },
+    {
+      "result": "pass",
+      "fails_without_change": true,
+      "id": "packages/sdk-ts/test/apps-projects.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test ./test/apps-projects.test.ts",
+      "without_change": "with the sources of main b70d1cb6a2: 0 pass, 3 fail"
+    },
+    {
+      "result": "pass",
+      "fails_without_change": true,
+      "id": "packages/mcp/test/appProjectTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test ./test/appProjectTools.test.ts",
+      "without_change": "with the sources of main b70d1cb6a2: 0 pass, 4 fail"
+    },
+    {
+      "result": "pass",
+      "fails_without_change": true,
+      "id": "packages/mcp/test/appTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test ./test/appTools.test.ts",
+      "without_change": "with the sources of main b70d1cb6a2: 50 pass, 1 fail, the list of tools"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0759107708a0119b6935105364196087f5c46dde",
+      "result": "pass",
+      "detail": "4 of 4 passed, 45 to 46 s each, of which most is switching Apps on and off. The apps have no source, so no VM runs.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app on a real VM in a project",
+      "why": "being in a project changes nothing about a release, and the build machine has no VM host"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert a commit. Apps keep the project_id they were given, which nothing else reads. No migration."
+}
