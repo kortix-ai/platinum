@@ -31,6 +31,7 @@ import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab, OfOrg } from './_apps/AppsTab';
 import { AppsSubnav } from './_apps/across';
+import { AppKeyApp, AppKeyCan, appScope, appScopeLabel, useKeyApps } from './_apps/app-key';
 import { hashTab } from '@/lib/apps';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
 import { RunnersTab, RunnersSubnav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
@@ -8126,9 +8127,11 @@ const DEFAULT_SCOPE_RESOURCES = [
 ];
 const resourceActions = (r) => (Array.isArray(r?.actions) && r.actions.length ? r.actions : ['read', 'write']);
 // Human label for a scope token: '*' → Full Access, 'sandboxes:*' → sandboxes,
-// 'sandboxes:read' → sandboxes: read.
-function scopeLabel(s) {
+// 'sandboxes:read' → sandboxes: read, 'app:<id>' → app <its name>.
+function scopeLabel(s, apps = null) {
   if (s === '*') return 'Full Access';
+  const app = appScopeLabel(String(s), apps);
+  if (app) return app;
   const [res, act] = String(s).split(':');
   return (!act || act === '*') ? res : `${res}: ${act}`;
 }
@@ -8144,13 +8147,15 @@ function fmtRel(x) {
 
 // Create-API-Key flow — a right Drawer with Name / Expires / Permissions, then a
 // one-time token reveal. Composes Drawer + Field + Segmented + Callout + Badge.
-function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
+function CreateKeyDrawer({ api, resources, apps, onClose, onCreated, preset }) {
   // `preset` ('inference'): one resource at read + write, named after it.
   const [name, setName] = useState(preset || '');
   const [expires, setExpires] = useState('');
-  const [mode, setMode] = useState(preset ? 'custom' : 'full');    // 'full' | 'read' | 'custom'
+  const [mode, setMode] = useState(preset ? 'custom' : 'full');    // 'full' | 'read' | 'custom' | 'app'
   const [matrix, setMatrix] = useState(preset ? { [preset]: 'write' } : {});      // { [resKey]: 'none' | 'read' | 'write' }
   const [extra, setExtra] = useState({});        // { [resKey]: { use: bool } } — actions off the ladder
+  const [app, setApp] = useState(null);          // 'app': the one app the key is bound to, by id
+  const [appRead, setAppRead] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [created, setCreated] = useState(null);
@@ -8164,6 +8169,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
   const scopes = useMemo(() => {
     if (mode === 'full') return ['*'];
     if (mode === 'read') return presetable.map(r => `${r.key}:read`);
+    if (mode === 'app') return app ? [appScope(app, appRead)] : [];
     const out = [];
     for (const r of resources) {
       const lvl = matrix[r.key] || 'none';
@@ -8178,8 +8184,8 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
       if (extra[r.key]?.use && resourceActions(r).includes('use')) out.push(`${r.key}:use`);
     }
     return out;
-  }, [mode, matrix, extra, resources, presetable]);
-  const valid = name.trim() && (mode !== 'custom' || scopes.length > 0);
+  }, [mode, matrix, extra, resources, presetable, app, appRead]);
+  const valid = name.trim() && scopes.length > 0;
 
   const submit = async () => {
     if (!valid || busy) return;
@@ -8209,7 +8215,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
     ),
     h(Field, { label: 'Grants', className: 'mb-0' },
       h('div', { className: 'flex flex-wrap gap-1.5' },
-        (created.scopes || []).map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'blue' }, scopeLabel(s)))),
+        (created.scopes || []).map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'blue' }, scopeLabel(s, apps?.list)))),
     ),
   );
 
@@ -8235,10 +8241,18 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
     h(Field, { label: 'Access', className: 'mb-0' },
       h(Segmented, {
         full: true, value: mode, onChange: setMode, ariaLabel: 'Access level',
-        options: [{ key: 'full', label: 'Full access' }, { key: 'read', label: 'Read-only' }, { key: 'custom', label: 'Custom' }],
+        options: [{ key: 'full', label: 'Full access' }, { key: 'read', label: 'Read-only' }, { key: 'custom', label: 'Custom' }, ...(apps ? [{ key: 'app', label: 'One app' }] : [])],
       }),
       mode === 'full' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Everything — read and write on all resources, the same reach as your own session.'),
       mode === 'read' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Read every resource except secrets, change nothing. Good for dashboards, monitors, and CI checks.'),
+      mode === 'app' && h('div', { className: 'mt-3 space-y-3' },
+        h(AppKeyApp, { apps, value: app, onChange: setApp }),
+        h(Segmented, {
+          full: true, value: appRead ? 'read' : 'write', onChange: v => setAppRead(v === 'read'), ariaLabel: 'What the key may do with the app',
+          options: [{ key: 'write', label: 'Deploy and change' }, { key: 'read', label: 'Read' }],
+        }),
+        h(AppKeyCan, { readOnly: appRead }),
+      ),
       mode === 'custom' && h('div', { className: 'mt-3 space-y-2' },
         resources.map(r => h(UiFrame, { key: r.key, className: 'p-3 bg-zinc-950/40' },
           h('div', { className: 'flex items-baseline justify-between gap-2 mb-2' },
@@ -8291,6 +8305,8 @@ function ApiKeys({ api, me, authedAt }) {
     if (preset) { setKeyPreset(preset); setDrawerOpen(true); }
   }, []);
   const [tab, setTab] = useState('active');   // 'active' | 'revoked'
+  // A key can be bound to one of these, and is shown with its name.
+  const withApps = !!me?.features?.appsEnabled, apps = useKeyApps(api, withApps, authedAt);
 
   const refreshKeys = useCallback(() => {
     api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
@@ -8371,7 +8387,7 @@ function ApiKeys({ api, me, authedAt }) {
               h('td', null,
                 // Every scope stays on screen (wrapping), never behind a hover-only "+N": touch and keyboard read it too.
                 h('div', { className: 'flex flex-wrap items-center gap-1.5' },
-                  scopes.map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'neutral' }, scopeLabel(s))))),
+                  scopes.map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'neutral' }, scopeLabel(s, apps.list))))),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap', title: k.createdAt || '' }, fmtDay(k.createdAt)),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' },
                 k.revokedAt ? fmtDay(k.revokedAt) : k.lastUsedAt ? fmtRel(k.lastUsedAt) : 'never'),
@@ -8385,7 +8401,7 @@ function ApiKeys({ api, me, authedAt }) {
     ),
     keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
 
-    drawerOpen && h(CreateKeyDrawer, { api, resources, preset: keyPreset, onClose: () => { setDrawerOpen(false); setKeyPreset(null); }, onCreated: refreshKeys }),
+    drawerOpen && h(CreateKeyDrawer, { api, resources, apps: withApps ? apps : null, preset: keyPreset, onClose: () => { setDrawerOpen(false); setKeyPreset(null); }, onCreated: refreshKeys }),
   );
 }
 
