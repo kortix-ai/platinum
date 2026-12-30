@@ -233,7 +233,7 @@ describe('the host side', () => {
     // host DOES report was stripped, then read as "not owned" → live VM reaped.
     const i = HOSTS_API.indexOf('let phantoms');
     expect(i).toBeGreaterThan(-1);
-    const block = HOSTS_API.slice(i, i + 600);
+    const block = HOSTS_API.slice(i).split('await db.execute(')[0]!; // up to its query, however long
     expect(block).toContain('/^sbx_[A-Za-z0-9_-]+$/');
     expect(block).not.toContain('/^sbx_[A-Z0-9]+$/');
   });
