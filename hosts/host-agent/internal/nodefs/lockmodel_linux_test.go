@@ -358,7 +358,7 @@ func (m *lockModel) away(w0 *world, gi int, name string, step func(bool, int, fu
 				})
 			}, "%s's locks are taken back", name)
 		}
-		step(true, gi, func(w *world) { w.lose(gi) }, "%s's locks are not to be had", name)
+		step(free, gi, func(w *world) { w.lose(gi) }, "%s's locks are not to be had", name) // surely, if they are not free
 	case 3:
 		if g0.asleep || !mayChange || c0.unsaved() && c0.ver < w0.ver {
 			return
@@ -391,13 +391,19 @@ func (w *world) free(gi int, to int8) {
 	}
 }
 
-// lose: the handles of guest gi that a lock was let go under answer EIO.
+// lose: the handles of guest gi that a lock was let go under answer EIO. A write
+// that is refused takes its page along. Others in the sandbox may see it until
+// then, as with every write that fails: that is not looked at.
 func (w *world) lose(gi int) {
+	g := &w.g[gi]
 	for i := gi * 2; i < gi*2+2; i++ {
-		w.p[i].lost = w.p[i].lost || w.p[i].keeps()
+		p := &w.p[i]
+		if p.lost = p.lost || p.keeps(); p.lost && p.r == rWrite && p.at == atGuest && g.page == present {
+			g.page, g.val = noPage, [cells]int8{}
+		}
 	}
 	w.free(gi, 0)
-	w.g[gi].away, w.g[gi].changed = 0, false
+	g.away, g.changed = 0, false
 }
 
 // suspend: the host fds of guest gi close.
@@ -583,8 +589,8 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 	if p0.r == rNone { // the program itself
 		switch p0.pc {
 		case pIdle:
-			if p0.left == 0 {
-				return
+			if p0.left == 0 || p0.lost {
+				return // done, or it will get nothing but errors
 			}
 			for c := range int8(cells) {
 				if c == p0.cell || m.randomCells {
@@ -875,7 +881,7 @@ func (m *lockModel) program(w0 *world, i int, step func(bool, int, func(*world),
 // numbers must be right.
 func (m *lockModel) over(w *world) bool {
 	for i := range w.p {
-		if p := &w.p[i]; p.pc != pDead && (p.left > 0 || p.pc != pIdle) {
+		if p := &w.p[i]; p.pc != pDead && (p.left > 0 && !p.lost || p.pc != pIdle) {
 			return false
 		}
 	}
@@ -1153,7 +1159,7 @@ func TestLockModelEveryOrder(t *testing.T) {
 		{"one host", false, lockModel{programs: 3, places: 1, adds: 1, oneHost: true}},
 		{"files move", false, lockModel{programs: 2, places: 1, adds: 2, moves: 1, sameCell: true}},
 		{"files move, three programs", true, lockModel{programs: 3, places: 1, adds: 1, moves: 1}},
-		{"files move, a lease", true, lockModel{programs: 3, places: 1, adds: 1, moves: 1, leases: 1}},
+		{"files move, a lease", true, lockModel{programs: 2, places: 1, adds: 2, moves: 1, leases: 1}},
 		{"files move, a long cut", true, lockModel{programs: 2, places: 1, adds: 2, moves: 1, cuts: 1, naps: 1, sameCell: true}},
 		{"files move, one host", true, lockModel{programs: 3, places: 1, adds: 1, moves: 1, oneHost: true}},
 		{"a long cut, two numbers", true, lockModel{programs: 3, places: 1, adds: 1, cuts: 1, naps: 1}},
