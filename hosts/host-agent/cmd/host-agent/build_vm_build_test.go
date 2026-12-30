@@ -15,9 +15,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -428,7 +430,7 @@ func TestOnlyTheBuildsWorkIsProgressInTheGuest(t *testing.T) {
 		t.Skip("needs /proc")
 	}
 	defer func() { inBuildVM = nil; forgetBuildProgress("tpl_g") }()
-	inBuildVM = &buildVMGuest{init: os.Getpid(), notBuild: map[int]bool{os.Getpid(): true}}
+	inBuildVM = &buildVMGuest{init: os.Getppid()}
 	burn := func() {
 		for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); {
 		}
@@ -443,6 +445,35 @@ func TestOnlyTheBuildsWorkIsProgressInTheGuest(t *testing.T) {
 	if burn(); buildMadeProgress("tpl_g") {
 		t.Error("what this agent does is the build's work")
 	}
+
+	// One of the VM's services, and a container: neither is this process's child.
+	dir := t.TempDir()
+	alone := func(name string) {
+		pid, err := exec.Command("sh", "-c", `cp "$(command -v sh)" "$0" && { setsid "$0" -c "while :; do :; done" >&- 2>&- & echo $!; }`, filepath.Join(dir, name)).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(string(pid)))
+		t.Cleanup(func() { _ = syscall.Kill(n, syscall.SIGKILL) })
+		if time.Sleep(200 * time.Millisecond); n == 0 || readPPID(n) == os.Getpid() {
+			t.Fatalf("%s: %d is this process's child", name, n)
+		}
+		inBuildVM.init = readPPID(n)
+	}
+	alone("pt-guard")
+	buildMadeProgress("tpl_g")
+	if time.Sleep(200 * time.Millisecond); buildMadeProgress("tpl_g") {
+		t.Error("what a service of the VM does is the build's work")
+	}
+	alone("conmon")
+	buildMadeProgress("tpl_g")
+	if time.Sleep(200 * time.Millisecond); !buildMadeProgress("tpl_g") {
+		t.Error("a container that works is a build that hangs")
+	}
+	forgetBuildProgress("tpl_g")
+	inBuildVM.init = -1
+	buildMadeProgress("tpl_g")
+
 	busy := exec.Command("sh", "-c", "while :; do :; done")
 	if err := busy.Start(); err != nil {
 		t.Fatal(err)

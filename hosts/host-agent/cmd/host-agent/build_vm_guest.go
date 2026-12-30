@@ -29,10 +29,25 @@ const buildVMSubcommand = "build-in-vm"
 type buildVMGuest struct {
 	say    func(buildVMSays)
 	memory string // a directory that is never on a disk
-	// The processes that were there before the build: this one, and the in-VM agent, which
-	// works each time the host asks for the log. What they do is not the build's work.
-	notBuild map[int]bool
-	init     int // what the containers of a build are children of
+	init   int    // the VM's first process
+}
+
+// started is what runs for the build: what this process started, and the containers podman
+// let go of, which are init's children then. The VM's own services are not the build's
+// work, nor is the in-VM agent, which works each time the host asks for the log.
+func (g *buildVMGuest) started() (roots []int) {
+	all, _ := os.ReadDir("/proc")
+	for _, e := range all {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		comm, _ := os.ReadFile(filepath.Join("/proc", e.Name(), "comm"))
+		if parent := readPPID(pid); parent == os.Getpid() || parent == g.init && string(comm) == "conmon\n" {
+			roots = append(roots, pid)
+		}
+	}
+	return roots
 }
 
 var inBuildVM *buildVMGuest
@@ -100,10 +115,7 @@ func buildInGuest(stdin io.Reader, stdout io.Writer) (logs string, err error) {
 	}
 	out := json.NewEncoder(stdout)
 	var one sync.Mutex // line at a time
-	inBuildVM = &buildVMGuest{say: func(s buildVMSays) { one.Lock(); defer one.Unlock(); _ = out.Encode(s) }, memory: "/run/pt-build", notBuild: map[int]bool{}, init: 1}
-	for _, pid := range descendantPIDs(inBuildVM.init) {
-		inBuildVM.notBuild[pid] = true
-	}
+	inBuildVM = &buildVMGuest{say: func(s buildVMSays) { one.Lock(); defer one.Unlock(); _ = out.Encode(s) }, memory: "/run/pt-build", init: 1}
 	if err := prepareBuildGuest(inBuildVM.memory); err != nil {
 		return "", fmt.Errorf("build VM: %w", err)
 	}
