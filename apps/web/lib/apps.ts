@@ -36,7 +36,7 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
-  port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  port: number; healthPath?: string | null; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
   /** How many VMs it is to run on, each of that size. */
   replicas?: number;
   /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
@@ -61,6 +61,8 @@ export type App = {
   release_cmd?: string[] | null;
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
+  /** Run in the app to see whether it is well, in place of `healthPath`. null: none. With neither it is well while its program runs. An API that cannot set it leaves it out. */
+  health_cmd?: string[] | null;
   /** Its ports beside `port`, by name, at most one, and the address of each. An API that cannot set one leaves them out. */
   ports?: Record<string, number>; port_urls?: Record<string, string>;
   /** The VMs that serve it now. `detail`: why one is unhealthy, which can be what the app printed. An older API leaves either out. */
@@ -412,6 +414,12 @@ export function cmdWords(line: string): string[] | null {
   const text = line.trim(), words = text.split(/[ \t]+/);
   if (!text) return null;
   return words.length <= 64 && !words[0].includes('=') && words.every((w) => PLAIN_WORD.test(w)) ? words : ['sh', '-c', text];
+}
+/** What says that the app is well, in a word or two, and what is wrong when it does not. */
+export function healthOf(a: Pick<App, 'port' | 'healthPath' | 'health_cmd'>): { by: 'cmd' | 'program' | 'http'; ask: string; fails: string } {
+  if (a.health_cmd?.length) return { by: 'cmd', ask: cmdLine(a.health_cmd), fails: 'does not exit 0.' };
+  if (a.healthPath === null) return { by: 'program', ask: 'Its program runs', fails: 'The program ended. It is started again, with longer waits in between.' };
+  return { by: 'http', ask: `:${a.port}${a.healthPath || '/'}`, fails: 'does not answer 2xx or 3xx.' };
 }
 export const cmdProblem = (what: string, line: string): string | null => (line.trim().length > 4096 ? `Keep the ${what} command under 4,096 characters.` : null);
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */

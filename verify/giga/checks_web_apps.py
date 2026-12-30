@@ -27,6 +27,7 @@ MARKERS = (
     "Create deploy hook",
     "Release command",
     "Start command",
+    "Health command",
     '"Use port "',
     "Whoever can open the app can open this address too.",
     "Search everything kept",

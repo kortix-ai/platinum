@@ -289,6 +289,31 @@ test('an app with no address says so: nothing to open, no sleep to set, no domai
   });
 });
 
+test('how an app is asked whether it is well: a command, or whether its program runs, for one that nobody opens', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', health_cmd: null };
+  const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, ...(body.health_cmd !== undefined ? { health_cmd: body.health_cmd } : {}), ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}) }; return { ...now, redeploy_queued: false }; };
+  await mount({ get: reads(() => now), patch }, page('settings'), async ({ node, press, type }) => {
+    await type('Health path', ''); await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { health_path: null });
+    const cmd = node.querySelector('textarea[aria-label="Health command"]');
+    await act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(cmd), 'value')!.set!.call(cmd, 'pg_isready -q'); cmd.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { health_cmd: ['pg_isready', '-q'] }, 'and the path is not sent again');
+  });
+  const shows = (app: Partial<App>, ...says: RegExp[]) => mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? { ...now, state: 'degraded', currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live' }], ...app } : p.includes('/metrics') ? { points: [] } : []) },
+    <AppPage route={{ page: 'app', id: 'app_1', tab: 'overview' }} />, async ({ text }) => { for (const s of says) assert.match(text(), s); });
+  await shows({ healthPath: null, health_cmd: null }, /Its program runs/, /The program is not running/);
+  await shows({ healthPath: null, health_cmd: ['pg_isready', '-q'] }, /pg_isready -q does not exit 0/);
+  await shows({ healthPath: '/up', health_cmd: null }, /:80\/up/, /\/up on port 80 does not answer 2xx or 3xx/);
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    await press(/^Docker image$/); await type('Image', 'postgres:17'); await press(/^No address$/);
+    assert.doesNotMatch(text(), /Health path/);
+    await deploy(); await type('Health command', 'pg_isready -q'); await deploy(); await press(/^Public$/); await deploy();
+    assert.deepEqual(sent.map((b) => [b.port, b.health_path, b.health_cmd]), [[undefined, undefined, undefined], [undefined, undefined, ['pg_isready', '-q']], [8080, '/', undefined]]);
+  });
+});
+
 const dom = (status: AppCustomDomain['status'], more: Partial<AppCustomDomain> = {}): AppCustomDomain => ({
   id: 'dom_1', hostname: 'www.shop.dev', status, verified_at: null, created_at: '2026-12-01T00:00:00Z', failing_since: null, reason: null,
   dns_instructions: { txt: { type: 'TXT', host: '_platinum-verify.www.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'www.shop.dev', target: 'shop.apps.test' }, is_apex: false, apex_note: null }, ...more,
