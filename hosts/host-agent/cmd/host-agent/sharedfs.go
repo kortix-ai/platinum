@@ -48,6 +48,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
@@ -279,7 +281,8 @@ const sharedfsMountRecheck = 100 * time.Millisecond
 // client restarts in the same slot (same id
 // and cache, so it replays the dead process's journal), then the hub's
 // sessions on that root are moved onto the new mount so guests see the
-// volume again without restarting.
+// volume again without restarting (sharedfsReattach). A dead client's process
+// that is slow to go is waited for, for sharedfsGoneWait, without sharedfsMu.
 func sharedfsStart(volumeID string, now bool) error {
 	return sharedfsStartCred(volumeID, now, false)
 }
@@ -290,6 +293,15 @@ func sharedfsStart(volumeID string, now bool) error {
 // Without it a client starts with no file, as it does while the control
 // plane issues none (sharedfsRenewCreds: clients run without one).
 func sharedfsStartCred(volumeID string, now, needCred bool) error {
+	for t0 := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		err := sharedfsTryStart(volumeID, now, needCred)
+		if !errors.Is(err, errSharedfsGoing) || time.Since(t0) > sharedfsGoneWait {
+			return err
+		}
+	}
+}
+
+func sharedfsTryStart(volumeID string, now, needCred bool) error {
 	sharedfsMu.Lock()
 	defer sharedfsMu.Unlock()
 	slot := sharedfsCurrent(volumeID)
@@ -297,6 +309,7 @@ func sharedfsStartCred(volumeID string, now, needCred bool) error {
 	dying := sharedfsDying(volumeID, slot)
 	if dying == 0 && sharedfsSlotAlive(volumeID, slot) > 0 {
 		sharedfsNoteServing(volumeID)
+		sharedfsNoteServed(volumeID, slot)
 		return nil
 	}
 	mounted := sharedfsMounted(root)
@@ -312,10 +325,10 @@ func sharedfsStartCred(volumeID string, now, needCred bool) error {
 	}
 	dead := false
 	if mounted || dying > 0 {
-		log.Printf("[host-agent] sharedfs: the client of %s in slot %s died (still ending: pid %d) and nobody serves its mount %s: detaching it and restarting the client", volumeID, slot, dying, root)
-		if err := sharedfsTakeDown(volumeID, slot); err != nil {
+		if err := sharedfsTakeDown(volumeID, slot, 0); err != nil {
 			return err
 		}
+		log.Printf("[host-agent] sharedfs: the client of %s in slot %s died and nobody served its mount %s: detached it, restarting the client", volumeID, slot, root)
 		dead = mounted
 	}
 	b := sharedfsBackoffs[volumeID]
@@ -339,13 +352,11 @@ func sharedfsStartCred(volumeID string, now, needCred bool) error {
 	}
 	b.unmounted, b.next = true, time.Now().Add(sharedfsBackoffDelay(b.fails))
 	sharedfsNoteStart(volumeID)
-	if dead {
-		sharedfsReattaching.Add(1)
-		go func() {
-			defer sharedfsReattaching.Done()
-			sharedfsReattach(volumeID, slot)
-		}()
-	}
+	sharedfsReattaching.Add(1)
+	go func() {
+		defer sharedfsReattaching.Done()
+		sharedfsReattach(volumeID, slot, dead)
+	}()
 	return nil
 }
 
@@ -389,18 +400,62 @@ func sharedfsDeadMount(path string) bool {
 	return answered && (errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ECONNABORTED))
 }
 
-// sharedfsReattach moves the hub's sessions of a slot whose client died
-// onto the slot's new mount (same path): their root fds still point at the
-// dead mount, so every guest op would keep failing with ENOTCONN.
-func sharedfsReattach(volumeID, slot string) {
-	if err := sharedfsWaitServing(volumeID, slot); err != nil {
-		log.Printf("[host-agent] sharedfs: restarted client of %s in slot %s: %v (guests reattach at the next restart)", volumeID, slot, err)
+// sharedfsBehind reports whether sessions of the volume are served from
+// another mount than the one at its slot's root: from a dead client's, so every
+// guest op fails with ENOTCONN. The volume daemon says which mounts they are
+// on, so it does not matter which start, or which agent, left them behind; for
+// one that does not say (known false) only the start that replaced the client
+// knows.
+func sharedfsBehind(st vold.ShareStatus, volumeID, slot string) (behind, known bool) {
+	conn := sharedfsMountAt(sharedfsSlotRoot(volumeID, slot)).conn
+	for _, r := range st.Roots {
+		if r.Root == sharedfsSlotRoot(volumeID, sharedfsSlotA) || r.Root == sharedfsSlotRoot(volumeID, sharedfsSlotB) {
+			behind = behind || conn != "" && strconv.Itoa(int(unix.Minor(r.Dev))) != conn
+		}
+	}
+	return behind, st.Sessions == 0 || len(st.Roots) > 0
+}
+
+// sharedfsReattachingBehind: the volumes sharedfsReattachBehind is at.
+var sharedfsReattachingBehind sync.Map
+
+// sharedfsReattachBehind moves the sessions that an earlier start left behind:
+// its client ended before it mounted, or its agent did, or the move failed.
+func sharedfsReattachBehind(want map[string]bool) {
+	c := volClient()
+	if c == nil || len(want) == 0 {
 		return
 	}
-	sharedfsMu.Lock()
-	defer sharedfsMu.Unlock()
-	if sharedfsCurrent(volumeID) != slot {
-		return // a handover moved the sessions meanwhile
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := c.ShareStatus(ctx)
+	if err != nil {
+		return // the next look
+	}
+	for v := range want {
+		slot := sharedfsCurrent(v)
+		if behind, _ := sharedfsBehind(st, v, slot); !behind {
+			continue
+		}
+		if _, ok := sharedfsReattachingBehind.LoadOrStore(v, true); ok {
+			continue // the one of an earlier look still waits for the client
+		}
+		sharedfsReattaching.Add(1)
+		go func() {
+			defer sharedfsReattaching.Done()
+			defer sharedfsReattachingBehind.Delete(v)
+			sharedfsReattach(v, slot, false)
+		}()
+	}
+}
+
+// sharedfsReattach waits until the client started in the slot serves, and moves
+// the hub's sessions of the volume that are behind (sharedfsBehind) onto its
+// mount. replaced: it took a dead client's place.
+func sharedfsReattach(volumeID, slot string, replaced bool) {
+	if err := sharedfsWaitServing(volumeID, slot); err != nil {
+		log.Printf("[host-agent] sharedfs: started client of %s in slot %s: %v (its guests are attached once one serves)", volumeID, slot, err)
+		return
 	}
 	c := volClient()
 	if c == nil {
@@ -408,10 +463,26 @@ func sharedfsReattach(volumeID, slot string) {
 	}
 	root := sharedfsSlotRoot(volumeID, slot)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	needed := func() bool {
+		st, err := c.ShareStatus(ctx)
+		if err != nil {
+			return replaced
+		}
+		behind, known := sharedfsBehind(st, volumeID, slot)
+		return behind || replaced && !known
+	}
+	if !needed() {
+		return // as of a first start: sharedfsMu is not for that
+	}
+	sharedfsMu.Lock()
+	defer sharedfsMu.Unlock()
+	if sharedfsCurrent(volumeID) != slot || !needed() {
+		return // a handover, or another one of these, moved the sessions meanwhile
+	}
 	stats, err := c.ShareReroot(ctx, vold.ShareRerootReq{From: root, To: root, WaitMs: 10_000})
-	cancel()
 	if err != nil {
-		log.Printf("[host-agent] sharedfs: reattach the guests of %s to the restarted client: %v", volumeID, err)
+		log.Printf("[host-agent] sharedfs: reattach the guests of %s to the restarted client: %v (tried again at the next reconcile)", volumeID, err)
 		return
 	}
 	log.Printf("[host-agent] sharedfs: reattached the guests of %s to the restarted client in slot %s: %d sessions, %d open files (%d kept on the dead mount), %d directories",
@@ -547,11 +618,11 @@ func sharedfsStopLocked(volumeID string) {
 			}
 		}
 		// The client unmounts on SIGTERM; a killed one leaves the mount.
-		if err := sharedfsTakeDown(volumeID, slot); err != nil {
+		if err := sharedfsTakeDown(volumeID, slot, sharedfsHeldWait); err != nil {
 			log.Printf("[host-agent] sharedfs: stop the client of %s: %v (tried again at the next reconcile)", volumeID, err)
 			continue
 		}
-		_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
+		sharedfsForgetSlot(volumeID, slot)
 	}
 	_ = os.Remove(sharedfsCredFile(volumeID)) // not renewed any more (sharedfs_cred.go)
 	sharedfsForgetRefusal(volumeID)
@@ -560,6 +631,12 @@ func sharedfsStopLocked(volumeID string) {
 	delete(sharedfsIdleSince, volumeID)
 	sharedfsNoteStopped(volumeID)
 	log.Printf("[host-agent] sharedfs: stopped the client of %s", volumeID)
+}
+
+// sharedfsForgetSlot: the slot has no client any more.
+func sharedfsForgetSlot(volumeID, slot string) {
+	_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
+	_ = os.Remove(sharedfsServedFile(volumeID, slot))
 }
 
 // sharedfsWanted is the shared volumes any attachment on this host names.
@@ -637,6 +714,7 @@ func sharedfsReconcile() {
 		vols = append(vols, v)
 	}
 	sharedfsRenewCreds(vols, false) // those due for renewal, in one call
+	var dying sync.WaitGroup
 	for v := range want {
 		refused := sharedfsRefused(v) && sharedfsBinTakesCred()
 		sharedfsMu.Lock()
@@ -653,12 +731,21 @@ func sharedfsReconcile() {
 			}
 			continue
 		}
-		if err := sharedfsStart(v, false); err != nil {
-			log.Printf("[host-agent] sharedfs: %v", err)
-			continue
+		look := func() {
+			if err := sharedfsStart(v, false); err != nil {
+				log.Printf("[host-agent] sharedfs: %v", err)
+				return
+			}
+			sharedfsHandoverIfStale(v)
 		}
-		sharedfsHandoverIfStale(v)
+		if sharedfsDying(v, sharedfsCurrent(v)) != 0 {
+			dying.Go(look) // it may have to wait: beside the others
+		} else {
+			look()
+		}
 	}
+	dying.Wait()
+	sharedfsReattachBehind(want)
 	sharedfsMeasure(want)
 }
 

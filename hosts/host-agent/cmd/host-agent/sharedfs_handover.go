@@ -255,7 +255,7 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 		}
 		log.Printf("[host-agent] sharedfs: handover of %s: taking over with the client already mounted in slot %s (pid %d)", volumeID, next, newPid)
 	} else {
-		if err := sharedfsTakeDown(volumeID, next); err != nil { // a dead client's leftover
+		if err := sharedfsTakeDown(volumeID, next, sharedfsHeldWait); err != nil { // a dead client's leftover
 			sharedfsHandoverFail(volumeID, sum)
 			return err
 		}
@@ -319,18 +319,13 @@ func sharedfsWaitServing(volumeID, slot string) error {
 	defer w.close()
 	for {
 		if sharedfsMounted(root) {
-			done := make(chan error, 1)
-			go func() {
-				var st syscall.Statfs_t
-				done <- syscall.Statfs(root, &st)
-			}()
-			select {
-			case err := <-done:
-				if err == nil {
-					return nil
-				}
-			case <-time.After(time.Until(deadline)):
+			err, answered, _ := sharedfsAsk(root, time.Until(deadline))
+			if !answered {
 				return fmt.Errorf("its mount %s does not answer", root)
+			}
+			if err == nil {
+				sharedfsNoteServed(volumeID, slot)
+				return nil
 			}
 		}
 		if sharedfsSlotAlive(volumeID, slot) == 0 {
@@ -357,11 +352,11 @@ func sharedfsAbandonSlot(volumeID, slot string) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}
-	if err := sharedfsTakeDown(volumeID, slot); err != nil {
+	if err := sharedfsTakeDown(volumeID, slot, sharedfsHeldWait); err != nil {
 		log.Printf("[host-agent] sharedfs: abandon slot %s of %s: %v (tried again when the slot is used)", slot, volumeID, err)
 		return
 	}
-	_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
+	sharedfsForgetSlot(volumeID, slot)
 }
 
 func sharedfsHandoverFail(volumeID, sum string) {
@@ -381,10 +376,10 @@ func sharedfsWatchRetire(volumeID, slot string, pid int) {
 				volumeID, slot, pid, time.Since(t0).Round(time.Millisecond))
 			sharedfsMu.Lock()
 			if sharedfsSlotAlive(volumeID, slot) == 0 && sharedfsCurrent(volumeID) != slot {
-				if err := sharedfsTakeDown(volumeID, slot); err != nil {
+				if err := sharedfsTakeDown(volumeID, slot, sharedfsHeldWait); err != nil {
 					log.Printf("[host-agent] sharedfs: the old client of %s: %v (tried again when the slot is used)", volumeID, err)
 				} else {
-					_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
+					sharedfsForgetSlot(volumeID, slot)
 				}
 			}
 			sharedfsMu.Unlock()

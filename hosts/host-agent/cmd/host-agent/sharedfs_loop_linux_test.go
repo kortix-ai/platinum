@@ -95,6 +95,7 @@ func sharedfsLoopRig(t *testing.T, withCred bool, mode string) {
 		for _, v := range sharedfsRunning() {
 			sharedfsStop(v)
 		}
+		sharedfsReattaching.Wait() // they read what is put back below
 		reset()
 		volClientMu.Lock()
 		volClientV = prevC

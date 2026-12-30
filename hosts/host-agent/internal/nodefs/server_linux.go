@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1079,6 +1081,23 @@ func (h *Hub) Sessions() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.sessions)
+}
+
+// RootMount is a mount that sessions of the share root Root are served from.
+type RootMount struct {
+	Root string `json:"root"`
+	Dev  uint64 `json:"dev"`
+}
+
+// RootMounts is each of them once.
+func (h *Hub) RootMounts() []RootMount {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := map[RootMount]bool{}
+	for _, s := range h.sessions {
+		seen[RootMount{s.groupKey, s.rootp.Load().dev}] = true
+	}
+	return slices.Collect(maps.Keys(seen))
 }
 
 // ErrTooManySessions refuses a new session of a peer that holds

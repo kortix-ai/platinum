@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -190,16 +191,38 @@ func fakeClients(t *testing.T) func(vol string) *exec.Cmd {
 	if err := os.WriteFile(sharedfsBin, b, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return func(vol string) *exec.Cmd {
-		c := exec.Command(sharedfsBin, "mount", "x")
-		c.Env = append(os.Environ(), "PT_TEST_FAKE_SHAREDFS=sleep")
-		if err := c.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { c.Process.Kill(); c.Wait() })
-		os.WriteFile(sharedfsSlotPidFile(vol, sharedfsSlotA), []byte(strconv.Itoa(c.Process.Pid)), 0o600)
-		return c
+	return func(vol string) *exec.Cmd { return fakeClient(t, vol) }
+}
+
+// fakeClient has the volume's slot a, and has mounted what is there.
+func fakeClient(t *testing.T, vol string) *exec.Cmd {
+	t.Helper()
+	c := exec.Command(sharedfsBin, "mount", "x")
+	c.Env = append(os.Environ(), "PT_TEST_FAKE_SHAREDFS=sleep")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { c.Process.Kill(); c.Wait() })
+	os.WriteFile(sharedfsSlotPidFile(vol, sharedfsSlotA), []byte(strconv.Itoa(c.Process.Pid)), 0o600)
+	sharedfsNoteServed(vol, sharedfsSlotA)
+	return c
+}
+
+// killed kills c, which stays: nobody reaps it.
+func killed(t *testing.T, vol string, c *exec.Cmd) {
+	t.Helper()
+	c.Process.Kill()
+	for i := 0; sharedfsDying(vol, sharedfsSlotA) != c.Process.Pid; i++ {
+		if i > 200 {
+			t.Fatalf("the killed client %d is not taken for a dying one", c.Process.Pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func waits(root string) bool {
+	_, answered, _ := sharedfsAsk(root, 200*time.Millisecond)
+	return !answered
 }
 
 // A client that ends by itself while its mount is taken down: that is no
@@ -211,15 +234,12 @@ func TestSharedfsTakesDownTheMountOfAClientThatGoes(t *testing.T) {
 		root := sharedfsSlotRoot(vol, sharedfsSlotA)
 		silentMount(t, root)
 		c := client(vol)
-		c.Process.Kill()
-		for sharedfsDying(vol, sharedfsSlotA) == 0 {
-			time.Sleep(time.Millisecond)
-		}
+		killed(t, vol, c)
 		go func() {
 			time.Sleep(time.Duration(i) * 20 * time.Microsecond)
 			c.Process.Wait() // from here on it is gone
 		}()
-		if err := sharedfsTakeDown(vol, sharedfsSlotA); err != nil {
+		if err := sharedfsTakeDown(vol, sharedfsSlotA, sharedfsGoneWait); err != nil {
 			t.Errorf("try %d: %v", i, err)
 		}
 		if sharedfsMountAt(root).id != "" {
@@ -240,7 +260,6 @@ func TestSharedfsAbortsOnlyTheDeadClientsMount(t *testing.T) {
 		}
 		return root
 	}
-	waits := func(root string) bool { _, answered, _ := sharedfsAsk(root, 200*time.Millisecond); return !answered }
 
 	root, other := silent("vol_dead"), silent("vol_other")
 	dead := client("vol_dead")
@@ -248,22 +267,20 @@ func TestSharedfsAbortsOnlyTheDeadClientsMount(t *testing.T) {
 	if pid := sharedfsDying("vol_dead", sharedfsSlotA); pid != 0 {
 		t.Fatalf("the client %d runs and is taken for a dead one", pid)
 	}
-	dead.Process.Kill()
-	pid := 0
-	for i := 0; pid == 0 && i < 200; i++ {
-		time.Sleep(10 * time.Millisecond)
-		pid = sharedfsDying("vol_dead", sharedfsSlotA)
-	}
-	if pid != dead.Process.Pid {
-		t.Fatalf("dying = %d, want the killed client %d", pid, dead.Process.Pid)
-	}
+	killed(t, "vol_dead", dead)
+	pid := dead.Process.Pid
 
-	pidFile := sharedfsSlotPidFile("vol_dead", sharedfsSlotA)
+	pidFile, noted := sharedfsSlotPidFile("vol_dead", sharedfsSlotA), sharedfsServedFile("vol_dead", sharedfsSlotA)
+	was, err := os.ReadFile(noted)
+	if err != nil {
+		t.Fatal(err)
+	}
 	next := client("vol_dead") // a newer client has the slot now
 	if err := sharedfsAbort("vol_dead", sharedfsSlotA, pid); err == nil || !waits(root) {
 		t.Fatalf("aborted the mount of a slot that a newer client (pid %d) has: %v", next.Process.Pid, err)
 	}
 	os.WriteFile(pidFile, []byte(strconv.Itoa(pid)), 0o600)
+	os.WriteFile(noted, was, 0o600)
 	if err := unix.Mount("over", root, "tmpfs", 0, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +297,7 @@ func TestSharedfsAbortsOnlyTheDeadClientsMount(t *testing.T) {
 		}
 		dead.Process.Wait() // not Cmd.Wait: that is the cleanup's
 	}()
-	if err := sharedfsTakeDown("vol_dead", sharedfsSlotA); err != nil {
+	if err := sharedfsTakeDown("vol_dead", sharedfsSlotA, sharedfsGoneWait); err != nil {
 		t.Fatal(err)
 	}
 	if sharedfsMountAt(root).id != "" {
@@ -288,6 +305,69 @@ func TestSharedfsAbortsOnlyTheDeadClientsMount(t *testing.T) {
 	}
 	if !waits(other) {
 		t.Fatal("the other volume's mount was aborted")
+	}
+}
+
+// A client dies and its process stays. Its mount is gone, and at its path is
+// another one: the slot still names the dead client, and that is no proof that
+// the mount there is its.
+func TestSharedfsLeavesANewerMountAlone(t *testing.T) {
+	const vol = "vol_newer"
+	client := fakeClients(t)
+	root := sharedfsSlotRoot(vol, sharedfsSlotA)
+	silentMount(t, root)
+	dead := client(vol)
+	killed(t, vol, dead)
+	if err := unix.Unmount(root, unix.MNT_DETACH); err != nil {
+		t.Fatal(err)
+	}
+	silentMount(t, root)
+	if !waits(root) {
+		t.Fatal("the silent mount answers")
+	}
+	if err := sharedfsTakeDown(vol, sharedfsSlotA, 100*time.Millisecond); !errors.Is(err, errSharedfsGoing) {
+		t.Errorf("took it down: %v", err)
+	}
+	if !waits(root) || sharedfsMountAt(root).id == "" {
+		t.Error("ended a mount that the dead client did not serve")
+	}
+}
+
+// The clients of several volumes die and their processes stay. One look waits
+// for all of them together, and keeps nobody from another volume meanwhile.
+func TestSharedfsDeadClientsDoNotHoldUpOthers(t *testing.T) {
+	sharedfsLoopRig(t, false, "sleep")
+	atts := []volShareAtt{}
+	for i := range 4 {
+		vol := fmt.Sprint("vol_stays", i)
+		silentMount(t, sharedfsSlotRoot(vol, sharedfsSlotA))
+		killed(t, vol, fakeClient(t, vol))
+		atts = append(atts, volShareAtt{AttachmentID: fmt.Sprint("vm_", i), VolumeID: vol, MountPath: fmt.Sprint("/", vol), Kind: sharedfsKind})
+	}
+	if err := os.MkdirAll(jailDirFor("sbx_STAYS"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	volShareSet("sbx_STAYS", atts)
+	t0, done := time.Now(), make(chan time.Duration)
+	go func() { sharedfsReconcile(); done <- time.Since(t0) }()
+	var held time.Duration
+	for {
+		select {
+		case d := <-done:
+			if d > sharedfsGoneWait+3*time.Second {
+				t.Errorf("the look took %v", d)
+			}
+			if held > time.Second {
+				t.Errorf("a start of another volume waited %v", held)
+			}
+			t.Logf("the look took %v, another volume waited %v at most", d.Round(time.Millisecond), held.Round(time.Millisecond))
+			return
+		case <-time.After(20 * time.Millisecond):
+			t1 := time.Now()
+			sharedfsMu.Lock()
+			held = max(held, time.Since(t1))
+			sharedfsMu.Unlock()
+		}
 	}
 }
 

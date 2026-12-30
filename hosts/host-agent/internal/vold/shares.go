@@ -60,6 +60,9 @@ type ShareStatus struct {
 	Sessions  int      `json:"sessions"`
 	Listening []string `json:"listening"`
 	Peers     int      `json:"peers"`
+	// Roots is the mounts the sessions are served from (a daemon that
+	// predates it says none).
+	Roots []nodefs.RootMount `json:"roots,omitempty"`
 }
 
 // shareSocketPrefix is the name every share socket starts with
@@ -364,7 +367,7 @@ func (s *Shares) Status() ShareStatus {
 	}
 	s.mu.Unlock()
 	sort.Strings(st.Listening)
-	st.Sessions = s.hub.Sessions()
+	st.Sessions, st.Roots = s.hub.Sessions(), s.hub.RootMounts()
 	return st
 }
 
