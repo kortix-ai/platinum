@@ -214,6 +214,21 @@ dbTest('past the ceiling the oldest checked bodies go first; one never checked s
   expect((await rows(fresh)).length).toBe(2);
 });
 
+dbTest('past the ceiling the prune drops rows in small statements, oldest first, until none is left to drop', async () => {
+  const old = [await heldCommit('8'), await heldCommit('9'), await heldCommit('a')];
+  for (const [i, h] of old.entries()) {
+    await meta.flushCommitMeta({ id: h.commitId, volumeId: h.volumeId, orgId });
+    await pg`UPDATE volume_commit_meta SET checks = 1, check_at = now() + interval '1 hour', flushed_at = now() - make_interval(days => ${40 - i}) WHERE commit_id = ${h.commitId}`;
+  }
+  const fresh = await heldCommit('b');
+  await meta.flushCommitMeta({ id: fresh.commitId, volumeId: fresh.volumeId, orgId });
+  // One row a statement: the loop, not one big statement, drops all six checked rows (two kinds each).
+  const r = await meta.verifyHeldMeta({ maxBytes: 1, pruneBatch: 1, prunePauseMs: 0 });
+  expect(r.pruned).toBeGreaterThanOrEqual(6);
+  for (const h of old) expect((await rows(h)).length).toBe(0);
+  expect((await rows(fresh)).length).toBe(2);
+});
+
 dbTest('a purge or an index repair while the check reads is seen before anything is written back', async () => {
   // The purge of a deleted volume sets purged_at with no expired_at first, and deletes the files.
   const purged = await heldCommit('6');
