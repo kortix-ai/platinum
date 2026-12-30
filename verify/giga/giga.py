@@ -62,6 +62,11 @@ def select(reg, a, target, required_ids=None):
         allowed = a.cost.split(",") if a.cost else list(target.allow)
         if c.cost not in allowed:
             continue
+        # A check that needs its target set up for it (Check.requires_meta) is not selected until the target's meta
+        # names every key: not a Skip, which a release gate counts against the release.
+        meta = getattr(target, "meta", None) or {}
+        if any(not meta.get(k) for k in getattr(c, "requires_meta", ())):
+            continue
         out.append(c)
     return out
 
@@ -184,7 +189,7 @@ def cmd_run(a):
     requested = set(selection["check_ids"]) if selection else {x.strip() for x in (a.check or "").split(",") if x.strip()}
     omitted = requested - {c.id for c in checks}
     if omitted or not checks:
-        print("No valid run: " + ("requested checks unknown or excluded by filters/cost: "
+        print("No valid run: " + ("requested checks unknown or excluded by filters/cost/target meta: "
                                   + ", ".join(sorted(omitted)) if omitted else "no checks selected"),
               file=sys.stderr)
         if selection:
