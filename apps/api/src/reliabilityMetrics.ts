@@ -3,9 +3,12 @@
 import { Counter, Histogram } from './runners/ops/prom';
 
 let enabled = false;
+let generation = 0;
 export const reliabilityMetricsEnabled = (): boolean => enabled;
 /** flags.reliability_metrics, refreshed with the existing config cache. */
-export function syncReliabilityMetrics(on: boolean): void { enabled = on; }
+export function syncReliabilityMetrics(on: boolean): void { if (enabled !== on) generation++; enabled = on; }
+export type ReliabilityStart = { at: number; generation: number };
+export function reliabilityStart(): ReliabilityStart | null { return enabled ? { at: performance.now(), generation } : null; }
 const buckets = [0.001, 0.005, 0.025, 0.1, 0.5, 1, 2, 5, 20];
 export const dbPhaseSeconds = new Histogram('platinum_request_db_phase_seconds',
   'Request-pool statements: driver_wait = execution requested to connection assignment (pool queue/connect/warm-up); assigned_round_trip = assignment to settlement (includes pipeline, network and server waits, NOT pure SQL execution).', buckets);
@@ -21,12 +24,12 @@ export type PreviewVerdict = 'public' | 'unverified' | 'bad_token' | 'allowed' |
 export function requestQueryObserver(pool: 'request' | 'overflow', inRequest: () => boolean) {
   return () => {
     if (!enabled || !inRequest()) return null;
-    const start = performance.now();
+    const start = performance.now(), epoch = generation;
     let assigned: number | null = null;
     return {
       assigned() { assigned ??= performance.now(); },
       done(outcome: 'ok' | 'error') {
-        if (!enabled) return;
+        if (!enabled || generation !== epoch) return;
         const end = performance.now();
         dbPhaseSeconds.observe(((assigned ?? end) - start) / 1000, { pool, phase: 'driver_wait', outcome });
         if (assigned !== null) dbPhaseSeconds.observe((end - assigned) / 1000, { pool, phase: 'assigned_round_trip', outcome });
@@ -34,8 +37,8 @@ export function requestQueryObserver(pool: 'request' | 'overflow', inRequest: ()
     };
   };
 }
-export function recordRevocation(start: number | null, outcome: RevocationOutcome): void {
-  if (enabled && start !== null) revocationSeconds.observe((performance.now() - start) / 1000, { outcome });
+export function recordRevocation(start: ReliabilityStart | null, outcome: RevocationOutcome): void {
+  if (enabled && start !== null && generation === start.generation) revocationSeconds.observe((performance.now() - start.at) / 1000, { outcome });
 }
 export function recordPreviewVerdict(verdict: PreviewVerdict): void {
   if (enabled) previewVerdicts.inc({ verdict });

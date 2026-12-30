@@ -90,6 +90,26 @@ test.skipIf(!url)('a connection refusal records only driver wait, and an observe
   finally { await healthy.end({ timeout: 1 }); }
 });
 
+test.skipIf(!url)('internal prepared-plan retry stays one logical query; switch-off invalidates observations even after re-enable', async () => {
+  const pg = postgres(url!, { max: 1, fetch_types: false, ...{ queryObserver: requestQueryObserver('request', () => true) } });
+  try {
+    await pg.unsafe('create temporary table reliability_plan (n int)');
+    const read = () => pg`select * from reliability_plan where n = ${1}`;
+    await read();
+    await pg.unsafe('alter table reliability_plan add column extra int');
+    syncReliabilityMetrics(true);
+    expect(await read()).toHaveLength(0);
+    expect(dbPhaseSeconds.count(labels('assigned_round_trip'))).toBe(1);
+    expect(dbPhaseSeconds.count(labels('assigned_round_trip', 'error'))).toBe(0);
+    dbPhaseSeconds.reset();
+    const held = Promise.resolve(pg.unsafe('select pg_sleep(0.1)'));
+    await Bun.sleep(20); syncReliabilityMetrics(false);
+    await Bun.sleep(20); syncReliabilityMetrics(true);
+    await held;
+    expect(dbPhaseSeconds.count(labels('assigned_round_trip'))).toBe(0);
+  } finally { await pg.end({ timeout: 1 }); }
+});
+
 test('disabled hook never checks request context or allocates an observer', () => {
   syncReliabilityMetrics(false);
   let calls = 0;

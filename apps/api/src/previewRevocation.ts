@@ -12,7 +12,7 @@
 import { sql } from './db/client';
 import { extractPreviewToken, previewTokenSignedFor } from '../../edge/src/previewToken';
 import { previewTokenSecret } from './hmac';
-import { reliabilityMetricsEnabled, recordRevocation, recordPreviewVerdict } from './reliabilityMetrics';
+import { reliabilityStart, recordRevocation, recordPreviewVerdict } from './reliabilityMetrics';
 
 class RevocationDeadline extends Error {
   constructor() { super('preview revocation lookup timed out'); }
@@ -35,7 +35,7 @@ export function tokenRevoked(token: string): Promise<boolean> {
   if (running) return running;
   const lookup = (async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const start = reliabilityMetricsEnabled() ? performance.now() : null;
+    const start = reliabilityStart();
     try {
       const query = sql`SELECT true AS revoked FROM token_revocations WHERE token = ${token} LIMIT 1`;
       const rows = await Promise.race([
@@ -106,7 +106,7 @@ export async function revokedAmong(tokens: string[]): Promise<Set<string>> {
   const uniq = [...new Set(tokens)].filter((t) => t.length <= 8192);
   if (!uniq.length) return new Set();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const start = reliabilityMetricsEnabled() ? performance.now() : null;
+  const start = reliabilityStart();
   const query = sql`SELECT token FROM token_revocations WHERE token = ANY(${uniq})`;
   try {
     const rows = await Promise.race([

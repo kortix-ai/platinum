@@ -981,7 +981,8 @@ URL, path or content):
   pipelining behind earlier statements, Describe round trips, transport, server
   execution and server waits. **Neither is pure server SQL execution**:
   `platinum_request_db_server_execution_available 0` says it is unavailable,
-  not zero. Each actual driver query/retry is an observation; transactions,
+  not zero. Each driver Query is one observation, including any internal prepared-plan
+  retry; application retry/hedge proxies create separate Queries and observations; transactions,
   savepoints and reserved statements use the same hooks, not an extra reserve
   or query. Cursor iterators are not measured (they replace their resolvers).
 - `platinum_revocation_lookup_seconds{outcome}`: `ok`, `error` or `deadline`
