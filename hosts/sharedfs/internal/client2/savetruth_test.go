@@ -554,7 +554,9 @@ func (tr *truth) step(i int, s step) (int, error) {
 		return reqs, fmt.Errorf("fails although nothing failed: %v", err)
 	}
 
-	// what the service has now
+	// what the service has now. The client goes on saving by itself (openPublisher):
+	// what is unsaved is asked first, else it could be saved between the two.
+	unsaved := w.unsaved()
 	ver, now, serr := tr.saved()
 	if serr != nil {
 		return reqs, serr
@@ -591,7 +593,7 @@ func (tr *truth) step(i int, s step) (int, error) {
 		}
 		before, todo = now, nil
 	}
-	if err != nil && len(todo) > 0 && !w.unsaved() { // saved, then something else failed
+	if err != nil && len(todo) > 0 && !unsaved { // saved, then something else failed
 		if want := play(before, todo); !bytes.Equal(now, want) {
 			return reqs, fmt.Errorf("(%v) nothing is unsaved, but the file is not what it is to be: %s", err, diff(now, want))
 		}
@@ -680,6 +682,17 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 				out = append(out, step{who: a, do: "write", off: at(), n: 60})
 			}
 			out = append(out, step{who: a, do: "save"})
+		}
+		if leases && r.Intn(8) == 0 { // a mount with changes on an older version gets the lease
+			a, off, other, n := r.Intn(2), at(), at(), []int64{60, 5000, cs + 100}[r.Intn(3)]
+			switch k := r.Intn(3); {
+			case k == 0 && !inside:
+				out = append(out, step{who: a, do: "append", n: 5000}, step{who: a, do: "truncate"})
+			case k == 1:
+				out = append(out, step{who: a, do: "truncate", n: max(at(), cs+100)})
+			}
+			out = append(out, step{who: 1 - a, do: "write", off: other, n: min(n, size-other)}, step{who: 1 - a, do: "save"},
+				step{who: a, do: "write", off: off, n: min(n, size-off)}, step{who: a, do: "lease"}, step{who: a, do: "save"})
 		}
 		s := step{who: r.Intn(2)}
 		switch k := r.Intn(21); {

@@ -1990,7 +1990,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var handled bool
 	var lerr syscall.Errno
 	base := fd.ver
-	if fd.replaces() {
+	if fd.replaces() && req.BaseRoot == "" { // a patch lies on its base also then
 		base = 0
 	}
 	in, handled, lerr = c.leasedPublish(req, base, upload, needs) // not handled when multi-linked
