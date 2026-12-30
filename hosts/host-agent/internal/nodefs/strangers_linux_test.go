@@ -204,7 +204,7 @@ func TestAnOpenSeesWhatAnotherHostClosed(t *testing.T) {
 	if err := writeFile(a.path("f"), []byte("version 0000"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	read := func() string { v, _ := os.ReadFile(b.path("f")); return string(v) }
+	read := func() string { v, _ := readFile(b.path("f")); return string(v) }
 	waitFor(t, "the file's name", 5*time.Second, func() bool { return read() != "" })
 	old, rounds := 0, 400
 	for i := range rounds {
