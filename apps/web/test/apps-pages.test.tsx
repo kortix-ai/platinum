@@ -36,6 +36,26 @@ test('the number of VMs is saved without a deploy, sent for a new app only when 
   assert.deepEqual(sent.slice(1).map((b) => b.replicas), [undefined, 4]);
 });
 
+test('an app on several VMs says how many of them are healthy, when that is not all of them', async () => {
+  const vm = (health: string, state = 'running') => ({ id: `sbx_${health}`, state, health });
+  const vms = async (app: Partial<App>) => {
+    let said: string | undefined;
+    await mount({ get: reads(() => ({ ...APP, deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1', ...app })) }, page('overview'), async ({ node, settle }) => {
+      await settle(); said = [...node.querySelectorAll('.ap-facts > div')].find((d: any) => d.querySelector('dt').textContent === 'VMs')?.querySelector('dd').textContent;
+    });
+    return said;
+  };
+  const ok = vm('healthy');
+  assert.equal(await vms({ replicas: 3, vms: [ok, ok, ok] }), '3');
+  assert.equal(await vms({ replicas: 5, vms: [ok, ok, ok, vm('unhealthy'), vm('healthy', 'gone')] }), '3 of 5 healthy');
+  assert.equal(await vms({ replicas: 4, vms: [ok, ok] }), '2 of 4 healthy', 'two are not there yet');
+  assert.equal(await vms({ replicas: 3, vms: [ok, ok, ok, ok] }), '3', 'one is on its way out');
+  assert.equal(await vms({ replicas: 2, vms: [vm('unhealthy'), vm('unhealthy')] }), '0 of 2 healthy');
+  // Asleep, not looked at yet, and an API that gives no health.
+  for (const list of [[vm('sleeping', 'stopped')], [vm('unknown'), vm('unknown')], [{ id: 'sbx_1', state: 'running' }], undefined]) assert.equal(await vms({ replicas: 2, vms: list }), '2');
+  assert.equal(await vms({ replicas: 1, vms: [vm('unhealthy')] }), undefined);
+});
+
 test('a new app takes no edits while it is being created, and takes them again when that failed', async () => {
   const create = held(), sent: any[] = [];
   await mount({ get: async () => [], post: (_: string, body: any) => { sent.push(body); return create.promise; } }, <NewApp />, async ({ node, press, type }) => {
