@@ -30,6 +30,16 @@ func TestLayerCommitFailureKeepsTheCauseAfterLongRun(t *testing.T) {
 	}
 }
 
+// In a build VM podman asks a mirror first, and puts what that said before the cause.
+func TestAMirrorDoesNotHideTheCause(t *testing.T) {
+	const cause = "docker.io/library/node:no-such-tag: reading manifest no-such-tag in docker.io/library/node: manifest unknown"
+	got := buildFailureDetail("Error: creating build container: initializing source docker://node:no-such-tag: (Mirrors also failed: [127.0.0.1:33233/library/node:no-such-tag: " +
+		"reading manifest no-such-tag in 127.0.0.1:33233/library/node: received unexpected HTTP status: 503 Service Unavailable]): " + cause)
+	if want := "Error: creating build container: initializing source docker://node:no-such-tag: " + cause; got != want {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestEchoedFailureIsNotADiagnostic(t *testing.T) {
 	got := buildFailureDetail("STEP 1/2: RUN echo 'no space left on device'\nSTEP 2/2: RUN true\n")
 	if got != "" {

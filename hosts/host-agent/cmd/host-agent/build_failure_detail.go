@@ -60,7 +60,7 @@ func buildFailureDetail(logs string) string {
 			output = append(output, line)
 		}
 	}
-	logs = strings.Join(output, "\n")
+	logs = mirrorsAlsoFailed.ReplaceAllString(strings.Join(output, "\n"), "")
 	// Podman's commit wrapper echoes the entire RUN step before the cause.
 	// Taking its first 240 bytes hid ENOSPC, even though it was in the log.
 	if i := strings.LastIndex(strings.ToLower(logs), "no space left on device"); i >= 0 {
@@ -79,6 +79,9 @@ func buildFailureDetail(logs string) string {
 	}
 	return ""
 }
+
+// podman puts what a mirror said before the registry's own answer, which is the cause.
+var mirrorsAlsoFailed = regexp.MustCompile(`\(Mirrors also failed: \[.*?\]\): `)
 
 var echoedBuildStep = regexp.MustCompile(`(?i)^STEP\s+\d+/\d+:`)
 
