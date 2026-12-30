@@ -519,6 +519,53 @@ func TestBytesWrittenUnderALockOfALostLease(t *testing.T) {
 	}
 }
 
+// A renewal finds that metad has no lock of the mount any more, and the mount
+// forgets the lock its program still has. What was written under it is dropped
+// as the unlock saves it, and the unlock says so.
+func TestUnlockOfAForgottenLockTellsOfDroppedBytes(t *testing.T) {
+	r, _, _ := realPair(t, nil)
+	a, b := mkLeases(t, r, "a", false), mkLeases(t, r, "b", false)
+	ino := create(t, r, "f")
+	writeAll(t, r, ino, 0, make([]byte, 200<<10))
+	ha, hb := openH(t, a, ino), openH(t, b, ino)
+	defer closeH(hb, 2)
+	k := lockKey{ino, 1, "p"}
+	if errno := ha.Setlk(bg, 1, posixW(0, 9), 0); errno != 0 {
+		t.Fatalf("lock: %v", errno)
+	}
+	if errno := hwrite(ha, "AAAA"); errno != 0 {
+		t.Fatalf("write: %v", errno)
+	}
+	gone := unlockAll(k)
+	gone.ID = a.k.nextID.Add(1)
+	if _, errno := a.callLNow(gone, time.Now().Add(5*time.Second)); errno != 0 {
+		t.Fatalf("the end of the lock at metad: %v", errno)
+	}
+	if errno := hb.Setlk(bg, 2, posixW(0, 9), 0); errno != 0 {
+		t.Fatalf("the other mount's lock: %v", errno)
+	}
+	if errno := hwrite(hb, "BBBB"); errno != 0 {
+		t.Fatalf("the other mount's write: %v", errno)
+	}
+	if errno := hb.Fsync(bg, 0); errno != 0 {
+		t.Fatalf("the other mount's save: %v", errno)
+	}
+	a.renewOnce(nil, 5*time.Second)
+	if held, lost := a.lockState(k); held || lost {
+		t.Fatalf("after the renewal the lock is held: %v, lost: %v", held, lost)
+	}
+	if errno := ha.Setlk(bg, 1, posixU(0, 9), 0); errno != syscall.EIO {
+		t.Errorf("unlock: %v, want EIO", errno)
+	}
+	if errno := ha.Flush(bg); errno != syscall.EIO {
+		t.Errorf("close: %v, want EIO", errno)
+	}
+	closeH(ha, 1)
+	if got := readAll(t, r, "f"); string(got[:4]) != "BBBB" {
+		t.Errorf("the file has %q, want the other mount's", got[:4])
+	}
+}
+
 // A publish that metad refused waits for the background publishes of the file
 // before it drops the bytes. Another program's publish may do both meanwhile.
 func TestRefusedPublishFindsItsBytesDropped(t *testing.T) {
@@ -682,9 +729,15 @@ func TestLateBytesOfAFileUnderADirectoryLease(t *testing.T) {
 					if gone := c.want == "BBBB"; (told == syscall.EIO) != (gone || lost) || len(e.a.Losses()) > 0 != gone {
 						t.Errorf("close: %v, reported %+v; want EIO %v, reported %v", told, e.a.Losses(), gone || lost, gone)
 					}
-					h := openH(t, e.b, e.ino)
+					// an open on the other mount asks metad for the version (Open)
+					in, errno = e.b.getattrAt(e.ino, true, true)
+					if errno != 0 {
+						t.Fatal(errno)
+					}
+					fd, _ = e.b.file(e.ino)
+					fd.observe(in)
 					got := make([]byte, 4)
-					if n, err := h.fd.read(got, 0); err != nil || string(got[:n]) != c.want {
+					if n, err := fd.read(got, 0); err != nil || string(got[:n]) != c.want {
 						t.Errorf("the file reads %q, %v, want %q", got[:n], err, c.want)
 					}
 				})

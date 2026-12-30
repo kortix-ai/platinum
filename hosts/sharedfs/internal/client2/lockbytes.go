@@ -329,15 +329,18 @@ func (c *Client) lockGone(k lockKey) {
 }
 
 // lockDropped: bytes written under k, or through an open file that took it,
-// were dropped.
-func (c *Client) lockDropped(k lockKey) bool {
+// were dropped. h is the one that asks: k may be forgotten by now, as metad had
+// no lock of it any more (locksRenewed).
+func (c *Client) lockDropped(k lockKey, h *handle) bool {
 	c.locks.mu.Lock()
 	defer c.locks.mu.Unlock()
-	if e := c.locks.held[k]; e != nil {
-		for h := range e.hs {
-			if h.dropped.Load() {
-				return true
-			}
+	e := c.locks.held[k]
+	if e == nil {
+		return h != nil && h.dropped.Load()
+	}
+	for h := range e.hs {
+		if h.dropped.Load() {
+			return true
 		}
 	}
 	return false

@@ -345,6 +345,20 @@ func (s *sameTime) lose() {
 		s.fail("the other mount's lock: %v", errno)
 	}
 	s.theyH = true
+	switch s.r.Intn(6) {
+	case 0: // the mount hears that it has no lock, and takes it for one it released
+		s.l.say("a renewal: no lock")
+		s.m.renewOnce(nil, 5*time.Second)
+	case 1: // or, as the lock's time is over, for one it lost
+		s.l.say("a renewal: the lock is lost")
+		t := &s.m.locks
+		t.mu.Lock()
+		for _, e := range t.held {
+			e.until = time.Now()
+		}
+		t.mu.Unlock()
+		s.m.renewOnce(nil, 5*time.Second)
+	}
 }
 
 // since is what has been written so far, as a count per place.

@@ -672,7 +672,7 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			if pubErr != 0 {
 				c.logf("unlock ino=%d: publish before the unlock: %v (unlocking anyway)", ino, pubErr)
 				c.lockGone(k)
-			} else if c.lockDropped(k) {
+			} else if c.lockDropped(k, h) {
 				pubErr = syscall.EIO // what was written under it is gone
 			}
 			q := unlockAll(k)
