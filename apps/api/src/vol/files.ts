@@ -11,7 +11,7 @@ import { volumes, volumeCommitIntents, volumeMergeJobs } from '../db/schema';
 import { COMMIT_ID_RE, newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, mergePending, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
-import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
+import { underStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
 import { limitRefusal, SINGLE_PUT_MAX_BYTES, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
@@ -757,9 +757,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
   const missing = (r.missing ?? []) as string[];
   const reserve = missingBytes(plan, missing);
   try {
-    await db.transaction(async (tx: any) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
-      await assertStoredBudget(vol, reserve, tx);
+    await underStoredBudget(vol, reserve, commitId, async (tx) => {
       await tx.update(volumeCommitIntents).set({
         uploadId, hostId, pendingBytes: reserve,
         onBehalfOf: opts.attribution?.onBehalfOf ?? null, message: opts.attribution?.message ?? null,
