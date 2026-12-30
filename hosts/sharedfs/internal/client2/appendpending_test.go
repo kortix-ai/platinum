@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ func (a *away) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // mkAway is another client of the service of mk's.
-func mkAway(t *testing.T, mk func(string) *Client, id string) (*Client, *away) {
+func mkAway(t *testing.T, mk func(string) *Client, id string, before ...func(*Client)) (*Client, *away) {
 	t.Helper()
 	c0 := mk(id + "-probe")
 	c, err := New(Config{Metad: c0.cfg.Metad, HTTP: c0.cfg.HTTP, Vol: c0.cfg.Vol, Cache: t.TempDir(), ID: id, Mountpoint: "/x"})
@@ -42,6 +43,9 @@ func mkAway(t *testing.T, mk func(string) *Client, id string) (*Client, *away) {
 	aw := &away{RoundTripper: c.st.hc.Transport}
 	c.st.hc.Transport = aw
 	c.cfg.ReqTimeout = 500 * time.Millisecond // an answer that is lost
+	for _, set := range before {              // hooks, before it runs
+		set(c)
+	}
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +134,102 @@ func TestBytesAppendedMeanwhileStayPending(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An append is in the file, and its mount does not know that yet: the answer is
+// on its way, or lost. A program there that reads the file finds the bytes once.
+// When this mount had no version of the file to lay them on, it took the newest
+// one, which had them already.
+func TestAppendWithoutItsAnswerIsReadOnce(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the answer is on its way", true: "the answer is lost"}[lost], func(t *testing.T) {
+			a, _, mk := realPair(t, nil)
+			var done atomic.Pointer[func()] // runs once an append is in the file, before its answer is here
+			b, store := mkAway(t, mk, "appender", func(c *Client) {
+				c.testCall = func(req *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+					r, errno := send()
+					if f := done.Load(); f != nil && req.Op == wire2.OAppend {
+						(*f)()
+					}
+					return r, errno
+				}
+			})
+			b.noMerge.Store(true) // appended bytes are laid on the last piece of the file, not beside it
+			ino := create(t, a, "f")
+			want := rnd(int(cs) + 5000)
+			writeAll(t, a, ino, 0, want)
+			waitFor(t, func() bool { return bytes.Equal(readAll(t, b, "f"), want) })
+			fb, _ := b.file(ino)
+			add := func(p []byte) {
+				want = append(want, p...)
+				if _, err := fb.appendWrite(p); err != nil {
+					t.Error(err)
+				}
+			}
+			theirs, first, second := rnd(300), rnd(100), rnd(70)
+			writeAll(t, a, ino, int64(len(want)), theirs) // so the last piece is another one now
+			want = append(want, theirs...)
+			add(first)
+			testBeforeShared = func(c *Client, _ []uint64) {
+				if c == b { // the first append is about to go out
+					testBeforeShared = nil
+					add(second)
+				}
+			}
+			defer func() { testBeforeShared = nil }()
+			store.on.Store(true)
+			if errno := fb.publish(); errno != 0 {
+				t.Fatal(errno)
+			}
+			store.on.Store(false)
+			fb.mu.Lock()
+			have, pending := fb.have, len(fb.appendBuf)
+			fb.mu.Unlock()
+			if have || pending != len(second) {
+				t.Fatalf("the test did not get there: a version is here %v, %d bytes are pending", have, pending)
+			}
+
+			got := make(chan []byte, 1)
+			read := func() {
+				buf := make([]byte, len(want)+1000)
+				n, err := fb.read(buf[:cs], 0)
+				for k := n; err == nil && k > 0; n += k {
+					k, err = fb.read(buf[n:], int64(n))
+				}
+				if err != nil {
+					t.Errorf("the read: %v", err)
+				}
+				got <- buf[:n]
+			}
+			if lost {
+				b.testDropPublish.Store(true)
+				if errno := fb.publish(); errno == 0 {
+					t.Fatal("the append's answer was not lost")
+				}
+				read()
+			} else {
+				hook := func() {
+					done.Store(nil)
+					b.getattr(ino, true) // it hears of the version that has the append
+					go read()
+					time.Sleep(100 * time.Millisecond)
+				}
+				done.Store(&hook)
+				if errno := fb.publish(); errno != 0 {
+					t.Fatal(errno)
+				}
+			}
+			if g := <-got; !bytes.Equal(g, want) {
+				t.Errorf("reads %d bytes, want %d; the append is there %d times", len(g), len(want), bytes.Count(g, second))
+			}
+			if errno := fb.publish(); errno != 0 {
+				t.Fatal(errno)
+			}
+			if g := readAll(t, mk("c"), "f"); !bytes.Equal(g, want) {
+				t.Errorf("the file has %d bytes, want %d", len(g), len(want))
+			}
+		})
 	}
 }
 
