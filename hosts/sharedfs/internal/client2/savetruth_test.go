@@ -26,6 +26,8 @@ import (
 //
 //   - what a save reported as done is in the file, and nothing else;
 //   - what a save could not do is still there, and in the file after the next;
+//   - appended bytes go behind what is there, never over what the other
+//     mount appended: what is unsaved beside them is saved first;
 //   - a mount reads its own unsaved changes over one saved version, never over
 //     parts of two;
 //   - when nothing fails, no save and no read does.
@@ -253,12 +255,16 @@ func diff(got, want []byte) string {
 	return fmt.Sprintf("%d bytes, want %d", len(got), len(want))
 }
 
+func (w *writer) unsaved() bool {
+	w.fd.mu.Lock()
+	defer w.fd.mu.Unlock()
+	return w.fd.isDirty() || w.fd.unk != nil
+}
+
 // view is what w is to read, by the version its file is on (whether or not that
 // is here yet: bytes appended meanwhile wait for it).
 func (tr *truth) view(w *writer) ([]byte, error) {
-	w.fd.mu.Lock()
-	ver := w.fd.ver
-	w.fd.mu.Unlock()
+	ver := w.ver()
 	base, ok := tr.vers[ver]
 	if !ok {
 		return nil, fmt.Errorf("the file is on version %d, which nobody saved", ver)
@@ -350,18 +356,37 @@ func (w *writer) all() ([]byte, error) {
 	return w.read(0, 1<<40)
 }
 
+// read reads in pieces, as the kernel does. The other's save may be heard of
+// between two of them: then all are read again.
 func (w *writer) read(off, n int64) ([]byte, error) {
-	var out []byte
 	buf := make([]byte, 128<<10)
-	for n > 0 {
-		k, err := w.fd.read(buf[:min(n, int64(len(buf)))], off)
-		if err != nil || k == 0 {
-			return out, err
+	for {
+		var out []byte
+		var ver uint64
+		for at := off; at < off+n; {
+			k, err := w.fd.read(buf[:min(off+n-at, int64(len(buf)))], at)
+			if err != nil {
+				return out, err
+			}
+			if at == off {
+				ver = w.ver()
+			}
+			if k == 0 {
+				break
+			}
+			out = append(out, buf[:k]...)
+			at += int64(k)
 		}
-		out = append(out, buf[:k]...)
-		off, n = off+int64(k), n-int64(k)
+		if w.ver() == ver {
+			return out, nil
+		}
 	}
-	return out, nil
+}
+
+func (w *writer) ver() uint64 {
+	w.fd.mu.Lock()
+	defer w.fd.mu.Unlock()
+	return w.fd.ver
 }
 
 // notIn is what of cs is in no version yet.
@@ -402,6 +427,10 @@ func (tr *truth) step(i int, s step) (int, error) {
 			w.fd.observe(in)
 		}
 	}
+	var size int64 // as this mount sees it
+	if v, err := tr.view(w); err == nil {
+		size = int64(len(v))
+	}
 	w.l.begin(s.failAt, s.refused)
 	t0 := time.Now()
 	switch s.do {
@@ -419,7 +448,7 @@ func (tr *truth) step(i int, s step) (int, error) {
 					w.fd.mu.Unlock()
 					w.l.during = nil
 					if _, e := w.fd.appendWrite(data); e != nil {
-						err = e
+						err, data = e, nil
 					}
 				}
 			}
@@ -427,7 +456,7 @@ func (tr *truth) step(i int, s step) (int, error) {
 		if errno := w.fd.publish(); errno != 0 && err == nil {
 			err = errno
 		}
-		more = s.more && w.l.during == nil
+		more = s.more && w.l.during == nil && data != nil
 		w.l.during = nil
 	case "read":
 		got, err = w.read(s.off, s.n)
@@ -461,9 +490,30 @@ func (tr *truth) step(i int, s step) (int, error) {
 		w.pending = append(w.pending, change{kind: 'a', data: data})
 	}
 	todo := notIn(w.pending) // what a save has to bring
-	if s.do == "save" && err == nil {
+	saves := s.do == "save"
+	if len(w.pending) > 0 { // appends and other changes are never unsaved together
+		switch appends := w.pending[0].kind == 'a'; s.do {
+		case "write":
+			saves = appends
+		case "append":
+			saves = !appends
+		case "truncate":
+			saves = appends && s.n != size // else it changes nothing
+		}
+	}
+	if saves && err == nil {
 		if want := play(before, todo); !bytes.Equal(now, want) {
 			return reqs, fmt.Errorf("reported as saved, but the file is not what it is to be: %s", diff(now, want))
+		}
+		w.pending = nil
+		if s.do == "save" {
+			return reqs, nil
+		}
+		before, todo = now, nil
+	}
+	if err != nil && len(todo) > 0 && !w.unsaved() { // saved, then something else failed
+		if want := play(before, todo); !bytes.Equal(now, want) {
+			return reqs, fmt.Errorf("(%v) nothing is unsaved, but the file is not what it is to be: %s", err, diff(now, want))
 		}
 		w.pending = nil
 		return reqs, nil
@@ -495,37 +545,14 @@ func (tr *truth) step(i int, s step) (int, error) {
 	if verr != nil && s.do != "lease" {
 		return reqs, verr
 	}
-	appends := true
-	for _, c := range w.pending {
-		appends = appends && c.kind == 'a'
-	}
-	fix := func() { // appended bytes stay where this mount sees them from now on
-		at := int64(len(view))
-		for j := len(w.pending) - 1; j >= 0; j-- {
-			if c := &w.pending[j]; c.kind == 'a' {
-				at -= int64(len(c.data))
-				c.kind, c.off, c.in = 'w', at, 0
-			}
-		}
-	}
 	switch s.do {
 	case "write":
-		if appends {
-			fix()
-		}
 		w.pending = append(w.pending, change{kind: 'w', off: s.off, data: data})
 	case "append":
-		if appends {
-			w.pending = append(w.pending, change{kind: 'a', data: data})
-		} else {
-			w.pending = append(w.pending, change{kind: 'w', off: int64(len(view)), data: data})
-		}
+		w.pending = append(w.pending, change{kind: 'a', data: data})
 	case "truncate":
 		if s.n == int64(len(view)) {
 			break
-		}
-		if appends {
-			fix()
 		}
 		cut := s.n < int64(len(view))
 		for _, c := range w.pending {
@@ -565,23 +592,23 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 	}
 	for range n {
 		s := step{who: r.Intn(2)}
-		switch k := r.Intn(20); {
+		switch k := r.Intn(21); {
 		case k < 6:
 			s.do, s.off, s.n = "write", at(), []int64{1, 60, 200, 5000, cs, cs + 100}[r.Intn(6)]
 			s.old = r.Intn(4) == 0
 			if inside {
 				s.n = min(s.n, size-s.off)
 			}
-		case k < 7 || k < 8 && !inside:
+		case k < 8 || k < 9 && !inside:
 			s.do, s.n = "append", []int64{70, 5000, appendChunkMax + 500}[r.Intn(3)]
-		case k < 9 || k < 11 && !inside:
+		case k < 10 || k < 12 && !inside:
 			s.do, s.n = "truncate", at()
 			if inside {
 				s.n = max(s.n, cs+100)
 			}
-		case k < 17:
+		case k < 18:
 			s.do, s.more = "save", r.Intn(4) == 0
-		case k < 19 || !leases:
+		case k < 20 || !leases:
 			s.do, s.off, s.n = "read", 0, 1<<30
 			if r.Intn(2) == 0 {
 				s.off, s.n = at(), 300
@@ -644,7 +671,7 @@ func (tr *truth) report(steps []step, err error) string {
 }
 
 func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
-	seeds, first := 6, 1
+	seeds, first := 7, 1
 	if v, err := strconv.Atoi(os.Getenv("SFS_TRUTH_SEEDS")); err == nil {
 		seeds = v
 	}

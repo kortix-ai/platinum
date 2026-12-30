@@ -133,6 +133,134 @@ func TestBytesAppendedMeanwhileStayPending(t *testing.T) {
 	}
 }
 
+// mkLeases is another client of r's service, with leases or without.
+func mkLeases(t *testing.T, r *Client, id string, leases bool) *Client {
+	t.Helper()
+	c, err := New(Config{Metad: r.cfg.Metad, HTTP: r.cfg.HTTP, Vol: r.cfg.Vol, Cache: t.TempDir(), ID: id, Mountpoint: "/x", NoLeases: !leases})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+// An append goes behind what another mount appended meanwhile, also beside
+// unsaved changes that have their place in the file. The two used to be saved
+// as one, the append at the end this mount knew: over the other's bytes, though
+// both had been told that theirs were saved.
+func TestAppendsBesideOtherUnsavedChanges(t *testing.T) {
+	for _, what := range []string{"write, append", "append, write", "truncate, append", "append, truncate", "write, append, write"} {
+		for _, size := range []int{3000, int(cs) + 5000} { // in the inode, in chunks
+			for _, leases := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, %d bytes, leases %v", what, size, leases), func(t *testing.T) {
+					r, _, _ := realPair(t, nil)
+					mk := func(id string) *Client { return mkLeases(t, r, id, leases) }
+					a, b := mk("m0"), mk("m1")
+					ino := create(t, a, "f")
+					want := rnd(size)
+					writeAll(t, a, ino, 0, want)
+					waitFor(t, func() bool { return bytes.Equal(readAll(t, b, "f"), want) })
+					fa, _ := a.file(ino)
+					fb, _ := b.file(ino)
+					var last []byte // appended and not saved
+					for i, do := range strings.Split(what, ", ") {
+						p := rnd(100)
+						var err error
+						switch do {
+						case "write":
+							copy(want[7+i*200:], p)
+							_, err = fa.write(p, int64(7+i*200))
+						case "append":
+							last = p
+							_, err = fa.appendWrite(p)
+						case "truncate":
+							n := len(want) - 50
+							if last != nil {
+								n = len(want) + len(last) + 50
+							}
+							want = want[:min(n, len(want))]
+							err = fa.truncate(int64(n))
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						if do != "append" { // it saved the append before it
+							want, last = append(want, last...), nil
+						}
+					}
+					theirs := rnd(100)
+					if _, err := fb.appendWrite(theirs); err != nil {
+						t.Fatal(err)
+					}
+					for _, fd := range []*fileData{fb, fa} {
+						if errno := fd.publish(); errno != 0 {
+							t.Fatal(errno)
+						}
+					}
+					want = append(append(want, theirs...), last...)
+					if got := readAll(t, mk("m2"), "f"); !bytes.Equal(got, want) {
+						t.Errorf("the other mount's append is in the file: %v, ours: %v; %d bytes, want %d",
+							bytes.Contains(got, theirs), last == nil || bytes.Contains(got, last), len(got), len(want))
+					}
+				})
+			}
+		}
+	}
+}
+
+// A write waits for the save of what was appended before it, not for a program
+// that goes on appending meanwhile.
+func TestWriteIsNotHeldUpByAppends(t *testing.T) {
+	r, _, _ := realPair(t, nil)
+	a := mkLeases(t, r, "m0", false)
+	ino := create(t, a, "f")
+	writeAll(t, a, ino, 0, rnd(3000))
+	fd, _ := a.file(ino)
+	var appends, saves, before atomic.Int64 // before: the saves when the write was made
+	appended := func() {                    // until there is one more, if there may be
+		for n, end := appends.Load(), time.Now().Add(20*time.Millisecond); appends.Load() == n && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	testBeforeShared = func(*Client, []uint64) { // a save leaves
+		saves.Add(1)
+		appended()
+	}
+	defer func() { testBeforeShared = nil }()
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for p := rnd(10); saves.Load()-before.Load() < 20; appends.Add(1) {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := fd.appendWrite(p); err != nil {
+				t.Error(err)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	for range 10 {
+		appended()
+		before.Store(saves.Load())
+		if _, err := fd.write(rnd(10), 7); err != nil {
+			t.Fatal(err)
+		}
+		if n := saves.Load() - before.Load(); n < 1 || n > 3 {
+			t.Errorf("a write waited for %d saves", n)
+			break
+		}
+	}
+	close(stop)
+	<-done
+}
+
 // The same where the appended bytes go out as a publish (more than one append
 // takes), and the version to publish them on cannot be fetched.
 func TestAppendAfterAFailedRebaseIsNotDropped(t *testing.T) {
@@ -294,10 +422,9 @@ func TestSaveAfterAnUnansweredAppendBringsOnlyItsOwn(t *testing.T) {
 	}
 }
 
-// A write or a truncate that fails changes nothing: bytes appended before it
-// still go to the end of the file, wherever that is by then. They used to be
-// saved where they lay here, over what another mount appended meanwhile.
-func TestAppendStaysOneWhenAChangeAfterItFails(t *testing.T) {
+// A write or a truncate that fails changes nothing: the bytes appended before
+// it are in the file once, and what another mount appends then goes behind them.
+func TestAppendBeforeAChangeThatFailsIsKept(t *testing.T) {
 	for _, then := range []string{"write", "truncate"} {
 		t.Run(then, func(t *testing.T) {
 			a, _, mk := realPair(t, nil)
@@ -323,11 +450,17 @@ func TestAppendStaysOneWhenAChangeAfterItFails(t *testing.T) {
 				t.Fatal("it went through: the test did not make it fail")
 			}
 			store.on.Store(false)
-			writeAll(t, a, ino, int64(len(base)), theirs)
+			fa, _ := a.file(ino)
+			if _, err := fa.appendWrite(theirs); err != nil {
+				t.Fatal(err)
+			}
+			if errno := fa.publish(); errno != 0 {
+				t.Fatal(errno)
+			}
 			if errno := fb.publish(); errno != 0 {
 				t.Fatal(errno)
 			}
-			want := bytes.Join([][]byte{base, theirs, ours}, nil)
+			want := bytes.Join([][]byte{base, ours, theirs}, nil)
 			for _, c := range []*Client{mk("c"), a, b} {
 				waitFor(t, func() bool { return bytes.Equal(readAll(t, c, "f"), want) })
 			}
