@@ -304,7 +304,7 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 
 	// Retire the old client: nothing holds its mount, so it unmounts,
 	// commits what it holds and exits.
-	_ = syscall.Kill(oldPid, syscall.SIGTERM)
+	sharedfsSignal(volumeID, cur, syscall.SIGTERM)
 	sharedfsRetiring.Add(1)
 	go sharedfsWatchRetire(volumeID, cur, oldPid)
 	return nil
@@ -319,12 +319,12 @@ func sharedfsWaitServing(volumeID, slot string) error {
 	defer w.close()
 	for {
 		if sharedfsMounted(root) {
+			sharedfsNoteServed(volumeID, slot) // it may die, or never answer
 			err, answered, _ := sharedfsAsk(root, time.Until(deadline))
 			if !answered {
 				return fmt.Errorf("its mount %s does not answer", root)
 			}
 			if err == nil {
-				sharedfsNoteServed(volumeID, slot)
 				return nil
 			}
 		}
@@ -343,15 +343,7 @@ func sharedfsWaitServing(volumeID, slot string) error {
 // sharedfsAbandonSlot stops a new client that will not serve (nothing was
 // moved onto it, so no write can be lost).
 func sharedfsAbandonSlot(volumeID, slot string) {
-	if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		for i := 0; i < 50 && sharedfsSlotAlive(volumeID, slot) > 0; i++ {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
-	}
+	sharedfsEnd(volumeID, slot)
 	if err := sharedfsTakeDown(volumeID, slot, sharedfsHeldWait); err != nil {
 		log.Printf("[host-agent] sharedfs: abandon slot %s of %s: %v (tried again when the slot is used)", slot, volumeID, err)
 		return
@@ -371,7 +363,7 @@ func sharedfsWatchRetire(volumeID, slot string, pid int) {
 	defer guard("sharedfsWatchRetire")
 	t0 := time.Now()
 	for time.Since(t0) < sharedfsRetireWait {
-		if syscall.Kill(pid, 0) != nil || sharedfsSlotAlive(volumeID, slot) != pid {
+		if sharedfsSlotAlive(volumeID, slot) != pid {
 			log.Printf("[host-agent] sharedfs: the old client of %s (slot %s, pid %d) exited after %v",
 				volumeID, slot, pid, time.Since(t0).Round(time.Millisecond))
 			sharedfsMu.Lock()

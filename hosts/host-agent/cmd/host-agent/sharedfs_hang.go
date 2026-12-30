@@ -17,6 +17,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +52,7 @@ func sharedfsSlotPid(volumeID, slot string) int {
 // answers its mount.
 func sharedfsDying(volumeID, slot string) int {
 	pid := sharedfsSlotPid(volumeID, slot)
-	if pid == 0 {
+	if pid == 0 || sharedfsReusedPid(volumeID, slot, pid) {
 		return 0
 	}
 	st, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
@@ -125,47 +126,109 @@ func sharedfsTakeDown(volumeID, slot string, wait time.Duration) error {
 	if pid := sharedfsSlotPid(volumeID, slot); pid != client {
 		return fmt.Errorf("slot %s of %s has another client now (pid %d, was %d)", slot, volumeID, pid, client)
 	}
-	if !sharedfsMounted(root) {
-		return nil
+	if pid := sharedfsSlotAlive(volumeID, slot); pid != 0 {
+		return fmt.Errorf("the client of %s in slot %s (pid %d) runs", volumeID, slot, pid)
 	}
-	return sharedfsDetach(root)
+	m, err := sharedfsHold(root)
+	if err != nil {
+		if !sharedfsMounted(root) {
+			return nil
+		}
+		return err
+	}
+	defer m.close()
+	if !m.servedBy(volumeID, slot, client) && !m.dead(sharedfsHeldWait) {
+		return fmt.Errorf("nothing shows that the dead client (pid %d) served mount %s at %s, and it is not known to be dead", client, m.id, root)
+	}
+	return m.detach()
 }
 
-// sharedfsDetaching: by path, the detach under way there.
-var sharedfsDetaching sync.Map // string -> chan error
+// sharedfsHeld is the mount at a slot's root, held by an open descriptor. It
+// stays the same mount, whatever is mounted at that path meanwhile, and its
+// connection's number is no other's.
+type sharedfsHeld struct {
+	fd       int
+	id, conn string // its number in mountinfo, and its FUSE connection's
+}
 
-// sharedfsDetach takes the mount at root out of the tree, whoever still uses
-// it. The kernel asks the client nothing for that; should it wait all the same,
-// the caller does so for sharedfsGoneWait at most, and nobody starts a second.
-func sharedfsDetach(root string) error {
-	done := make(chan error, 1)
-	if was, ok := sharedfsDetaching.LoadOrStore(root, done); ok {
-		done = was.(chan error)
+func sharedfsHold(root string) (*sharedfsHeld, error) {
+	fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0) // asks the client nothing
+	if err != nil {
+		return nil, err
+	}
+	h := &sharedfsHeld{fd: fd}
+	info, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+	if err != nil {
+		h.close()
+		return nil, err
+	}
+	_, id, _ := strings.Cut(string(info), "mnt_id:")
+	m := sharedfsMountAt(root)
+	if f := strings.Fields(id); len(f) == 0 || f[0] != m.id || m.conn == "" {
+		h.close()
+		return nil, fmt.Errorf("mount %q on %s is no FUSE mount, or a newer one", m.id, root)
+	}
+	h.id, h.conn = m.id, m.conn
+	return h, nil
+}
+
+func (h *sharedfsHeld) close() { unix.Close(h.fd) }
+
+// keep is a second descriptor, for a call that may never come back.
+func (h *sharedfsHeld) keep() (int, error) {
+	return unix.FcntlInt(uintptr(h.fd), unix.F_DUPFD_CLOEXEC, 0)
+}
+
+// dead: nobody serves it. It answers so by itself then, ENOTCONN, or
+// ECONNABORTED to who waited as its client went. One that says nothing is not
+// known to be dead.
+func (h *sharedfsHeld) dead(wait time.Duration) bool {
+	err, answered, _ := h.ask(wait)
+	return answered && (errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ECONNABORTED))
+}
+
+// sharedfsDetaching: by mount id, the detach of it under way. (A mount someone
+// holds keeps its id.)
+var sharedfsDetaching sync.Map // string -> *sharedfsQuestion
+
+// detach takes the mount out of the tree, whoever still uses it. The kernel
+// asks the client nothing for that; should it wait all the same, the caller does
+// so for sharedfsGoneWait at most, and nobody starts a second.
+func (h *sharedfsHeld) detach() error {
+	d := &sharedfsQuestion{since: time.Now(), done: make(chan struct{})}
+	if was, ok := sharedfsDetaching.LoadOrStore(h.id, d); ok {
+		d = was.(*sharedfsQuestion)
 	} else {
+		fd, err := h.keep()
+		if err != nil {
+			sharedfsDetaching.Delete(h.id)
+			return err
+		}
 		go func() {
-			err := unix.Unmount(root, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
-			sharedfsDetaching.Delete(root)
-			done <- err
+			d.err = unix.Unmount(fmt.Sprintf("/proc/self/fd/%d", fd), unix.MNT_DETACH)
+			sharedfsDetaching.Delete(h.id)
+			close(d.done)
+			unix.Close(fd)
 		}()
 	}
 	select {
-	case err := <-done:
-		if err != nil && sharedfsMounted(root) {
-			return fmt.Errorf("detach the dead mount %s: %w", root, err)
+	case <-d.done:
+		if d.err != nil {
+			return fmt.Errorf("detach the dead mount %s: %w", h.id, d.err)
 		}
 		return nil
 	case <-time.After(sharedfsGoneWait):
-		return fmt.Errorf("detach the dead mount %s: no end after %v", root, sharedfsGoneWait)
+		return fmt.Errorf("detach the dead mount %s: no end after %v", h.id, sharedfsGoneWait)
 	}
 }
 
-// Whose mount it is. Every look at a client that runs writes down which
-// process serves which mount (sharedfsServedFile): the process by its pid and
-// start, the mount by its number. The kernel gives neither twice, so what is
-// written there proves later, when the client is dead and another may have
-// mounted at the same path, that a mount is the dead one's. Until the first
-// look only the process is there: it was started with no mount at the path, and
-// nobody else after it, so the one mount that is there since is its.
+// Whose mount it is. As soon as a client has mounted, at every look at one that
+// runs and before one is stopped it is written down which process serves which
+// mount (sharedfsServedFile): the process by its pid and start, the mount by its
+// number. The kernel gives neither twice, so what is written there proves later,
+// when the client is dead and another may have mounted at the same path, that a
+// mount is the dead one's. Without that proof its connection is not aborted,
+// and it is only detached if it says itself that nobody serves it.
 
 func sharedfsServedFile(volumeID, slot string) string {
 	return filepath.Join(sharedfsSlotDir(volumeID, slot), "client.mount")
@@ -183,29 +246,108 @@ func sharedfsProcessLine(pid int) string {
 // sharedfsServedLine names the process pid and the mount that fd is open in, ""
 // if one cannot be named for sure. It asks the mount's client nothing.
 func sharedfsServedLine(pid, fd int) string {
-	p := sharedfsProcessLine(pid)
+	p, m := sharedfsProcessLine(pid), sharedfsMountNumber(fd)
+	if p == "" || m == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s mount %s\n", strings.TrimSpace(p), m)
+}
+
+// sharedfsMountNumber is the number, never given again, of the mount that fd is
+// open in, "" if the kernel has none.
+func sharedfsMountNumber(fd int) string {
 	var st unix.Statx_t
-	if p == "" || unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID_UNIQUE, &st) != nil ||
+	if unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID_UNIQUE, &st) != nil ||
 		st.Mask&unix.STATX_MNT_ID_UNIQUE == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%s mount %d\n", strings.TrimSpace(p), st.Mnt_id)
+	return strconv.FormatUint(st.Mnt_id, 10)
+}
+
+// sharedfsServed is what is written down: the process, and its mount if that was
+// seen.
+func sharedfsServed(volumeID, slot string) (pid, start, mount string) {
+	b, _ := os.ReadFile(sharedfsServedFile(volumeID, slot))
+	f := strings.Fields(string(b)) // pid N started N mount N
+	if len(f) < 4 {
+		return "", "", ""
+	}
+	if len(f) > 5 {
+		mount = f[5]
+	}
+	return f[1], f[3], mount
+}
+
+// sharedfsReusedPid: the slot's client had the number pid, and another process
+// has it now.
+func sharedfsReusedPid(volumeID, slot string, pid int) bool {
+	was, start, _ := sharedfsServed(volumeID, slot)
+	st := sharedfsStat(pid)
+	return was == strconv.Itoa(pid) && len(st) > 19 && st[19] != start
+}
+
+// sharedfsOwnProcess: pid is the client that was started in the slot, and not a
+// later process with its number. One that an older agent started is known by its
+// arguments: they name the slot's root.
+func sharedfsOwnProcess(volumeID, slot string, pid int) bool {
+	if was, start, _ := sharedfsServed(volumeID, slot); was == strconv.Itoa(pid) {
+		st := sharedfsStat(pid)
+		return len(st) > 19 && st[19] == start
+	}
+	args, err := procCmdline(strconv.Itoa(pid))
+	return err == nil && slices.Contains(strings.Split(string(args), "\x00"), sharedfsSlotRoot(volumeID, slot))
+}
+
+// sharedfsSignal sends sig to the slot's client and returns its pid, 0 if none
+// runs. The descriptor is one process's for good: what is looked at is what gets
+// the signal.
+func sharedfsSignal(volumeID, slot string, sig syscall.Signal) int {
+	pid := sharedfsSlotPid(volumeID, slot)
+	if pid == 0 {
+		return 0
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return 0
+	}
+	defer unix.Close(fd)
+	if sharedfsSlotAlive(volumeID, slot) != pid {
+		return 0
+	}
+	sharedfsNoteServed(volumeID, slot)
+	if err := unix.PidfdSendSignal(fd, sig, nil, 0); err != nil && err != unix.ESRCH {
+		log.Printf("[host-agent] sharedfs: %v to the client of %s in slot %s (pid %d): %v", sig, volumeID, slot, pid, err)
+	}
+	return pid
+}
+
+// sharedfsEnd stops the slot's client. It unmounts and exits on SIGTERM; one
+// that has not after 5 s is killed, and leaves its mount.
+func sharedfsEnd(volumeID, slot string) {
+	if sharedfsSignal(volumeID, slot, syscall.SIGTERM) == 0 {
+		return
+	}
+	for i := 0; i < 50 && sharedfsSlotAlive(volumeID, slot) > 0; i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+	sharedfsSignal(volumeID, slot, syscall.SIGKILL)
 }
 
 // sharedfsNoteServed writes it down for the client that runs in the slot, once
-// it has mounted: no client is started at a path that has a mount.
+// it has mounted: no client is started at a path that has a mount, nor in a slot
+// whose client runs.
 func sharedfsNoteServed(volumeID, slot string) {
 	root, pid := sharedfsSlotRoot(volumeID, slot), sharedfsSlotAlive(volumeID, slot)
-	if pid == 0 || !sharedfsMounted(root) {
+	if pid == 0 {
 		return
 	}
-	fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	m, err := sharedfsHold(root)
 	if err != nil {
-		return
+		return // not mounted, as a rule
 	}
-	defer unix.Close(fd)
-	line, file := sharedfsServedLine(pid, fd), sharedfsServedFile(volumeID, slot)
-	if was, _ := os.ReadFile(file); line == "" || string(was) == line || !sharedfsMounted(root) {
+	defer m.close()
+	line, file := sharedfsServedLine(pid, m.fd), sharedfsServedFile(volumeID, slot)
+	if was, _ := os.ReadFile(file); line == "" || string(was) == line || sharedfsSlotAlive(volumeID, slot) != pid {
 		return
 	}
 	if err := writeFileAtomic(file, []byte(line), 0o600); err != nil {
@@ -213,29 +355,22 @@ func sharedfsNoteServed(volumeID, slot string) {
 	}
 }
 
+// servedBy: it is written down that the slot's client pid served this mount.
+func (h *sharedfsHeld) servedBy(volumeID, slot string, pid int) bool {
+	was, _, mount := sharedfsServed(volumeID, slot)
+	return pid != 0 && was == strconv.Itoa(pid) && mount != "" && mount == sharedfsMountNumber(h.fd)
+}
+
 // sharedfsAbort ends the FUSE connection of the mount that the dying client
-// pid served: every call that waits in it returns an error. The open root keeps
-// the mount in place, so its connection number is no other mount's.
+// pid served: every call that waits in it returns an error.
 func sharedfsAbort(volumeID, slot string, pid int) error {
-	root := sharedfsSlotRoot(volumeID, slot)
-	fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0) // asks the client nothing
+	m, err := sharedfsHold(sharedfsSlotRoot(volumeID, slot))
 	if err != nil {
 		return err
 	}
-	defer unix.Close(fd)
-	info, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
-	if err != nil {
-		return err
-	}
-	_, id, _ := strings.Cut(string(info), "mnt_id:")
-	m := sharedfsMountAt(root)
-	served, _ := os.ReadFile(sharedfsServedFile(volumeID, slot))
-	line := sharedfsServedLine(pid, fd)
-	if young := m.n == 1 && string(served) == sharedfsProcessLine(pid); line == "" || line != string(served) && !young {
-		return fmt.Errorf("nothing shows that it served the mount there now (%q, noted %q)", line, served)
-	}
-	if f := strings.Fields(id); len(f) == 0 || f[0] != m.id || m.conn == "" {
-		return fmt.Errorf("mount %q on it is no FUSE mount, or a newer one", m.id)
+	defer m.close()
+	if !m.servedBy(volumeID, slot, pid) {
+		return fmt.Errorf("nothing shows that it served mount %s, which is there now", m.id)
 	}
 	if sharedfsDying(volumeID, slot) != pid {
 		return fmt.Errorf("it is gone, or another client has the slot")
@@ -244,10 +379,9 @@ func sharedfsAbort(volumeID, slot string, pid int) error {
 }
 
 // sharedfsMount is a mount as mountinfo has it; conn is its FUSE connection's
-// number, "" if it is no FUSE mount. n mounts lie one over the other there.
+// number, "" if it is no FUSE mount.
 type sharedfsMount struct {
 	id, conn string
-	n        int
 }
 
 // sharedfsMountAt is the uppermost mount at path (no id: none).
@@ -265,7 +399,7 @@ func sharedfsMountAt(path string) (m sharedfsMount) {
 		if len(fields) < 5 || unescapeMountinfo(fields[4]) != path {
 			continue
 		}
-		m = sharedfsMount{id: fields[0], n: m.n + 1}
+		m = sharedfsMount{id: fields[0]}
 		for i, f := range fields {
 			if f == "-" && i+1 < len(fields) && strings.HasPrefix(fields[i+1], "fuse") {
 				_, m.conn, _ = strings.Cut(fields[2], ":")
@@ -295,21 +429,32 @@ var (
 // sharedfsAsk asks the client of the mount at path and waits for its answer,
 // at most for wait. No answer: since is when the question was asked.
 func sharedfsAsk(path string, wait time.Duration) (err error, answered bool, since time.Time) {
-	m := sharedfsMountAt(path)
-	if m.id == "" {
+	m, err := sharedfsHold(path)
+	if err != nil {
 		return syscall.ENOENT, true, since
 	}
+	defer m.close()
+	return m.ask(wait)
+}
+
+func (h *sharedfsHeld) ask(wait time.Duration) (err error, answered bool, since time.Time) {
 	sharedfsQuestionsMu.Lock()
-	q := sharedfsQuestions[m.id]
+	q := sharedfsQuestions[h.id]
 	if q == nil {
-		q = &sharedfsQuestion{since: time.Now(), done: make(chan struct{})}
-		sharedfsQuestions[m.id] = q
-		go func() {
-			var st syscall.Statfs_t
-			q.err = syscall.Statfs(path, &st)
-			sharedfsQuestionsMu.Lock()
-			delete(sharedfsQuestions, m.id)
+		fd, err := h.keep()
+		if err != nil {
 			sharedfsQuestionsMu.Unlock()
+			return err, true, since
+		}
+		q = &sharedfsQuestion{since: time.Now(), done: make(chan struct{})}
+		sharedfsQuestions[h.id] = q
+		go func() {
+			var st unix.Statfs_t
+			q.err = unix.Fstatfs(fd, &st)
+			sharedfsQuestionsMu.Lock()
+			delete(sharedfsQuestions, h.id)
+			sharedfsQuestionsMu.Unlock()
+			unix.Close(fd)
 			close(q.done)
 		}()
 	}

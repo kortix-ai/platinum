@@ -396,8 +396,12 @@ func sharedfsBackoffDelay(fails int) time.Duration {
 // ENOTCONN, or ECONNABORTED to who waited as the client went). One that hangs
 // (a live but wedged client) or succeeds is not dead.
 func sharedfsDeadMount(path string) bool {
-	err, answered, _ := sharedfsAsk(path, 2*time.Second)
-	return answered && (errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ECONNABORTED))
+	m, err := sharedfsHold(path)
+	if err != nil {
+		return false
+	}
+	defer m.close()
+	return m.dead(2 * time.Second)
 }
 
 // sharedfsBehind reports whether sessions of the volume are served from
@@ -559,8 +563,8 @@ func sharedfsSlotAlive(volumeID, slot string) int {
 	if syscall.Kill(pid, 0) != nil {
 		return 0
 	}
-	// The pid may have been reused: it must be our binary.
-	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil || !sharedfsIsClientExe(exe) {
+	// The pid may have been reused: it must be our binary, and this slot's.
+	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil || !sharedfsIsClientExe(exe) || !sharedfsOwnProcess(volumeID, slot, pid) {
 		return 0
 	}
 	return pid
@@ -609,16 +613,7 @@ func sharedfsStopIfUnwanted(volumeID string) bool {
 func sharedfsStopLocked(volumeID string) {
 	volShareEnd(vold.ShareCloseReq{Root: sharedfsRoot(volumeID)})
 	for _, slot := range []string{sharedfsSlotA, sharedfsSlotB} {
-		if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
-			_ = syscall.Kill(pid, syscall.SIGTERM)
-			for i := 0; i < 50 && sharedfsSlotAlive(volumeID, slot) > 0; i++ {
-				time.Sleep(100 * time.Millisecond)
-			}
-			if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-			}
-		}
-		// The client unmounts on SIGTERM; a killed one leaves the mount.
+		sharedfsEnd(volumeID, slot)
 		if err := sharedfsTakeDown(volumeID, slot, sharedfsHeldWait); err != nil {
 			log.Printf("[host-agent] sharedfs: stop the client of %s: %v (tried again at the next reconcile)", volumeID, err)
 			continue

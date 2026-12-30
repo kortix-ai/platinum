@@ -203,15 +203,22 @@ func fakeClients(t *testing.T) func(vol string) *exec.Cmd {
 // fakeClient has the volume's slot a, and has mounted what is there.
 func fakeClient(t *testing.T, vol string) *exec.Cmd {
 	t.Helper()
-	c := exec.Command(sharedfsBin, "mount", "x")
+	c := exec.Command(sharedfsBin, "mount", sharedfsSlotRoot(vol, sharedfsSlotA))
 	c.Env = append(os.Environ(), "PT_TEST_FAKE_SHAREDFS=sleep")
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Process.Kill(); c.Wait() })
-	os.WriteFile(sharedfsSlotPidFile(vol, sharedfsSlotA), []byte(strconv.Itoa(c.Process.Pid)), 0o600)
+	started(vol, c.Process.Pid)
 	sharedfsNoteServed(vol, sharedfsSlotA)
 	return c
+}
+
+// started writes down what a start does: pid is the client in the volume's slot
+// a, and what it mounts nobody has seen.
+func started(vol string, pid int) {
+	os.WriteFile(sharedfsSlotPidFile(vol, sharedfsSlotA), []byte(strconv.Itoa(pid)), 0o600)
+	os.WriteFile(sharedfsServedFile(vol, sharedfsSlotA), []byte(sharedfsProcessLine(pid)), 0o600)
 }
 
 // killed kills c, which stays: nobody reaps it.
@@ -314,35 +321,87 @@ func TestSharedfsAbortsOnlyTheDeadClientsMount(t *testing.T) {
 	}
 }
 
-// A client dies and its process stays. Its mount is gone, and at its path is
-// another one: the slot still names the dead client, and that is no proof that
-// the mount there is its.
+// A client dies. Its mount is gone, and at its path is another one: the slot
+// still names the dead client, and that is no proof that the mount there is its.
+// Neither is that it is the only one there.
 func TestSharedfsLeavesANewerMountAlone(t *testing.T) {
-	const vol = "vol_newer"
 	client := fakeClients(t)
-	root := sharedfsSlotRoot(vol, sharedfsSlotA)
-	silentMount(t, root)
-	dead := client(vol)
-	killed(t, vol, dead)
-	if err := unix.Unmount(root, unix.MNT_DETACH); err != nil {
-		t.Fatal(err)
+	for _, c := range []struct {
+		name        string
+		noted, gone bool
+	}{
+		{"its process stays", true, false},
+		{"its process stays, and nobody saw its mount", false, false},
+		{"its process is gone", true, true},
+		{"its process is gone, and nobody saw its mount", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			vol := "vol_" + strings.ReplaceAll(c.name, " ", "_")
+			root := sharedfsSlotRoot(vol, sharedfsSlotA)
+			silentMount(t, root)
+			dead := client(vol)
+			if !c.noted {
+				started(vol, dead.Process.Pid)
+			}
+			killed(t, vol, dead)
+			if c.gone {
+				dead.Process.Wait()
+			}
+			if err := unix.Unmount(root, unix.MNT_DETACH); err != nil {
+				t.Fatal(err)
+			}
+			silentMount(t, root)
+			if !waits(root) {
+				t.Fatal("the silent mount answers")
+			}
+			if err := sharedfsTakeDown(vol, sharedfsSlotA, 100*time.Millisecond); err == nil || errors.Is(err, errSharedfsGoing) == c.gone {
+				t.Errorf("take down: %v", err)
+			}
+			if sharedfsMountAt(root).id == "" || !waits(root) {
+				t.Error("ended a mount that the dead client did not serve")
+			}
+		})
 	}
-	silentMount(t, root)
-	if !waits(root) {
-		t.Fatal("the silent mount answers")
-	}
-	if err := sharedfsTakeDown(vol, sharedfsSlotA, 100*time.Millisecond); !errors.Is(err, errSharedfsGoing) {
-		t.Errorf("took it down: %v", err)
-	}
-	if !waits(root) || sharedfsMountAt(root).id == "" {
-		t.Error("ended a mount that the dead client did not serve")
+}
+
+// The number of a client that is gone belongs to another volume's client now.
+// The stop of the first volume does not end that one.
+func TestSharedfsStopSparesAReusedPid(t *testing.T) {
+	for _, noted := range []bool{false, true} {
+		t.Run(fmt.Sprint("noted ", noted), func(t *testing.T) {
+			client := fakeClients(t)
+			for _, vol := range []string{"vol_gone", "vol_other"} {
+				os.MkdirAll(sharedfsSlotRoot(vol, sharedfsSlotA), 0o755)
+			}
+			other := client("vol_other").Process.Pid
+			started("vol_gone", other)
+			if file := sharedfsServedFile("vol_gone", sharedfsSlotA); noted {
+				os.WriteFile(file, []byte(fmt.Sprintf("pid %d started 1 mount 7\n", other)), 0o600)
+			} else {
+				os.Remove(file) // an older agent started it
+			}
+			runs := func() bool {
+				return sharedfsDying("vol_other", sharedfsSlotA) == 0 && sharedfsSlotAlive("vol_other", sharedfsSlotA) == other
+			}
+			if !runs() {
+				t.Fatal("the other volume's client does not run")
+			}
+			sharedfsStop("vol_gone")
+			if !runs() {
+				t.Error("the stop ended another volume's client")
+			}
+			sharedfsStop("vol_other")
+			if sharedfsSlotAlive("vol_other", sharedfsSlotA) != 0 {
+				t.Error("its own stop does not end it")
+			}
+		})
 	}
 }
 
 // A client is killed just after its start: it has mounted, waits in its own
-// mount, and no look has noted that yet. The mount is ended all the same, but
-// not while another one lies over it.
-func TestSharedfsClientKilledBeforeAnyLook(t *testing.T) {
+// mount, and has answered nobody yet. Who waits for it to serve has noted the
+// mount, so it is ended, but not while another one lies over it.
+func TestSharedfsClientKilledBeforeItServes(t *testing.T) {
 	const vol = "vol_young"
 	sharedfsLoopRig(t, false, "asks")
 	sharedfsMu.Lock()
@@ -363,6 +422,9 @@ func TestSharedfsClientKilledBeforeAnyLook(t *testing.T) {
 		}
 	}
 	soon("the client waits in its mount", func() bool { return asked.Load() > 0 })
+	waited := make(chan error, 1)
+	go func() { waited <- sharedfsWaitServing(vol, sharedfsSlotA) }()
+	soon("its mount is noted", func() bool { _, _, m := sharedfsServed(vol, sharedfsSlotA); return m != "" })
 	syscall.Kill(pid, syscall.SIGKILL)
 	soon("it dies and stays", func() bool { return sharedfsDying(vol, sharedfsSlotA) == pid })
 	silentMount(t, root)
@@ -377,6 +439,9 @@ func TestSharedfsClientKilledBeforeAnyLook(t *testing.T) {
 	}
 	if sharedfsMountAt(root).id != "" {
 		t.Error("its mount is still there")
+	}
+	if err := <-waited; err == nil {
+		t.Error("a client that was killed serves")
 	}
 }
 
