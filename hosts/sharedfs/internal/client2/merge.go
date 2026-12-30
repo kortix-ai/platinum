@@ -642,18 +642,10 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 	// their bytes too, which pages the kernel cached from our view do not.
 	// Those pages are dropped (async: a reader may hold their locks while
 	// it waits for fd.mu) and no open keeps them meanwhile (pageVer 0).
-	// The same goes for our other dirty chunks: their cached bytes outside
-	// what we wrote are the old version's, so they are unfilled now (a read
-	// lays our ranges over the new version's chunk).
 	mixed := in.Ver != fd.ver+1 || fl.tries > 0 // others may have saved since, too
 	if mixed {
 		fd.others = true
 		c.notif.content(fd.ino)
-		for i := range fd.dirty {
-			if !fd.spanFull(i) {
-				fd.unfill(i)
-			}
-		}
 	}
 	fd.ver, fd.have, fd.nbase = in.Ver, true, in.NChunks
 	lcp := *in
@@ -678,6 +670,17 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 				return syscall.EIO
 			}
 			fd.size = size
+		}
+		// The same goes for our other dirty chunks: their cached bytes outside
+		// what we wrote are the old version's, so they are unfilled now (a read
+		// lays our ranges over the new version's chunk). All of a chunk as the
+		// file was may be a part of it now: others made the file longer.
+		if mixed {
+			for i := range fd.dirty {
+				if !fd.spanFull(i) {
+					fd.unfill(i)
+				}
+			}
 		}
 		// others cut the file, and what is unsaved here goes on behind its new
 		// end: zeros are in between, not what the cache has there of before

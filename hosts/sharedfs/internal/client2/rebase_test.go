@@ -296,3 +296,36 @@ func TestALengthIsAskedForOnce(t *testing.T) {
 		}
 	}
 }
+
+// While a save has no answer the other sandbox makes the file longer, and this one
+// writes to the end that it knows. That is a part of the last piece now: the rest
+// of it is the other sandbox's.
+func TestLastPieceGrowsWhileASaveHasNoAnswer(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for _, end := range []int64{cs + 100, 3*cs + 5000} { // the other makes the last piece longer, or more of them
+			for _, refused := range []bool{false, true} {
+				t.Run(fmt.Sprintf("whole chunks %v, made %d long, refused %v", whole, end, refused), func(t *testing.T) {
+					tr := newTruth(t, false)
+					for _, w := range tr.w {
+						w.c.noMerge.Store(whole)
+					}
+					for k := range 4 { // the last save: goes through, or fails at its k-th request
+						if _, err := tr.run([]step{
+							{who: 1, do: "write", n: cs + 50},
+							{who: 1, do: "save"},
+							{do: "write", off: 700, n: 60},
+							{do: "save", failAt: 1, refused: refused},
+							{who: 1, do: "write", off: 3000, n: end - 3000},
+							{who: 1, do: "save"},
+							{do: "write", off: cs - 50, n: 100},
+							{do: "save", failAt: k, refused: true},
+							{do: "read", n: 1 << 30},
+						}); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
