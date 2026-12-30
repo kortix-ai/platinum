@@ -23,7 +23,7 @@ import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appUrl } from '../appDomain';
 import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sameSource, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
-import { keepLogin } from '../apps/imageLogin';
+import { LoginRefused, keepLogin, loginFields, sealLogin } from '../apps/imageLogin';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
@@ -96,7 +96,8 @@ import { appTelemetry } from './observe/usage';
 /** Days a deleted app's slug stays with the org that deleted it (see the create route). */
 export const SLUG_HOLD_DAYS = 30;
 const SourceZ = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: imageRefZ }),
+  // username and token: the login of its registry, when it asks for one (apps/imageLogin.ts). The token is write-only.
+  z.object({ kind: z.literal('image'), image: imageRefZ, ...loginFields }),
   // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
@@ -128,10 +129,10 @@ type SourceIn = z.infer<typeof SourceZ>;
  * token is write-only, so a client editing the branch cannot send it back; for
  * the same repository the stored one is kept (`token: null` removes it). For
  * another repository it is dropped: it was given for that one. An image's login is kept the
- * same way.
+ * same way, and one that cannot be used is refused.
  */
 export function sealSource(input: SourceIn, stored?: AppSource): AppSource {
-  if (input.kind === 'image') return keepLogin(input, stored);
+  if (input.kind === 'image') return sealLogin(input, stored);
   if (input.kind !== 'git') return input;
   const { token, ...rest } = input;
   if (token) return { ...rest, token_enc: encrypt(token) };
@@ -898,7 +899,7 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
   try { return await work(); }
   catch (e) {
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
-    if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
+    if (e instanceof Refused || e instanceof LoginRefused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
     if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
