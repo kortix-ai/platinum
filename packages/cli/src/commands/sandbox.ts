@@ -1457,9 +1457,30 @@ export function terminalWsUrl(ctx: Pick<Ctx, 'apiUrl' | 'token'>, id: string, sb
 /** Attach this terminal to a running sandbox's PTY until the shell exits.
  *  `beforeExit` runs after the terminal is restored and before the process
  *  exits (pt shell uses it to commit and clean up). */
-export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
+export const openTerminal = (ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> => attachTerminal(ctx, id, terminalWsUrl(ctx, id, sb), { beforeExit });
+
+/** What a terminal's socket says besides the terminal's own bytes, and what to make of it (pt app shell). */
+export type TerminalSays = {
+  beforeExit?: () => Promise<void>;
+  /** A text message: a line for the person now, or, with `code`, the last one, after which this exits with it. With
+   *  this the shell ends when the other side says so: a connection that is lost is an error, and a pause is no end. */
+  notice?: (text: string) => { line: string; code?: number } | null;
+};
+
+const CTRL_D = Buffer.from([0x04]);
+/** Ctrl-D at the start of a line. One that came while a command ran is in the line as a character with some shells, and
+ *  in a line that holds something it ends nothing: Ctrl-U empties it. */
+const END_OF_INPUT = Buffer.from([0x15, 0x04]);
+/** Why a socket closed that was not closed by the end of its shell. */
+const lostShell = (code: number, reason: string) => (code === 1012 ? 'the API restarted, and the shell ended with it'
+  : code === 1006 || code === 1005 ? 'the connection was lost, and what ran in the shell may have been cut off'
+    : `the shell was cut off: ${termSafe(reason) || `code ${code}`}`);
+/** The API pings a terminal every 25 seconds. */
+const NO_PING_MS = 90_000;
+
+/** Attach this terminal to the PTY behind `wsUrl` until its shell exits; `id` is what it is called. */
+export async function attachTerminal(ctx: Ctx, id: string, wsUrl: string, { beforeExit, notice }: TerminalSays = {}): Promise<void> {
   const { default: WebSocket } = await import('ws');
-  const wsUrl = terminalWsUrl(ctx, id, sb);
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
   const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
@@ -1471,7 +1492,7 @@ export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: (
     // terminal is left in raw mode (invisible input, broken echo).
     const cleanup = (code: number, msg?: string) => {
       if (done) return; done = true;
-      clearTimeout(idle);
+      clearTimeout(idle); clearTimeout(silence);
       try { if (isTTY && stdin.setRawMode) stdin.setRawMode(false); } catch {}
       stdin.pause();
       stdin.removeListener('data', onStdin);
@@ -1481,6 +1502,8 @@ export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: (
       if (isTTY) process.stdout.write('\x1b[0m');     // reset any lingering SGR
       if (msg) process.stderr.write(msg);
       process.off('exit', onProcExit);
+      // A shell that is waited for to its end has all its output out first.
+      if (notice) { process.stdout.write('', () => process.exit(code)); return; }
       // exit directly: raw-mode stdin keeps the loop alive otherwise
       if (!beforeExit) process.exit(code);
       beforeExit().then(() => process.exit(code), (e) => {
@@ -1491,28 +1514,56 @@ export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: (
     const onProcExit = () => { try { if (isTTY && stdin.setRawMode) stdin.setRawMode(false); } catch {} };
     process.on('exit', onProcExit);
 
-    const onStdin = (d: Buffer) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); };
+    let lastByte = 0x0a;
+    const send = (d: Buffer) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); };
+    const onStdin = (d: Buffer) => { lastByte = d.at(-1) ?? lastByte; send(d); };
     // Non-TTY (piped/scripted): when input ends, tell the shell to exit
     // (Ctrl-D). The host doesn't always propagate the shell's exit back as a
     // WS close, so arm an idle timer — once output goes quiet after the last
     // input, tear down deterministically. Interactive TTY sessions never end
     // stdin, so this path is scripting-only.
     let idle: ReturnType<typeof setTimeout> | undefined;
-    const armIdle = () => { if (isTTY) return; clearTimeout(idle); idle = setTimeout(() => cleanup(0), 2500); };
-    const onEnd = () => { try { if (ws.readyState === WebSocket.OPEN) ws.send(Buffer.from([0x04])); } catch {} armIdle(); };
+    const armIdle = () => {
+      if (isTTY) return;
+      clearTimeout(idle);
+      // An app's shell is waited for. A Ctrl-D that comes while a command runs does not end the shell, so it is sent
+      // again when output pauses: the prompt after the command is output.
+      idle = notice ? setTimeout(() => send(END_OF_INPUT), 300) : setTimeout(() => cleanup(0), 2500);
+    };
+    const onEnd = () => {
+      // As in a script, a last line without its newline is a line.
+      if (notice && lastByte !== 0x0a) send(Buffer.from('\n'));
+      send(notice ? END_OF_INPUT : CTRL_D); armIdle();
+    };
+    let silence: ReturnType<typeof setTimeout> | undefined;
+    const heard = () => { if (!notice) return; clearTimeout(silence); silence = setTimeout(() => close(1006, ''), NO_PING_MS); };
+    const close = (code: number, reason: string) => {
+      if (!notice || code === 1000) cleanup(0, paint.dim(`✗ ${id} — connection closed\n`));
+      else cleanup(1, `${isTTY ? '\r\n' : ''}${paint.red('✗')} ${lostShell(code, reason)}\n`);
+    };
 
+    ws.on('ping', heard);
     ws.on('open', () => {
-      process.stderr.write(paint.dim(`✓ connected — ${id}   ${isTTY ? "(Ctrl-D or 'exit' to leave)" : ''}\n`));
+      heard();
+      if (!notice) process.stderr.write(paint.dim(`✓ connected — ${id}   ${isTTY ? "(Ctrl-D or 'exit' to leave)" : ''}\n`));
       if (isTTY && stdin.setRawMode) stdin.setRawMode(true);
       stdin.resume();
       stdin.on('data', onStdin);
       stdin.on('end', onEnd);
     });
     ws.on('message', (data: Buffer, isBinary: boolean) => {
+      heard();
+      if (notice && !isBinary) {
+        const n = notice(data.toString('utf8'));
+        // The terminal is raw by now, where a line starts at the left only when it is told to.
+        if (n?.code !== undefined) cleanup(n.code, `${isTTY ? '\r\n' : ''}${n.line}\n`);
+        else if (n) process.stderr.write(`${n.line}\r\n`);
+        return;
+      }
       process.stdout.write(isBinary ? data : data.toString('utf8'));
       if (idle) armIdle();  // fresh output resets the quiet-timer
     });
-    ws.on('close', () => cleanup(0, paint.dim(`✗ ${id} — connection closed\n`)));
+    ws.on('close', (code: number, reason: Buffer) => close(code, reason.toString('utf8')));
     ws.on('error', (e: Error) => cleanup(1, paint.red(`connection error: ${e.message}\n`)));
 
     void resolve; // cleanup exits the process
