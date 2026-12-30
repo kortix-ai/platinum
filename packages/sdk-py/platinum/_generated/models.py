@@ -2548,6 +2548,31 @@ class Limits(BaseModel):
     keep_days: int = Field(..., description='One that nothing was deployed to for so long is deleted.')
 
 
+class Status8(Enum):
+    """
+    `skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran.
+    """
+    running = 'running'
+    succeeded = 'succeeded'
+    failed = 'failed'
+    timed_out = 'timed_out'
+    skipped = 'skipped'
+    missed = 'missed'
+    cancelled = 'cancelled'
+
+
+class AppCronRun(BaseModel):
+    id: str
+    status: Status8 = Field(..., description='`skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran.')
+    scheduled_at: AwareDatetime = Field(..., description='When it was due, or was asked for.')
+    started_at: AwareDatetime | None = Field(..., description='When the command was sent to its VM.')
+    finished_at: AwareDatetime | None
+    exit_code: int | None = Field(..., description='Null for one that did not end by itself.')
+    error: str | None
+    release: int | None = Field(..., description='The number of the release it ran from; null when nothing was started.')
+    times: int = Field(..., description='How many times in a row it was skipped for the same reason; `scheduled_at` is the last of them. Otherwise 1.')
+
+
 class Preview(BaseModel):
     """
     The app that is its preview; its routes take the `id` as those of any app.
@@ -2822,6 +2847,20 @@ class AppPreviews(BaseModel):
     limits: Limits
     total: int = Field(..., description='How many pull requests there are to list.')
     pull_requests: list[AppPullRequest] = Field(..., description='Those that have a preview, then those that wait for one, in the order in which they start, then those that are held.', max_length=200)
+
+
+class AppCron(BaseModel):
+    id: str
+    name: str
+    schedule: str = Field(..., description='Five fields (minute, hour, day of the month, month, day of the week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`.')
+    timezone: str = Field(..., description='What the schedule is read in. A time that the clock leaves out as summer time begins is due right after; one that comes twice is due the first time only. A job of every hour runs in both.')
+    command: list[str]
+    timeout_s: int = Field(..., description='It is ended after so long.')
+    enabled: bool
+    next_run_at: AwareDatetime | None = Field(..., description='Null while it is turned off, or the app is stopped.')
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    last_run: AppCronRun | None
 
 
 class SandboxState(BaseModel):

@@ -33,6 +33,8 @@ import type { AppRow, CronRow, CronRunRow, DeploymentRow } from './state';
 import { AppVolumeRefusal, admitAppVolumes } from './volumes';
 
 export const CRON = {
+  /** Jobs an app can have. */
+  perApp: 10,
   everyMs: 5_000,
   /** Due longer ago than this: it is not made up for. */
   lateMs: 5 * 60_000,
@@ -99,6 +101,19 @@ export async function startRun(tx: Tx, cron: CronRow, at: Date, release: Deploym
     .onConflictDoNothing({ target: appCronRuns.cronId, where: sql`look_at IS NOT NULL` }).returning();
   if (run) await prune(tx, cron.id);
   return run ?? null;
+}
+
+/** Run it now, whatever its schedule says: the run, or why there is none. */
+export async function runNow(cron: CronRow): Promise<{ run: CronRunRow } | { not: string }> {
+  const v = await verdict(cron, await appOf(cron.appId));
+  if (!v) return { not: 'the app is stopped, or has no live release' };
+  if ('skip' in v) return { not: v.skip };
+  return db.transaction(async (tx) => {
+    const [held] = await tx.select().from(appCrons).where(eq(appCrons.id, cron.id)).for('update');
+    if (!held) return { not: 'the job was deleted' };
+    const run = await startRun(tx, held, new Date(), v.release);
+    return run ? { run } : { not: NOT_ENDED };
+  });
 }
 
 /** Only the newest are kept. One whose VM is still to be ended is not deleted. */

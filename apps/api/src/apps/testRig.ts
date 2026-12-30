@@ -41,6 +41,8 @@ export class Rig {
   answers = new Map<string, AppPlan>();
   /** VMs do not finish booting while this is set. */
   holdBoots = false;
+  /** What a VM needs in place before its row says running. */
+  onBoot: (sandboxId: string) => void = () => {};
   /** Deleted VMs do not end while this is set. */
   holdDeletes = false;
   /** What each build was sent, by template. */
@@ -194,6 +196,7 @@ export class Rig {
         await done();
       } else if (c.op === 'sandbox.create') {
         if (this.holdBoots) continue;
+        this.onBoot(c.sandbox_id);
         await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = ${this.address()} WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
         await done();
       } else if (c.op === 'sandbox.stop') {

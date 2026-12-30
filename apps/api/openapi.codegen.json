@@ -8030,6 +8030,153 @@
           "pull_requests"
         ]
       },
+      "AppCron": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "schedule": {
+            "type": "string",
+            "description": "Five fields (minute, hour, day of the month, month, day of the week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "What the schedule is read in. A time that the clock leaves out as summer time begins is due right after; one that comes twice is due the first time only. A job of every hour runs in both."
+          },
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "timeout_s": {
+            "type": "integer",
+            "description": "It is ended after so long."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "next_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Null while it is turned off, or the app is stopped."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_run": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AppCronRun"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "schedule",
+          "timezone",
+          "command",
+          "timeout_s",
+          "enabled",
+          "next_run_at",
+          "created_at",
+          "updated_at",
+          "last_run"
+        ]
+      },
+      "AppCronRun": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed",
+              "timed_out",
+              "skipped",
+              "missed",
+              "cancelled"
+            ],
+            "description": "`skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran."
+          },
+          "scheduled_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was due, or was asked for."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the command was sent to its VM."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Null for one that did not end by itself."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The number of the release it ran from; null when nothing was started."
+          },
+          "times": {
+            "type": "integer",
+            "description": "How many times in a row it was skipped for the same reason; `scheduled_at` is the last of them. Otherwise 1."
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "scheduled_at",
+          "started_at",
+          "finished_at",
+          "exit_code",
+          "error",
+          "release",
+          "times"
+        ]
+      },
       "AppPullRequest": {
         "type": "object",
         "properties": {
@@ -8511,6 +8658,188 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/crons/{cron}": {
+      "delete": {
+        "operationId": "deleteV1AppsIdCronsCron",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cron",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1AppsIdCronsCron",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cron",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Only the fields that are sent change. A run under way goes on.",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+                    "description": "No other job of the app has it."
+                  },
+                  "schedule": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Five fields (minute, hour, day of the month, month, day of the week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`."
+                  },
+                  "timezone": {
+                    "type": "string",
+                    "description": "A name like `Europe/Berlin`."
+                  },
+                  "command": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": "The program and its arguments, at most 16 KiB. Not a shell line: for one, [\"sh\", \"-c\", line]."
+                  },
+                  "timeout_s": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 3600
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppCron"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -12506,6 +12835,390 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/crons": {
+      "get": {
+        "operationId": "getV1AppsIdCrons",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "crons": {
+                      "type": "array",
+                      "maxItems": 10,
+                      "items": {
+                        "$ref": "#/components/schemas/AppCron"
+                      }
+                    }
+                  },
+                  "required": [
+                    "crons"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1AppsIdCrons",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Each run has a VM of its own, made from the app's live release: its image, variables, size and volumes. It is on the app's bill. Two runs of a job are never there at once: what is due meanwhile is skipped.",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+                    "description": "No other job of the app has it."
+                  },
+                  "schedule": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Five fields (minute, hour, day of the month, month, day of the week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`."
+                  },
+                  "timezone": {
+                    "type": "string",
+                    "description": "A name like `Europe/Berlin`.",
+                    "default": "UTC"
+                  },
+                  "command": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": "The program and its arguments, at most 16 KiB. Not a shell line: for one, [\"sh\", \"-c\", line]."
+                  },
+                  "timeout_s": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 3600,
+                    "default": 300
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                },
+                "required": [
+                  "name",
+                  "schedule",
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppCron"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`bad_schedule`: the schedule or the time zone cannot be read."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`name_taken`; `cron_limit`: the app has 10; `app_is_preview`; `app_has_no_vm`: a static site; `volume_not_shared`: the app has a volume that one VM only can write."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/crons/{cron}/runs": {
+      "get": {
+        "operationId": "getV1AppsIdCronsCronRuns",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cron",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "runs": {
+                      "type": "array",
+                      "maxItems": 50,
+                      "items": {
+                        "$ref": "#/components/schemas/AppCronRun"
+                      },
+                      "description": "The last 50, none older than 30 days, newest first."
+                    }
+                  },
+                  "required": [
+                    "runs"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/crons/{cron}/runs/{run}": {
+      "get": {
+        "operationId": "getV1AppsIdCronsCronRunsRun",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cron",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "run",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "running",
+                        "succeeded",
+                        "failed",
+                        "timed_out",
+                        "skipped",
+                        "missed",
+                        "cancelled"
+                      ],
+                      "description": "`skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran."
+                    },
+                    "scheduled_at": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "When it was due, or was asked for."
+                    },
+                    "started_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "When the command was sent to its VM."
+                    },
+                    "finished_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "exit_code": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Null for one that did not end by itself."
+                    },
+                    "error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "release": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The number of the release it ran from; null when nothing was started."
+                    },
+                    "times": {
+                      "type": "integer",
+                      "description": "How many times in a row it was skipped for the same reason; `scheduled_at` is the last of them. Otherwise 1."
+                    },
+                    "output": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The last 16 KiB of what it printed, its errors included, once it is over. The app's secrets are taken out."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status",
+                    "scheduled_at",
+                    "started_at",
+                    "finished_at",
+                    "exit_code",
+                    "error",
+                    "release",
+                    "times",
+                    "output"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -21695,6 +22408,80 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
                   "description": "`telemetry_unavailable`: ask again."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/crons/{cron}/run": {
+      "post": {
+        "operationId": "postV1AppsIdCronsCronRun",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cron",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppCronRun"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "402": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`cron_not_run`: a run of it is under way, the app is stopped or has no live release, or `error` says what else."
                 }
               }
             }
