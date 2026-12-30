@@ -75,15 +75,15 @@ func TestBuildVME2EMirror(t *testing.T) {
 			if err := os.WriteFile(mirrorListen, []byte(fmt.Sprintf("REGISTRY_HTTP_ADDR=10.42.0.1:%d\n", c.port)), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			build, _ := buildVMBuilds(t)
+			build, said := buildVMBuilds(t)
 			_, logs, err := build(context.Background(), buildVMRequest{}, map[string]string{"Dockerfile": fmt.Sprintf(`FROM node:22
 RUN node --version && ! timeout 3 bash -c 'echo > /dev/tcp/10.42.0.1/%d' && echo the rest is closed
 `, other)})
 			if err != nil || !strings.Contains(logs, "the rest is closed\n") {
 				t.Fatalf("%v\n%s", err, logs)
 			}
-			if failed := strings.Contains(logs, "The image mirror failed"); failed != c.failed {
-				t.Errorf("the log says the mirror failed: %v\n%s", failed, logs)
+			if failed := strings.Contains(said(), "The image mirror failed, "); failed != c.failed {
+				t.Errorf("the log says the mirror failed: %v\n%s", failed, said())
 			}
 		})
 	}
