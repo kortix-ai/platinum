@@ -40,6 +40,7 @@ package nodefsrelay
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"sync"
 	"sync/atomic"
@@ -79,6 +80,7 @@ type ownWrites struct {
 
 	testNotify func(msg []byte) (err error, done bool) // tests: stands before the kernel
 	testNote   func(msg []byte) error                  // tests: how one of the server's ends
+	testStep   time.Duration                           // tests: a shorter checkStep
 
 	checked, older atomic.Uint64
 }
@@ -308,7 +310,7 @@ func (r *Relay) holdWrite(p []byte) bool {
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		c := &check{r: r, w: w, end: end, step: time.NewTicker(checkStep), left: checkSteps}
+		c := &check{r: r, w: w, end: end, step: time.NewTicker(cmp.Or(r.own.testStep, checkStep)), left: checkSteps}
 		defer c.step.Stop()
 		if !c.older(wait) {
 			p = eioReply(p)
@@ -343,9 +345,10 @@ const askTries = 6
 
 // checkSteps times checkStep is how long all of a check may take. It is counted
 // in steps, for the clock goes on while a sandbox is stopped.
-const checkSteps = 60
-
-var checkStep = time.Second
+const (
+	checkSteps = 60
+	checkStep  = time.Second
+)
 
 // check is what the answer to w, which ended at end, waits for.
 type check struct {

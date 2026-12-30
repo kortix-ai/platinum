@@ -429,23 +429,21 @@ func TestACheckEndsInTime(t *testing.T) {
 	} {
 		for _, closed := range []bool{false, true} {
 			t.Run(c.name+map[bool]string{true: ", and the relay ends"}[closed], func(t *testing.T) {
-				if !closed {
-					defer func(d time.Duration) { checkStep = d }(checkStep)
-					checkStep = 5 * time.Millisecond
-				}
 				var g *ownWriteGuest
 				var wrote chan struct{}
 				var err *error
 				stop := func(m []byte) (error, bool) { return c.stop(g.r, m) }
+				step := map[bool]time.Duration{false: 5 * time.Millisecond}[closed]
 				if c.name == "the size does not get through" {
 					// The write holds its page, which the kernel had not.
 					g = newOwnWriteGuest(t, 100)
-					g.r.own.testNotify = stop
+					g.r.own.testNotify, g.r.own.testStep = stop, step
 					g.drop(0, 4096)
 					err = new(error)
 					wrote = background(func() { _, *err = unix.Pwrite(g.writer, bytes.Repeat([]byte("n"), 50), 100) })
 				} else {
 					g = newOwnWriteGuest(t, 4096)
+					g.r.own.testStep = step
 					if c.stop != nil {
 						g.r.own.testNotify = stop
 					}
