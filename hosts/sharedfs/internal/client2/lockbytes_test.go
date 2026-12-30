@@ -593,7 +593,7 @@ func TestRefusedPublishFindsItsBytesDropped(t *testing.T) {
 	ino := create(t, a, "f")
 	writeAll(t, a, ino, 0, make([]byte, 100<<10))
 	fd, _ := a.file(ino)
-	fl := &mflight{}
+	fl := &mflight{out: true}
 	fd.mu.Lock()
 	fd.flights, fd.refused = append(fd.flights, fl), &refusal{in: fd.last}
 	fd.mu.Unlock()

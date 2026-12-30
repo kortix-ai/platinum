@@ -223,7 +223,8 @@ func (fd *fileData) mixes(w *writeLock, sets bool) bool {
 	if w == nil {
 		return sets && len(bs) > 0
 	}
-	return (fd.sizeDirty || sets && fd.grown > 0) && !slices.ContainsFunc(bs, func(b *lockedBytes) bool { return b.size })
+	sized := fd.sizeDirty || fd.doubt != nil && fd.doubt.sizeDirty
+	return (sized || sets && fd.grown > 0) && !slices.ContainsFunc(bs, func(b *lockedBytes) bool { return b.size })
 }
 
 // takeLocked takes the marks of the chunks in pub (a publish carries them now).
@@ -246,11 +247,14 @@ func (fd *fileData) takeLocked(pub map[int][]span) (took []*lockedBytes) {
 	return took
 }
 
-// allLocked: every mark, those of the publishes out too. fd.mu held.
+// allLocked: every mark, those of the publishes out or in doubt too. fd.mu held.
 func (fd *fileData) allLocked() []*lockedBytes {
 	all := slices.Clone(fd.locked)
 	for _, fl := range fd.flights {
 		all = append(all, fl.locked...)
+	}
+	if fd.doubt != nil {
+		all = append(all, fd.doubt.locked...)
 	}
 	return all
 }
@@ -354,10 +358,25 @@ type refusal struct {
 	why string
 }
 
+// noLock is how a publish that ended with errno goes on: one that was refused for
+// want of a lock has its bytes dropped. fd.mu held.
+func (fd *fileData) noLock(errno syscall.Errno) syscall.Errno {
+	if errno == syscall.ENOLCK && fd.refused != nil {
+		return fd.dropLocked()
+	}
+	return errno
+}
+
 // dropLocked drops the bytes fd.refused is about and moves the file to
-// metad's version of it; the others stay pending over that one. fd.mu held.
+// metad's version of it; the others stay pending over that one. What is in doubt
+// is settled first: the cache is its only copy too. fd.mu held.
 func (fd *fileData) dropLocked() syscall.Errno {
-	fd.waitOut()
+	if errno := fd.waitOut(); errno != 0 {
+		return errno
+	}
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return errno
+	}
 	x := fd.refused
 	fd.refused = nil
 	if x == nil || fd.appendOnly {

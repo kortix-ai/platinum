@@ -138,6 +138,9 @@ type fileData struct {
 	// so metad's idempotency record decides; unkLen = appendBuf bytes it held.
 	unk    *wire2.Req
 	unkLen int
+	// a save whose answer never came, of changes that have their place in the
+	// file: asked for again in the same way (unsure.go)
+	doubt *sentSave
 	// O_APPEND rounds (metad assigns offsets, OAppend): one append request
 	// per file in flight from this client; it runs with fd.mu released so
 	// writers keep appending, and a close that arrives meanwhile joins the
@@ -276,7 +279,7 @@ func (c *Client) liveFD(ino uint64, fd *fileData, prep func(*fileData) syscall.E
 	}
 }
 
-func (fd *fileData) isDirty() bool { return len(fd.dirty) > 0 || fd.sizeDirty }
+func (fd *fileData) isDirty() bool { return len(fd.dirty) > 0 || fd.sizeDirty || fd.doubt != nil }
 
 // addOpen and dropOpen count an open of the file (fd.mu held), and keep
 // the mount's set of open files (lockScope).
@@ -355,6 +358,7 @@ func (fd *fileData) markLostLocked() {
 	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
 	fd.locked = nil
 	fd.appendOnly, fd.appendBuf = false, nil
+	fd.noDoubt()
 	if fd.opens == 0 {
 		fd.dropCache()
 	}
@@ -413,7 +417,7 @@ func (fd *fileData) foldMtime(mt int64) bool {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	if mt <= 0 || fd.writers == 0 || !fd.have || !fd.isDirty() || fd.gone || fd.lost || fd.dropped ||
-		fd.appendOnly || fd.unk != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 {
+		fd.appendOnly || fd.unk != nil || fd.doubt != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 {
 		return false
 	}
 	fd.mtime = mt
@@ -470,6 +474,7 @@ func (fd *fileData) ensureCurrent() error {
 	}
 	if fd.have && fd.isDirty() {
 		fd.c.vlogf("ino %d: remote ver %d while dirty on ver %d (local publish will win)", fd.ino, t.Ver, fd.ver)
+		fd.observe(t) // unless ours was done before it, and we hear of that late
 		return nil
 	}
 	if !fd.have && fd.appendOnly && len(fd.appendBuf) > 0 { // pending from a failed round (keepPending)
@@ -906,13 +911,13 @@ func (fd *fileData) ready(appends, alone bool, w *writeLock) syscall.Errno {
 		switch {
 		case fd.turning && !turn, fd.appending && !appends:
 			fd.pubCond.Wait()
-		case fd.unk != nil && !appends:
+		case fd.unk != nil && !appends, fd.doubt != nil && (alone || !appends && fd.mixes(w, false)):
 			errno = fd.resolveUnknown()
 		case fd.isDirty() && (fd.appendOnly != appends || !appends && fd.mixes(w, alone)):
 			fd.turning, turn = true, true
 			errno = fd.publishOne()
 		case len(fd.flights) > 0 && (appends || alone):
-			fd.mergeWait()
+			errno = fd.mergeWait()
 		default:
 			return 0
 		}
@@ -1206,11 +1211,14 @@ func (fd *fileData) waitAppend() {
 
 // waitOut waits until nothing of the file is out, no merge publish and no append
 // request: what is pending then is in none of them. fd.mu held.
-func (fd *fileData) waitOut() {
+func (fd *fileData) waitOut() syscall.Errno {
 	for len(fd.flights) > 0 || fd.appending {
-		fd.waitMerge()
+		if errno := fd.waitMerge(); errno != 0 {
+			return errno
+		}
 		fd.waitAppend()
 	}
+	return 0
 }
 
 // publish uploads dirty chunks and commits a new version (last publish wins).
@@ -1385,7 +1393,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 	case e != 0:
 		return e
 	case forgot(r):
-		return fd.forgotten(alen, r)
+		return fd.forgotten(&req, fmt.Sprintf("%d appended bytes", alen), r)
 	case (errno == syscall.EIO || errno == syscall.ETIMEDOUT) && r == nil, errno == syscall.EBUSY:
 		// EBUSY: this copy was shed, but an earlier copy of the same id
 		// (resent after EUNKNOWN or a reconnect) may have committed: an
@@ -1492,7 +1500,9 @@ func (fd *fileData) keepPending(rest []byte) {
 // publishLocked: publish with fd.mu held: conditional publish + rebase for
 // O_APPEND data, last publish wins otherwise.
 func (fd *fileData) publishLocked() syscall.Errno {
-	fd.waitOut()
+	if errno := fd.waitOut(); errno != 0 {
+		return errno
+	}
 	if errno := fd.resolveUnknown(); errno != 0 {
 		return errno
 	}
@@ -1647,13 +1657,8 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 			delete(fd.holes, i)
 			fd.addSpan(i, max(fd.cut-int64(i)*cs, 0), cs)
 		}
-	} else { // theirs, but not below our writes or the size our extending truncate set
-		size = max(in.Size, fd.grown)
-		for i := range fd.dirty {
-			if ss := fd.spans[i]; !fd.holes[i] && len(ss) > 0 {
-				size = max(size, min(int64(i)*cs+ss[len(ss)-1].b, fd.size))
-			}
-		}
+	} else {
+		size = fd.sizeOn(in.Size)
 	}
 	if err := fd.fhFor(size).Truncate(size); err != nil {
 		return fd.rebaseLost(err)
@@ -1710,6 +1715,22 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 		}
 	}
 	return nil
+}
+
+// sizeOn is the file's size here with what is unsaved, on a version that is n
+// long: that, but not below our writes or the size our extending truncate set.
+// fd.mu held.
+func (fd *fileData) sizeOn(n int64) int64 {
+	n = max(n, fd.grown)
+	for _, fl := range fd.flights {
+		n = max(n, fl.req.Size)
+	}
+	for i := range fd.dirty {
+		if ss := fd.spans[i]; !fd.holes[i] && len(ss) > 0 {
+			n = max(n, min(int64(i)*cs+ss[len(ss)-1].b, fd.size))
+		}
+	}
+	return n
 }
 
 // rebaseLost: the cache file failed in the middle of a rebase: which bytes it
@@ -1798,6 +1819,7 @@ func (fd *fileData) dropGone(r *wire2.Resp) syscall.Errno {
 	fd.c.vlogf("publish ino=%d: gone at metad: %s (unpublished data dropped)", fd.ino, detail(r))
 	fd.gone = true
 	fd.dirty, fd.sizeDirty, fd.locked = map[int]bool{}, false, nil
+	fd.noDoubt()
 	fd.c.unholdCreate(fd.ino)
 	return 0
 }
@@ -2031,9 +2053,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		if e != 0 {
 			return e
 		}
-		if fd.appendOnly {
-			req.ID, req.First = c.k.nextID.Add(1), c.knownHead()
-		}
+		req.ID, req.First = c.k.nextID.Add(1), c.knownHead()
 		if mergeFull {
 			req.BaseVer = fd.ver
 		}
@@ -2042,18 +2062,22 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		}
 		r, errno = c.call(req)
 		done()
-		if errno == syscall.ENOLCK && r != nil {
+		switch {
+		case errno == syscall.ENOLCK && r != nil:
 			fd.refused = &refusal{r.Inode, req.HeldGen, r.Detail}
 			return errno
-		}
-		if (errno == syscall.EIO || errno == syscall.ETIMEDOUT) && r == nil && fd.appendOnly {
+		case forgot(r) && fd.appendOnly:
+			return fd.forgotten(&req, fmt.Sprintf("%d appended bytes", len(fd.appendBuf)), r)
+		case forgot(r):
+			return fd.forgotten(&req, "a save", r)
+		case fd.appendOnly && (errno == syscall.EIO || errno == syscall.ETIMEDOUT) && r == nil:
 			cp := req
 			fd.unk, fd.unkLen = &cp, len(fd.appendBuf)
 			c.logf("publish ino=%d: outcome unknown (no response); will resend request %d", fd.ino, req.ID)
 			return errno
-		}
-		if forgot(r) && fd.appendOnly {
-			return fd.forgotten(len(fd.appendBuf), r)
+		case !fd.appendOnly && unsure(r, errno, false):
+			fd.inDoubt(&sentSave{req: req, shas: shas, leaves: newLeaves, t0: t0})
+			return errno
 		}
 	}
 	if errno == syscall.ESTALE && (req.BaseRoot != "" || (mergeFull && req.BaseVer != 0)) {
@@ -2081,54 +2105,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		c.logf("publish ino=%d size=%d: errno %d %s", fd.ino, fd.size, errno, detail(r))
 		return errno
 	}
-	in = r.Inode
-	fd.ver = in.Ver
-	fd.have = true
-	lcp := *in
-	fd.last = &lcp
-	if req.Data != nil {
-		fd.nbase, fd.baseInline, fd.shas = 0, true, nil
-	} else {
-		fd.nbase, fd.baseInline, fd.shas = n, false, shas
-	}
-	fd.leaves = newLeaves
-	if newLeaves != nil && in.LR != "" && in.LR != clist.RootOfLeaves(newLeaves).String() {
-		c.logf("publish ino=%d: list root %.12s, computed %.12s", fd.ino, in.LR, clist.RootOfLeaves(newLeaves))
-		fd.leaves = nil
-	}
-	if req.BaseRoot != "" {
-		c.stats.patches.Add(1)
-	}
-	fd.fullNext = false
-	fd.shasKnown = true
-	fd.oldShas, fd.oldLeaves = nil, nil
-	// present: what the cache file holds. Chunks reused from the base
-	// version that were never fetched stay absent (marking every chunk
-	// present made those read back as the cache file's zeros).
-	np := make([]bool, n)
-	for i := range np {
-		np[i] = req.Data != nil || fd.dirty[i] || (i < len(fd.present) && fd.present[i])
-	}
-	fd.present = np
-	fd.dirty, fd.holes, fd.spans, fd.locked = map[int]bool{}, nil, nil, nil
-	fd.unfilled, fd.wlast = nil, nil
-	fd.sizeDirty, fd.grown = false, 0
-	fd.appendOnly, fd.appendBuf = false, nil
-	fd.mtime = 0
-	fd.pre = nil
-	if !c.settle(r.Stamp) {
-		c.applyLate(r.Stamp, func() { c.putInode(in) })
-	}
-	c.stats.publishes.Add(1)
-	c.stats.publishLat.add(time.Since(t0))
-	if kn := c.knode(fd.ino); kn != nil {
-		if fd.mixed {
-			kn.pageVer.Store(0)
-		} else {
-			kn.pageVer.Store(in.Ver)
-		}
-	}
-	fd.mixed = false
+	fd.saved(&sentSave{req: req, shas: shas, leaves: newLeaves, t0: t0}, r)
 	return 0
 }
 
@@ -2320,14 +2297,15 @@ func (fd *fileData) dropCached(f cacheFile, off, n int64) {
 // forgot: metad cannot say any more whether it applied the request (wire2.EFORGOT).
 func forgot(r *wire2.Resp) bool { return r != nil && r.Errno == wire2.EFORGOT }
 
-// forgotten: metad cannot say any more whether the append of the first alen
-// pending bytes is in the file. Sent under a new id it could be there twice. So
-// it is reported, and the open files of this inode fail with EIO until they are
-// closed, like those of a lost lease (loss.go). fd.mu held.
-func (fd *fileData) forgotten(alen int, r *wire2.Resp) syscall.Errno {
+// forgotten: metad cannot say any more whether it did req (what: in words). An
+// append sent under a new id could be there twice, and a save could go over what
+// another mount saved since. So it is reported, and the open files of this inode
+// fail with EIO until they are closed, like those of a lost lease (loss.go).
+// fd.mu held.
+func (fd *fileData) forgotten(req *wire2.Req, what string, r *wire2.Resp) syscall.Errno {
 	c := fd.c
-	c.reportLoss(0, 0, []lostEntry{{0, wire2.Req{Op: wire2.OAppend, Ino: fd.ino, Size: int64(alen), WallNs: fd.mtime}}},
-		fmt.Sprintf("%d appended bytes, in the file or not: %s", alen, r.Detail))
+	c.reportLoss(0, 0, []lostEntry{{0, wire2.Req{Op: req.Op, Ino: fd.ino, Size: req.Size, WallNs: req.Mtime}}},
+		fmt.Sprintf("%s, in the file or not: %s", what, r.Detail))
 	fd.unk = nil
 	fd.markLostLocked()
 	c.mu.Lock()
@@ -2347,6 +2325,9 @@ func (fd *fileData) forgotten(alen int, r *wire2.Resp) syscall.Errno {
 // before: a write or a truncate made meanwhile would count as a part of the
 // append, and go when that turns out to be committed. fd.mu held.
 func (fd *fileData) resolveUnknown() syscall.Errno {
+	if fd.doubt != nil {
+		return fd.resolveSave()
+	}
 	if fd.unk == nil {
 		return 0
 	}
@@ -2359,7 +2340,7 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	r, errno := c.call(*fd.unk)
 	done()
 	if forgot(r) {
-		return fd.forgotten(fd.unkLen, r)
+		return fd.forgotten(fd.unk, fmt.Sprintf("%d appended bytes", fd.unkLen), r)
 	}
 	switch errno {
 	case 0: // committed, then or now

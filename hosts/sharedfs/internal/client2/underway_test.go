@@ -210,7 +210,9 @@ func TestSaveWaitsForTheRestOfItsBytes(t *testing.T) {
 		t.Fatalf("the save: %v", errno)
 	}
 	before := (mergeMaxChunks + rest) * int(cs) // what was written before the save
-	if got := readAll(t, u.mk("then"), "f"); !bytes.Equal(got[:before], u.want[:before]) {
+	got, at := readAll(t, u.mk("then"), "f"), mergeMaxChunks*int(cs)+7
+	copy(got[at:at+5], "again") // written after it: there or not
+	if !bytes.Equal(got[:before], u.want[:before]) {
 		t.Errorf("the program is told that all is saved: %s", diff(got[:before], u.want[:before]))
 	}
 	if errno := <-u.save(); errno != 0 {

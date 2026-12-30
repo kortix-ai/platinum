@@ -622,6 +622,8 @@ func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 		if r != nil && r.Resent {
 			resent = true
 			req.Since = req.First
+		} else if r != nil {
+			r.Resent = resent // an earlier copy of it was
 		}
 		if errno == syscall.EBUSY && resent && (try >= 4 && (r == nil || r.RetryMs == 0) || time.Now().After(deadline)) {
 			// shed again, but an earlier copy of this id may have committed:

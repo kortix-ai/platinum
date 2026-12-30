@@ -26,6 +26,8 @@ import (
 //
 //   - what a save reported as done is in the file, and nothing else;
 //   - what a save could not do is still there, and in the file after the next;
+//   - what a save without an answer did is not done once more, over what the
+//     other mount has saved since;
 //   - appended bytes go behind what is there, never over what the other
 //     mount appended: what is unsaved beside them is saved first;
 //   - a mount reads its own unsaved changes over one saved version, never over
@@ -37,7 +39,13 @@ type change struct {
 	kind byte // 'w' data at off; 'a' data at the end; 'e' at least off long; 'c' cut or extended to off
 	off  int64
 	data []byte
-	in   uint64 // the version it got into although its save failed (an append without an answer)
+	in   uint64 // the version it got into although its save failed: its answer was lost
+}
+
+// sent is a save as it went out: which request, and the version it made (0: none).
+type sent struct {
+	req wire2.Req
+	ver uint64
 }
 
 // play is the file after cs are made to b.
@@ -105,11 +113,12 @@ type line struct {
 	failAt  int
 	refused bool
 	during  func() // runs as an append goes out
+	sent    []sent // in this step
 }
 
 func (l *line) begin(failAt int, refused bool) {
 	l.mu.Lock()
-	l.n, l.failAt, l.refused = 0, failAt, refused
+	l.n, l.failAt, l.refused, l.sent = 0, failAt, refused, nil
 	l.mu.Unlock()
 }
 
@@ -132,14 +141,24 @@ func (l *line) call(req *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*
 		l.during()
 	}
 	down, refused := l.next()
-	switch {
-	case down && refused:
-		return nil, syscall.EIO
-	case down:
-		send()
+	var r *wire2.Resp
+	errno := syscall.EIO
+	if !(down && refused) {
+		r, errno = send()
+	}
+	if req.Op == wire2.OPublish || req.Op == wire2.OAppend {
+		x := sent{req: *req}
+		if errno == 0 {
+			x.ver = r.Inode.Ver
+		}
+		l.mu.Lock()
+		l.sent = append(l.sent, x)
+		l.mu.Unlock()
+	}
+	if down && !refused {
 		return nil, syscall.ETIMEDOUT
 	}
-	return send()
+	return r, errno
 }
 
 // writer is one of the two mounts.
@@ -148,6 +167,72 @@ type writer struct {
 	l       *line
 	fd      *fileData
 	pending []change
+	carry   map[uint64][]int // by request: which of pending it took along
+}
+
+// has: cs are all that is unsaved.
+func (w *writer) has(cs ...change) { w.pending, w.carry = cs, map[uint64][]int{} }
+
+// settle is what the saves of a step mean for w's pending changes: a request
+// takes along what no version has yet as it first goes out, and brings that when
+// it is done, then or as it is asked for again. It returns what got in, and with
+// what each version of vers that it made but was not looked at came to be.
+func (w *writer) settle(saves []sent, vers map[uint64][]byte) (in []change) {
+	for _, x := range saves {
+		if _, again := w.carry[x.req.ID]; !again {
+			var is []int
+			left := len(x.req.Data)
+			for i, c := range w.pending {
+				if c.in != 0 {
+					continue
+				}
+				if x.req.Op == wire2.OAppend {
+					if left -= len(c.data); left < 0 {
+						break
+					}
+				}
+				is = append(is, i)
+			}
+			w.carry[x.req.ID] = is
+		}
+		if x.ver == 0 {
+			continue
+		}
+		var new []change
+		for _, i := range w.carry[x.req.ID] {
+			if c := &w.pending[i]; c.in == 0 {
+				c.in = x.ver
+				new = append(new, *c)
+			}
+		}
+		if base, ok := vers[x.ver-1]; ok && vers[x.ver] == nil {
+			vers[x.ver] = play(base, new)
+		}
+		in = append(in, new...)
+	}
+	return in
+}
+
+// keep is what of w's changes is not in version ver.
+func (w *writer) keep(ver uint64) {
+	var rest []change
+	at := map[int]int{}
+	for i, c := range w.pending {
+		if c.in == 0 || c.in > ver {
+			at[i] = len(rest)
+			rest = append(rest, c)
+		}
+	}
+	w.pending = rest
+	for id, is := range w.carry {
+		var out []int
+		for _, i := range is {
+			if j, ok := at[i]; ok {
+				out = append(out, j)
+			}
+		}
+		w.carry[id] = out
+	}
 }
 
 // slowest is how long a slow machine's disk may stand still.
@@ -269,14 +354,8 @@ func (tr *truth) view(w *writer) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("the file is on version %d, which nobody saved", ver)
 	}
-	rest := w.pending[:0:0]
-	for _, c := range w.pending {
-		if c.in == 0 || c.in > ver {
-			rest = append(rest, c)
-		}
-	}
-	w.pending = rest
-	return play(base, rest), nil
+	w.keep(ver)
+	return play(base, w.pending), nil
 }
 
 // run makes the steps to a new file. The error is the first thing that is not
@@ -297,7 +376,7 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 	tr.ino, tr.ver = r.Inode.Ino, r.Inode.Ver
 	tr.vers, tr.chunks = map[uint64][]byte{tr.ver: {}}, map[string][]byte{}
 	for _, w := range tr.w {
-		w.pending = nil
+		w.has()
 		w.c.setParent(tr.dir, 1)
 		w.c.setParent(tr.ino, tr.dir)
 		w.c.putInode(r.Inode)
@@ -468,7 +547,7 @@ func (tr *truth) step(i int, s step) (int, error) {
 	}
 	took := time.Since(t0)
 	w.l.mu.Lock()
-	reqs, failed := w.l.n, w.l.failAt > 0 && w.l.n >= w.l.failAt
+	reqs, failed, went := w.l.n, w.l.failAt > 0 && w.l.n >= w.l.failAt, w.l.sent
 	w.l.mu.Unlock()
 	w.l.begin(0, false)
 	if tr.slow = err != nil && !failed; tr.slow && took < w.c.cfg.ReqTimeout/2 {
@@ -484,7 +563,7 @@ func (tr *truth) step(i int, s step) (int, error) {
 	tr.ver, tr.vers[ver] = ver, now
 	if more { // the others are appends too; whether it is saved with them is open
 		if s.do == "save" && err == nil && bytes.Equal(now, play(before, notIn(w.pending))) {
-			w.pending = []change{{kind: 'a', data: data}}
+			w.has(change{kind: 'a', data: data})
 			return reqs, nil
 		}
 		w.pending = append(w.pending, change{kind: 'a', data: data})
@@ -501,11 +580,12 @@ func (tr *truth) step(i int, s step) (int, error) {
 			saves = appends && s.n != size // else it changes nothing
 		}
 	}
+	in := w.settle(went, tr.vers)
 	if saves && err == nil {
 		if want := play(before, todo); !bytes.Equal(now, want) {
 			return reqs, fmt.Errorf("reported as saved, but the file is not what it is to be: %s", diff(now, want))
 		}
-		w.pending = nil
+		w.has()
 		if s.do == "save" {
 			return reqs, nil
 		}
@@ -515,10 +595,10 @@ func (tr *truth) step(i int, s step) (int, error) {
 		if want := play(before, todo); !bytes.Equal(now, want) {
 			return reqs, fmt.Errorf("(%v) nothing is unsaved, but the file is not what it is to be: %s", err, diff(now, want))
 		}
-		w.pending = nil
+		w.has()
 		return reqs, nil
 	}
-	if fresh && !bytes.Equal(now, before) {
+	if fresh && !bytes.Equal(now, play(before, in)) {
 		// a save that failed got there after all, or an append without an
 		// answer was asked again: then the changes up to one of them are in
 		k := -1
@@ -532,9 +612,7 @@ func (tr *truth) step(i int, s step) (int, error) {
 		}
 		for j, n := 0, 0; n < k; j++ {
 			if w.pending[j].in == 0 {
-				if n++; w.pending[j].kind == 'a' { // never twice
-					w.pending[j].in = ver
-				}
+				w.pending[j].in, n = ver, n+1
 			}
 		}
 	}
@@ -591,6 +669,18 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 		out = []step{{do: "write", n: size}, {do: "save"}, {who: 1, do: "read", n: 1 << 30}}
 	}
 	for range n {
+		if r.Intn(8) == 0 { // an answer is lost, and the other mount saves the same bytes
+			a, off, n := r.Intn(2), at(), []int64{1, 60, 5000, cs + 100}[r.Intn(4)]
+			if inside {
+				n = min(n, size-off)
+			}
+			out = append(out, step{who: a, do: "write", off: off, n: n}, step{who: a, do: "save", failAt: 1 + r.Intn(3)},
+				step{who: 1 - a, do: "read", n: 1 << 30}, step{who: 1 - a, do: "write", off: off, n: n}, step{who: 1 - a, do: "save"})
+			if r.Intn(2) == 0 {
+				out = append(out, step{who: a, do: "write", off: at(), n: 60})
+			}
+			out = append(out, step{who: a, do: "save"})
+		}
 		s := step{who: r.Intn(2)}
 		switch k := r.Intn(21); {
 		case k < 6:
@@ -706,5 +796,19 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A mount hears that its save is in the file, which the other mount has cut
+// meanwhile, while it has written more. It must not see what was cut off.
+func TestACutIsSeenByAMountWithUnsavedBytes(t *testing.T) {
+	tr := newTruth(t, false)
+	if _, err := tr.run([]step{
+		{do: "write", n: 3*cs + 5000}, {do: "save"},
+		{do: "truncate", n: cs + 100}, {who: 1, do: "write", off: 2300, n: 1}, {do: "save"},
+		{who: 1, do: "save", failAt: 1},
+		{who: 1, do: "write", off: 150, n: 60}, {who: 1, do: "save", failAt: 2, refused: true},
+	}); err != nil {
+		t.Error(err)
 	}
 }
