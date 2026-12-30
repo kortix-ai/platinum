@@ -253,7 +253,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -275,6 +275,8 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     volumes: a.volumes ?? {},
     release_cmd: releaseCmd ?? null,
     start_cmd: startCmd ?? null,
+    // Asks whether the app is well, in place of its health path. With neither: well while its program runs.
+    health_cmd: healthCmd ?? null,
     ports: a.ports ?? {},
     // Where it answers on each of them; nowhere without an address.
     port_urls: a.accessMode === 'none' ? {} : portUrls(a),
@@ -698,16 +700,13 @@ const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; chan
 /** A control plane from before projects would take one and forget it. */
 const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
 
-/**
- * A release can be asked by a command whether it is well, but not every control plane does that yet, and one that does
- * not would ask over HTTP, and restart an app that is well. Null asks for none, so it is taken.
- */
-const NoHealthCmdYetZ = z.null({ message: 'not available yet; the app is asked for its health path' }).optional();
 /** How long a release may take, which a control plane from before does not know: it would keep to the usual time. */
 const NoLimitYetZ = z.null({ message: 'not available yet; an app has 3 minutes to start, and a release command 5' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
+/** What an app with neither an address nor a port is told as its PORT: one that any user may listen on. Nobody asks it. */
+const NO_PORT = 8080;
 /** Where an app from a repository answers when its owner gives no port and its Dockerfile exposes none (apps/expose.ts). */
 const GIT_PORT = 3000;
 /** Upload URLs for static sites, per org: well above any deploy pipeline. */
@@ -727,15 +726,17 @@ const CreateBody = z.object({
     .refine((slug) => !slug.includes('--'), 'no two hyphens in a row: "--" is kept for the other ports of an app'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
-  // Required unless the source is static, or a repository: its Dockerfile can say it (apps/expose.ts).
+  // Required unless the source is static, or a repository: its Dockerfile can say it (apps/expose.ts). Nor does an app
+  // need one that has no address and is not asked over HTTP.
   port: z.number().int().min(1).max(65535).optional(),
-  health_path: z.string().min(1).max(512).default('/'),
+  // Null and no health_cmd: well while its program runs (apps/health.ts). Left out: '/', or null with neither an address nor a port.
+  health_path: z.string().min(1).max(512).nullable().optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
   project_id: NoProjectYetZ,
-  health_cmd: NoHealthCmdYetZ,
+  health_cmd: ReleaseCmdZ.nullable().optional(),
   start_timeout_minutes: NoLimitYetZ,
   release_timeout_minutes: NoLimitYetZ,
   auto_deploy: z.boolean().optional(),
@@ -754,7 +755,10 @@ const CreateBody = z.object({
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
   volumes: z.unknown().optional(),
 }).superRefine((b, ctx) => {
-  if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+  if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') {
+    if (b.access_mode !== 'none') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+    else if (typeof b.health_path === 'string') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required: health_path is asked on it' });
+  }
   if (b.watch_paths?.length && b.source?.kind !== 'git') ctx.addIssue({ code: 'custom', path: ['watch_paths'], message: 'only an app from a git repository is deployed by a push' });
 });
 
@@ -777,13 +781,13 @@ const PatchBody = z.object({
   // replace (the default): a plain variable the edit does not name is removed.
   // merge: only the variables it names change (apps/env.ts patchEnv).
   env_mode: z.enum(['replace', 'merge']).optional(),
-  health_path: z.string().min(1).max(512).optional(),
+  health_path: z.string().min(1).max(512).nullable().optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
   project_id: NoProjectYetZ,
-  health_cmd: NoHealthCmdYetZ,
+  health_cmd: ReleaseCmdZ.nullable().optional(),
   start_timeout_minutes: NoLimitYetZ,
   release_timeout_minutes: NoLimitYetZ,
   auto_deploy: z.boolean().optional(),
@@ -964,7 +968,8 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
     return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
   }
   // The port it gets where none is said; from a repository its Dockerfile may name another one yet.
-  const git = body.source?.kind === 'git', port = body.port ?? (git ? GIT_PORT : STATIC_PORT);
+  const git = body.source?.kind === 'git', portless = body.port === undefined && body.access_mode === 'none' && body.source?.kind !== 'static';
+  const port = body.port ?? (git ? GIT_PORT : portless ? NO_PORT : STATIC_PORT);
   const noPort = portsRefusal({ slug: body.slug, source: body.source ?? { kind: 'image' }, port, ports: portsIn(body.ports) });
   if (noPort) return c.json(noPort, 400);
   const held = await portNameTaken(body.slug, body.ports, auth.orgId);
@@ -983,7 +988,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
       source: source ?? { kind: 'image', image: '' },
       buildEnv: sealEnv(body.build_env),
       runtimeEnv: sealEnv(body.runtime_env),
-      port, portTaken: body.port === undefined && git ? GIT_PORT : null, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+      port, portTaken: body.port === undefined && git ? GIT_PORT : null, healthPath: body.health_path !== undefined ? body.health_path : portless ? null : '/', healthCmd: body.health_cmd ?? null, healthAllowAuth: body.health_allow_auth ?? false,
       releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null, ports: portsIn(body.ports),
       autoDeploy: body.auto_deploy ?? true, watchPaths: body.watch_paths?.length ? body.watch_paths : null,
       cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
@@ -1239,6 +1244,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // What was left out was by the paths it had: the next push is looked at anew.
         ...(body.watch_paths && !sameAs(body.watch_paths, app.watchPaths ?? []) ? { watchPaths: body.watch_paths.length ? body.watch_paths : null, skippedPush: null } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
+        ...(body.health_cmd !== undefined ? { healthCmd: body.health_cmd } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),
         ...(body.start_cmd !== undefined ? { startCmd: body.start_cmd } : {}),
@@ -1307,7 +1313,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({
       source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'),
-      volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: NoHealthCmdYetZ,
+      volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: notOnDeploy('asks the app as it is set to'),
       start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ,
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
