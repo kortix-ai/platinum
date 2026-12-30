@@ -68,6 +68,13 @@
       "result": "pass",
       "detail": "Actual isolated local candidate control plane git:d0866d0d77f9 and PostgreSQL 15: registered dynamic check 1 pass, 0 fail/error/skip, 0 sandboxes. Explicit exclusively owned local org guard; grant and reset read back 4 GiB to 8 GiB to 4 GiB.",
       "source": "output/pr/quota-giga-isolated.jsonl, run 20261230T225532-c691df"
+    },
+    {
+      "kind": "bench",
+      "commit": "75915045460a978da6e205eadeb75b80c1d0fc4a",
+      "result": "pass",
+      "detail": "After normal merge of main 2907f40e5: real local candidate API and PostgreSQL pass registered isolated-org grant/reset check (1 pass, 0 fail/error/skip); cap 4 to 8 to 4 GiB. Target regression 3 pass/42 assertions; pure tests 2 pass/25 assertions.",
+      "source": "output/pr/quota-giga-merged.jsonl, run 20261230T231336-da09fd; /workspace/quota-merge-int.log and quota-merge-unit.log"
     }
   ],
   "not_measured": [
