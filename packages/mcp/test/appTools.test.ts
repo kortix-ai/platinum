@@ -86,10 +86,10 @@ describe('app tools: registration', () => {
       return tools;
     };
     const names = async (p: Permission[], extra = {}) => (await list(p, extra)).map((t) => t.name).sort();
-    expect(await names(['read'])).toEqual(['app_domains_list', 'app_get', 'app_list', 'app_logs', 'app_status']);
+    expect(await names(['read'])).toEqual(['app_domains_list', 'app_get', 'app_list', 'app_logs', 'app_project_get', 'app_projects_list', 'app_status']);
     expect(await names(['write'])).toEqual(['app_env', 'app_lifecycle', 'app_rollback']);
     expect(await names(['exec'])).toEqual(['app_exec']);
-    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy', 'app_deploy_hook', 'app_domain_add', 'app_domain_remove', 'app_domain_verify']);
+    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy', 'app_deploy_hook', 'app_domain_add', 'app_domain_remove', 'app_domain_verify', 'app_project_delete', 'app_project_save']);
     expect(await names([...ALL_PERMISSIONS], { confinedSandboxId: 'sbx_c' })).toEqual([]);
     const all = await list([...ALL_PERMISSIONS]);
     const ann = (n: string) => all.find((t) => t.name === n)!.annotations!;
