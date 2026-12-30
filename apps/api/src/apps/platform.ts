@@ -9,6 +9,7 @@
 import { createHmac } from 'node:crypto';
 import { and, desc, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { namedImage } from '../imageRef';
+import { tokenOf } from '../buildToken';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { buildLogsForCompletion } from '../buildRetry';
 import { canonicalJson } from '../idempotency';
@@ -17,11 +18,13 @@ import type { RecordOwner } from '../api/sandboxes';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
 import { inGlobalHalf } from '../db/global';
-import { appDeployments, appVms, gitConnections } from './schema';
+import { appDeployments, appVms, gitConnections, isSite } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
+import { LAST_START_KEY } from '../startRestore';
+import { ASK, programEnded } from './askToEnd';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
@@ -30,6 +33,7 @@ import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
 import { LOGIN_HINT, loginGone, loginOf } from './imageLogin';
+import { askInside, type Health, type Inside } from './health';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
@@ -38,6 +42,7 @@ import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
 import type { AppRow, DeploymentRow } from './state';
+import { portVars } from './ports';
 import { traceVars } from './traceVars';
 import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
@@ -137,7 +142,7 @@ export async function sourceAccess(orgId: string, source: AppRow['source'], only
 }
 
 /** What a release's VM is created with: the POST /v1/sandboxes body. */
-export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'templateId' | 'envSnapshot'>, cfg: ReleaseConfig): Record<string, unknown> {
+export function vmCreateBody(app: Pick<AppRow, 'id' | 'slug'>, d: Pick<DeploymentRow, 'templateId' | 'envSnapshot'>, cfg: ReleaseConfig): Record<string, unknown> {
   const mounts = Object.keys(cfg.volumes ?? {});
   return {
     template: d.templateId,
@@ -146,13 +151,16 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
     // deploy. apps/monitor.ts gives the live VM its policy (syncSleepPolicy).
     type: 'persistent', auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0, auto_resume: false,
     metadata: { persistent: true, app_id: app.id },
-    // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins.
+    // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins, and PT_APP_URL.
     // The port is not exposed: the app's route names it (sandboxProxy.ts appRouteOf),
     // and an exposed one would open the VM's preview URL past the app's access rule.
     // Last, so that no variable of the app's replaces them: its start command, and what its image waits for before
     // it starts the app (hosts/invm-agent volwait.go). The host mounts them just as the image starts.
     envVars: {
-      PORT: String(cfg.port), ...decryptEnv(d.envSnapshot),
+      PORT: String(cfg.port),
+      // Where it answers, and its other port with it: an app without an address has neither. The user's own win.
+      ...(cfg.app_url ? { PT_APP_URL: cfg.app_url, ...portVars({ slug: app.slug, ports: cfg.ports ?? null }) } : {}),
+      ...decryptEnv(d.envSnapshot),
       ...(cfg.start_cmd?.length ? { PT_APP_CMD: ptAppCmd(cfg.start_cmd) } : {}),
       ...(mounts.length ? { PT_APP_AFTER: JSON.stringify(mounts) } : {}),
     },
@@ -235,7 +243,12 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
 /** autoStopMinutes and autoResume: as they are set on the VM now. `hostLost`: the platform has given its host up (reconciler.ts). */
-export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean };
+/** `started`: when it last started, in ms; `upS`: seconds since. `askedMs`: how long ago its program was asked to end (askToEnd); since then what runs there is no longer the app. */
+export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean; started?: number | null; upS?: number; askedMs?: number };
+
+/** On the row of an app's VM, in its metadata: when its program was asked to end, in ms. */
+export const ASKED_KEY = 'app_asked';
+const nowMs = sql<string>`floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint`;
 
 /** An app's VM falls asleep after `minutes` idle (0 = never). Who wakes it is the app's to say, never auto_resume (apps/sleep.ts). */
 export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: false });
@@ -243,6 +256,8 @@ export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, a
 export const platform = {
   /** Start this release's build, or find the one already started. Returns its template. */
   async startBuild(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
+    // Built without its folder's name it would come back as an image, and the app get a VM.
+    if (d.source.kind === 'git' && isSite(d.source)) throw new Refused('build_failed', 'a static site cannot be built from a repository here yet', 'Deploy again later.');
     // Said before the build, not after it: the VM would be refused.
     const small = tooSmall(vmSize(cfg));
     if (small) throw new Refused('build_failed', small.error, sizeHint(small));
@@ -296,9 +311,10 @@ export const platform = {
    */
   async buildTokens(templateId: string): Promise<string[] | null> {
     const rows = await db.execute(sql`
-      SELECT payload->>'token' AS token, payload ? 'token' AS known FROM host_commands
+      SELECT jsonb_build_object('token', payload->'token', 'tokenSealed', payload->'tokenSealed', 'tokenGiven', payload->'tokenGiven') AS given, payload ? 'token' AS known FROM host_commands
        WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId}`) as any[];
-    return rows.length && rows.every((r) => r.known) ? rows.flatMap((r) => r.token ? [r.token as string] : []) : null;
+    const tokens = rows.map((r) => (r.known ? tokenOf(r.given) : null));
+    return tokens.length && !tokens.includes(null) ? tokens.filter((t): t is string => !!t) : null;
   },
 
   /** Stop a build that still runs. After this its output no longer grows. */
@@ -433,10 +449,20 @@ export const platform = {
     const [s] = await db.select({
       state: sandboxes.state, deletedAt: sandboxes.deletedAt, error: sandboxes.errorMessage,
       autoStopMinutes: sandboxes.autoStopMinutes, autoResume: sandboxes.autoResume,
-      hostLost: onLostHostSql(sql`${sandboxId}`),
+      hostLost: onLostHostSql(sql`${sandboxId}`), startedAt: sandboxes.startedAt, last: sql<{ ram_restored?: boolean; at?: string } | null>`${sandboxes.metadata}->${LAST_START_KEY}`, asked: sql<string | null>`${sandboxes.metadata}->>${ASKED_KEY}`, now: nowMs,
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     if (!s || s.deletedAt) return { state: 'gone', error: s?.error ?? null };
-    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost };
+    const now = Number(s.now), started = s.startedAt?.getTime() ?? now;
+    let askedMs = s.asked === null ? undefined : now - Number(s.asked);
+    // Booted since: it runs the app again. Resumed with its memory it does not. Its host says which, in the write that
+    // makes it running (api/hosts.ts): a VM stopped with its memory can come up without. If none was written with this
+    // start, by how it was stopped. Settled once: the mark goes.
+    const said = s.last && Math.abs(Date.parse(s.last.at ?? '') - started) < 5_000 ? s.last.ram_restored : undefined;
+    if (s.asked !== null && started > Number(s.asked) && (said === undefined ? await platform.stoppedCold(sandboxId) : !said)) {
+      await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - ${ASKED_KEY}::text` }).where(and(eq(sandboxes.id, sandboxId), sql`${sandboxes.metadata}->>${ASKED_KEY} = ${s.asked}`));
+      askedMs = undefined;
+    }
+    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost, started: s.startedAt?.getTime() ?? null, upS: Math.max(0, Math.floor((now - started) / 1000)), askedMs };
   },
   /** Whether a VM that sleeps can wake on another host than its own, from the copy of it that was stored (api/sandboxes.ts /start). */
   async wakesElsewhere(sandboxId: string): Promise<boolean> {
@@ -448,6 +474,25 @@ export const platform = {
       snapRefsMemSize: sandboxes.snapRefsMemSize, snapRefsSidecarSize: sandboxes.snapRefsSidecarSize,
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     return !!s && snapRefsFreshForCurrentStop(s) && hasCompleteImmutableResumeRefs(s);
+  },
+  /**
+   * A VM that is deleted from `at` on, given up or one too many: the ms `left` until then, by the database's clock, and
+   * whether it still `holds` a place among the app's, so that no other is made in it. It does until its host has said
+   * that it deleted it (a delete that failed is no such word), or is given up, or has had as long as a silent host has
+   * before it is given up. As for the host, that time starts again if nobody was there to hear it (reconciler.ts
+   * heardSilenceFor). After it, or on a host given up, the VM may still run beside the other.
+   */
+  async endOf(sandboxId: string, at: Date): Promise<{ left: number; holds: boolean }> {
+    const { HOST_LOST_GRACE_MS, heardSilenceFor, onLostHostSql } = await import('../reconciler');
+    const [s] = await db.select({
+      left: sql<number>`extract(epoch FROM ${at.toISOString()}::timestamptz - now()) * 1000`.mapWith(Number),
+      hostLost: onLostHostSql(sql`${sandboxId}`), state: sandboxes.state,
+      told: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    if (!s) return { left: 0, holds: false };
+    const over = s.left <= -HOST_LOST_GRACE_MS && heardSilenceFor(HOST_LOST_GRACE_MS);
+    // Its host is told as it is deleted. One written off without that, as an admin's sweep does, has no answer to come.
+    return { left: s.left, holds: !over && !s.hostLost && (s.told ? s.told !== 'done' : s.state !== 'deleted') };
   },
 
   /** Whether a deleted VM has ended: its host said so, or it has none (reconciler.ts reconcileDriftedTombstones settles a lost answer). */
@@ -462,6 +507,27 @@ export const platform = {
       .where(and(eq(sandboxIdempotencyKeys.orgId, d.orgId), eq(sandboxIdempotencyKeys.key, createKey(d)))).limit(1);
     return k?.id ?? null;
   },
+
+  /**
+   * Before a VM that served is deleted, or stopped without its memory: ask its program to end (askToEnd.ts). True: the
+   * VM can go now, also one that does not run. False: call again in `againMs`. Never false for longer than `maxMs`
+   * after it was first asked, by whichever control plane. That is written before the signal is sent, so whoever dies
+   * in between, or is late, leaves no VM behind that runs without its program and does not say so.
+   */
+  async askToEnd(sandboxId: string): Promise<boolean> {
+    const vm = await platform.vmState(sandboxId);
+    if (vm.state !== 'running' || vm.hostLost) return true;
+    if (vm.askedMs === undefined) {
+      // The older word stands, if another control plane asked just now. Only for the start that was read: one that was
+      // stopped and booted since runs a new program, and is looked at again.
+      const [marked] = await db.update(sandboxes).set({ metadata: sql`jsonb_build_object(${ASKED_KEY}::text, ${nowMs}::bigint) || COALESCE(${sandboxes.metadata}, '{}'::jsonb)` })
+        .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt),
+          vm.started ? sql`date_trunc('milliseconds', ${sandboxes.startedAt}) = ${new Date(vm.started).toISOString()}::timestamptz` : isNull(sandboxes.startedAt))).returning({ id: sandboxes.id });
+      if (!marked) return false;
+    } else if (!(vm.askedMs >= 0 && vm.askedMs < ASK.maxMs)) return true;
+    return platform.programEnded(sandboxId, vm.upS ?? 0);
+  },
+  programEnded: (sandboxId: string, upS: number): Promise<boolean> => programEnded(sandboxId, upS),
 
   /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
   async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {
@@ -515,6 +581,9 @@ export const platform = {
   probe(sandboxId: string, o: { port: number; path: string; host: string }): Promise<AppProbe> {
     return probeAppVm(sandboxId, o);
   },
+
+  /** Whether the app in a VM is well, where nothing asks it over HTTP. */
+  inside: (sandboxId: string, health: Exclude<Health, { by: 'http' }>): Promise<Inside> => askInside(sandboxId, health),
 
   /** Whether the VM itself says something, by a way that is not the app's: its agent, through the host's own agent. */
   vmAnswers: async (sandboxId: string): Promise<boolean> => await pingInvm(sandboxId, 3000) === 'alive',

@@ -2,6 +2,7 @@
 // Run: bun test src/apps/deployWebhooks.int.test.ts
 import { afterAll, beforeAll, beforeEach, expect, setDefaultTimeout } from 'bun:test';
 import { eq } from 'drizzle-orm';
+import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
@@ -91,6 +92,21 @@ dbTest('a rollback is a deploy; a cancel, a recovery and a deploy that waited in
   await Bun.sleep(300);
   expect(heard()).toEqual([`deploys succeeded ${back}`, `deploys succeeded ${newer}`].sort());
   expect(calls.find((c) => c.data.deployment_id === back).data.trigger).toBe('rollback');
+  await drop(a.id);
+});
+
+dbTest('an app without an address has none in the call either, and a deploy that its deploy hook started says so', async () => {
+  await hook('deploys', DEPLOYS);
+  const a = await rig.create('web:1', 'one', { access_mode: 'none' });
+  await rig.ended(a.d); await rig.settled(a.id);
+  const { runHook } = await import('../api/appDeployHook');
+  const { path } = (await rig.call('POST', `/${a.id}/deploy-hook`)).body;
+  const ran = await new Hono().post('/v1/apps/:id/deploy-hook/run', runHook).request(path, { method: 'POST' });
+  expect(ran.status).toBe(202);
+  const second = (await ran.json() as any).deployment.id;
+  expect((await rig.ended(second)).status).toBe('live'); await rig.settled(a.id);
+  await rig.until('the calls', async () => calls.length >= 2);
+  expect(calls.map((c) => [c.data.deployment_id, c.data.trigger, c.data.url]).sort()).toEqual([[a.d, 'create', null], [second, 'hook', null]].sort());
   await drop(a.id);
 });
 

@@ -38,6 +38,7 @@ import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, ne, or, sql,
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { sandboxes } from '../db/schema';
 import { lockApp, pendingRelease, type Tx } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { Refused } from './platform';
@@ -221,10 +222,30 @@ async function rowsDecide(tx: Tx, app: AppRow, yes: boolean, v: VmRow | undefine
   await tx.update(appDeployments).set({ sandboxId: v.sandboxId }).where(eq(appDeployments.id, v.deploymentId));
 }
 
-/** These rows' VMs get no new requests, and are deleted after `ms`. */
-export const drain = (tx: Tx, which: ReturnType<typeof sql>, ms: number) => regrouped.add(tx) && tx.update(appVms)
-  .set({ state: 'draining', stateAt: sql`now()`, drainUntil: sql`now() + ${`${Math.round(ms)} milliseconds`}::interval` })
-  .where(and(which, ne(appVms.state, 'draining')));
+/** These rows' VMs get no new requests, and are deleted after `ms`. One that has no VM yet has nothing to finish. */
+export async function drain(tx: Tx, which: ReturnType<typeof sql>, ms: number): Promise<void> {
+  const went = await tx.update(appVms)
+    .set({ state: 'draining', stateAt: sql`now()`, drainUntil: sql`CASE WHEN ${appVms.sandboxId} IS NULL THEN now() ELSE now() + ${`${Math.round(ms)} milliseconds`}::interval END` })
+    .where(and(which, ne(appVms.state, 'draining'))).returning({ id: appVms.id });
+  if (went.length) regrouped.add(tx);
+}
+
+/**
+ * Before another VM is made for the live release `d`, those of its own that still drain are taken back: they run, were
+ * well when last looked at, and serve again once they pass a check. Rows without a VM make way. False = there was none.
+ */
+async function takeBack(tx: Tx, d: DeploymentRow, all: VmRow[], want: number): Promise<boolean> {
+  const own = all.filter((r) => r.deploymentId === d.id), mine = own.filter((r) => r.state !== 'draining'), empty = mine.filter((r) => !r.sandboxId);
+  const lacks = want - (mine.length - empty.length);
+  if (lacks < 1 || mine.length === own.length) return false;
+  const back = await tx.update(appVms).set({ state: 'checking', stateAt: sql`now()`, drainUntil: null }).where(sql`${appVms.id} IN (
+    SELECT v.id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id AND s.state = 'running' AND s.deleted_at IS NULL
+     WHERE v.deployment_id = ${d.id} AND v.state = 'draining' AND v.drain_until > now() AND v.healthy_since IS NOT NULL
+     ORDER BY v.created_at, v.id LIMIT ${lacks})`).returning({ id: appVms.id });
+  const over = back.length && mine.length + back.length - want;
+  if (over > 0) await tx.delete(appVms).where(inArray(appVms.id, empty.slice(-over).map((r) => r.id)));
+  return back.length > 0;
+}
 
 /**
  * Give up on the VM of row `v`: it is deleted, and a new row takes its place
@@ -243,21 +264,42 @@ export async function replaceVm(tx: Tx, v: VmRow, patch: VmPatch = {}): Promise<
 const stuckIn = (rows: VmRow[]): number => rows.filter((r) => r.deleteFailures > 0).length;
 
 /**
+ * The `n` of a release's VMs that go when its app wants fewer: those that are not healthy, then, one after the other, one
+ * on the host that has the most of those left, so that the ones kept are on as many hosts as can be. Of equals the newest.
+ */
+async function surplus(tx: Tx, rows: VmRow[], n: number): Promise<string[]> {
+  const hosts = new Map((await tx.select({ id: sandboxes.id, host: sandboxes.hostId }).from(sandboxes)
+    .where(inArray(sandboxes.id, rows.flatMap((r) => r.sandboxId ?? [])))).map((s) => [s.id, s.host]));
+  // One without a host shares it with none.
+  const hostOf = (r: VmRow) => hosts.get(r.sandboxId ?? '') ?? r.id;
+  const bad = (r: VmRow) => (r.state !== 'serving' || r.unhealthySince ? 1 : 0);
+  const left = [...rows].reverse(), go: string[] = [];
+  while (go.length < n) {
+    const beside = (r: VmRow) => left.filter((o) => hostOf(o) === hostOf(r)).length;
+    const next = left.reduce((a, b) => ((bad(b) - bad(a) || beside(b) - beside(a)) > 0 ? b : a));
+    left.splice(left.indexOf(next), 1);
+    go.push(next.id);
+  }
+  return go;
+}
+
+/**
  * As many rows for release `d` as the app wants VMs, `tx` holding its lock.
- * More are added; of too many, those that are not healthy go first, then the
- * newest. Only the live release is given fewer: one on its way gives them up
- * once it is live. The live release's second VM changes who decides (above),
+ * More are added; of too many, `surplus` says which go. Only the live release
+ * is given fewer: one on its way gives them up once it is live.
+ * The live release's second VM changes who decides (above),
  * and so does being down to one with no other row left; it waits for as long as a
  * control plane that cannot tell still runs. `d` as the caller holds it. Returns
  * the release's rows.
  */
 export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: number): Promise<VmRow[]> {
   const all = await vmsOf(tx, app, drainMs);
-  const mine = all.filter((r) => r.deploymentId === d.id && r.state !== 'draining');
+  let mine = all.filter((r) => r.deploymentId === d.id && r.state !== 'draining');
   let want = replicasOf(app, d);
   const live = d.id === app.currentDeploymentId;
   if (want > 1 && mine.length < want && !all[0]?.perVm && await olderRuns(tx) !== false) want = Math.max(1, mine.length);
   const now = async () => (await rowsOf(tx, app.id)).filter((r) => r.deploymentId === d.id && r.state !== 'draining');
+  if (live && await takeBack(tx, d, all, want)) mine = await now();
   if (mine.length < want) {
     const stuck = stuckIn(all);
     if (stuck >= MAX_STUCK) throw new Refused('quota', `${stuck} VMs this app no longer uses could not be deleted yet`, 'Nothing is wrong with the app. They are being deleted again; contact support if this lasts.');
@@ -270,8 +312,7 @@ export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: num
   }
   if (!live) return mine;
   if (mine.length > want) {
-    const bad = (r: VmRow) => (r.state !== 'serving' || r.unhealthySince ? 1 : 0);
-    const go = [...mine].reverse().sort((a, b) => bad(b) - bad(a)).slice(0, mine.length - want).map((r) => r.id);
+    const go = await surplus(tx, mine, mine.length - want);
     await drain(tx, sql`${appVms.id} IN (${sql.join(go.map((id) => sql`${id}`), sql`, `)})`, drainMs);
   }
   // Until the others are deleted the columns could not say that they are there.
@@ -314,11 +355,11 @@ export async function repoint(tx: Tx, app: AppRow): Promise<void> {
   await onApps(tx).update(apps).set({ currentSandboxId: to.sandboxId }).where(and(eq(apps.id, app.id), isNull(apps.deletedAt)));
 }
 
-/** Write to a row that is still in the state it was read in. Null = it is not. Health goes with it only where the rows hold it. */
-export async function setVm(v: VmRow, patch: VmPatch, ex: Tx | typeof db = db): Promise<VmRow | null> {
+/** Write to a row that is still in the state it was read in, and only `when`. Null = it is not. Health goes with it only where the rows hold it. */
+export async function setVm(v: VmRow, patch: VmPatch, ex: Tx | typeof db = db, when?: SQL): Promise<VmRow | null> {
   const moved = patch.state !== undefined && patch.state !== v.state ? { stateAt: sql`now()` } : {};
-  if (patch.state === 'serving' && ex !== db) regrouped.add(ex as Tx);
   const [row] = await ex.update(appVms).set({ ...patch, ...moved })
-    .where(and(eq(appVms.id, v.id), eq(appVms.state, v.state))).returning();
+    .where(and(eq(appVms.id, v.id), eq(appVms.state, v.state), when)).returning();
+  if (row && patch.state === 'serving' && ex !== db) regrouped.add(ex as Tx);
   return row ? { ...row, perVm: v.perVm } : null;
 }

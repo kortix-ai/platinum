@@ -37,7 +37,7 @@ export async function tellDeployEnded(d: DeploymentRow, app: AppRow): Promise<bo
 function view(d: DeploymentRow, app: AppRow): Record<string, unknown> {
   const failed = served(d) ? null : errorOf(d);
   return {
-    app_id: app.id, app_name: app.name ?? app.slug, preview_of: app.previewOf, url: appUrl(app.slug) || null,
+    app_id: app.id, app_name: app.name ?? app.slug, preview_of: app.previewOf, url: app.accessMode === 'none' ? null : appUrl(app.slug) || null,
     deployment_id: d.id, seq: d.seq, trigger: d.trigger, commit: d.commit && { sha: d.commit.sha, branch: d.commit.branch },
     started_at: d.startedAt?.toISOString() ?? null, finished_at: d.finishedAt!.toISOString(),
     error: failed && { code: failed.code, step: failed.step, message: failed.message, hint: failed.hint },

@@ -78,6 +78,22 @@ describe('as many VMs as the app wants', () => {
     await remove(a.id);
   });
 
+  dbTest('fewer are kept, on as many hosts as can be: the unhealthy one goes first, then one by one the newest on the host that has the most', async () => {
+    const a = await live('x', 5);
+    const vms = await serving(a.id);
+    // All came up on one host. Say they run on three.
+    const [second, third] = [await rig.addHost(), await rig.addHost()];
+    rig.full.add(second).add(third);
+    await Promise.all([rig.host, rig.host, second, third, third].map((h, i) => pg`UPDATE sandboxes SET host_id = ${h} WHERE id = ${vms[i]!}`));
+    await pg`UPDATE app_vms SET unhealthy_since = now() WHERE sandbox_id = ${vms[2]!}`;
+    await want(a.id, 2);
+    const { makeDue } = await import('./deploys');
+    await makeDue(a.d);
+    await settled(a.id, 2);
+    expect(await serving(a.id)).toEqual([vms[0]!, vms[3]!]);
+    await remove(a.id);
+  });
+
   dbTest('a deploy makes them all before the first is asked for, and leaves none of the old', async () => {
     const a = await live('v1', 3);
     const old = await serving(a.id);
@@ -641,17 +657,14 @@ describe('several VMs that sleep when idle', () => {
     // Both.
     await asleep(...vms);
     expect(await shown()).toEqual(['sleeping', 'sleeping']);
-    const real = Math.random, woken = new Set<string>();
-    try {
-      for (const i of [0, 1]) {
-        await asleep(...vms);
-        Math.random = () => (new Error().stack!.includes('spread.ts') ? (i + 0.5) / 2 : real());
-        const r = await rig.visit(a.slug);
-        expect(r.status).toBe(200);
-        woken.add(r.body.replace('sandbox ', ''));
-      }
-    } finally { Math.random = real; }
-    expect([...woken].sort()).toEqual([...vms].sort());
+    const { shun, __forgetShunnedForTests } = await import('./spread');
+    for (const to of vms) {
+      await asleep(...vms);
+      // Sent to `to` as the other could not be reached just now. Not by its place in the route's list: that has no order.
+      __forgetShunnedForTests(); shun(vms.find((v) => v !== to)!);
+      expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${to}` });
+    }
+    __forgetShunnedForTests();
     expect((await shown())[0]).toBe('running');
     // Not one that no longer serves, nor any of a stopped app.
     await asleep(...vms);

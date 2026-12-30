@@ -439,6 +439,9 @@ export interface Metrics {
   // template build can fail every attempt and no check would notice, because no
   // host is unhealthy and no command is stuck.
   failedBuilds: number;
+  // Builds that no host took for minutes, in a region whose builds run in VMs only
+  // (src/buildVmHosts.ts). They go to no other host, so nothing else gets them done.
+  buildsWithoutHost: number;
   // Added 2026-08-13. NOTHING here watched whether running sandboxes are
   // actually being BACKED UP — every check above watches the machinery (hosts,
   // queues, commands, builds) and none watched the outcome that machinery
@@ -1302,7 +1305,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           AND COALESCE(build_logs, '') !~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'
           -- …and a build that needed more disk than its own store has (host-agent
           -- build_store.go; buildRetry.ts own_store_full), matched the same way.
-          AND COALESCE(build_logs, '') !~ '\\[build failed\\] the build ran out of disk space, of which it can use [0-9]+ GiB: [^\\n]*$'`],
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] the build ran out of disk space, of which it can use [0-9]+ GiB: [^\\n]*$'
+          -- …and a build that needed more memory than a build may use (host-agent
+          -- build_memory.go; buildRetry.ts build_memory).
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] the build needed more memory than the [0-9]+ GiB a build may use\\n*$'`],
     // A create that named a dedicated pool AND declined a fallback
     // (pool_fallback "none") is the caller's own choice, not a refusal of a
     // customer: Kortix CI probes its one-host `fast` pool that way and
@@ -2079,6 +2085,9 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // paged for 50 minutes. Three in flight means one is waiting on a two-wide
     // gate; a host that finishes none of them in 10 minutes is wedged, not slow
     // (after the fix the same hosts drained 100-deep queues in seconds apiece).
+    ['buildsWithoutHost', sql`SELECT count(*)::int AS n FROM host_commands hc JOIN hosts h ON h.id = hc.host_id
+        WHERE hc.op LIKE 'template.build_from_%' AND hc.status = 'pending' AND hc.picked_at IS NULL
+          AND hc.created_at < now() - interval '5 minutes' AND jsonb_exists(h.metadata, 'vmBuildV')`],
     ['heavyStalledHosts', sql`SELECT count(*)::int AS n FROM (
         SELECT c.host_id FROM host_commands c JOIN hosts h ON h.id = c.host_id
          WHERE c.status = 'in_progress' AND c.picked_at < now() - interval '10 minutes'
@@ -2338,7 +2347,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volOrgsUnmeasured: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, chStuckExitsLong: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volOrgsUnmeasured: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, chStuckExitsLong: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
   let diskDet = '';
   let guestEvidence: GuestProbeEvidence[] | undefined;
   let denialEvidence: DenialEvidence[] | undefined;
@@ -2984,6 +2993,10 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.failedBuilds >= cfg.buildFailThreshold)
     alerts.push({ key: 'build_failed', severity: 'critical', count: m.failedBuilds,
       message: `${m.failedBuilds} template build(s) FAILED in the last ${cfg.buildWindowMin}m — check templates.build_logs for the reason` });
+  if (m.buildsWithoutHost > 0)
+    alerts.push({ key: 'builds_without_host', severity: 'critical', count: m.buildsWithoutHost,
+      message: `${m.buildsWithoutHost} template build(s) have waited over 5m for a host that builds in VMs. Their region uses no other, and they fail after 30m. `
+        + `Look at the hosts with metadata.vmBuildV: silent, vmBuildV 0 (the agent's log says what it lacks) or full. A dead one leaves the count when it is drained` });
   // ONE is enough. This counts running sandboxes whose only copy is the local
   // disk of one machine, and the fleet loses a host to a hard reset every 7-10
   // days — so the count is how many customers lose their work when it happens

@@ -107,6 +107,147 @@ describe('global database circuit breaker', () => {
     }
   });
 
+  // Production's shape (db/client.ts makeClient): lazy, and every chainable method returns the query itself.
+  function lazyClient() {
+    let down = true;
+    const calls = { sent: 0 };
+    const query = () => {
+      const q: any = {
+        then(onOk: any, onErr: any) {
+          calls.sent++;
+          const e: any = new Error('write CONNECT_TIMEOUT host:5432');
+          e.code = 'CONNECT_TIMEOUT';
+          return (down ? Promise.reject(e) : Promise.resolve([[1]])).then(onOk, onErr);
+        },
+      };
+      for (const m of ['values', 'raw', 'simple', 'execute']) q[m] = () => q;
+      return q;
+    };
+    const fn: any = (first: any) => (Array.isArray(first?.raw) ? query() : { fragment: first });
+    fn.unsafe = () => query();
+    fn.begin = () => query();
+    fn.options = { max: 4, parsers: {}, serializers: {} };
+    return { fn, calls, recover: () => { down = false; } };
+  }
+  async function tripped() {
+    const fake = lazyClient();
+    const { client, state } = withCircuitBreaker(fake.fn, 'global database');
+    for (let i = 0; i < 3; i++) await (client as any)`select 1`.catch(() => {});
+    expect(state().open).toBe(true);
+    return { ...fake, client: client as any, state };
+  }
+  /** Run `f` with the clock `ms` ahead. */
+  async function later(ms: number, f: () => Promise<void>) {
+    const realNow = Date.now;
+    Date.now = () => realNow() + ms;
+    try { await f(); } finally { Date.now = realNow; }
+  }
+
+  for (const [name, trial] of [
+    ['unsafe().values(), every drizzle select', (c: any) => c.unsafe('select 1').values()],
+    ['unsafe().values().execute(), inOrder', (c: any) => c.unsafe('select 1').values().execute()],
+    ['unsafe().raw()', (c: any) => c.unsafe('select 1').raw()],
+    ['begin()', (c: any) => c.begin(async () => {})],
+  ] as const) {
+    test(`the trial reports its outcome through ${name}, and the circuit closes`, async () => {
+      const { client, state, recover } = await tripped();
+      recover();
+      await later(6_000, async () => {
+        await trial(client);
+        expect(state().open).toBe(false);
+        expect(await client`select 1`).toEqual([[1]]);
+        expect(state().shortCircuited).toBe(0);
+      });
+    });
+  }
+
+  test('a refused statement keeps the query methods: drizzle gets CONNECT_TIMEOUT, not a TypeError', async () => {
+    const { client, calls } = await tripped();
+    const sent = calls.sent;
+    for (const q of [client.unsafe('select 1').values(), client.unsafe('select 1').values().execute(), client`select 1`.raw()]) {
+      const e = await q.then(() => null, (x: any) => x);
+      expect(e.code).toBe('CONNECT_TIMEOUT');
+      expect(e.ptBreakerOpen).toBe(true);
+    }
+    expect(calls.sent).toBe(sent);
+    const { drizzle } = await import('drizzle-orm/postgres-js');
+    const { pgTable, text } = await import('drizzle-orm/pg-core');
+    const t = pgTable('t', { id: text('id') });
+    const e: any = await drizzle(client).select().from(t).then(() => null, (x: any) => x);
+    expect((e.cause ?? e).ptBreakerOpen).toBe(true);
+  });
+
+  test('a query that is built and never sent does not take the trial, nor does a fragment', async () => {
+    const { client, state, recover } = await tripped();
+    recover();
+    await later(6_000, async () => {
+      client.unsafe('select 1').values();
+      expect(client('name')).toEqual({ fragment: 'name' });
+      expect(await client`select 1`).toEqual([[1]]);
+      expect(state().open).toBe(false);
+    });
+  });
+
+  test('half-open, one call at a time gets through, and the state still reads open', async () => {
+    const { client, state, calls, recover } = await tripped();
+    recover();
+    const sent = calls.sent;
+    await later(6_000, async () => {
+      const two = [client.unsafe('select 1').values(), client.unsafe('select 2').values()];
+      expect(state().open).toBe(true);
+      const [a, b] = await Promise.allSettled(two);
+      expect(a!.status).toBe('fulfilled');
+      expect((b as PromiseRejectedResult).reason.ptBreakerOpen).toBe(true);
+      expect(calls.sent).toBe(sent + 1);
+      expect(state().open).toBe(false);
+    });
+  });
+
+  test('a trial whose outcome nobody reads expires, and the next call decides', async () => {
+    const { client, state, recover } = await tripped();
+    recover();
+    await later(6_000, async () => {
+      client.unsafe('select 1').execute();   // sent, never awaited
+      const e = await client`select 1`.catch((x: any) => x);
+      expect(e.ptBreakerOpen).toBe(true);
+    });
+    await later(6_000 + 21_000, async () => {
+      expect(await client`select 1`).toEqual([[1]]);
+      expect(state().open).toBe(false);
+    });
+  });
+
+  test('the deadline covers a drizzle select too', async () => {
+    const prev = process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS;
+    process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS = '1000';
+    const mod = await import(`./breaker?valuesdeadline=${Date.now()}`);
+    try {
+      const q: any = { then: () => new Promise(() => {}), values: () => q };
+      const hang: any = () => q;
+      hang.unsafe = () => q;
+      const { client, state } = mod.withCircuitBreaker(hang, 'global database');
+      const e = await client.unsafe('select 1').values().then(() => null, (x: any) => x);
+      expect(e.ptCallTimeout).toBe(true);
+      expect(state().consecutiveFailures).toBe(1);
+    } finally {
+      if (prev === undefined) delete process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS;
+      else process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS = prev;
+    }
+  });
+
+  test('a transaction body that hits our own refusal does not reopen the circuit', async () => {
+    const { client, fn, state, recover } = await tripped();
+    recover();
+    fn.begin = (body: any) => body();
+    await later(6_000, async () => {
+      const e = await client.begin(async () => client`select 1`).catch((x: any) => x);
+      expect(e.ptBreakerOpen).toBe(true);
+      expect(state().reopenCount).toBe(0);
+      expect(await client`select 1`).toEqual([[1]]);
+      expect(state().open).toBe(false);
+    });
+  });
+
   test('classification', () => {
     expect(isConnectionError({ code: 'CONNECT_TIMEOUT' })).toBe(true);
     expect(isConnectionError({ code: '08006' })).toBe(true);

@@ -23,8 +23,10 @@ import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { redactError } from '../apps/redact';
+import { NOT_SHOWN } from '../apps/log';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
-import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, ENDED_PAYLOAD_SQL } from '../buildOps';
+import { buildToken, tokenOf } from '../buildToken';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
 import { sha256Hex, b32 } from '../crypto';
@@ -2441,13 +2443,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
     // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM), railpackV (host-agent
-    // build_railpack.go), ownStoreV (host-agent build_store.go) and registryLoginV (host-agent registry_login.go) are capabilities that have to be able to fall:
+    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go), repoTokenV (host-agent repo_token.go) and vmBuildV (host-agent build_vm_room.go) are capabilities that have to be able to fall:
     // an agent rolled back below one registers without it, and a merged key never falls. Dropped here, so only the
     // registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam,
     // templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -4387,12 +4389,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostReports(id, body.json);
     return c.json(r.body, r.status as any);
   })
-  // The login of an image this host pulls for an app, asked for as the pull starts (apps/imageLogin.ts).
+  // What a build on this host needs and its command does not say, asked for as it starts: a repository's
+  // token (buildToken.ts), or the login of an image it pulls for an app (apps/imageLogin.ts).
   .post('/:id/build-login', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const { buildLogin } = await import('../apps/imageLogin');
-    const r = await buildLogin(id, await c.req.json().catch(() => null));
+    const asked = await c.req.json().catch(() => null);
+    const r = await buildToken(id, asked) ?? await buildLogin(id, asked);
     c.header('cache-control', 'no-store');
     return c.json(r.body, r.status as any);
   })
@@ -4728,9 +4732,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stays out of what is told on from here (events, alerts, this log): nothing
     // can take it out of those later. What stays in the build's own rows is masked
     // when its log is closed, and only of secrets, as the log is (apps/platform.ts).
-    const { appId, token, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; token?: string; buildEnv?: Record<string, string> };
+    const { appId, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; buildEnv?: Record<string, string> };
+    const token = appId ? tokenOf(origCmd?.payload) : '';
     const toldError = body.errorMessage && appId
-      ? redactError(body.errorMessage, [token ?? '', ...Object.values(buildEnv ?? {})]) : body.errorMessage;
+      ? token === null ? NOT_SHOWN.trim() : redactError(body.errorMessage, [token, ...Object.values(buildEnv ?? {})]) : body.errorMessage;
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
@@ -5037,6 +5042,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       errorMessage: body.errorMessage,
       finishedAt,
       attempts: attemptsAfter,
+      ...(isBuild ? { payload: ENDED_PAYLOAD_SQL } : {}),
     }).where(and(
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),

@@ -49,10 +49,11 @@ export function mustBeSent(files: string[], file = 'Dockerfile'): void {
   if (!files.includes(name)) throw new CliError(`${name} is in the folder but not among the files that are sent`, 'git ignores it, or spells its name another way: `git check-ignore -v` says which rule. Take it out of .gitignore');
 }
 
-/** The port of the last EXPOSE that is a number (`3000`, `3000/tcp`, the first of `3000-3010`). In range or not is for the check of what is sent. */
-export function exposedPort(dockerfile: string): number | undefined {
-  const ports = [...dockerfile.matchAll(/^\s*EXPOSE[ \t]+(\S+)/gim)].flatMap((m) => /^(\d+)(?:-\d+)?(?:\/\w+)?$/.exec(m[1]!)?.[1] ?? []);
-  return ports.length ? Number(ports.at(-1)) : undefined;
+/** The port of the last EXPOSE that is a number (`3000`, `3000/tcp`, the first of `3000-3010`), and is not one of `beside`: the
+ *  ports it has beside its main one. In range or not is for the check of what is sent. */
+export function exposedPort(dockerfile: string, beside: number[] = []): number | undefined {
+  const ports = [...dockerfile.matchAll(/^\s*EXPOSE[ \t]+(\S+)/gim)].flatMap((m) => /^(\d+)(?:-\d+)?(?:\/\w+)?$/.exec(m[1]!)?.[1] ?? []).map(Number).filter((p) => !beside.includes(p));
+  return ports.at(-1);
 }
 
 /** Files that hold credentials on a developer's machine. `.env.example` and its like are documentation. */

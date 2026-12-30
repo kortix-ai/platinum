@@ -28,6 +28,8 @@ export type PullAnswer =
   | { public: false; status: number; reason: string }
   | { public: null; reason: string };
 
+type Platform = { os?: string; architecture?: string };
+
 const MANIFEST_ACCEPT = [
   'application/vnd.oci.image.index.v1+json',
   'application/vnd.docker.distribution.manifest.list.v2+json',
@@ -114,24 +116,26 @@ async function follow(fetchImpl: Fetch, url: string, init: { method: string; hea
 }
 
 /** Whether an anonymous client can pull `ref`'s manifest, within `deadlineMs` in all (a name lookup has no timeout of
- *  its own, so the whole probe races the deadline). Never throws. */
-export async function anonymousPull(ref: string, fetchImpl: Fetch = PINNED, deadlineMs = PROBE_DEADLINE_MS): Promise<PullAnswer> {
+ *  its own, so the whole probe races the deadline). With `arch`, also whether it runs on linux/<arch>: that reads the
+ *  manifest, which counts against Docker Hub's limit. Never throws. */
+export async function anonymousPull(ref: string, fetchImpl: Fetch = PINNED, deadlineMs = PROBE_DEADLINE_MS, arch?: string): Promise<PullAnswer> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<PullAnswer>((resolve) => {
     timer = setTimeout(() => resolve({ public: null, reason: `the registry did not answer within ${deadlineMs} ms` }), deadlineMs);
   });
-  try { return await Promise.race([probe(ref, fetchImpl, Date.now() + deadlineMs), late]); }
+  try { return await Promise.race([probe(ref, fetchImpl, Date.now() + deadlineMs, arch), late]); }
   finally { clearTimeout(timer); }
 }
 
-async function probe(ref: string, fetchImpl: Fetch, deadline: number): Promise<PullAnswer> {
+async function probe(ref: string, fetchImpl: Fetch, deadline: number, arch?: string): Promise<PullAnswer> {
   const p = parseImageRef(ref);
   if (!p) return { public: false, status: 400, reason: `not an image reference: ${ref}` };
   if (refusedRegistryHost(p.apiHost)) return { public: false, status: 400, reason: `registry ${p.registry} is not a public registry host` };
-  const manifest = `https://${p.apiHost}/v2/${p.repo}/manifests/${p.reference}`;
-  const head = (token?: string) => follow(fetchImpl, manifest, {
-    method: 'HEAD', headers: { accept: MANIFEST_ACCEPT, ...(token ? { authorization: `Bearer ${token}` } : {}) },
+  let token: string | null = null;
+  const ask = (method: 'HEAD' | 'GET', path: string) => follow(fetchImpl, `https://${p.apiHost}/v2/${p.repo}/${path}`, {
+    method, headers: { accept: MANIFEST_ACCEPT, ...(token ? { authorization: `Bearer ${token}` } : {}) },
   }, deadline);
+  const head = () => ask('HEAD', `manifests/${p.reference}`);
   try {
     let r = await head();
     if (r.status === 401) {
@@ -146,9 +150,14 @@ async function probe(ref: string, fetchImpl: Fetch, deadline: number): Promise<P
       if (t.status === 401 || t.status === 403) return { public: false, status: t.status, reason: `${p.registry} gives no anonymous token for ${p.repo}` };
       if (!t.ok) return { public: null, reason: `${p.registry} token endpoint answered ${t.status}` };
       const body = await t.json().catch(() => null) as { token?: unknown; access_token?: unknown } | null;
-      const token = typeof body?.token === 'string' ? body.token : typeof body?.access_token === 'string' ? body.access_token : null;
+      token = typeof body?.token === 'string' ? body.token : typeof body?.access_token === 'string' ? body.access_token : null;
       if (!token) return { public: null, reason: `${p.registry} token endpoint answered no token` };
-      r = await head(token);
+      r = await head();
+    }
+    if (r.ok && arch) {
+      const m = await (await ask('GET', `manifests/${p.reference}`)).json() as { manifests?: { platform?: Platform }[]; config?: { digest: string } };
+      const runs: (Platform | undefined)[] = m.manifests?.map((x) => x.platform) ?? [await (await ask('GET', `blobs/${m.config!.digest}`)).json() as Platform];
+      if (!runs.some((x) => x?.os === 'linux' && x.architecture === arch)) return { public: false, status: 404, reason: `${p.registry}/${p.repo}:${p.reference} has no linux/${arch} image` };
     }
     if (r.ok) return { public: true };
     if (r.status === 401 || r.status === 403 || r.status === 404) {

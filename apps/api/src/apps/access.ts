@@ -6,6 +6,7 @@
 //             cookie for 24 h. Any other client gets a 401.
 //   token     every request carries the secret, as `Authorization: Bearer` or
 //             `x-pt-app-token`.
+//   none      nobody: no name leads to the app (routeSql.ts), so its visitors never get here.
 //
 // The gate runs before the proxy counts activity, signs a route or dials the
 // host, so a visitor who is turned away never wakes the app or costs its owner
@@ -23,7 +24,7 @@ import { clientIp, rateCheck, rateIpKey } from '../rateLimit';
 import { decrypt, type EncryptedSecret } from '../secrets';
 import type { AppAccessMode } from './schema';
 
-export const APP_ACCESS_MODES = ['public', 'password', 'token'] as const satisfies readonly AppAccessMode[];
+export const APP_ACCESS_MODES = ['public', 'password', 'token', 'none'] as const satisfies readonly AppAccessMode[];
 /** Why an open WebSocket was closed, as its client reads it. */
 export const APP_ACCESS_CHANGED = "the app's access changed";
 export const APP_DELETED = 'the app was deleted';
