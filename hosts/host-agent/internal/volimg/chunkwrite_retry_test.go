@@ -224,7 +224,6 @@ type latentCatalog struct {
 	in        int
 	busySince time.Time
 	busy      time.Duration
-	longest   time.Duration // the slowest claim
 }
 
 func (c *latentCatalog) Claim(ctx context.Context, org, vol, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
@@ -235,10 +234,8 @@ func (c *latentCatalog) Claim(ctx context.Context, org, vol, upload string, chun
 	}
 	c.in++
 	c.bmu.Unlock()
-	t0 := time.Now()
 	defer func() {
 		c.bmu.Lock()
-		c.longest = max(c.longest, time.Since(t0))
 		if c.in--; c.in == 0 {
 			c.busy += time.Since(c.busySince)
 		}
@@ -260,6 +257,18 @@ func (c *latentCatalog) Stored(ctx context.Context, org, vol, upload string, ref
 	return c.memCatalog.Stored(ctx, org, vol, upload, refs)
 }
 
+// claimsWithin is the most claims one lane can begin before it has spent
+// budget, with a catalog that takes at least delay to answer each: one at
+// first, then one more in flight than were answered, never more than the
+// write's width. On a busy machine a claim takes longer and fewer fit, so this
+// holds there too; a limit on how long the claims took does not.
+func claimsWithin(budget, delay time.Duration) (n int) {
+	for spent := time.Duration(0); spent < budget; spent += delay {
+		n = min(2*n+1, n+claimWidthMax)
+	}
+	return n
+}
+
 // main2, 2026-10-28: a backlog of thousands of chunks behind a catalog
 // that answers every claim slowly. The write asks in claims of at most
 // catalogClaimMax, stops asking once it has spent catalogBudget on claims
@@ -267,7 +276,8 @@ func (c *latentCatalog) Stored(ctx context.Context, org, vol, upload string, ref
 // the budget, not by claims x latency. Every block reads back.
 func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
 	old := catalogBudget
-	catalogBudget = 300 * time.Millisecond
+	// Five answers: with four the claim gate stays open and the registrar idle.
+	catalogBudget = 250 * time.Millisecond
 	t.Cleanup(func() { catalogBudget = old })
 	f := newRetryFixture(48<<20, 4)
 	small := NewChunker(CDCParams{Min: 256, Avg: 1024, Max: 4096}) // tens of thousands of chunks
@@ -287,24 +297,19 @@ func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
 	}
 	unbounded := time.Duration((res.NewChunks+catalogClaimMax-1)/catalogClaimMax) * cat.delay
 	// The budget is the time a claim is in flight, per lane: the planner's and
-	// the registrar's each spend catalogBudget and run over by the claims in
-	// flight when it ran out (one claim's time, which a busy machine
-	// stretches), never by a multiple of the width.
-	cat.bmu.Lock()
-	busy, longest := cat.busy, cat.longest
-	cat.bmu.Unlock()
-	if limit := 2*(catalogBudget+longest) + 100*time.Millisecond; busy > limit {
-		t.Fatalf("claims were in flight %s, past two lanes' %s budget (limit %s)", busy, catalogBudget, limit)
+	// the registrar's each begin claims until they have spent catalogBudget.
+	if n, most := int(cat.claims.Load()), 2*claimsWithin(catalogBudget, cat.delay); n > most {
+		t.Fatalf("%d claims, two lanes begin at most %d in a %s budget", n, most, catalogBudget)
 	}
-	if busy < catalogBudget/2 {
-		t.Fatalf("claims were in flight only %s: the budget was never reached", busy)
+	if res.CatalogClaims < catalogBudget {
+		t.Fatalf("the planner's claims were in flight only %s: the budget was never reached", res.CatalogClaims)
 	}
-	if n := cat.stored.Load(); time.Duration(n)*cat.delay > catalogBudget+cat.delay {
+	if n := cat.stored.Load(); time.Duration(n-1)*cat.delay >= catalogBudget {
 		t.Fatalf("%d reports past a %s budget", n, catalogBudget)
 	}
 	if cat.claims.Load() == 0 || cat.stored.Load() == 0 {
 		t.Fatal("the catalog was never asked")
 	}
 	f.check(t, st)
-	t.Logf("%d chunks, %d packs in %s: %d claims in flight for %s, the longest %s, %d reports (unbounded claims alone: %s)", res.NewChunks, res.Packs, took.Round(time.Millisecond), cat.claims.Load(), busy.Round(time.Millisecond), longest.Round(time.Millisecond), cat.stored.Load(), unbounded)
+	t.Logf("%d chunks, %d packs in %s: %d claims, %d reports (unbounded claims alone: %s)", res.NewChunks, res.Packs, took.Round(time.Millisecond), cat.claims.Load(), cat.stored.Load(), unbounded)
 }

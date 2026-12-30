@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST, NO_VM_HOST } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -792,6 +792,17 @@ test('a Railpack step that fails is the tenant\'s and is not retried; BuildKit o
 });
 
 // host-agent build_store.go: what its explain() puts before the cause.
+test('a build that needed more memory than a build may use is not retried, filed as theirs, and kept out of the build_failed page', () => {
+  const msg = 'the build needed more memory than the 32 GiB a build may use';
+  const alert = String.raw`\\[build failed\\] the build needed more memory than the [0-9]+ GiB a build may use\\n*$`;
+  expect(require('fs').readFileSync('scripts/alert-cron.ts', 'utf8')).toContain(`!~ '${alert}'`);
+  const pages = (said: string, logs = 'STEP 2/2: RUN make\n') => !new RegExp(alert.replaceAll('\\\\', '\\')).test(buildLogsForCompletion(false, logs, said)!);
+  expect([isTerminalBuildFailure(msg, null), isTenantBuildFault(msg, null), isDeterministicInputFailure(msg, null), pages(msg)]).toEqual([true, true, true, false]);
+  // Killed for any other reason, it is retried and pages. The build's own output cannot say it.
+  const killed = 'podman build: signal: killed';
+  expect([isTerminalBuildFailure(killed, null), isTenantBuildFault(killed, `#9 ${msg}`), pages(killed, `[build failed] ${msg}\n`)]).toEqual([false, false, true]);
+});
+
 describe('a build with a store of its own', () => {
   const OUTGROWN = [
     'podman build: writing blob: storing blob to file "/x": to file: io: read/write on closed pipe',
@@ -830,6 +841,8 @@ describe('a build with a store of its own', () => {
     expect([hostRefusal(app, lacks), hostRefusal(own, lacks)]).toEqual([NO_RAILPACK_HOST, null]);
     for (const said of [full(room), 'build store: mkfs.ext4: exit status 1', 'dockerfile "Dockerfile" resolves outside the build context (symlink)', null]) expect(hostRefusal(app, said), String(said)).toBeNull();
     // Ours, wherever it is judged: retried where it can, never billed.
-    for (const ours of [NO_ROOM_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST]) expect([isTerminalBuildFailure(ours, ours), isTenantBuildFault(ours, ours)]).toEqual([false, false]);
+    expect(hostRefusal({}, 'this host cannot build in a VM now: no builder image')).toBe(NO_VM_HOST);
+    expect(hostRefusal({}, 'no room on this host for a build: it and its template take up to 80 GiB')).toBe(NO_ROOM_HOST);
+    for (const ours of [NO_ROOM_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_VM_HOST]) expect([isTerminalBuildFailure(ours, ours), isTenantBuildFault(ours, ours)]).toEqual([false, false]);
   });
 });

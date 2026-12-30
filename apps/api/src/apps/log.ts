@@ -32,10 +32,11 @@ const GAP = '\n…\n';
 /** Stands in a log for output that may hold a credential nobody can name any more. */
 export const NOT_SHOWN = '[the output is not shown: a credential that may be in it could not be read]\n';
 
-/** A line about a release as it may be stored: an error, a hint, what a check saw. Its health path or a VM's own words can hold a secret. */
+/** A line about a release as it may be stored: an error, a hint, what a check saw. Its health path or a VM's own words can hold a secret,
+ *  and what Postgres refuses, which would undo the whole write: a NUL, and in jsonb the half of an emoji that a cut left. */
 export function storable(said: string, d: Parameters<typeof releaseSecrets>[0]): string {
   const secrets = releaseSecrets(d);
-  return secrets ? redact(said, secrets) : NOT_SHOWN.trim();
+  return secrets ? redact(said.replaceAll('\0', ''), secrets).toWellFormed() : NOT_SHOWN.trim();
 }
 
 /**

@@ -22,7 +22,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, TomlError } from 'smol-toml';
 import { CliError } from '../context';
-import { appVolumes, isProtected } from './appSettings';
+import { appVolumes, isAccess } from './appSettings';
 
 export const APP_FILE = 'platinum.toml';
 /** A key of the file: the flag of `pt app deploy` it stands for, and the type its value has. */
@@ -106,7 +106,7 @@ export function readAppFile(dir: string): AppFile {
     if (value === '') throw new CliError(`${where([key])}${key} is empty`, 'leave the key out instead');
     // `postgres://user:$DB_PASSWORD@host` names one, and holds none.
     if (key.endsWith('_cmd') && (value as string).split(/[\s"'=]+/).some((w) => hasPassword(w) && !w.includes('$'))) throw secret([key], `${key} has a password in a URL`);
-    if (key === 'access' && value !== 'public' && !isProtected(value)) throw new CliError(`${where([key])}access is public, password or token`, 'the password or token itself never goes in this file: set PT_APP_ACCESS_SECRET, or type it when the deploy asks');
+    if (key === 'access' && !isAccess(value)) throw new CliError(`${where([key])}access is public, password, token or none`, 'the password or token itself never goes in this file: set PT_APP_ACCESS_SECRET, or type it when the deploy asks');
     if (Array.isArray(value)) {
       try { appVolumes(value); } catch (e: any) { throw new CliError(where([key]) + e.message, e.hint); }
       args[known.flag] = value;

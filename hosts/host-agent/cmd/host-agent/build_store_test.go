@@ -312,7 +312,7 @@ func TestFailedGitBuildEndsItsStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := buildTemplateFromGit(context.Background(), "", "", "t", "file:///nowhere", "", "", "", df, "", nil, s, buildEnv{}, 0, 0, "/nowhere"); err == nil {
+	if _, err := buildTemplateFromGit(context.Background(), "", "", "t", "file:///nowhere", "", "", "", df, repoToken{}, nil, s, buildEnv{}, 0, 0, "/nowhere"); err == nil {
 		t.Fatal("built")
 	}
 	if _, live := buildStores.Load(s.name); live || left(s.name) != nil {
@@ -337,7 +337,7 @@ func TestImageBuildHasItsStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := buildTemplateFromImage("tpl_img", "t", image, "", s, 0, 0, "/nowhere"); err == nil {
+	if _, err := buildTemplateFromImage(context.Background(), "tpl_img", "t", image, "", "", s, 0, 0, "/nowhere"); err == nil {
 		t.Fatal("built")
 	}
 	if _, live := buildStores.Load(s.name); live || left(s.name) != nil {

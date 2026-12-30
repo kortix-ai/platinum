@@ -24,6 +24,7 @@ import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL, safeIntEnv } from './buildOps';
 import { regionScope } from './regionSql';
+import { waitsForAHost } from './buildVmHosts';
 import { wakeHost } from './commandWake';
 import { isDeterministicInputFailure, NO_RAILPACK_HOST, NO_ROOM_HOST } from './buildRetry';
 
@@ -225,7 +226,8 @@ export async function followMovedBuild(templateId: string, srcHostId: string, ta
 /**
  * Move builds that wait `pending` on a host that cannot start them (no free
  * slot, or not polling) to a healthy host in the same region with a free slot.
- * A lost host's pending builds are reconcileWedgedTemplateBuilds' job.
+ * A lost host's pending builds are reconcileWedgedTemplateBuilds' job, except those
+ * that were put there to wait (pickHealthyBuildHost orWait): it was away already.
  */
 export async function reconcileQueuedBuilds(): Promise<void> {
   const rows = await db.execute(sql`
@@ -238,7 +240,7 @@ export async function reconcileQueuedBuilds(): Promise<void> {
        AND hc.status = 'pending' AND hc.picked_at IS NULL AND hc.finished_at IS NULL
        AND hc.created_at < now() - (${BUILD_REBALANCE_AFTER_S} || ' seconds')::interval
        AND t.state = 'building'
-       AND hosts.state <> 'lost'
+       AND (hosts.state <> 'lost' OR ${waitsForAHost('hosts')})
        AND ${regionScope(sql`hosts.region`)}
        AND (
          hosts.state <> 'ready'

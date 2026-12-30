@@ -689,7 +689,11 @@ func TestJournalReplayOfABusyLogReadsInWindowsAndWritesEachBlockOnce(t *testing.
 	}
 	dir := t.TempDir()
 	img, cut, mnt := filepath.Join(dir, "img"), filepath.Join(dir, "cut"), filepath.Join(dir, "mnt")
-	run(helper, "mkfs", "--size", fmt.Sprint(256<<20), "--out", img)
+	// A 32 MiB log, which the writes below fill to less than a quarter. The
+	// kernel writes logged blocks home when it likes, and moves the log's start
+	// past them once that frees a quarter of the log: a run that fills more
+	// leaves anything from a few copies to thousands in the cut.
+	run(helper, "mkfs", "--size", fmt.Sprint(1<<30), "--out", img)
 	if err := os.Mkdir(mnt, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -703,7 +707,7 @@ func TestJournalReplayOfABusyLogReadsInWindowsAndWritesEachBlockOnce(t *testing.
 	// An agent's transcripts and a cache: small files rewritten and
 	// renamed in place, each fsynced (a transaction apiece, logging the
 	// same inode table, bitmap and directory blocks every time).
-	for i := 0; i < 1500; i++ {
+	for i := 0; i < 130; i++ {
 		d := filepath.Join(mnt, fmt.Sprintf("d%d", i%4))
 		_ = os.MkdirAll(d, 0o755)
 		p := filepath.Join(d, fmt.Sprintf("f%d", i%25))

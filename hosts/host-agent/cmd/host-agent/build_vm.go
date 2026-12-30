@@ -11,3 +11,23 @@ const buildVMPrefix = "buildvm-"
 
 // isBuildVM: id names a build VM, which no control plane knows.
 func isBuildVM(id string) bool { return strings.HasPrefix(id, buildVMPrefix) }
+
+// vmsSlice holds the VMs of sandboxes, buildsSlice the work of template builds
+// (infra/systemd). A build VM is build work: it gets that slice's CPU and disk
+// weights, not a sandbox's.
+const (
+	vmsSlice    = "pt-vms.slice"
+	buildsSlice = "pt-builds.slice"
+)
+
+// vmSliceOf is the slice the VM id runs in.
+func vmSliceOf(id string) string {
+	if isBuildVM(id) {
+		return buildsSlice
+	}
+	return vmsSlice
+}
+
+// vmSliceOfUnit is vmSliceOf for the VM a scope unit was named for
+// (pt-vm-<id>-<ns>).
+func vmSliceOfUnit(unit string) string { return vmSliceOf(strings.TrimPrefix(unit, "pt-vm-")) }
