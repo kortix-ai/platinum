@@ -1394,13 +1394,22 @@ const orgCounted = (orgId: string) => sql`v.org_id = ${orgId} AND v.driver = 'vo
  *   turns a root disk back into one). Both shrink the exact sum and leave the
  *   snapshot as it was, which can only count more.
  * - A volume created after the snapshot has every upload after its cutoff.
- * - A snapshot is used only while the org's swept bytes (volume_org_usage)
- *   are what they were when it was read. A sweep or a delete changes them, and
- *   the next ask reads exactly again.
+ * - The org's swept bytes (volume_org_usage) are read as they are now. A
+ *   volume swept since the snapshot counts its new measure plus the growth the
+ *   snapshot still holds, and a deleted one leaves only that growth: more than
+ *   the exact sum, never less. An answer someone reads as the number (GET
+ *   /v1/volumes/limits) does not take that surplus: it uses a snapshot only
+ *   while the swept bytes are what they were when it was read.
  *
  * A bound can only PASS a budget check (vol/service.ts assertStoredBudget):
  * a write the bound does not fit goes to the exact read, as before, so no
- * write is ever refused on the bound.
+ * write is ever refused on the bound. So the budget check takes a snapshot
+ * whose swept bytes have moved, and an older one (GROWTH_BUDGET_MAX_AGE_MS):
+ * its exact read runs under the org's budget lock, and every write and upload
+ * plan of the org queues behind it. Prod 2026-12-30 (#5633): 45,988 counted
+ * volumes, 11 s for that read, and any delete of a measured volume, or half an
+ * hour without a write on the node, sent the next one to it: one-file uploads
+ * took 10-26 s.
  */
 const GROWTH_SLACK_S = 300;
 /** A snapshot this old is read again in the background; one older than GROWTH_MAX_AGE_MS is not used. */
@@ -1418,6 +1427,11 @@ export function growthRetakeMs(orgId: string): number {
 }
 /** With the slack, 35 minutes: inside uploadsAfterCutoff's 45-minute window. */
 const GROWTH_MAX_AGE_MS = 30 * 60_000;
+/**
+ * The oldest snapshot the budget check uses. With the slack, 125 minutes: inside GROWTH_BUDGET_WINDOW. The uploads
+ * of 125 minutes are ~33,000 rows fleet-wide (prod 2026-12-30: 0.6 s, against 11 s for the largest org's exact read).
+ */
+const GROWTH_BUDGET_MAX_AGE_MS = 2 * 3_600_000;
 type GrowthSnap = { cutoff: string; swept: number; total: number; byVolume: Map<string, number>; at: number };
 const growthSnaps = new Map<string, GrowthSnap>();
 const growthReads = new Map<string, Promise<GrowthSnap | null>>();
@@ -1470,7 +1484,7 @@ function loadGrowthSnaps(): void {
     const saved = JSON.parse(readFileSync(path, 'utf8')) as Record<string, any>;
     for (const [orgId, s] of Object.entries(saved)) {
       const age = Date.now() - Number(s?.at);
-      if (!(age >= 0 && age <= GROWTH_MAX_AGE_MS) || typeof s.cutoff !== 'string' || !Array.isArray(s.byVolume)) continue;
+      if (!(age >= 0 && age <= GROWTH_BUDGET_MAX_AGE_MS) || typeof s.cutoff !== 'string' || !Array.isArray(s.byVolume)) continue;
       if (growthSnaps.has(orgId)) continue;
       growthSnaps.set(orgId, {
         cutoff: s.cutoff, swept: Number(s.swept), total: Number(s.total), byVolume: new Map(s.byVolume), at: Number(s.at),
@@ -1486,7 +1500,7 @@ export async function saveOrgGrowth(): Promise<void> {
   const now = Date.now();
   const out: Record<string, unknown> = {};
   for (const [orgId, s] of growthSnaps) {
-    if (now - s.at <= GROWTH_MAX_AGE_MS) out[orgId] = { ...s, byVolume: [...s.byVolume] };
+    if (now - s.at <= GROWTH_BUDGET_MAX_AGE_MS) out[orgId] = { ...s, byVolume: [...s.byVolume] };
   }
   const tmp = `${path}.${process.pid}.tmp`;
   try {
@@ -1506,16 +1520,18 @@ function saveOrgGrowthSoon(): void {
  * range of volume_commit_uploads_created_idx (the recent end), each row's
  * volume checked by its key. Never one probe per volume of the org.
  *
- * `> now() - GROWTH_WINDOW` is redundant with the cutoff while the cutoff is
+ * `> now() - window` is redundant with the cutoff while the cutoff is
  * younger than the window (orgStoredBound checks that, `fresh`), and it is what
  * lets Postgres see the range is small: as a prepared statement's generic plan
  * the cutoff is a parameter it estimates at a third of the table, and it read
  * the whole table instead (orgStoredBound.int).
  */
 const GROWTH_WINDOW = sql`interval '45 minutes'`;
-export const uploadsAfterCutoff = (orgId: string, cutoff: string, except: string | null) => sql`(SELECT COALESCE(sum(cu.uploaded_bytes), 0)::bigint
+/** The budget check's window: past GROWTH_BUDGET_MAX_AGE_MS plus the slack. */
+const GROWTH_BUDGET_WINDOW = sql`interval '135 minutes'`;
+export const uploadsAfterCutoff = (orgId: string, cutoff: string, except: string | null, window: SQL = GROWTH_WINDOW) => sql`(SELECT COALESCE(sum(cu.uploaded_bytes), 0)::bigint
     FROM volume_commit_uploads cu JOIN volumes v ON v.id = cu.volume_id
-   WHERE cu.created_at > ${cutoff}::timestamptz AND cu.created_at > now() - ${GROWTH_WINDOW}
+   WHERE cu.created_at > ${cutoff}::timestamptz AND cu.created_at > now() - ${window}
      AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)
      AND ${orgCounted(orgId)} ${except ? sql`AND v.id <> ${except}` : sql``})`;
 
@@ -1571,8 +1587,14 @@ function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
  * `except`'s growth and reservations (its unique bytes too when it is
  * counted), from the snapshot plus the uploads since its cutoff. Null when no
  * usable snapshot exists: the caller reads exactly.
+ *
+ * `forBudget`: for a caller that only passes a write on the answer and reads
+ * exactly otherwise. It takes a snapshot whose swept bytes have moved, and one
+ * up to GROWTH_BUDGET_MAX_AGE_MS old; both are still never below the exact
+ * number (see GROWTH_SLACK_S), only further above it.
  */
-async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Promise<number | null> {
+async function orgStoredBound(orgId: string, except: string | null, ex: Tx, forBudget = false): Promise<number | null> {
+  const window = forBudget ? GROWTH_BUDGET_WINDOW : GROWTH_WINDOW;
   loadGrowthSnaps();
   const snap = growthSnaps.get(orgId) ?? null;
   const age = snap ? Date.now() - snap.at : Infinity;
@@ -1581,19 +1603,23 @@ async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Pro
   // transaction, and a read on another pooled connection could queue behind
   // the org's other writes, each holding a connection while it waits on that
   // lock. Without a snapshot the caller reads exactly, in its own transaction.
-  if (!snap || age > GROWTH_MAX_AGE_MS) return null;
+  if (!snap || age > (forBudget ? GROWTH_BUDGET_MAX_AGE_MS : GROWTH_MAX_AGE_MS)) return null;
   const [o] = await ex.execute(sql`
-    SELECT ${orgSwept(orgId)} AS swept, ${snap.cutoff}::timestamptz > now() - ${GROWTH_WINDOW} AS fresh,
+    SELECT ${orgSwept(orgId)} AS swept, ${snap.cutoff}::timestamptz > now() - ${window} AS fresh,
            ${except ? sql`COALESCE((SELECT v.unique_bytes FROM volumes v WHERE v.id = ${except} AND ${orgCounted(orgId)}), 0)` : sql`0`}::bigint AS own,
-           ${uploadsAfterCutoff(orgId, snap.cutoff, except)} AS since,
+           ${uploadsAfterCutoff(orgId, snap.cutoff, except, window)} AS since,
            ${pendingReserved(except ? sql`org_id = ${orgId} AND volume_id <> ${except}` : sql`org_id = ${orgId}`)} AS p
   `) as any[];
-  // A sweep or a delete since the snapshot: its numbers no longer add up. A
-  // cutoff older than the window (a CP clock far behind the DB's): the window
-  // would drop uploads the snapshot does not hold.
-  if (Number(o?.swept ?? 0) !== snap.swept || o?.fresh !== true) { if (!growthBackingOff(orgId)) void readGrowthSnap(orgId); return null; }
+  // A sweep or a delete since the snapshot: it counts growth that is measured
+  // or gone now, so it is read again, and only a budget check still uses it.
+  // A cutoff older than the window (a CP clock far behind the DB's): the
+  // window would drop uploads the snapshot does not hold.
+  const swept = Number(o?.swept ?? 0);
+  const moved = swept !== snap.swept;
+  if ((moved || o?.fresh !== true) && !growthBackingOff(orgId)) void readGrowthSnap(orgId);
+  if (o?.fresh !== true || (moved && !forBudget)) return null;
   const growth = snap.total - (except ? snap.byVolume.get(except) ?? 0 : 0) + Number(o?.since ?? 0);
-  return snap.swept - Number(o?.own ?? 0) + growth + Number(o?.p ?? 0);
+  return swept - Number(o?.own ?? 0) + growth + Number(o?.p ?? 0);
 }
 
 /**
@@ -1928,7 +1954,7 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   const orgCap = storedGiB * GIB;
   // The bound is never below the exact sum, so a write that fits under it fits.
   // One that does not is judged on the exact read below, as it always was.
-  const bound = await orgStoredBound(vol.orgId, vol.id, ex);
+  const bound = await orgStoredBound(vol.orgId, vol.id, ex, true);
   if (bound !== null && bound + est + Math.max(0, adding) <= orgCap) return;
   const [o] = await ex.execute(sql`
     -- b: the org's counted volumes' unique_bytes, kept by triggers (volume_org_usage),
@@ -2034,12 +2060,28 @@ export async function reserveStoredBytes(vol: VolumeRecord, adding: number, inte
 }): Promise<{ intentId: string }> {
   const { beginIntent } = await import('./commits');
   return db.transaction(async (tx: Tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
-    await assertStoredBudget(vol, adding, tx);
-    const r = await beginIntent({ volumeId: vol.id, orgId: vol.orgId, ...intent, pendingBytes: adding }, tx);
-    return { intentId: r.intentId };
+    const t0 = Date.now();
+    let tLock = t0, tBudget = t0;
+    try {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
+      tLock = tBudget = Date.now();
+      await assertStoredBudget(vol, adding, tx);
+      tBudget = Date.now();
+      const r = await beginIntent({ volumeId: vol.id, orgId: vol.orgId, ...intent, pendingBytes: adding }, tx);
+      return { intentId: r.intentId };
+    } finally {
+      // The wait a write or an upload plan spends before its gateway hears of
+      // it: no other line shows it (#5633).
+      const total = Date.now() - t0;
+      if (total >= RESERVE_SLOW_MS) {
+        console.log(`[perf] vol reserve ${vol.id} ${intent.commitId} lock=${tLock - t0}ms budget=${tBudget - tLock}ms intent=${t0 + total - tBudget}ms total=${total}ms`);
+      }
+    }
   });
 }
+
+/** A reservation at least this slow is logged with its steps. */
+const RESERVE_SLOW_MS = 1_000;
 
 // ── legacy volumes (the retired engines) ──────────────────────────────────
 

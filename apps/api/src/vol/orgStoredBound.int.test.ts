@@ -190,6 +190,95 @@ dbTest('the budget check refuses exactly what the exact read refuses', async () 
   expect(await codeOf(assertStoredBudget(await rec(f), 33 * MIB))).toMatch(/quota_exceeded/);
 }, 60_000);
 
+/** `db`, counting a budget check's exact reads of the org: the statement that probes every volume of it but one. */
+async function counted() {
+  const { db } = await import('../db/client');
+  const ex = {
+    exact: 0,
+    execute(q: any) {
+      const text = new PgDialect().sqlToQuery(q).sql;
+      if (text.includes('CROSS JOIN LATERAL') && text.includes('v.id <>')) ex.exact++;
+      return (db as any).execute(q);
+    },
+  };
+  return ex as any;
+}
+
+// Issue #5633: prod 2026-12-30, an upload of one file took 26 s, 24 of them in its plan's budget check. A delete of
+// any measured volume of the org dropped the snapshot, and the next write read ~46,000 volumes exactly (11 s) while
+// it held the org's budget lock, with every other write and plan of the org queued behind it.
+dbTest('a sweep or a delete since the snapshot does not send the next budget check to the exact read', async () => {
+  const { assertStoredBudget, orgStoredBytes, recordSweep, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');
+  resetOrgGrowthForTests();
+  const w = await volume('w', 0);
+  const gone = await volume('gone', 10 * MIB);
+  const swept = await volume('swept', 10 * MIB);
+  await commit(gone, 5 * MIB, HOUR / 2);
+  await commit(swept, 5 * MIB, HOUR / 2);
+  expect(await codeOf(assertStoredBudget(await rec(w), 0))).toBe('ok');
+  await settleOrgGrowthForTests();
+
+  await pg!`UPDATE volumes SET deleted_at = now() WHERE id = ${gone}`;
+  let ex = await counted();
+  expect(await codeOf(assertStoredBudget(await rec(w), MIB, ex))).toBe('ok');
+  expect(ex.exact).toBe(0);
+  await settleOrgGrowthForTests();
+
+  await recordSweep([{ id: swept, bytes: 15 * MIB }], new Date());
+  ex = await counted();
+  expect(await codeOf(assertStoredBudget(await rec(w), MIB, ex))).toBe('ok');
+  expect(ex.exact).toBe(0);
+
+  // The bound now counts what the sweep measured twice. It may only pass a
+  // write: one that fits the exact number and not the bound is still taken,
+  // and one that does not fit the exact number is still refused.
+  await settleOrgGrowthForTests();
+  await recordSweep([{ id: swept, bytes: 115 * MIB }], new Date());
+  const room = 1024 * MIB - await orgStoredBytes(ORG);
+  await pg!`UPDATE volumes SET deleted_at = now() WHERE id = ${swept}`;
+  await commit(w, room, 0);   // the delete freed 115 MiB; the rest is full
+  expect(await codeOf(assertStoredBudget(await rec(w), 114 * MIB))).toBe('ok');
+  expect(await codeOf(assertStoredBudget(await rec(w), 116 * MIB))).toMatch(/quota_exceeded/);
+  await pg!`DELETE FROM volume_commits WHERE volume_id = ${w}`;
+  await settleOrgGrowthForTests();
+}, 60_000);
+
+dbTest('a budget check after a quiet hour answers from the snapshot; one after two hours reads exactly', async () => {
+  const { assertStoredBudget, growthSnapshotPath, orgStoredBytes, resetOrgGrowthForTests, saveOrgGrowth, settleOrgGrowthForTests } = await import('./service');
+  await inStateDir(async () => {
+    resetOrgGrowthForTests();
+    const q = await volume('quiet', 0);
+    const other = await volume('quiet2', 0);
+    await assertStoredBudget(await rec(q), 0);
+    await settleOrgGrowthForTests();
+    await saveOrgGrowth();
+    const path = growthSnapshotPath()!;
+    const file = JSON.parse(readFileSync(path, 'utf8'));
+    const aged = (min: number) => {
+      file[ORG].at = Date.now() - min * 60_000;
+      file[ORG].cutoff = new Date(Date.now() - (min + 5) * 60_000).toISOString();
+      writeFileSync(path, JSON.stringify(file));
+      resetOrgGrowthForTests();
+    };
+    // Uploaded after the aged cutoff: the bound must see it, or it would pass a write over the budget.
+    await commit(other, 1024 * MIB - await orgStoredBytes(ORG) - 100 * MIB, 50 * 60_000);
+    aged(60);
+    let ex = await counted();
+    expect(await codeOf(assertStoredBudget(await rec(q), MIB, ex))).toBe('ok');
+    expect(ex.exact).toBe(0);
+    await settleOrgGrowthForTests();
+    aged(60);
+    expect(await codeOf(assertStoredBudget(await rec(q), 200 * MIB))).toMatch(/quota_exceeded/);
+    await settleOrgGrowthForTests();
+    aged(121);
+    ex = await counted();
+    expect(await codeOf(assertStoredBudget(await rec(q), MIB, ex))).toBe('ok');
+    expect(ex.exact).toBe(1);
+    await settleOrgGrowthForTests();
+    await pg!`DELETE FROM volume_commits WHERE volume_id = ${other}`;
+  });
+}, 60_000);
+
 type Node = Record<string, any>;
 function nodes(plan: Node, out: Node[] = []): Node[] {
   out.push(plan);
