@@ -154,6 +154,8 @@ type Relay struct {
 	wb  writeBehind // small WRITEs answered here (writebehind_linux.go)
 	own ownWrites   // answers to WRITEs that wait (ownwrites_linux.go)
 
+	sizes sizes // told ahead of an answer (sizes_linux.go)
+
 	wg       sync.WaitGroup
 	failOnce sync.Once
 	err      error
@@ -208,6 +210,7 @@ func Mount(opts Options) (*Relay, error) {
 	}
 	r.leaseInit()
 	r.wb.init()
+	r.sizes.init()
 	if err := r.own.init(); err != nil {
 		return nil, fmt.Errorf("nodefsrelay: %w", err)
 	}
@@ -543,6 +546,7 @@ func (r *Relay) toServer() {
 			continue
 		}
 		r.leaseTrack(msg)
+		r.sizes.request(msg)
 		r.send(msg)
 	}
 }
@@ -685,25 +689,31 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		}
 		r.leaseReply(p)
 		r.own.opened(p)
-		err = writeDev(r.dev, p)
-		switch err {
-		case nil, unix.ENOENT:
-			// ENOENT: a reply to a request the kernel already gave up on
-			// (interrupted). Nothing to do.
-		case unix.ENODEV:
+		if !r.holdSize(p) && r.deliver(p) == unix.ENODEV {
 			return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
-		default:
-			// The kernel refused the reply. If it refused it before
-			// matching it to its request (a length or errno it does not
-			// take), that request would wait for an answer forever: answer
-			// it EIO. If the kernel had matched it (and failed it EIO
-			// itself), this write finds no request (ENOENT) and does nothing.
-			_ = writeDev(r.dev, eioReply(p))
 		}
 		r.own.readDone(unique)
 		r.recvSeq.Store(h.Seq)
 		r.kickAck() // the acker waits a moment for more to coalesce
 	}
+}
+
+// deliver gives the kernel answer p.
+func (r *Relay) deliver(p []byte) error {
+	err := writeDev(r.dev, p)
+	switch err {
+	case nil, unix.ENODEV, unix.ENOENT:
+		// ENOENT: a reply to a request the kernel already gave up on
+		// (interrupted). Nothing to do.
+	default:
+		// The kernel refused the reply. If it refused it before
+		// matching it to its request (a length or errno it does not
+		// take), that request would wait for an answer forever: answer
+		// it EIO. If the kernel had matched it (and failed it EIO
+		// itself), this write finds no request (ENOENT) and does nothing.
+		_ = writeDev(r.dev, eioReply(p))
+	}
+	return err
 }
 
 // notify queues a notification for its own writer. Writing one can block

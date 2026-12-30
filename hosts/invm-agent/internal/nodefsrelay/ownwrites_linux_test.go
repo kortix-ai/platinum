@@ -28,6 +28,7 @@ type stubFile struct {
 	held bool
 	how  uint32 // the flags OPENs are answered with
 	reqs chan fileReq
+	asks chan uint64 // GETATTRs and SETATTRs go here, if there is one
 	fhs  uint64
 }
 
@@ -61,10 +62,19 @@ func (f *stubFile) handle(op uint32, unique uint64, p []byte) bool {
 		binary.LittleEndian.PutUint64(out[16:], 3600)
 		binary.LittleEndian.PutUint64(out[24:], 3600)
 		f.s.reply(unique, 0, append(out, f.attr()...))
+	case op == opGetattr && node == fileNode && f.asks != nil:
+		f.asks <- unique
 	case op == opGetattr && node == fileNode:
-		out := make([]byte, 16)
-		binary.LittleEndian.PutUint64(out, 3600)
-		f.s.reply(unique, 0, append(out, f.attr()...))
+		f.answerSize(unique, len(f.data))
+	case op == opSetattr && node == fileNode:
+		if binary.LittleEndian.Uint32(body)&fattrSize != 0 {
+			n := int(binary.LittleEndian.Uint64(body[16:]))
+			f.data = append(f.data, make([]byte, max(n-len(f.data), 0))...)[:n]
+		} else if f.asks != nil {
+			f.asks <- unique
+			break
+		}
+		f.answerSize(unique, len(f.data))
 	case op == opOpen:
 		f.fhs++
 		out := make([]byte, 16)
@@ -98,6 +108,15 @@ func cstring(b []byte) string {
 func (f *stubFile) at(q fileReq) []byte {
 	n := uint64(len(f.data))
 	return bytes.Clone(f.data[min(q.off, n):min(q.off+uint64(q.size), n)])
+}
+
+// answerSize answers a GETATTR or SETATTR with size.
+func (f *stubFile) answerSize(unique uint64, size int) {
+	out := make([]byte, 16)
+	binary.LittleEndian.PutUint64(out, 3600)
+	a := f.attr()
+	binary.LittleEndian.PutUint64(a[8:], uint64(size))
+	f.s.reply(unique, 0, append(out, a...))
 }
 
 func (f *stubFile) answerRead(q fileReq, b []byte) { f.s.reply(q.unique, 0, b) }

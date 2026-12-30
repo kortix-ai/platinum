@@ -294,6 +294,9 @@ func (r *Relay) holdWrite(p []byte) bool {
 	if binary.LittleEndian.Uint32(p[4:]) == 0 && len(p) >= nodefswire.FuseOutHeaderLen+4 {
 		end += uint64(min(int(binary.LittleEndian.Uint32(p[nodefswire.FuseOutHeaderLen:])), len(w.msg)-writeHdr))
 	}
+	if end > w.off {
+		r.sizes.wrote(w.node, end)
+	}
 	if end == w.off || !w.f.touches(w.off, end) {
 		o.answerWrite(unique, w)
 		o.mu.Unlock()

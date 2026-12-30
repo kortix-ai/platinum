@@ -321,6 +321,9 @@ func (r *Relay) leaseReply(p []byte) {
 			delete(q.l2.busy, q.name2)
 		}
 	}
+	if errno == 0 && (q.op == opLookup || q.op == opCreate) {
+		r.sizes.named(body)
+	}
 	live := func(l *rlease) bool { return l != nil && r.ls.byID[l.id] == l }
 	has := func(l *rlease, n string) bool { _, ok := l.names[n]; return ok }
 	busy := func(l *rlease, n string) bool { return l.busy[n] > 0 }

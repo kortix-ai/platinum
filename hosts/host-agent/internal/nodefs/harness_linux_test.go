@@ -291,6 +291,7 @@ func TestGuestRelayCopyIsCurrent(t *testing.T) {
 		{"internal/nodefsrelay/lease_linux.go", "../../../invm-agent/internal/nodefsrelay/lease_linux.go"},
 		{"internal/nodefsrelay/writebehind_linux.go", "../../../invm-agent/internal/nodefsrelay/writebehind_linux.go"},
 		{"internal/nodefsrelay/ownwrites_linux.go", "../../../invm-agent/internal/nodefsrelay/ownwrites_linux.go"},
+		{"internal/nodefsrelay/sizes_linux.go", "../../../invm-agent/internal/nodefsrelay/sizes_linux.go"},
 		{"nodefswire/wire.go", "../../../invm-agent/internal/nodefswire/wire.go"},
 	} {
 		ours, err := os.ReadFile(c.ours)
