@@ -164,6 +164,10 @@ func (k *conn) dial() error {
 		k.c.st.setOrg(ok.Org) // the volume's recorded org (metad volorg.go)
 	}
 
+	k.c.smu.Lock()
+	k.c.helloHead = max(k.c.helloHead, ok.Head)
+	k.c.smu.Unlock()
+
 	k.wmu.Lock()
 	k.hello = ok
 	k.credSent = h.Cred
@@ -224,10 +228,16 @@ func (k *conn) refusedStore(addr, why string) error {
 }
 
 func (k *conn) writeReq(cl *call) error {
-	if len(cl.pl) > 0 {
-		return wire.WriteFrame(k.bw, wire2.FReq, &cl.req, cl.pl)
+	req := &cl.req
+	if cl.again.Load() {
+		cp := cl.req
+		cp.Since = cp.First
+		req = &cp
 	}
-	return wire.WriteFrame(k.bw, wire2.FReq, &cl.req)
+	if len(cl.pl) > 0 {
+		return wire.WriteFrame(k.bw, wire2.FReq, req, cl.pl)
+	}
+	return wire.WriteFrame(k.bw, wire2.FReq, req)
 }
 
 func (k *conn) broken(gen int, err error) {
@@ -433,7 +443,13 @@ func (k *conn) doLD(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 	if req.ID == 0 {
 		req.ID = k.nextID.Add(1)
 	}
+	if req.First == "" {
+		req.First = k.c.knownHead()
+	}
 	for try := 0; ; try++ {
+		if try > 0 {
+			req.Since = req.First
+		}
 		r, err := k.doLD1(req, deadline)
 		if err != nil || r == nil || r.Errno != wire2.EUNKNOWN {
 			if r != nil && try > 0 {
@@ -597,11 +613,15 @@ func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 	if req.ID == 0 {
 		req.ID = c.k.nextID.Add(1)
 	}
+	if req.First == "" {
+		req.First = c.knownHead()
+	}
 	resent := false
 	for try := 0; ; try++ {
 		r, errno := c.call1(req, deadline)
 		if r != nil && r.Resent {
 			resent = true
+			req.Since = req.First
 		}
 		if errno == syscall.EBUSY && resent && (try >= 4 && (r == nil || r.RetryMs == 0) || time.Now().After(deadline)) {
 			// shed again, but an earlier copy of this id may have committed:
@@ -639,8 +659,12 @@ func (c *Client) call1(req wire2.Req, deadline time.Time) (*wire2.Resp, syscall.
 	}
 	r := &rl.Resp
 	if r.Errno != 0 {
-		if r.Errno == wire2.EIO {
+		switch r.Errno {
+		case wire2.EIO:
 			c.logf("%s ino=%d n=%q: EIO %s", req.Op, req.Ino, req.Name, r.Detail)
+		case wire2.EFORGOT:
+			c.logf("%s ino=%d p=%d n=%q id=%d: %s", req.Op, req.Ino, req.Parent, req.Name, req.ID, r.Detail)
+			c.abandon(&req)
 		}
 		return r, localErrno(r.Errno)
 	}
@@ -652,7 +676,7 @@ func localErrno(e int) syscall.Errno {
 	switch e {
 	case wire2.ENOENT:
 		return syscall.ENOENT
-	case wire2.EIO:
+	case wire2.EIO, wire2.EFORGOT:
 		return syscall.EIO
 	case wire2.EEXIST:
 		return syscall.EEXIST

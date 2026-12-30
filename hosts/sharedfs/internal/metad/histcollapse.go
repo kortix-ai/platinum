@@ -401,7 +401,9 @@ var OpRetain = 5 * time.Minute
 // are kept unless the holder said, with its renew, that it will not send
 // that id again: an id below the holder's Done ("opdone", cid, ep;
 // client2/opdone.go) is trimmed like any other. A holder that never sent
-// Done (an older client) keeps all its records. Returns the number deleted.
+// Done (an older client) keeps all its records. The newest stamp deleted is
+// noted (opFloor), for a request that is sent again later still (forgotten).
+// Returns the number deleted.
 func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 	k, err := volKeys(kv, prefix, vol, false)
 	if err != nil {
@@ -469,13 +471,20 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 		}
 		kvs := r.([]KVPair)
 		var del [][]byte
+		var last []byte
 		for _, p := range kvs {
 			if len(p.Value) >= stampLen && bytes.Compare(p.Value[:stampLen], cutoff) <= 0 && !holds(p.Key) {
 				del = append(del, p.Key)
+				if bytes.Compare(p.Value[:stampLen], last) > 0 {
+					last = p.Value[:stampLen]
+				}
 			}
 		}
 		if len(del) > 0 {
 			if _, _, _, err := kv.Update(func(tx Tx) (any, error) {
+				if fl := must(tx.Get(k.opFloor())); fl == nil || bytes.Compare(fl, last) < 0 {
+					tx.Set(k.opFloor(), last)
+				}
 				for _, d := range del {
 					tx.Clear(d)
 				}
@@ -497,6 +506,19 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 		}
 		lo = cat(kvs[len(kvs)-1].Key, []byte{0x00})
 	}
+}
+
+// forgotten answers a request that is sent again (Req.Since) and has no record,
+// if one of it may have been deleted; else nil. It asks after the record was
+// looked for: what was deleted in between is noted by then.
+func (k *keys) forgotten(tx Tx, req *wire2.Req) *wire2.Resp {
+	if req.Since == "" {
+		return nil
+	}
+	if fl := must(tx.Get(k.opFloor())); fl == nil || stampHex(fl) <= req.Since {
+		return nil
+	}
+	return &wire2.Resp{Errno: wire2.EFORGOT, Detail: "sent again after the records of its time were deleted: not applied now, it may have been before"}
 }
 
 // inParts runs fn over [0, n) in parts of up to size; a failed part (a

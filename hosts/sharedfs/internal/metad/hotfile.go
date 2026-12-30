@@ -430,13 +430,14 @@ func (v *Volume) hotStale(ino uint64, ops []*hotOp) {
 	type staleRead struct {
 		cur  *wire2.Resp
 		recs [][]byte
+		gone []*wire2.Resp // forgotten
 	}
 	r, err := v.clientRead(time.Now())(func(tx Tx) (any, error) {
 		recF := make([]Future, len(ops))
 		for i, o := range ops {
 			recF[i] = tx.SnapGet(o.opKey)
 		}
-		sr := &staleRead{recs: make([][]byte, len(ops))}
+		sr := &staleRead{recs: make([][]byte, len(ops)), gone: make([]*wire2.Resp, len(ops))}
 		c := &txc{v: v, k: v.k, tx: tx, req: ops[0].req, now: time.Now().UnixNano()}
 		if in := c.inode(ino); in == nil {
 			sr.cur = &wire2.Resp{Errno: wire2.ENOENT, Detail: fmt.Sprintf("ino %d", ino)}
@@ -447,8 +448,10 @@ func (v *Volume) hotStale(ino uint64, ops []*hotOp) {
 			}
 			sr.cur = &wire2.Resp{Inode: c.withBytes(in), At: stampHex(hd)}
 		}
-		for i := range ops {
-			sr.recs[i] = must(recF[i])
+		for i, o := range ops {
+			if sr.recs[i] = must(recF[i]); sr.recs[i] == nil {
+				sr.gone[i] = v.k.forgotten(tx, o.req)
+			}
 		}
 		return sr, nil
 	})
@@ -463,6 +466,8 @@ func (v *Volume) hotStale(ino uint64, ops []*hotOp) {
 			rr = wire2.Resp{Errno: wire2.EUNKNOWN, Detail: "metad overloaded: hot inode read failed, outcome unknown, re-send"}
 		case sr.recs[i] != nil:
 			rr = *hotReplay(sr.recs[i])
+		case sr.gone[i] != nil:
+			rr = *sr.gone[i]
 		case o.resp != nil: // the state the last group left
 			rr = *o.resp
 		case sr.cur.Errno != 0:
@@ -632,6 +637,10 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 		}
 		if prev := must(opF[i]); prev != nil {
 			results[o] = hotReplay(prev)
+			continue
+		}
+		if fr := v.k.forgotten(tx, o.req); fr != nil {
+			failed(o, fr)
 			continue
 		}
 		// the client gave up at Dl: never commit after it

@@ -1491,6 +1491,22 @@ func (c *Client) waitOpenUploads(l *lease) syscall.Errno {
 	return 0
 }
 
+// stillHeld asks metad whether l is held: nil if it has been since its grant,
+// errStopped if there is no answer.
+func (c *Client) stillHeld(l *lease) error {
+	t0 := time.Now()
+	c.renewOnce([]*lease{l}, c.cfg.ReqTimeout)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch {
+	case l.lost || l.pendingLoss != "":
+		return syscall.ESTALE
+	case l.renewedAt.Before(t0):
+		return errStopped
+	}
+	return nil
+}
+
 // sendAround commits ops[:k] as a batch under id, ops[k] in shared mode,
 // and ops[k+1:] as a new batch, in that order (see sendBatch).
 func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched []uint64, from, to uint64, k int) syscall.Errno {
@@ -1520,10 +1536,23 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 	// ours with a batch in flight, which shared() does not see from here
 	c.metadOrdered.Store(op.ID, struct{}{})
 	defer c.metadOrdered.Delete(op.ID)
+	op.First = c.knownHead()
 	var r *wire2.Resp
 	var errno syscall.Errno
 	for try := 0; ; try++ {
 		r, errno = c.call(op)
+		op.Since = op.First
+		if forgot(r) {
+			// The records of a lease holder are kept (metad TrimOps): if l has been
+			// ours all the time, there never was one, and the op was not applied.
+			switch c.stillHeld(l) {
+			case nil:
+				op.First, op.Since = c.knownHead(), ""
+				continue
+			case errStopped:
+				r = nil // not known: asked again below
+			}
+		}
 		if !(errno == syscall.ETIMEDOUT || errno == syscall.EBUSY || (errno != 0 && r == nil)) {
 			break
 		}
