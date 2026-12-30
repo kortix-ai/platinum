@@ -232,7 +232,7 @@ fn probe_port() -> u16 {
 
 /// How long one check on the box may take: past it, the row says it
 /// stalled (a provider's CLI waiting on its network, the link's agent).
-pub const CHECK_LIMIT_S: u64 = 15;
+pub const CHECK_LIMIT_S: u64 = 20;
 
 /// Checks that run at once (a small box never starts every provider's CLI
 /// together).
@@ -456,6 +456,15 @@ mod tests {
         let fake = d.path().join("ptxp");
         std::fs::write(&fake, "#!/bin/sh\ncat \"$FIXTURE\"\n").unwrap();
         std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // Just written: a fork elsewhere in this process can hold it open for
+        // writing for a moment (ETXTBSY, which the check's shell hides): it
+        // runs once directly first.
+        for _ in 0..100 {
+            match std::process::Command::new(&fake).env("FIXTURE", "/dev/null").output() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => std::thread::sleep(Duration::from_millis(20)),
+                _ => break,
+            }
+        }
         let run = |json: &str| {
             let f = d.path().join("status.json");
             std::fs::write(&f, json).unwrap();
@@ -521,11 +530,11 @@ mod tests {
     }
 
     /// Every check fits in two groups: the doctor waits on the box at most
-    /// about 50 s, whatever hangs there.
+    /// about a minute, whatever hangs there.
     #[test]
     fn the_box_checks_fit_two_groups() {
         assert!(checks().len() <= 2 * AT_ONCE, "{} checks", checks().len());
-        assert!(box_budget(checks().len()) <= Duration::from_secs(50), "{:?}", box_budget(checks().len()));
+        assert!(box_budget(checks().len()) <= Duration::from_secs(60), "{:?}", box_budget(checks().len()));
         let fake: Vec<Check> = (0..AT_ONCE + 1).map(|_| Check { name: "x", script: "true".into(), fix: "", kind: None }).collect();
         let cs: Vec<&Check> = fake.iter().collect();
         assert_eq!(script_with(&cs, 1).matches("\nwait\n").count(), 2, "one wait per group");
