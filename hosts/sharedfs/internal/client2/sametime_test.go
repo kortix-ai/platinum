@@ -208,9 +208,11 @@ func (s *sameTime) call(req *wire2.Req, send func() (*wire2.Resp, syscall.Errno)
 
 func newSameTime(t *testing.T, seed int64) *sameTime {
 	see, _, _ := realPair(t, nil)
-	s := &sameTime{T: t, seed: seed, r: rand.New(rand.NewSource(seed)), see: see, m: mkLeases(t, see, "m", false), o: mkLeases(t, see, "o", false)}
-	s.l = &fateLine{RoundTripper: s.m.st.hc.Transport, r: rand.New(rand.NewSource(seed + 1<<32))}
-	s.m.st.hc.Transport, s.m.testCall, s.m.testCallL = s.l, s.call, s.callL
+	s := &sameTime{T: t, seed: seed, r: rand.New(rand.NewSource(seed)), see: see, o: mkLeases(t, see, "o", false)}
+	s.m = mkLeases(t, see, "m", false, func(c *Client) {
+		s.l = &fateLine{RoundTripper: c.st.hc.Transport, r: rand.New(rand.NewSource(seed + 1<<32))}
+		c.st.hc.Transport, c.testCall, c.testCallL = s.l, s.call, s.callL
+	})
 	s.ino = create(t, see, "f")
 	writeAll(t, see, s.ino, 0, make([]byte, marks[places]))
 	waitFor(t, func() bool {
