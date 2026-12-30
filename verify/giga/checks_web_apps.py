@@ -12,6 +12,7 @@ MARKERS = (
     "It writes the Dockerfile and deploys for you.",
     "No GitHub account connected",
     "Sleep when idle",
+    '"Wake"',
     '"aria-label":"Access"',  # an app's settings; the word alone is in many places
     'label:"Access",hint:',  # and the form for a new app
     "The app stops answering on it.",
