@@ -12,6 +12,15 @@
       "n": 1,
       "where": "local",
       "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_operation_stages --parallel 1 --out output/pr/giga-stage-final.jsonl (run 20261230T185946-c52e18)"
+    },
+    {
+      "name": "observed API total count from one synthetic Hono expose",
+      "unit": "observations",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "bun-1.4.2 test src/operationMetrics.test.ts: noteOperationStage body disabled: expected count 1 received 0; restored actual Hono request count 1 (/workspace/stage-red-assert.log, stage-unit-final.log)"
     }
   ],
   "tests": [
