@@ -556,7 +556,7 @@ func (r *Relay) writeFailed(unique uint64) bool {
 func invalInode(node uint64) []byte {
 	b := make([]byte, nodefswire.FuseOutHeaderLen+24)
 	binary.LittleEndian.PutUint32(b, uint32(len(b)))
-	binary.LittleEndian.PutUint32(b[4:], 2)
+	binary.LittleEndian.PutUint32(b[4:], notifyInvalInode)
 	binary.LittleEndian.PutUint64(b[16:], node)
 	return b
 }

@@ -26,6 +26,7 @@ type stubFile struct {
 	mu   sync.Mutex
 	data []byte
 	held bool
+	how  uint32 // the flags OPENs are answered with
 	reqs chan fileReq
 	fhs  uint64
 }
@@ -68,7 +69,7 @@ func (f *stubFile) handle(op uint32, unique uint64, p []byte) bool {
 		f.fhs++
 		out := make([]byte, 16)
 		binary.LittleEndian.PutUint64(out, f.fhs)
-		binary.LittleEndian.PutUint32(out[8:], 2) // FOPEN_KEEP_CACHE
+		binary.LittleEndian.PutUint32(out[8:], f.how)
 		f.s.reply(unique, 0, out)
 	case op == opRead || op == opWrite:
 		q := fileReq{op: op, unique: unique, off: binary.LittleEndian.Uint64(body[8:]), size: binary.LittleEndian.Uint32(body[16:])}
@@ -138,6 +139,7 @@ type ownWriteGuest struct {
 	t      *testing.T
 	r      *Relay
 	f      *stubFile
+	mnt    string
 	writer int
 	reader int
 }
@@ -147,12 +149,12 @@ func newOwnWriteGuest(t *testing.T, size int) *ownWriteGuest {
 	needFuse(t)
 	mnt := t.TempDir()
 	s := newStub()
-	s.file = &stubFile{s: s, data: bytes.Repeat([]byte("o"), size), reqs: make(chan fileReq, 16)}
+	s.file = &stubFile{s: s, data: bytes.Repeat([]byte("o"), size), how: 2 /* FOPEN_KEEP_CACHE */, reqs: make(chan fileReq, 16)}
 	r, err := Mount(Options{Target: mnt, Attachment: "a", Dial: s.dial})
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &ownWriteGuest{t: t, r: r, f: s.file}
+	g := &ownWriteGuest{t: t, r: r, f: s.file, mnt: mnt}
 	for _, fd := range []*int{&g.writer, &g.reader} {
 		if *fd, err = unix.Open(filepath.Join(mnt, "f"), unix.O_RDWR, 0); err != nil {
 			t.Fatal(err)
@@ -330,6 +332,188 @@ func TestWritesWithoutAReadAreNotLookedAt(t *testing.T) {
 	}
 }
 
+// overtaken has the first page of the file written while another program reads
+// it from before the write, and returns how the write ended.
+func (g *ownWriteGuest) overtaken(answered bool) (wrote chan struct{}, err *error, rd fileReq) {
+	g.f.hold(true)
+	err = new(error)
+	wrote = background(func() { _, *err = unix.Pwrite(g.writer, bytes.Repeat([]byte("n"), 4096), 0) })
+	w := g.f.next(g.t, opWrite)
+	g.drop(0, 4096)
+	read := background(func() { unix.Pread(g.reader, make([]byte, 4096), 0) })
+	rd = g.f.next(g.t, opRead)
+	g.f.mu.Lock()
+	old := g.f.at(rd)
+	g.f.held = false
+	if answered {
+		g.f.answerRead(rd, old)
+	}
+	g.f.answerWrite(w)
+	g.f.mu.Unlock()
+	if answered {
+		g.await(read, "the read")
+	}
+	return wrote, err, rd
+}
+
+func isNotify(code uint32) func([]byte) bool {
+	return func(m []byte) bool { return binary.LittleEndian.Uint32(m[4:]) == code }
+}
+
+// A read past the cache brings no page: it does not show that the kernel has let
+// go of the old one.
+func TestADirectReadIsNoProof(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	for _, c := range []struct {
+		name  string
+		flags int
+		how   uint32
+	}{
+		{"asked for by the program", unix.O_DIRECT, 2},
+		{"asked for by the server", 0, 1}, // FOPEN_DIRECT_IO
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := newOwnWriteGuest(t, 4096)
+			g.f.mu.Lock()
+			g.f.how = c.how
+			g.f.mu.Unlock()
+			fd, err := unix.Open(filepath.Join(g.mnt, "f"), unix.O_RDONLY|c.flags, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(fd)
+			drop, n := isNotify(notifyInvalInode), 0
+			g.r.own.testNotify = func(m []byte) (error, bool) {
+				if !drop(m) {
+					return nil, false
+				}
+				n++
+				g.read(fd, 0, 4096)
+				return nil, true // the kernel keeps the page
+			}
+			wrote, werr, _ := g.overtaken(true)
+			g.await(wrote, "the write")
+			if got := g.read(g.writer, 0, 1); *werr != unix.EIO {
+				t.Errorf("the write ends with %v, and the program reads %q", *werr, got)
+			}
+			if n != askTries {
+				t.Errorf("tried %d times", n)
+			}
+		})
+	}
+}
+
+// An answer that never comes ends in an error, and holds up no end of the relay.
+func TestACheckEndsInTime(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	question, drop := isNotify(notifyRetrieve), isNotify(notifyInvalInode)
+	for _, c := range []struct {
+		name string
+		stop func(r *Relay, m []byte) (error, bool)
+	}{
+		{"the read before it is not answered", nil},
+		{"the kernel does not answer", func(_ *Relay, m []byte) (error, bool) { return nil, question(m) }},
+		{"the kernel waits for a page", func(r *Relay, m []byte) (error, bool) {
+			if drop(m) {
+				<-r.done // as in the kernel, whose wait ends with the connection
+			}
+			return nil, false
+		}},
+		{"the size does not get through", func(_ *Relay, m []byte) (error, bool) {
+			return unix.ENOMEM, question(m) && binary.LittleEndian.Uint32(m[40:]) == 1
+		}},
+	} {
+		for _, closed := range []bool{false, true} {
+			t.Run(c.name+map[bool]string{true: ", and the relay ends"}[closed], func(t *testing.T) {
+				if !closed {
+					defer func(d time.Duration) { checkStep = d }(checkStep)
+					checkStep = 5 * time.Millisecond
+				}
+				var g *ownWriteGuest
+				var wrote chan struct{}
+				var err *error
+				stop := func(m []byte) (error, bool) { return c.stop(g.r, m) }
+				if c.name == "the size does not get through" {
+					// The write holds its page, which the kernel had not.
+					g = newOwnWriteGuest(t, 100)
+					g.r.own.testNotify = stop
+					g.drop(0, 4096)
+					err = new(error)
+					wrote = background(func() { _, *err = unix.Pwrite(g.writer, bytes.Repeat([]byte("n"), 50), 100) })
+				} else {
+					g = newOwnWriteGuest(t, 4096)
+					if c.stop != nil {
+						g.r.own.testNotify = stop
+					}
+					var rd fileReq
+					wrote, err, rd = g.overtaken(c.stop != nil)
+					if c.stop == nil && !closed {
+						defer func() { g.f.answerRead(rd, nil) }()
+					}
+				}
+				if closed {
+					time.Sleep(20 * time.Millisecond)
+					g.await(background(func() { g.r.Close() }), "the relay")
+				}
+				g.await(wrote, "the write")
+				if *err == nil || !closed && *err != unix.EIO {
+					t.Errorf("the write ends with %v", *err)
+				}
+			})
+		}
+	}
+}
+
+// The kernel does not take a drop. What the server asks it next is not answered
+// on the same connection: the server would take that for the end of the pages.
+func TestADropTheKernelDidNotTake(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	for _, fails := range []error{nil, unix.ENOENT, unix.ENOMEM} {
+		t.Run(errName(fails), func(t *testing.T) {
+			g := newOwnWriteGuest(t, 4096)
+			drop := isNotify(notifyInvalInode)
+			g.r.own.testNote = func(m []byte) error {
+				if drop(m) {
+					return fails
+				}
+				return nil
+			}
+			ask := make([]byte, nodefswire.FuseOutHeaderLen+32)
+			binary.LittleEndian.PutUint32(ask, uint32(len(ask)))
+			binary.LittleEndian.PutUint32(ask[4:], notifyRetrieve)
+			binary.LittleEndian.PutUint64(ask[16:], 1) // the server's first question
+			binary.LittleEndian.PutUint64(ask[24:], 1) // about the root
+			s := g.f.s
+			s.mu.Lock()
+			for _, m := range [][]byte{invalPages(fileNode, 0, 4096), ask} {
+				s.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Reply, 0, s.recvSeq, m))
+			}
+			s.mu.Unlock()
+			select {
+			case on := <-s.answers:
+				if again := on > 1; again != (fails == unix.ENOMEM) {
+					t.Errorf("the drop ended with %v, and the question after it is answered on connection %d", fails, on)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the question is not answered")
+			}
+		})
+	}
+}
+
+func errName(err error) string {
+	if err == nil {
+		return "taken"
+	}
+	return err.Error()
+}
+
 // The kernel cannot be asked for its page, or keeps it: that is tried again, and
 // a program is not told that its write is done while the page from before it can
 // be read.
@@ -337,10 +521,7 @@ func TestAPageThatIsNotDropped(t *testing.T) {
 	if ownNamespace(t) {
 		return
 	}
-	is := func(code uint32) func([]byte) bool {
-		return func(m []byte) bool { return binary.LittleEndian.Uint32(m[4:]) == code }
-	}
-	question, drop := is(notifyRetrieve), is(binary.LittleEndian.Uint32(invalInode(0)[4:]))
+	question, drop := isNotify(notifyRetrieve), isNotify(notifyInvalInode)
 	for _, c := range []struct {
 		name  string
 		which func([]byte) bool
@@ -363,26 +544,12 @@ func TestAPageThatIsNotDropped(t *testing.T) {
 				}
 				return c.err, true
 			}
-			g.f.hold(true)
-			mine := bytes.Repeat([]byte("n"), 4096)
-			var err error
-			wrote := background(func() { _, err = unix.Pwrite(g.writer, mine, 0) })
-			w := g.f.next(t, opWrite)
-			g.drop(0, 4096)
-			read := background(func() { g.read(g.reader, 0, 4096) })
-			rd := g.f.next(t, opRead)
-			g.f.mu.Lock()
-			old := g.f.at(rd)
-			g.f.held = false
-			g.f.answerRead(rd, old)
-			g.f.answerWrite(w)
-			g.f.mu.Unlock()
-			g.await(read, "the read")
+			wrote, err, _ := g.overtaken(true)
 			g.await(wrote, "the write")
-			if want := map[bool]error{true: unix.EIO}[c.fails]; err != want {
-				t.Errorf("the write: %v, want %v", err, want)
+			if want := map[bool]error{true: unix.EIO}[c.fails]; *err != want {
+				t.Errorf("the write: %v, want %v", *err, want)
 			}
-			if got := g.read(g.writer, 0, 4096); err == nil && !bytes.Equal(got, mine) {
+			if got := g.read(g.writer, 0, 4096); *err == nil && bytes.Count(got, []byte("n")) != len(got) {
 				t.Errorf("the write is done, and the program reads %q", got[:8])
 			}
 			if n.Load() < int64(min(c.times, askTries)) {

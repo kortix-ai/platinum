@@ -52,11 +52,13 @@ type stub struct {
 	refuse   bool              // Reject every resume
 	down     bool              // refuse to connect at all
 	sessions int
+	conns    int
+	answers  chan int  // the connection each answer of the kernel to a question came on
 	file     *stubFile // the root's only file, if there is one
 }
 
 func newStub() *stub {
-	return &stub{sent: make(map[uint64][]byte), lookups: make(chan uint64, 16)}
+	return &stub{sent: make(map[uint64][]byte), lookups: make(chan uint64, 16), answers: make(chan int, 16)}
 }
 
 func (s *stub) dial(ctx context.Context) (net.Conn, error) {
@@ -102,6 +104,7 @@ func (s *stub) serve(c net.Conn) {
 		s.conn.Close()
 	}
 	s.conn = c
+	s.conns++
 	w := nodefswire.WelcomeMsg{Session: 7, Epoch: 1, Resumed: m.Session != 0}
 	c.Write(nodefswire.AppendFrame(nil, nodefswire.Welcome, 0, s.recvSeq, w.Encode()))
 	for seq := m.Recv + 1; seq <= s.sendSeq; seq++ {
@@ -179,6 +182,10 @@ func (s *stub) handle(p []byte) {
 		if answer {
 			s.reply(unique, syscall.ENOENT, nil)
 		}
+	case opNotifyReply:
+		s.mu.Lock()
+		s.answers <- s.conns
+		s.mu.Unlock()
 	case opForget, opBForget:
 	default:
 		s.reply(unique, syscall.ENOSYS, nil)

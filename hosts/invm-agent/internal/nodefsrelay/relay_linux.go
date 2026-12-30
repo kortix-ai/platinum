@@ -570,6 +570,16 @@ func (r *Relay) send(msg []byte) {
 	r.ackedRecv.Store(ack)
 }
 
+// disconnect drops the connection: the reader sees it and reconnects.
+func (r *Relay) disconnect() {
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	if r.conn != nil {
+		r.conn.Close()
+		r.conn = nil
+	}
+}
+
 // answerLocally replies without asking the server to a GETXATTR outside
 // the user namespace (the server only serves user.*) and to an IOCTL (the
 // server refuses every one), with the server's own answer (see the package
@@ -807,12 +817,22 @@ func (r *Relay) notifications() {
 			return
 		case msg := <-r.notes:
 			err := writeDev(r.dev, msg)
-			r.notesW.Add(1) // handled: lockWait waits for it either way
+			if f := r.own.testNote; f != nil {
+				err = f(msg)
+			}
 			if err != nil && err != unix.ENOENT {
 				r.notesErr.Add(1)
+				if binary.LittleEndian.Uint32(msg[4:]) == notifyInvalInode {
+					// The kernel may still hold pages that the server believes
+					// dropped once a question it sent behind this is answered.
+					// What was sent on a connection that broke counts as lost,
+					// and the server sends it again.
+					r.disconnect()
+				}
 			}
+			r.notesW.Add(1) // handled: lockWait waits for it either way
 			if err == unix.ENODEV {
-				r.fail(errors.New("nodefsrelay: fuse connection ended"))
+				r.fail(errClosedDev)
 				return
 			}
 		}
