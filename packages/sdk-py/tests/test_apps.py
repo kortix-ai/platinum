@@ -48,7 +48,7 @@ def _recorder(seen: Seen, status: int = 200, body: Any = None) -> Callable[[http
 EVERY = {"source": GIT, "name": "API", "health_path": "/up", "health_allow_auth": True, "auto_deploy": False, "cpu": 2, "ram_mb": 2048,
          "disk_gb": 10, "replicas": 3, "sleep_after_minutes": 15, "access_mode": "password", "access_secret": "correct horse",
          "volumes": {"/data": "cache", "/ref": {"volume": "ref", "read_only": True}}, "release_cmd": ["npm", "run", "migrate"],
-         "start_cmd": ["node", "server.js", ""]}
+         "start_cmd": ["node", "server.js", ""], "ports": {"admin": 9000}}
 ENV_IN = {"A": "1", "B": {"value": "2", "secret": True}, "C": None, "D": "", "E": {"keep": True}}
 ENV_SENT = {"A": {"value": "1"}, "B": {"value": "2", "secret": True}, "C": None, "D": {"value": ""}, "E": {"keep": True}}
 
@@ -69,9 +69,9 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.update("app_1", **EVERY), "PATCH", "/v1/apps/app_1", {}, EVERY),
     (lambda a: a.update("app_1", env_mode="merge", runtime_env=ENV_IN, build_env=ENV_IN), "PATCH", "/v1/apps/app_1", {},
      {"env_mode": "merge", "runtime_env": ENV_SENT, "build_env": ENV_SENT}),
-    (lambda a: a.update("app_1", name=None, cpu=None, sleep_after_minutes=None, access_secret=None, volumes=None, release_cmd=None, start_cmd=None),
+    (lambda a: a.update("app_1", name=None, cpu=None, sleep_after_minutes=None, access_secret=None, volumes=None, release_cmd=None, start_cmd=None, ports=None),
      "PATCH", "/v1/apps/app_1", {},
-     {"name": None, "cpu": None, "sleep_after_minutes": None, "access_secret": None, "volumes": None, "release_cmd": None, "start_cmd": None}),
+     {"name": None, "cpu": None, "sleep_after_minutes": None, "access_secret": None, "volumes": None, "release_cmd": None, "start_cmd": None, "ports": None}),
     (lambda a: a.update("app_1", volumes={}, runtime_env={}), "PATCH", "/v1/apps/app_1", {}, {"volumes": {}, "runtime_env": {}}),
     (lambda a: a.delete("app_1"), "DELETE", "/v1/apps/app_1", {}, None),
     (lambda a: a.deploy("app_1"), "POST", "/v1/apps/app_1/deploy", {}, {}),
@@ -199,6 +199,8 @@ REFUSED: List[Call] = [
     lambda a: a.update("app_1", env_mode="merge"),
     lambda a: a.update("app_1", env_mode="add", runtime_env={"A": "1"}),
     lambda a: a.update("app_1", start_cmd="npm start"),
+    lambda a: a.update("app_1", ports=9000),
+    lambda a: a.create(slug="web", port=80, ports=[9000]),
     lambda a: a.create(slug="web", port=80, release_cmd="npm run migrate"),
     lambda a: a.create(slug="web", port=80, release_cmd=[]),
     lambda a: a.create(slug="web", port=80, runtime_env={"PORT": 80}),

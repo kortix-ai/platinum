@@ -322,3 +322,29 @@ def sdk_py_choose_vm(ctx):
         a, vms = _two(ctx, apps)
         _both(ctx, "apps_sdk_py_choose_vm", lambda pt, _, saw: _each_vm(pt, a["id"], vms, saw),
               {"exec": True, "logs": True, "any": True, "exec of another": ("vm_not_found", True), "logs of another": ("vm_not_found", True)})
+
+
+async def _ports(pt, slug, saw):
+    """An app without a source: nothing is deployed, so this needs no VM."""
+    from platinum import ValidationError
+
+    async def kept(a, ports):
+        now = await do(pt.apps.get(a["id"]))
+        return now["ports"] == ports and now["port_urls"] == {n: a["url"].replace(".", f"--{n}.", 1) for n in ports}
+    a = await do(pt.apps.create(slug=slug, port=80, ports={"admin": 9000}))
+    saw["create"] = await kept(a, {"admin": 9000})
+    await do(pt.apps.update(a["id"], ports={"site": 3211}))
+    saw["update"] = await kept(a, {"site": 3211})
+    try:
+        await do(pt.apps.update(a["id"], ports={"site": 80}))
+    except ValidationError as e:
+        saw["the main port"] = (e.status, e.code)
+    await do(pt.apps.update(a["id"], ports=None))
+    saw["cleared"] = await kept(a, {})
+    await do(pt.apps.delete(a["id"]))
+
+
+@check("apps.sdk_py_ports", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_ports(ctx):
+    """This revision's Python SDK, sync and async, gives an app another port, on a create and on an edit, and reads its address; the main port is refused, and None takes it off."""
+    _both(ctx, "apps_sdk_py_ports", _ports, {"create": True, "update": True, "the main port": (400, "port_refused"), "cleared": True})
