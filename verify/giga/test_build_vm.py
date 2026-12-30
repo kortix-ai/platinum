@@ -19,7 +19,7 @@ def run(disks=IN_VM, first="ready", second="failed", says=True, holds=None):
 
     class Ctx:
         def metric(self, *_): pass
-        def exec(self, *_): return ((marks[0] + marks[0].upper()) if holds is None else holds, 0, "")
+        def exec(self, sid, _cmd): return ((marks[0] + marks[0].upper()) if holds is None and sid == "sbx_1" else str(holds), 0, 0)
 
     def build(_ctx, name, files):
         if "mark" in files:
@@ -30,7 +30,7 @@ def run(disks=IN_VM, first="ready", second="failed", says=True, holds=None):
         # The step itself is in every log, and is no proof.
         return (first, vm.STEP + disks) if tid == "tpl_builds" else (second, f"STEP 2/2: RUN echo no-{marks[0]}\n" + (f"no-{marks[0]}\n" if says else ""))
 
-    with patch.multiple(vm, need_hosts=lambda *_: None, _build=build, _ended=ended, create_bare=lambda *_: "sbx_1",
+    with patch.multiple(vm, need_hosts=lambda *_: None, _build=build, _ended=ended, create_bare=lambda *_: ("sbx_1", {}),
                         drop_template=lambda _ctx, t: dropped.append(t)):
         try:
             getattr(vm.build_in_vm, "__wrapped__", vm.build_in_vm)(Ctx())

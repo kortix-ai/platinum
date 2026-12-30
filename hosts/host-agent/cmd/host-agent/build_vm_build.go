@@ -147,14 +147,22 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 			return takeRootfs(ctx, filepath.Join(jail, out), rootfsPath)
 		},
 	})
-	var ended *buildVMExit
 	switch {
-	case errors.As(err, &ended):
-		said = ended.Result
+	case errors.As(err, new(*buildVMExit)):
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		err = fmt.Errorf("build killed: exceeded wall-time ceiling %s", buildWallCeiling)
 	case ctx.Err() != nil:
 		err = errBuildCancelled
+	}
+	return buildVMOutcome(said, err, rootGb, follow)
+}
+
+// buildVMOutcome is what a build function returns, of a build whose guest said this at
+// its end, or whose VM ended with err.
+func buildVMOutcome(said []byte, err error, rootGb int, follow *buildVMLog) (string, error) {
+	var ended *buildVMExit
+	if errors.As(err, &ended) {
+		said = ended.Result
 	}
 	var res buildVMResult
 	if said == nil || json.Unmarshal(said, &res) != nil {
@@ -213,9 +221,6 @@ func takeRootfs(ctx context.Context, disk, dst string) error {
 	}
 	if out, err := guestFS(disk, "e2fsck", "-fn", disk).readOnly().until(ctx).combinedOutput(); err != nil {
 		return fmt.Errorf("the build left a broken template: %w: %s", err, lastLine(string(out)))
-	}
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
 	}
 	if err := errors.Join(os.Chown(disk, os.Geteuid(), os.Getegid()), os.Chmod(disk, 0o644), os.MkdirAll(filepath.Dir(dst), 0o755)); err != nil {
 		return err

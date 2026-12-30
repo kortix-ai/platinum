@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -200,6 +201,36 @@ func TestFollowBuildVM(t *testing.T) {
 	}
 	if l.stop(); len(l.logs()) != buildVMTail {
 		t.Errorf("the log is %d bytes", len(l.logs()))
+	}
+}
+
+// What a build came to, from the guest's last word or from what became of its VM. The
+// guest is not trusted to keep a token out of it.
+func TestBuildVMOutcome(t *testing.T) {
+	follow := followBuildVM("")
+	follow.write([]byte("what it had said\n"))
+	defer follow.stop()
+	said := func(r buildVMResult) []byte { b, _ := json.Marshal(r); return b }
+	const token = "password=hunter2hunter2"
+	exit := func(b []byte) error { return &buildVMExit{Code: 1, Result: b} }
+	for _, c := range []struct {
+		name            string
+		said            []byte
+		err             error
+		log, fails, not string
+	}{
+		{"it worked", said(buildVMResult{Logs: "all " + token}), nil, "all password=<REDACTED>", "", "hunter2"},
+		{"a step failed", nil, exit(said(buildVMResult{Logs: "log " + token, Error: "step 3: " + token})), "log password=<REDACTED>", "step 3: password=<REDACTED>", "hunter2"},
+		{"no memory", nil, exit(said(buildVMResult{Logs: "x", Error: "killed", OutOfMemory: true})), "x", buildMemoryPrefix, "killed"},
+		{"no disk", nil, exit(said(buildVMResult{Logs: "No space left on device", Error: "exit 1"})), "No space", "of which it can use 64 GiB: exit 1", "\x00"},
+		{"no last word", nil, exit([]byte("sh: " + token)), "what it had said", "exit code 1: sh: password=<REDACTED>", "hunter2"},
+		{"its VM died", nil, errBuildVMDied, "what it had said", errBuildVMDied.Error(), "\x00"},
+		{"cancelled at its end", said(buildVMResult{Logs: "all"}), errBuildCancelled, "all", errBuildCancelled.Error(), "\x00"},
+	} {
+		logs, err := buildVMOutcome(c.said, c.err, 64, follow)
+		if (err == nil) != (c.fails == "") || !strings.Contains(logs, c.log) || !strings.Contains(fmt.Sprint(err), c.fails) || strings.Contains(fmt.Sprint(logs, err), c.not) {
+			t.Errorf("%s: %q, %v", c.name, logs, err)
+		}
 	}
 }
 

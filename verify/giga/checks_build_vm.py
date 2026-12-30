@@ -14,7 +14,7 @@ from core import Fail, check
 BUILD_S = 900
 OUT_DISK = "pt-build-out"
 SAID = re.compile(r"^build-vm-fixture: disks (.*)$", re.M)
-STEP = "RUN echo \"build-vm-fixture: disks $(cat /sys/block/vd*/serial 2>/dev/null | tr '\\n' ' ')\"\n"
+STEP = "RUN echo \"build-vm-fixture: disks $(for s in /sys/block/vd*/serial; do echo $(cat $s); done | tr '\\n' ' ')\"\n"
 
 
 def _build(ctx, name, files):
@@ -50,7 +50,7 @@ def build_in_vm(ctx):
         ctx.metric("built_in_vm", int(_in_a_vm(log)))
         if not _in_a_vm(log):
             raise Fail(f"no step of the build saw the disk {OUT_DISK} of a build VM: {SAID.findall(log)}")
-        got = ctx.exec(create_bare(ctx, built[0]), "cat /srv/mark /srv/made")[0].strip()
+        got = ctx.exec(create_bare(ctx, built[0])[0], "cat /srv/mark /srv/made")[0].strip()
         if got != mark + mark.upper():
             raise Fail(f"a sandbox of the template has {got!r}, the build made {mark + mark.upper()!r}")
 
