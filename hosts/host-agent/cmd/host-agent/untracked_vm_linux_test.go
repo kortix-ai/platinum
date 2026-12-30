@@ -10,6 +10,8 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -449,22 +451,87 @@ func TestADeleteWaitsForAProcessThatAnswersLate(t *testing.T) {
 	}
 }
 
-// A create wants proof that a VM of its sandbox runs: a process that nothing places must
-// not keep every sandbox of this host from starting. What removes its files wants proof
-// that none does.
-func TestACreateIsRefusedOnProofOnly(t *testing.T) {
-	v := newUntrackedVM(t, "sbx_untrackedscope", false)
-	for cgroup, want := range map[string]struct{ refused, gone bool }{
-		inScopeOf(v.id):       {refused: true},
-		inScopeOf(v.id + "2"): {gone: true},
-		inNoScope:             {},
+// No VM starts beside a hypervisor that does not answer, also not for a sandbox without a
+// disk here that one would have locked (a root volume). Its scope says whose it is, or the
+// log in its jail, as with each that this agent starts. One with neither may be anybody's.
+func TestNoVMStartsBesideOneThatCannotBeRead(t *testing.T) {
+	const id = "sbx_untrackedscope"
+	for name, c := range map[string]struct {
+		how, cgroup string
+		left        bool
+	}{
+		"in its scope":        {withVCPU, inScopeOf(id), true},
+		"in another VM's":     {withVCPU, inScopeOf(id + "2"), false},
+		"in none, by its log": {withVCPU + "," + withLog, inNoScope, true},
+		"nothing says whose":  {withVCPU, inNoScope, true},
 	} {
-		v.slow(t, cgroup)
-		create := admitCreate(v.id)
-		create.release()
-		if (create.verdict == createRefused) != want.refused || vmGone(v.id) != want.gone {
-			t.Errorf("%s: create %+v, gone=%v; want %+v", cgroup, create, vmGone(v.id), want)
-		}
+		t.Run(name, func(t *testing.T) {
+			v := newUntrackedVMLike(t, id, false, c.how)
+			v.slow(t, c.cgroup)
+			create := admitCreate(id)
+			create.release()
+			_, err := runSnapshotStartLifecycle(id, v.jail, nil, nil, func() (string, error) { return "", errors.New("started") })
+			if refused := errors.Is(err, errEarlierVMRuns); refused != c.left || (create.verdict == createRefused) != c.left || vmGone(id) == c.left {
+				t.Errorf("a start %v, a create %+v, gone=%v", err, create, vmGone(id))
+			}
+		})
+	}
+}
+
+// Nothing else of the host waits for it, whatever is asked of another sandbox: a process
+// can stay like that for as long as the host is up. Its own delete ends it.
+func TestAVMThatCannotBeReadHoldsUpNobodyElse(t *testing.T) {
+	for name, run := range map[string]func(t *testing.T, id, jail string) error{
+		"a second stop": func(t *testing.T, id, _ string) error {
+			if err := pauseAndSave(id, "again"); !errors.Is(err, errAlreadyStopped) {
+				return fmt.Errorf("not stopped already: %w", err)
+			}
+			return nil
+		},
+		"a restore in place": func(t *testing.T, id, _ string) error {
+			_, err := restoreVM(id, "snap_none", 3, false, "", "", "", 0, nil)
+			if err == nil || strings.Contains(err.Error(), "may still run") {
+				return fmt.Errorf("it waits for a VM: %w", err)
+			}
+			return nil
+		},
+		"a stale reap": func(t *testing.T, id, _ string) error { return reapStaleVM(id, reportedVM{}) },
+		"a look at what is held": func(t *testing.T, id, jail string) error {
+			addPending(id, newHeldVM(id, 0))
+			pendingRetryOnce(time.Second)
+			if isPendingRecovery(id) {
+				dropPending(id)
+				return errors.New("still held")
+			}
+			return nil
+		},
+		"a delete": func(t *testing.T, id, _ string) error {
+			if done, why := deleteAnswer(t, id); !done {
+				return errors.New(why)
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const id = "sbx_untrackedother"
+			slow := newUntrackedVMLike(t, "sbx_untrackedslow", false, withVCPU+","+withLog)
+			slow.unreadable(t)
+			jail := vmJail(t, id)
+			apiSock(t, jail, false) // its VM was killed once
+			writeStopMeta(t, dataRoot, id, "10.42.1.8")
+			if err := run(t, id, jail); err != nil {
+				t.Error(err)
+			}
+			create := admitCreate(id)
+			create.release()
+			if create.verdict != createProceed || vmMayRun(id) || !vmGone(id) {
+				t.Errorf("a create %+v, it may run=%v, gone=%v", create, vmMayRun(id), vmGone(id))
+			}
+			chReapTimeout = 10 * time.Second
+			if done, why := deleteAnswer(t, slow.id); !done || !slow.ended() {
+				t.Errorf("its own delete: done=%v, %s; ended=%v", done, why, slow.ended())
+			}
+		})
 	}
 }
 
@@ -744,8 +811,10 @@ func TestNoVMStartsBesideOneThatIsBeingEnded(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackedbeside", true)
-			v.unreadable(t) // only the agent's own book tells
+			heal := withDeafKill(t)
 			v.failedEnd(t)
+			heal()
+			soon(t, "it has ended", v.ended) // only the agent's own book tells
 			if why := start(t, v); !strings.Contains(why, errEarlierVMRuns.Error()) || len(v.calls()) != 0 {
 				t.Fatalf("%q, volume calls %v", why, v.calls())
 			}
@@ -793,8 +862,8 @@ func TestARestoreFromABackupEndsTheEarlierVMFirst(t *testing.T) {
 	followToItsEnd(t, v.id)
 }
 
-// One process that cannot be read makes the delete of every sandbox wait whose VM
-// it might be. One alert says so.
+// One process that nothing places makes the delete of every sandbox wait whose VM it
+// might be. One alert says so.
 func TestAProcessThatCannotBeReadIsOneAlert(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedalert", false)
 	v.track(t)
@@ -891,6 +960,53 @@ func TestAVMThatOutlivesItsLastDeleteIsEndedByTheHost(t *testing.T) {
 	}
 }
 
+// That end keeps the sandbox's files, as nobody says any more that it is deleted. They are
+// taken by the reapers of the heartbeat: this host reports what it still has of it, and
+// the control plane names what no sandbox needs.
+func TestWhatIsLeftOfADeferredDeleteIsReaped(t *testing.T) {
+	const id = "sbx_UNTRACKEDLEFT" // as the control plane writes one: the reapers take no other
+	v := newUntrackedVM(t, id, true)
+	room := scratchHeadroomErr
+	scratchHeadroomErr = func(int64, string) error { return nil }
+	t.Cleanup(func() { scratchHeadroomErr = room })
+	if _, err := scratchPrepare(id, &scratchSpec{SizeGb: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBurstRecord(id, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	reported := func() (jail, scratch bool) {
+		_, inMap := ownedSandboxSnapshot()
+		files, _ := scratchReport()
+		return slices.Contains(jailDirsNotInVMs(inMap), id),
+			slices.ContainsFunc(files, func(f scratchFileReport) bool { return f.SandboxID == id })
+	}
+	heal := withDeafKill(t)
+	for range 2 {
+		if done, _ := deleteAnswer(t, id); done {
+			t.Fatal("deleted while it runs")
+		}
+	}
+	if moved, err := trashJailDir(id); moved || err == nil {
+		t.Fatal("its files were taken while it runs")
+	}
+	heal()
+	followToItsEnd(t, id)
+	v.wantEnded(t)
+	if jail, scratch := reported(); !jail || !scratch || !isReserved(untrackedIP) {
+		t.Fatalf("reported: its jail=%v, its scratch disk=%v; its address held for it=%v", jail, scratch, isReserved(untrackedIP))
+	}
+
+	if _, err := trashJailDir(id); err != nil { // as the heartbeat does with what it is answered
+		t.Fatal(err)
+	}
+	releaseStoppedIPHold(id)
+	scratchApplyDrops([]string{id})
+	if jail, scratch := reported(); jail || scratch || isReserved(untrackedIP) || isThere(burstRecordPath(id)) {
+		t.Errorf("left: its jail=%v, its scratch disk=%v, its address=%v, its burst record=%v", jail, scratch, isReserved(untrackedIP), isThere(burstRecordPath(id)))
+	}
+}
+
 func TestStopOfARootVolumeEndsAVMThatIsNotTracked(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedroot", true)
 	handlerTestCP(t)
@@ -901,6 +1017,47 @@ func TestStopOfARootVolumeEndsAVMThatIsNotTracked(t *testing.T) {
 		t.Fatalf("stop: %v", err)
 	}
 	v.wantEnded(t)
+}
+
+// That stop goes by the sandbox alone, and takes seconds before its kill. A VM that is
+// started meanwhile, after the one it was about has crashed, would be ended by it, and its
+// volumes closed: it waits until the stop is over.
+func TestAStopOfARootVolumeKeepsTheNextVMOut(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_rootnext", false)
+	v.track(t)
+	handlerTestCP(t)
+	syncing, synced := make(chan struct{}), make(chan struct{})
+	prev := normalStopSync
+	normalStopSync = func(string, time.Duration) (any, error) { close(syncing); <-synced; return nil, nil }
+	t.Cleanup(func() { normalStopSync = prev })
+	stopped, create := make(chan error, 1), make(chan createAdmission, 1)
+	go func() { stopped <- stopRootVolume(v.id) }()
+	<-syncing
+	v.endByItself(t)
+	vmsMu.Lock()
+	untrackVM(v.id)
+	vmsMu.Unlock()
+	go func() { create <- admitCreate(v.id) }()
+	var next *exec.Cmd
+	select {
+	case admitted := <-create:
+		next = startFakeCH(t, v.jail, withVCPU)
+		track(t, v.id, &vmEntry{cmd: next, jailDir: v.jail})
+		create <- admitted
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(synced)
+	if err := <-stopped; err != nil {
+		t.Error(err)
+	}
+	if next != nil {
+		t.Errorf("a VM was started during the stop, and is ended by it=%v", processGone(next.Process.Pid))
+	}
+	admitted := <-create
+	admitted.release()
+	if admitted.verdict != createProceed {
+		t.Errorf("a create after it: %+v", admitted)
+	}
 }
 
 func TestRestoreInPlaceEndsAVMThatIsNotTracked(t *testing.T) {
@@ -953,11 +1110,18 @@ func apiSock(t *testing.T, jail string, listening bool) {
 // stopped is not held: it could not be started then.
 func TestAVMThatIsSlowAtTheAgentsStartIsHeld(t *testing.T) {
 	const id, stoppedID = "sbx_slow", "sbx_stopped"
-	for name, cgroup := range map[string]string{"in its scope": inScopeOf(id), "in no VM's scope": inNoScope} {
+	for name, c := range map[string]struct {
+		how, cgroup string
+		own         bool // something says whose VM it is
+	}{
+		"in its scope":        {withVCPU, inScopeOf(id), true},
+		"in none, by its log": {withVCPU + "," + withLog, inNoScope, true},
+		"nothing says whose":  {withVCPU, inNoScope, false},
+	} {
 		t.Run(name, func(t *testing.T) {
-			v := newUntrackedVM(t, id, false)
+			v := newUntrackedVMLike(t, id, false, c.how)
 			releaseIP(1<<8 | 7) // this agent has looked at no hypervisor yet
-			v.slow(t, cgroup)
+			v.slow(t, c.cgroup)
 			asked, answer := waitingCH(t, "exit 1")
 			apiSock(t, v.jail, true)
 			stopped := sweepTestJail(t, stoppedID)
@@ -986,15 +1150,15 @@ func TestAVMThatIsSlowAtTheAgentsStartIsHeld(t *testing.T) {
 			if got := v.calls(); len(got) != 0 {
 				t.Errorf("volume calls %q under a VM that may still write", got)
 			}
-			if own := cgroup != inNoScope; own { // a look that is not sure holds every socket
+			if c.own { // a look that is not sure holds every socket
 				if isPendingRecovery(stoppedID) || isThere(filepath.Join(stopped, "api.sock")) {
 					t.Errorf("the stopped sandbox is held=%v, its socket is there=%v", isPendingRecovery(stoppedID), isThere(filepath.Join(stopped, "api.sock")))
 				}
 			}
 			// Whose VM it is tells its address too. Where nothing does, an alert says so.
-			own, taken := cgroup != inNoScope, precheckResumeIP(stoppedID, untrackedIP) != nil
+			taken := precheckResumeIP(stoppedID, untrackedIP) != nil
 			told := slices.ContainsFunc(alerts.events, func(e *sentry.Event) bool { return e.Tags["where"] == "ip-reserve-unresolved" })
-			if own && !taken || own == told {
+			if c.own && !taken || c.own == told {
 				t.Errorf("its address kept from the stopped sandbox=%v, an alert about it=%v", taken, told)
 			}
 		})
@@ -1049,8 +1213,8 @@ func TestAnAgentThatStartsClosesTheVolumesOfAVMThatIsOver(t *testing.T) {
 	}
 }
 
-// One whose API answers is a normal VM again, and its end is noticed. That nothing finds
-// its process is no end.
+// One whose API answers is a normal VM again, and its end is noticed and reported. That
+// nothing finds its process is no end.
 func TestASlowVMThatAnswersIsWatched(t *testing.T) {
 	const id = "sbx_slowanswers"
 	for name, found := range map[string]func(){
@@ -1062,6 +1226,15 @@ func TestASlowVMThatAnswersIsWatched(t *testing.T) {
 				every := endingEvery
 				endingEvery = 20 * time.Millisecond
 				t.Cleanup(func() { endingEvery = every })
+				reported := make(chan struct{}, 1)
+				cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if b, _ := io.ReadAll(r.Body); strings.Contains(string(b), `"state":"failed-start"`) {
+						reported <- struct{}{}
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
+				t.Cleanup(cp.Close)
+				withControlPlane(t, cp.URL, "")
 				v := newUntrackedVM(t, id, name == "later")
 				answers := v.slow(t, cgroup)
 				answeringCH(t, v, "Running")
@@ -1072,8 +1245,14 @@ func TestASlowVMThatAnswersIsWatched(t *testing.T) {
 				}
 				answers()
 				v.endByItself(t)
-				soon(t, "it is off the books", func() bool { return !isTracked(id) })
-				soon(t, "its volume is closed", func() bool { return len(v.reports()) > 0 })
+				select {
+				case <-reported:
+				case <-time.After(15 * time.Second):
+					t.Fatal("its end is not reported")
+				}
+				if isTracked(id) || len(v.reports()) == 0 {
+					t.Errorf("on the books=%v, its volume reported=%v", isTracked(id), v.reports())
+				}
 			})
 		}
 	}

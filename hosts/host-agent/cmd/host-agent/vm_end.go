@@ -141,6 +141,10 @@ func endVMWithin(sandboxID string, keepDisk bool, why string, still func(now rep
 		return nil
 	}
 	if e.isSettled() { // by the one before
+		if len(e.pids()) > 0 {
+			// But not with a hypervisor that only this look has found.
+			return endVMWithin(sandboxID, keepDisk, why, still, max(time.Until(deadline), time.Second))
+		}
 		if !keepDisk {
 			e.removeJail(t)
 		}
@@ -214,22 +218,26 @@ func (e *endingVM) pass(keepDisk bool, t *deleteTeardownPlan, budget time.Durati
 	if first {
 		e.ask(min(budget, chTermGrace))
 	}
-	over, ended = e.kill(deadline)
-	for ended && keepDisk && !rootDiskFree(e.jailDir) {
-		// A write that it left behind is still under way to its root disk.
-		if !time.Now().Before(deadline) {
-			ended = false
-			break
+	for again := true; again; {
+		var judged int
+		over, ended, judged = e.kill(deadline)
+		for ended && keepDisk && !rootDiskFree(e.jailDir) {
+			// A write that it left behind is still under way to its root disk.
+			if !time.Now().Before(deadline) {
+				ended = false
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		time.Sleep(20 * time.Millisecond)
+		chUIDKick() // ch_pervm_uid.go: the uid itself goes back once nothing runs as it
+		t.kill = time.Since(started)
+		<-tapGone
+		vmsMu.Lock()
+		again = len(e.procs) > judged   // somebody has found one more since
+		e.tapUp = e.tapUp && t.deferNet // from here on a TAP of that name is somebody else's
+		e.over = over && !again
+		vmsMu.Unlock()
 	}
-	chUIDKick() // ch_pervm_uid.go: the uid itself goes back once nothing runs as it
-	t.kill = time.Since(started)
-	<-tapGone
-	vmsMu.Lock()
-	e.tapUp = e.tapUp && t.deferNet // from here on a TAP of that name is somebody else's
-	e.over = over
-	vmsMu.Unlock()
 	t.net = time.Since(started) - t.kill
 	return over, ended
 }
@@ -257,8 +265,9 @@ func (e *endingVM) ask(d time.Duration) {
 }
 
 // kill sends SIGKILL to every hypervisor of the VM and waits for them until deadline,
-// and again for each other one that a look finds then.
-func (e *endingVM) kill(deadline time.Time) (over, ended bool) {
+// and again for each other one that a look finds then. judged is how many its answer is
+// about.
+func (e *endingVM) kill(deadline time.Time) (over, ended bool, judged int) {
 	unread := time.Now().Add(min(vmLookTimeout, time.Until(deadline)))
 	for {
 		procs := e.handles()
@@ -280,12 +289,13 @@ func (e *endingVM) kill(deadline time.Time) (over, ended bool) {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		procs = e.handles()
 		over, ended = sure, sure
-		for _, p := range e.handles() {
+		for _, p := range procs {
 			s := p.state()
 			over, ended = over && s >= vmKilled, ended && s == vmEnded
 		}
-		return over, ended
+		return over, ended, len(procs)
 	}
 }
 
@@ -441,7 +451,7 @@ func (e *endingVM) addLocked(found []*vmProc) (fresh bool) {
 			continue
 		}
 		e.procs = append(e.procs, f)
-		fresh = true
+		e.over, fresh = false, true // it may run until it has been looked at with the others
 	}
 	return fresh
 }
@@ -511,30 +521,24 @@ func vmMayRun(sandboxID string) bool {
 	return here || !sure
 }
 
-// vmRunsUntracked reports whether this host has a VM of the sandbox that is not in
-// vms[], or a last write of one to its root disk. No other may start beside it, also not
-// beside one that is only killed: it still has its disk and its address. Unlike vmMayRun
-// it wants proof: one process that cannot be read must not keep every stopped sandbox of
-// this host from starting.
+// vmRunsUntracked reports whether this host has, or may have, a VM of the sandbox that is
+// not in vms[], or a last write of one to its root disk. No other may start beside it, also
+// not beside one that is only killed: it still has its disk and its address.
 func vmRunsUntracked(sandboxID string) bool {
 	if isPendingRecovery(sandboxID) || vmEnding(sandboxID) {
 		return true
 	}
-	here, _ := hypervisorHere(sandboxID)
-	return here || !rootDiskFree(jailDirFor(sandboxID))
+	here, sure := hypervisorHere(sandboxID)
+	return here || !sure || !rootDiskFree(jailDirFor(sandboxID))
 }
 
 // vmGone reports whether nothing of a VM of this sandbox is left here: its files are
 // nobody's.
 func vmGone(sandboxID string) bool {
 	vmsMu.Lock()
-	known := vms[sandboxID] != nil || endingVMs[sandboxID] != nil
+	tracked := vms[sandboxID] != nil
 	vmsMu.Unlock()
-	if known || isPendingRecovery(sandboxID) {
-		return false
-	}
-	here, sure := hypervisorHere(sandboxID)
-	return !here && sure
+	return !tracked && !vmRunsUntracked(sandboxID)
 }
 
 // vmEnding reports whether a VM of this sandbox is ending here and not gone yet.

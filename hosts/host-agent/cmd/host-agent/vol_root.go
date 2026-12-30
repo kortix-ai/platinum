@@ -51,6 +51,9 @@ func volHasRootMount(sandboxID string) bool {
 // commit failed keeps its overlay and keeps retrying, crash-consistently,
 // with the VM gone). Nothing of the sandbox stays on this host.
 func stopRootVolume(sandboxID string) error {
+	// All of that goes by the sandbox alone. Should its VM end by itself meanwhile, the
+	// next one waits here, and is not taken for it.
+	defer lockSnapLifecycle(sandboxID)()
 	running := vmMayRun(sandboxID)
 	if hung, why := stopTakesHungPath(sandboxID, running); hung {
 		return stopRootVolumeHung(sandboxID, why)

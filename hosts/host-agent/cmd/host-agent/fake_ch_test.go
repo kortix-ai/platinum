@@ -34,6 +34,7 @@ const (
 	mainGone     = "main-gone" // its main thread leaves, the others go on
 	deafToTERM   = "deaf"      // it takes no notice of SIGTERM
 	slowToTERM   = "slow"      // it takes slowExit to leave after a SIGTERM
+	withLog      = "log"       // it writes its log into its jail, as startCH has it
 	slowExit     = 300 * time.Millisecond
 	fakeCHEnv    = "PT_TEST_FAKE_CH"
 	fakeCHLength = 5 * time.Minute // should its test never end it
@@ -116,6 +117,11 @@ func startFakeCH(t *testing.T, jailDir, how string, more ...string) *exec.Cmd {
 	cmd.Env = append(os.Environ(), fakeCHEnv+"="+how, "GOMAXPROCS=2", "GOGC=off")
 	cmd.ExtraFiles = []*os.File{ready}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // as startScoped does
+	if strings.Contains(how, withLog) {
+		log := openLogShared(jailDir, "ch.log")
+		defer log.Close()
+		cmd.Stdout = log
+	}
 	err = cmd.Start()
 	_ = ready.Close()
 	if err != nil {
@@ -272,7 +278,7 @@ func onlyThese(t *testing.T, cgroups map[int]string) (proc string) {
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		for _, f := range []string{"comm", "cmdline", "stat", "task"} {
+		for _, f := range []string{"comm", "cmdline", "stat", "task", "fd"} {
 			if err := os.Symlink(filepath.Join(real, f), filepath.Join(dir, f)); err != nil {
 				t.Fatal(err)
 			}

@@ -140,6 +140,19 @@ func (v *vmProc) kill() error {
 	}
 }
 
+// killIf sends SIGKILL to a process that is no VM's hypervisor, if it still is the one
+// that is meant once its handle is open: its number may be another's by then.
+func killIf(pid int, still func() bool) {
+	p, err := openVMProc(pid)
+	if err != nil {
+		return // gone, or nothing tells who it is
+	}
+	defer p.release()
+	if still() {
+		_ = p.kill()
+	}
+}
+
 // signalCH is indirected so a test can stand in what cannot be manufactured: a signal
 // that the kernel does not take, or one that ends nothing.
 var signalCH = func(p *os.Process, sig syscall.Signal) error { return p.Signal(sig) }
@@ -191,10 +204,10 @@ func procGone(err error) bool { return os.IsNotExist(err) || errors.Is(err, sysc
 // chOf names the VM whose hypervisor a process is, or "" when it is none of this
 // agent's. known is false when nothing tells, which is no "none".
 //
-// Its scope says it first: the kernel answers that from the cgroup alone, also for a
-// process whose memory cannot be read (procread.go) or has gone. One in no VM's
-// scope goes by its --api-socket. One that neither places, in its own exit and
-// without a vCPU, runs no guest any more, whoever's it was.
+// Its scope says it first, then the log in the VM's jail that startCH gives it: the
+// kernel knows both also of a process whose memory cannot be read (procread.go) or has
+// gone. One with neither goes by its --api-socket. One that nothing places, in its own
+// exit and without a vCPU, runs no guest any more, whoever's it was.
 func chOf(pid string) (vm string, known bool) {
 	if !procMayBeCH(chProcRoot, pid) {
 		return "", true // comm rules it out without touching its memory
@@ -204,11 +217,31 @@ func chOf(pid string) (vm string, known bool) {
 	} else if err != nil && procGone(err) {
 		return "", true
 	}
+	if vm := chLogVM(pid); vm != "" {
+		return vm, true
+	}
 	argv, err := procReadFileBounded(filepath.Join(chProcRoot, pid, "cmdline"))
 	if err == nil && len(argv) > 0 {
 		return chArgvVM(argv), true
 	}
 	return "", procGone(err) || procExiting(pid) && !vcpuLeft(pid)
+}
+
+// chLogVM names the VM in whose jail a process writes its output, "" for one that writes
+// it anywhere else. The file may have been renamed or removed since.
+func chLogVM(pid string) string {
+	dir := filepath.Join(chProcRoot, pid)
+	out, err := os.Readlink(filepath.Join(dir, "fd/1"))
+	if err != nil { // its main thread has gone: any other one has the same files
+		tasks, _ := os.ReadDir(filepath.Join(dir, "task"))
+		for i := 0; err != nil && i < len(tasks); i++ {
+			out, err = os.Readlink(filepath.Join(dir, "task", tasks[i].Name(), "fd/1"))
+		}
+	}
+	if jail := filepath.Dir(out); filepath.Dir(jail) == filepath.Join(dataRoot, "vms") {
+		return filepath.Base(jail)
+	}
+	return ""
 }
 
 // chArgvVM names the VM a hypervisor's argv serves, "" for any other argv. A
@@ -342,7 +375,10 @@ func vmLook(vm string) (procs []*vmProc, sure bool) {
 		whose, known := chOf(strconv.Itoa(pid))
 		if whose != vm {
 			p.release()
-			sure = sure && known
+			if !known {
+				chUnreadPid.Store(int64(pid))
+				sure = false
+			}
 			continue
 		}
 		procs = append(procs, p)

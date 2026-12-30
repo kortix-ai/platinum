@@ -104,6 +104,35 @@ func TestAHypervisorThatHasEnded(t *testing.T) {
 	}
 }
 
+// Whose a hypervisor is says its log, without a look at its memory: whatever has become of
+// the file, and for as long as any thread of it is left.
+func TestTheLogOfAHypervisorSaysWhoseItIs(t *testing.T) {
+	const id = "sbx_log"
+	withDataRoot(t, t.TempDir())
+	for _, how := range []string{withVCPU, withVCPU + "," + mainGone} {
+		jail := vmJail(t, id)
+		pid, log := strconv.Itoa(startFakeCH(t, jail, how+","+withLog).Process.Pid), filepath.Join(jail, "ch.log")
+		for _, now := range []struct {
+			it string
+			do func() error
+		}{
+			{"is there", func() error { return nil }},
+			{"was renamed", func() error { return os.Rename(log, log+".prev") }},
+			{"was removed with its jail", func() error { return os.RemoveAll(jail) }},
+		} {
+			if err := now.do(); err != nil {
+				t.Fatal(err)
+			}
+			if got := chLogVM(pid); got != id {
+				t.Errorf("%s, its log %s: %q", how, now.it, got)
+			}
+		}
+	}
+	if got := chLogVM(strconv.Itoa(startJailCH(t, vmJail(t, id)))); got != "" {
+		t.Errorf("one that writes no log: %q", got)
+	}
+}
+
 // Each hypervisor found is asked again once its handle is open. Its number may be
 // somebody else's by then.
 func TestALookOpensOnlyTheVMsOwn(t *testing.T) {
@@ -153,14 +182,16 @@ func statLine(comm string, st byte, flags, exitCode int) string {
 	return "7 (" + comm + ") " + string(st) + " 1 7 7 0 -1 " + strconv.Itoa(flags) + strings.Repeat(" 0", 42) + " " + strconv.Itoa(exitCode) + "\n"
 }
 
-// Its scope says whose a hypervisor is, then its argv. What neither tells is not known,
-// unless no vCPU of it is left to run a guest.
+// Its scope says whose a hypervisor is, then its log, then its argv. What none of them tells
+// is not known, unless no vCPU of it is left to run a guest.
 func TestWhoseAHypervisorIs(t *testing.T) {
 	f := newCHFixture(t)
 	const ch = "cloud-hyperviso"
 	argv := func(sock string) []string { return []string{"/usr/local/bin/cloud-hypervisor", "--api-socket", sock} }
+	logOf := func(vm string) string { return filepath.Join(jailDirFor(vm), "ch.log") }
 	for i, c := range []struct {
 		name, comm, cgroup string
+		log                string   // where its output goes
 		argv               []string // nil: it does not answer
 		exiting, vcpu      bool
 		vm                 string
@@ -170,7 +201,11 @@ func TestWhoseAHypervisorIs(t *testing.T) {
 		{name: "in its scope, its memory gone", comm: ch, cgroup: inScopeOf("sbx_A"), argv: []string{}, exiting: true, vcpu: true, vm: "sbx_A", known: true},
 		{name: "a scope and another one's jail", comm: ch, cgroup: inScopeOf("sbx_A"), argv: argv(f.sock("sbx_B")), vm: "sbx_A", known: true},
 		{name: "a build VM", comm: ch, cgroup: "0::/pt.slice/pt-builds.slice/pt-vm-buildvm-1-17.scope", vm: "buildvm-1", known: true},
-		{name: "by its socket", comm: ch, cgroup: inNoScope, argv: argv(f.sock("sbx_A")), vm: "sbx_A", known: true},
+		{name: "a scope and another one's log", comm: ch, cgroup: inScopeOf("sbx_A"), log: logOf("sbx_B"), vm: "sbx_A", known: true},
+		{name: "by its log, its argv does not answer", comm: ch, cgroup: inNoScope, log: logOf("sbx_A"), vcpu: true, vm: "sbx_A", known: true},
+		{name: "another agent's log, its argv does not answer", comm: ch, cgroup: inNoScope, log: "/elsewhere/vms/sbx_A/ch.log", vcpu: true},
+		{name: "another program's log in a jail", comm: "virtiofsd", cgroup: inNoScope, log: logOf("sbx_A"), known: true},
+		{name: "by its socket", comm: ch, cgroup: inNoScope, log: "/dev/null", argv: argv(f.sock("sbx_A")), vm: "sbx_A", known: true},
 		{name: "in the scope of a check", comm: ch, cgroup: inScopeOf(preflightVM), argv: argv(f.sock("sbx_A")), vm: "sbx_A", known: true},
 		{name: "another agent's", comm: ch, cgroup: inNoScope, argv: argv("/elsewhere/vms/sbx_A/api.sock"), known: true},
 		{name: "not a hypervisor, on a jail's socket", comm: ch, cgroup: inNoScope, argv: []string{"/bin/sh", "--api-socket", f.sock("sbx_A")}, known: true},
@@ -188,6 +223,9 @@ func TestWhoseAHypervisorIs(t *testing.T) {
 			err = errors.Join(os.Remove(dir+"/cmdline"), os.Mkdir(dir+"/cmdline", 0o755))
 		case len(c.argv) == 0:
 			err = os.WriteFile(dir+"/cmdline", nil, 0o644)
+		}
+		if c.log != "" {
+			err = errors.Join(err, os.Mkdir(dir+"/fd", 0o755), os.Symlink(c.log, dir+"/fd/1"))
 		}
 		st, flags := byte('S'), 0
 		if c.exiting {

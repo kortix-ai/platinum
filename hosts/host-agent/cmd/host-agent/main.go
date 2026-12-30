@@ -3500,6 +3500,7 @@ func handle(ctx context.Context, c hostCommand) {
 			defer dropDeleteTeardownPlan(p.SandboxID)
 			alive = stopVM(p.SandboxID)
 		}()
+		clearVMCPUMax(p.SandboxID) // its burst record (cpu_burst.go) goes with it
 		if alive != nil {
 			// "deleted" says that the VM has ended. Its volumes stay open and its
 			// files stay where they are: the control plane sends the delete again,
@@ -3507,7 +3508,6 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("sandbox.delete deferred: its VM has not ended: %v", alive)
 			break
 		}
-		clearVMCPUMax(p.SandboxID) // its burst record (cpu_burst.go) goes with it
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}
 		}
@@ -7438,7 +7438,7 @@ func reserveIPsFromLiveCH() {
 		}
 		sid := chSandboxIDFromArgv(fields)
 		if sid == "" {
-			sid, _ = scopeVM(pid) // one that is slow to give its argv (chOf)
+			sid, _ = chOf(pid) // one that is slow to give its argv
 		}
 		_, ip := recovery.ParseCHArgvTapIP(raw)
 		if ip == "" {

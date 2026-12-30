@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -219,18 +220,20 @@ func TestTheRootDiskIsGivenBackAfterItsLastWrite(t *testing.T) {
 }
 
 // A VM that crashed is on no book. The write it left behind keeps the next one from its
-// disk all the same.
+// disk all the same, and everybody else from its files.
 func TestNothingStartsBeforeTheLastWriteHasLanded(t *testing.T) {
 	const id = "sbx_crashed"
 	withPool(t, t.TempDir())
-	landed := lockRootDisk(t, vmJail(t, id))
-	for _, want := range []createVerdict{createRefused, createProceed} {
+	letGo := lockRootDisk(t, vmJail(t, id))
+	for _, landed := range []bool{false, true} {
+		if landed {
+			letGo()
+		}
 		create := admitCreate(id)
 		create.release()
-		if create.verdict != want {
-			t.Errorf("a create: %+v, want verdict %v", create, want)
+		if (create.verdict == createProceed) != landed || vmGone(id) != landed {
+			t.Errorf("landed=%v: a create %+v, its files are nobody's=%v", landed, create, vmGone(id))
 		}
-		landed()
 	}
 }
 
@@ -292,6 +295,82 @@ func TestAHypervisorThatComesUpMeanwhileIsEndedToo(t *testing.T) {
 		t.Error("the second one runs on")
 	}
 	wantLeft(t, id, false, false, false, false)
+}
+
+// One that is found while the end hangs has not been looked at with the others. It may run
+// until it has been, and nobody closes a volume meanwhile.
+func TestAHypervisorThatIsFoundLaterMayStillRun(t *testing.T) {
+	const id = "sbx_foundlater"
+	_, jail := trackedVM(t, id, "")
+	heal := withDeafKill(t)
+	if err := endVM(id, true, "stop", nil); err != nil || vmMayRun(id) {
+		t.Fatalf("%v, it may still run=%v", err, vmMayRun(id))
+	}
+	startFakeCH(t, jail, withVCPU)
+	send, over := signalCH, false
+	signalCH = func(p *os.Process, sig syscall.Signal) error {
+		over = over || !vmMayRun(id)
+		return send(p, sig)
+	}
+	if err := endVM(id, false, "delete", nil); err == nil || over {
+		t.Errorf("a delete: %v; said to run no more before it was ended=%v", err, over)
+	}
+	heal()
+	followToItsEnd(t, id)
+	wantLeft(t, id, false, false, false, false)
+}
+
+// Nor is one that somebody else finds between the last look of an end and the end itself:
+// it is ended with the VM, or by whoever has found it.
+func TestAHypervisorThatIsFoundAtTheLastMomentIsEndedToo(t *testing.T) {
+	const id = "sbx_foundlast"
+	for name, whileAllGoesBack := range map[string]bool{"while a last write lands": false, "while all it had goes back": true} {
+		t.Run(name, func(t *testing.T) {
+			cmd, jail := trackedVM(t, id, withVCPU)
+			landed := lockRootDisk(t, jail)
+			send, early := signalCH, false
+			signalCH = func(p *os.Process, sig syscall.Signal) error {
+				early = early || p.Pid != cmd.Process.Pid && (!vmMayRun(id) || !whileAllGoesBack && !isReserved(endedIP))
+				return send(p, sig)
+			}
+			t.Cleanup(func() { signalCH = send })
+			var next *exec.Cmd
+			first, second := make(chan error, 1), make(chan error, 1)
+			find := func() {
+				next = startFakeCH(t, jail, withVCPU)
+				go func() { second <- endVM(id, true, "again", nil) }()
+				soon(t, "the other one is found", func() bool {
+					vmsMu.Lock()
+					defer vmsMu.Unlock()
+					return endingVMs[id] == nil || len(endingVMs[id].procs) > 1
+				})
+			}
+			if whileAllGoesBack {
+				landed()
+				log.SetOutput(writerFunc(func(b []byte) (int, error) {
+					if next == nil && strings.Contains(string(b), "stopped (released") {
+						find()
+					}
+					return len(b), nil
+				}))
+				t.Cleanup(func() { log.SetOutput(os.Stderr) })
+				first <- endVM(id, true, "stop", nil)
+			} else {
+				go func() { first <- endVM(id, true, "stop", nil) }()
+				soon(t, "the first one has gone", func() bool { return processGone(cmd.Process.Pid) })
+				time.Sleep(200 * time.Millisecond) // and has been looked at
+				find()
+				landed()
+			}
+			if err := errors.Join(<-first, <-second); err != nil {
+				t.Error(err)
+			}
+			if !processGone(next.Process.Pid) || early {
+				t.Errorf("the other one has ended=%v, said to be over or its address given back before=%v", processGone(next.Process.Pid), early)
+			}
+			wantLeft(t, id, false, false, false, false)
+		})
+	}
 }
 
 // The GPUs of a VM that is only held for recovery go back with it: no entry of vms[] names
