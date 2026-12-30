@@ -34,6 +34,7 @@ import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installBootHintDbWake, installHostDbWake, installSandboxEventsDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
 import { installAccessChangeWake } from './apps/accessChange';
+import { shellClosed, shellCutOff, shellOpened } from './apps/shell';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
@@ -180,7 +181,7 @@ import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_
 import { spendReducingWrite } from './spendGatePolicy';
 import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
-import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
+import { gatedMethod, tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
@@ -2226,7 +2227,7 @@ const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks
 // Both allowlists live in writeGatePolicy.ts so they can be asserted without
 // booting the control plane. See that module for why each entry is there.
 app.use('/v1/*', async (c: any, next: any) => {
-  const method = c.req.method;
+  const method = gatedMethod(c.req.method, c.req.path);
   const auth = c.get('auth') as AuthCtx | undefined;
   // sandboxRegionRouter's host-region read starts now, beside the org gates
   // below, instead of after them (one sequential DB round trip fewer per
@@ -4637,6 +4638,7 @@ const server = Bun.serve(scopeServe({
       // after the connect was not enough. Created before the first await, because
       // message() can run while open() is still awaiting.
       (ws.data as any).upstream = new TerminalUpstream();
+      shellOpened(ws);
       try {
         const { db } = await import('./db/client');
         const { sandboxes } = await import('./db/schema');
@@ -4755,7 +4757,8 @@ const server = Bun.serve(scopeServe({
                 wsRef.send(data);
               } catch {}
             },
-            close() { try { wsRef.close(1000, 'remote closed'); } catch {} },
+            // A shell of an app says first why its VM went, if it did (apps/shell.ts).
+            async close() { if (!await shellCutOff(wsRef)) try { wsRef.close(1000, 'remote closed'); } catch {} },
             drain() { (wsRef.data as any)?.upstream?.drain(); },
             error(_s, err) { try { wsRef.close(1011, String(err)); } catch {} },
             open(s) {
@@ -4814,6 +4817,7 @@ const server = Bun.serve(scopeServe({
       // The terminal's long-held slot (upgradeUnderHold). Idempotent, and a
       // no-op on every other kind of socket.
       releaseSocketHold(ws.data);
+      shellClosed(ws.data);
       // Paired with the keepalive interval started in open(). Must run for EVERY
       // kind (including the early-return sandbox-proxy path) — a surviving timer
       // pins its ws forever and leaks one interval per closed connection.

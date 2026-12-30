@@ -212,7 +212,7 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
     // a dropped connection (the first may have committed) lands one row.
     try {
       await retryIdempotentWrite(() => dbGlobal.insert(auditEvents).values(insert).onConflictDoNothing({ target: auditEvents.id }));
-    } catch (e: any) { console.warn(`[audit] sync write failed:${connectionAgeFields(e)}`, e?.message); }
+    } catch (e: any) { console.warn(`[audit] sync write failed: ${insert.action} ${insert.resourceId ?? ''}${connectionAgeFields(e)}`, e?.message); }
     return;
   }
   enqueue(insert);
