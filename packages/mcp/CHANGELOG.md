@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cron jobs of an app, in the `apps` toolset: `app_crons` and `app_cron_runs` (read) show its jobs, their runs and what a run
+  printed; `app_cron_set`, `app_cron_run` and `app_cron_delete` (manage) make or change one, run it now and delete it.
 - App tools, in a new `apps` toolset that registers only when named (hosted: `?toolsets=apps` or `?toolsets=all`):
   `app_list`, `app_get`, `app_status`, `app_logs` (read); `app_exec` (exec); `app_env`, `app_rollback`,
   `app_lifecycle` (write); `app_deploy`, `app_delete` (manage). An env edit sends only the keys it changes, with
