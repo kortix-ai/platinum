@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func withAgentUID(t *testing.T, uid int) {
@@ -120,38 +124,124 @@ func TestPullFailureSaysItsOwnWords(t *testing.T) {
 	if got := pullFailure("r.test/no such host/denied:1", "reading manifest 1 in r.test/no such host/denied: exit status 1").Error(); !strings.HasPrefix(got, "the image could not be pulled") {
 		t.Error(got)
 	}
-	for _, why := range []string{pullRefused, pullMissing} {
+	for _, why := range []string{pullRefused, pullMissing, pullPrivate} {
 		if !isTenantBuildInputFault("template.build_from_image", why+"r/a:1", map[string]any{"buildLogs": why + "r/a:1"}) {
 			t.Errorf("%q would page somebody", why)
 		}
 	}
 }
 
+// The login is asked for until a control plane that knows the question answers, for a time.
+// Only a 409 ends that before. None of it counts as the build's time.
 func TestAskRegistryLogin(t *testing.T) {
-	oldURL, oldHost := cpURL, hostID
-	t.Cleanup(func() { cpURL, hostID = oldURL, oldHost })
-	status, body := 200, `{"repository":"r.test/a","username":"u","password":"p"}`
+	oldURL, oldHost, every, wait := cpURL, hostID, buildAskEvery, buildAskWait
+	t.Cleanup(func() { cpURL, hostID, buildAskEvery, buildAskWait = oldURL, oldHost, every, wait })
+	buildAskEvery, buildAskWait = 100*time.Millisecond, 2*time.Second
+	const older, login = `{"error":"no such build"}`, `{"repository":"r.test/a","username":"u","password":"p"}`
+	asks, unknown, status, body := 0, 0, 200, ""
 	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var asked map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&asked)
 		if r.Method != "POST" || r.URL.Path != "/internal/hosts/host_t/build-login" || len(asked) != 1 || asked["commandId"] != "cmd_1" {
 			t.Errorf("%s %s %v", r.Method, r.URL.Path, asked)
 		}
+		if asks++; asks <= unknown {
+			http.Error(w, older, http.StatusNotFound)
+			return
+		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	}))
 	defer cp.Close()
 	cpURL, hostID = cp.URL, "host_t"
-	if l, err := askRegistryLogin("cmd_1"); err != nil || l != (registryLogin{"r.test/a", "u", "p"}) {
-		t.Errorf("%v, %v", l, err)
+	const gone, notAsked = "the login for r.test/a was removed from the app", "the login of the registry could not be asked for"
+	for _, c := range []struct {
+		name            string
+		unknown, status int
+		body            string
+		asks            int // -1: until the time for it is over
+		says            string
+	}{
+		{"at once", 0, 200, login, 1, ""},
+		{"an older control plane first", 2, 200, login, 3, ""},
+		{"it was removed", 0, 409, `{"error":"` + gone + `"}`, 1, gone},
+		{"older ones only", 0, 404, older, -1, notAsked},
+	} {
+		asks, unknown, status, body = 0, c.unknown, c.status, c.body
+		buildSlotAt.Store("tpl_ask", time.Now().Add(-time.Hour))
+		l, err := askRegistryLogin(context.Background(), "tpl_ask", "cmd_1")
+		if c.says == "" && (err != nil || l != (registryLogin{"r.test/a", "u", "p"})) {
+			t.Errorf("%s: %v, %v", c.name, l, err)
+		}
+		if c.says != "" && (err == nil || !strings.HasPrefix(err.Error(), c.says)) {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		if (c.asks >= 0 && asks != c.asks) || (c.asks < 0 && asks < 3) {
+			t.Errorf("%s: asked %d times", c.name, asks)
+		}
+		built := map[string]any{}
+		if stampBuildActive(built, "tpl_ask"); built["buildActiveMs"].(int64) > 60_000 {
+			t.Errorf("%s: %v ms are billed", c.name, built["buildActiveMs"])
+		}
 	}
-	status, body = 409, `{"error":"The login for r.test/a was removed from the app."}`
-	if _, err := askRegistryLogin("cmd_1"); err == nil || err.Error() != "The login for r.test/a was removed from the app." {
-		t.Errorf("409: %v", err)
+	// One that is stopped does not ask.
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	unknown, asks = 9, 0
+	if _, err := askRegistryLogin(ctx, "tpl_ask", "cmd_1"); err == nil || asks != 0 {
+		t.Errorf("stopped: %v after %d asks", err, asks)
 	}
-	status = 404
-	if _, err := askRegistryLogin("cmd_1"); err == nil || !strings.HasPrefix(err.Error(), "the login of the registry could not be asked for") {
-		t.Errorf("404: %v", err)
+}
+
+func registryAt(t *testing.T, err error, ips ...string) {
+	old := lookupRegistry
+	t.Cleanup(func() { lookupRegistry = old })
+	lookupRegistry = func(_ context.Context, _, host string) (addrs []netip.Addr, _ error) {
+		if host != "r.test" {
+			t.Errorf("looked up %q", host)
+		}
+		for _, ip := range ips {
+			addrs = append(addrs, netip.MustParseAddr(ip))
+		}
+		return addrs, err
+	}
+}
+
+func TestPrivateRegistry(t *testing.T) {
+	t.Setenv("PT_BUILD_EGRESS", "")
+	for _, c := range []struct {
+		want bool
+		err  error
+		ips  []string
+	}{
+		{true, nil, []string{"10.0.8.2"}},
+		{true, nil, []string{"::ffff:192.168.1.1", "fd12::1", "127.0.0.1"}},
+		{true, nil, []string{"100.64.0.1", "172.31.0.1", "169.254.169.254", "::1"}},
+		{false, nil, []string{"10.0.8.2", "203.0.113.9"}},
+		{false, nil, []string{"172.32.0.1"}},
+		{false, nil, []string{"2001:db8::1"}},
+		{false, nil, nil},
+		{false, errors.New("no such host"), nil},
+	} {
+		registryAt(t, c.err, c.ips...)
+		for _, image := range []string{"r.test/a:1", "r.test:5000/a/b@sha256:abc"} {
+			if got := privateRegistry(image); got != c.want {
+				t.Errorf("%s at %v, %v: %v", image, c.ips, c.err, got)
+			}
+		}
+	}
+	registryAt(t, nil, "10.0.8.2")
+	t.Setenv("PT_BUILD_EGRESS", "audit")
+	if privateRegistry("r.test/a:1") {
+		t.Error("refused by a host that lets a build through")
+	}
+	// An address in place of a name.
+	t.Setenv("PT_BUILD_EGRESS", "")
+	lookupRegistry = net.DefaultResolver.LookupNetIP
+	for image, want := range map[string]bool{"10.0.8.2:5000/a:1": true, "[fd12::1]:5000/a:1": true, "[fd12::1]/a:1": true, "203.0.113.9/a:1": false} {
+		if got := privateRegistry(image); got != want {
+			t.Errorf("%s: %v", image, got)
+		}
 	}
 }
 
@@ -172,14 +262,20 @@ func TestNoPullWithoutItsLogin(t *testing.T) {
 		err         error
 		says        string
 	}{
+		{"its registry is at a private address", ownStore, 0, registryLogin{}, errors.New("asked for the login"), pullPrivate + "r.test/a:1"},
 		{"it was removed", ownStore, 0, registryLogin{}, gone, gone.Error()},
 		{"it is for another repository", ownStore, 0, registryLogin{"r.test/b", "u", "p"}, nil, "not for the repository"},
 		{"in the store all builds share", "", 0, registryLogin{"r.test/a", "u", "p"}, nil, "cannot pull an image with a login"},
 		{"an agent that is not root", ownStore, 1000, registryLogin{"r.test/a", "u", "p"}, nil, "cannot pull an image with a login"},
 	} {
 		withAgentUID(t, c.uid)
+		at := "203.0.113.9"
+		if strings.HasPrefix(c.says, pullPrivate) {
+			at = "10.0.8.2"
+		}
+		registryAt(t, nil, at)
 		_ = os.Remove(ran)
-		askRegistryLogin = func(string) (registryLogin, error) { return c.login, c.err }
+		askRegistryLogin = func(context.Context, string, string) (registryLogin, error) { return c.login, c.err }
 		image := "r.test/a:1"
 		if c.store != "" {
 			image = ownStoreFence + image
@@ -188,12 +284,49 @@ func TestNoPullWithoutItsLogin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		logs, err := buildTemplateFromImage("tpl_login", "t", image, "", "cmd_1", s, 0, 0, "/nowhere")
+		logs, err := buildTemplateFromImage(context.Background(), "tpl_login", "t", image, "", "cmd_1", s, 0, 0, "/nowhere")
 		if err == nil || !strings.Contains(err.Error(), c.says) || strings.Contains(logs+err.Error(), "\"p\"") {
 			t.Errorf("%s: %q, %v", c.name, logs, err)
 		}
 		if b, _ := os.ReadFile(ran); strings.Contains(string(b), "pull") || strings.Contains(string(b), "template-from-docker.sh") {
 			t.Errorf("%s: ran %s", c.name, b)
 		}
+	}
+}
+
+// A cancel ends the wait for the login, and the slot is free for the next build.
+func TestCancelEndsTheWaitForALogin(t *testing.T) {
+	free := int64(500)
+	withStores(t, &free)
+	launcherDir(t)
+	oldConf, oldURL, oldHost, oldGate := ownStoreConf, cpURL, hostID, buildGate
+	t.Cleanup(func() { ownStoreConf, cpURL, hostID, buildGate = oldConf, oldURL, oldHost, oldGate })
+	ownStoreConf, hostID, buildGate = "/dev/null", "host_t", make(chan struct{}, 1)
+	withAgentUID(t, 0)
+	asked, ended := make(chan struct{}, 8), make(chan struct{})
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked <- struct{}{}
+		http.Error(w, `{"error":"no such build"}`, http.StatusNotFound)
+	}))
+	defer cp.Close()
+	cpURL = cp.URL
+	s, image, err := startBuildStore(ownStore, ownStoreFence+"r.test/a:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(ended)
+		_, err = buildTemplateFromImage(context.Background(), "tpl_w", "t", image, "", "cmd_1", s, 0, 0, "/nowhere")
+	}()
+	<-asked
+	time.Sleep(50 * time.Millisecond)
+	cancelTemplateBuild("tpl_w")
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Fatal("the build still waits, and has its slot")
+	}
+	if !errors.Is(err, context.Canceled) || len(buildGate) != 0 {
+		t.Errorf("it ended with %v, and %d slots are taken", err, len(buildGate))
 	}
 }

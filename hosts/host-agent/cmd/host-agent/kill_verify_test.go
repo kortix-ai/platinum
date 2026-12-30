@@ -30,7 +30,7 @@ import (
 // startJailCH runs a live decoy hypervisor bound to jailDir. The verifier reads
 // /proc and matches on isCHArgv0 + the jail path, so a decoy is indistinguishable
 // from a real VMM to the code under test.
-func startJailCH(t *testing.T, jailDir string) int {
+func startJailCH(t *testing.T, jailDir string, more ...string) int {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "cloud-hypervisor")
 	src, err := os.ReadFile("/bin/sh")
@@ -40,8 +40,8 @@ func startJailCH(t *testing.T, jailDir string) int {
 	if err := os.WriteFile(bin, src, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "-c", "sleep 300",
-		"--api-socket", filepath.Join(jailDir, "api.sock"), "--seccomp", "true")
+	cmd := exec.Command(bin, append([]string{"-c", "sleep 300",
+		"--api-socket", filepath.Join(jailDir, "api.sock"), "--seccomp", "true"}, more...)...)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

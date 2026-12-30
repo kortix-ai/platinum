@@ -49,6 +49,8 @@ class Vm {
     const none = Buffer.alloc(0);
     if (q.op === 'read_file' && q.path.endsWith('boot_id')) return [{ ok: true }, Buffer.from(`${this.boot}\n`)];
     if (q.op === 'read_file' && q.path === LOG) { const b = Buffer.from(await Bun.file(this.log).slice(q.offset ?? 0, (q.offset ?? 0) + q.limit).arrayBuffer()); return [{ ok: true, size: statSync(this.log).size, returned: b.length, eof: true }, b]; }
+    // As in a VM with nginx alone in it, and not what listens here.
+    if (q.op === 'exec' && q.cmd.includes('/proc/net/tcp')) return [{ ok: true, exit_code: 0, stdout: '   0: 00000000:0050 00000000:0000 0A 00000000:00000000\n', stderr: '' }, none];
     if (q.op === 'exec') {
       const p = Bun.spawn(q.cmd.map((x: string) => x.replaceAll(LOG, this.log)), { stdout: 'pipe', stderr: 'pipe' });
       const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
@@ -61,15 +63,19 @@ class Vm {
 const vms = new Map<string, Vm>();
 const stamp = () => new Date().toISOString().slice(0, 19).replace('T', ' ').replaceAll('-', '/');
 let asked = 0;
+rig.answers.set('*', { on: 80 });
 // As nginx: a line for each request, and one more for a file it has not got.
+// It answers 503 once a command has made the file /var/log/pt-app.log.down (checks_apps_vm_detail.py).
 rig.answer = (id, req) => {
-  const path = new URL(req.url).pathname, status = path === '/' ? 200 : 404, log = vms.get(id)?.log;
+  const path = new URL(req.url).pathname, log = vms.get(id)?.log, status = log && existsSync(`${log}.down`) ? 503 : path === '/' ? 200 : 404;
   if (log && existsSync(log)) appendFileSync(log, (status === 404 ? `${stamp()} [error] 29#29: *${++asked} open() "/usr/share/nginx/html${path}" failed (2: No such file or directory), request: "GET ${path} HTTP/1.1"\n` : '')
     + `10.0.0.1 - - "GET ${path} HTTP/1.1" ${status} 153 "-" "${req.headers.get('user-agent') ?? '-'}"\n`);
   return status;
 };
 // An image that no registry has.
 rig.builds.set('docker.io/library/nginx:giga-no-such-tag', { fail: 'manifest unknown' });
+// What podman prints for verify/giga/fixtures/expose.
+rig.builds.set('https://github.com/kortix-ai/platinum', { log: 'STEP 1/2: FROM nginx:1.27-alpine\nSTEP 2/2: EXPOSE 80\n' });
 await rig.upHost(org, Number(process.env.PT_EDGE_PORT));
 setInterval(async () => {
   const rows = await pg`SELECT s.id, s.state, s.deleted_at, (SELECT payload->>'discardMemory' FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop' ORDER BY c.created_at DESC LIMIT 1) AS cold FROM sandboxes s WHERE s.host_id = ${rig.host}`;

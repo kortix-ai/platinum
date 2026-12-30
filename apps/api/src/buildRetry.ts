@@ -139,6 +139,9 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // whose source could not be planned. It keeps no layers, so another attempt
   // is the whole build again.
   { name: 'railpack_failed', re: /railpack build failed: /, sample: 'Railpack build failed: a step exited with status 1' },
+  // A build that needs more memory than a host lets one build use (host-agent
+  // build_memory.go): another attempt needs as much.
+  { name: 'build_memory', re: /the build needed more memory than the \d+ gib a build may use/, sample: 'the build needed more memory than the 32 GiB a build may use' },
   // A build with a store of its own (host-agent build_store.go) that needs more
   // disk than the store has, which is the same on every host. What follows can
   // say "no space left on device", which alone would be one host's full disk.
@@ -335,6 +338,9 @@ const RAILPACK_FAILED = /^Railpack build failed: /;
 // And for one that needs more disk than its own store has (own_store_full above).
 const OWN_STORE_FULL = /^the build ran out of disk space, of which it can use \d+ GiB: /;
 
+// And for one that needs more memory than a build may use (build_memory above).
+const BUILD_MEMORY = /^the build needed more memory than the \d+ GiB a build may use$/;
+
 /**
  * What a build says when its host cannot build an app without a Dockerfile: one that
  * was not rolled yet, or was rolled back. Put in place of the host's own words
@@ -348,6 +354,8 @@ export const NO_OWN_STORE_HOST = 'The host that took this build cannot give it a
 export const NO_LOGIN_HOST = 'The host that took this build cannot pull an image with a login yet';
 /** And on a host with too little free disk for one. How much it has is not for the tenant to read. */
 export const NO_ROOM_HOST = 'The host that took this build has no room for it';
+/** And on a host whose builds run in VMs, which cannot start one now (host-agent build_vm_room.go). */
+export const NO_VM_HOST = 'The host that took this build cannot run one now, try again';
 
 /**
  * Whether a host refused an app's build because it has no Railpack. The command says
@@ -373,6 +381,8 @@ export function hostRefusal(payload: unknown, errorMessage?: string | null, buil
   // which quotes it.
   if ((payload as { login?: unknown } | null)?.login === true
     && (/^this host cannot (pull an image with a login|give a build a store of its own)|^only a git or a context build can have a store of its own/.test(said) || `${said}\n${buildLogs ?? ''}`.includes('this-host-agent-cannot-give-a-build-its-own-store'))) return NO_LOGIN_HOST;
+  if (/^this host (cannot build in a VM now: |builds in VMs, and cannot do this build)/.test(said)) return NO_VM_HOST;
+  if (/^no room on this host for a build: /.test(said)) return NO_ROOM_HOST;
   if ((payload as { store?: unknown } | null)?.store === 'own') {
     if (/^no room on this host for a build with a store of its own: /.test(said)) return NO_ROOM_HOST;
     if (/^this host cannot give a build a store of its own: |^dockerfile ".*" escapes the build context$/.test(said)) return NO_OWN_STORE_HOST;
@@ -390,10 +400,11 @@ export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: str
   // Their RUN step exited non-zero or hung past the active ceiling, their
   // image/repo reference was unusable, the build context they uploaded is not
   // a .tar.gz, the host refused their Containerfile before podman ran, or the
-  // build outgrew its own store, or the registry did not give the image.
+  // build outgrew its own store or the memory a build may use, or the registry
+  // did not give the image.
   return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
     || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '')
-    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '');
+    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '') || BUILD_MEMORY.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {

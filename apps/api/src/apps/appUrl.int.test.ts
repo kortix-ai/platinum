@@ -56,3 +56,10 @@ dbTest('a custom domain is told from the next release on, and is no edit of the 
   const back = await rig.call('POST', `/${a.id}/rollback`, { to_release: first.seq });
   expect(await told(back.body.deployment.id)).toBe(`https://${host('second')}`);
 });
+
+dbTest('an app without an address is told none, from its next release on, and one again when it gets it back', async () => {
+  const a = await rig.create('web:none', 'none'), { slug } = (await rig.call('GET', `/${a.id}`)).body;
+  expect(await told(a.d)).toBe(own(slug));
+  const access = async (access_mode: string) => { expect((await rig.call('PATCH', `/${a.id}`, { access_mode })).status).toBe(200); return deploy(a.id); };
+  expect([await access('none'), await access('public')]).toEqual([null, own(slug)]);
+});

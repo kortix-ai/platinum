@@ -48,9 +48,9 @@ import { COLD_RESTART, PENDING, RESTARTING, isRestarting, replicasOf, type AppRo
 /** `perVm`: the rows decide, and hold their own health. Else a row that serves reads here as app_runtime has it. */
 export type VmRow = typeof appVms.$inferSelect & { perVm: boolean };
 export type VmPatch = Partial<Omit<typeof appVms.$inferInsert, 'id' | 'appId' | 'stateAt' | 'drainUntil'>> & { stateAt?: any; drainUntil?: any };
-type Runtime = Omit<typeof appRuntime.$inferSelect, 'metrics'>;
-const { metrics: _, ...columns } = getTableColumns(appRuntime);
-/** Without the metrics: they can be 20 kB, and no decision needs them. */
+type Runtime = Omit<typeof appRuntime.$inferSelect, 'metrics' | 'autoscale'>;
+const { metrics: _, autoscale: _note, ...columns } = getTableColumns(appRuntime);
+/** Without the metrics, which can be 20 kB, and what autoscale.ts keeps: no decision here needs them. */
 export const RUNTIME = columns;
 
 /** VMs of one app that could not be deleted, before it is given no new ones. */
@@ -222,10 +222,30 @@ async function rowsDecide(tx: Tx, app: AppRow, yes: boolean, v: VmRow | undefine
   await tx.update(appDeployments).set({ sandboxId: v.sandboxId }).where(eq(appDeployments.id, v.deploymentId));
 }
 
-/** These rows' VMs get no new requests, and are deleted after `ms`. */
-export const drain = (tx: Tx, which: ReturnType<typeof sql>, ms: number) => regrouped.add(tx) && tx.update(appVms)
-  .set({ state: 'draining', stateAt: sql`now()`, drainUntil: sql`now() + ${`${Math.round(ms)} milliseconds`}::interval` })
-  .where(and(which, ne(appVms.state, 'draining')));
+/** These rows' VMs get no new requests, and are deleted after `ms`. One that has no VM yet has nothing to finish. */
+export async function drain(tx: Tx, which: ReturnType<typeof sql>, ms: number): Promise<void> {
+  const went = await tx.update(appVms)
+    .set({ state: 'draining', stateAt: sql`now()`, drainUntil: sql`CASE WHEN ${appVms.sandboxId} IS NULL THEN now() ELSE now() + ${`${Math.round(ms)} milliseconds`}::interval END` })
+    .where(and(which, ne(appVms.state, 'draining'))).returning({ id: appVms.id });
+  if (went.length) regrouped.add(tx);
+}
+
+/**
+ * Before another VM is made for the live release `d`, those of its own that still drain are taken back: they run, were
+ * well when last looked at, and serve again once they pass a check. Rows without a VM make way. False = there was none.
+ */
+async function takeBack(tx: Tx, d: DeploymentRow, all: VmRow[], want: number): Promise<boolean> {
+  const own = all.filter((r) => r.deploymentId === d.id), mine = own.filter((r) => r.state !== 'draining'), empty = mine.filter((r) => !r.sandboxId);
+  const lacks = want - (mine.length - empty.length);
+  if (lacks < 1 || mine.length === own.length) return false;
+  const back = await tx.update(appVms).set({ state: 'checking', stateAt: sql`now()`, drainUntil: null }).where(sql`${appVms.id} IN (
+    SELECT v.id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id AND s.state = 'running' AND s.deleted_at IS NULL
+     WHERE v.deployment_id = ${d.id} AND v.state = 'draining' AND v.drain_until > now() AND v.healthy_since IS NOT NULL
+     ORDER BY v.created_at, v.id LIMIT ${lacks})`).returning({ id: appVms.id });
+  const over = back.length && mine.length + back.length - want;
+  if (over > 0) await tx.delete(appVms).where(inArray(appVms.id, empty.slice(-over).map((r) => r.id)));
+  return back.length > 0;
+}
 
 /**
  * Give up on the VM of row `v`: it is deleted, and a new row takes its place
@@ -274,11 +294,12 @@ async function surplus(tx: Tx, rows: VmRow[], n: number): Promise<string[]> {
  */
 export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: number): Promise<VmRow[]> {
   const all = await vmsOf(tx, app, drainMs);
-  const mine = all.filter((r) => r.deploymentId === d.id && r.state !== 'draining');
+  let mine = all.filter((r) => r.deploymentId === d.id && r.state !== 'draining');
   let want = replicasOf(app, d);
   const live = d.id === app.currentDeploymentId;
   if (want > 1 && mine.length < want && !all[0]?.perVm && await olderRuns(tx) !== false) want = Math.max(1, mine.length);
   const now = async () => (await rowsOf(tx, app.id)).filter((r) => r.deploymentId === d.id && r.state !== 'draining');
+  if (live && await takeBack(tx, d, all, want)) mine = await now();
   if (mine.length < want) {
     const stuck = stuckIn(all);
     if (stuck >= MAX_STUCK) throw new Refused('quota', `${stuck} VMs this app no longer uses could not be deleted yet`, 'Nothing is wrong with the app. They are being deleted again; contact support if this lasts.');
@@ -334,11 +355,11 @@ export async function repoint(tx: Tx, app: AppRow): Promise<void> {
   await onApps(tx).update(apps).set({ currentSandboxId: to.sandboxId }).where(and(eq(apps.id, app.id), isNull(apps.deletedAt)));
 }
 
-/** Write to a row that is still in the state it was read in. Null = it is not. Health goes with it only where the rows hold it. */
-export async function setVm(v: VmRow, patch: VmPatch, ex: Tx | typeof db = db): Promise<VmRow | null> {
+/** Write to a row that is still in the state it was read in, and only `when`. Null = it is not. Health goes with it only where the rows hold it. */
+export async function setVm(v: VmRow, patch: VmPatch, ex: Tx | typeof db = db, when?: SQL): Promise<VmRow | null> {
   const moved = patch.state !== undefined && patch.state !== v.state ? { stateAt: sql`now()` } : {};
-  if (patch.state === 'serving' && ex !== db) regrouped.add(ex as Tx);
   const [row] = await ex.update(appVms).set({ ...patch, ...moved })
-    .where(and(eq(appVms.id, v.id), eq(appVms.state, v.state))).returning();
+    .where(and(eq(appVms.id, v.id), eq(appVms.state, v.state), when)).returning();
+  if (row && patch.state === 'serving' && ex !== db) regrouped.add(ex as Tx);
   return row ? { ...row, perVm: v.perVm } : null;
 }

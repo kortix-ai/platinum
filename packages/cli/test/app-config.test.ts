@@ -16,9 +16,11 @@ const toml = (text: string | Uint8Array) => writeFileSync(join(dir, 'platinum.to
 const FULL = `# shop
 name = "shop"
 port = 3000
+extra_port = "admin=9000"
 health_path = "healthz"
 cpu = 2
 ram = 1024
+replicas = 2
 region = "eu"
 dockerfile = "docker/web.Dockerfile"
 start_cmd = "node worker.js --name 'a b'"
@@ -36,7 +38,7 @@ EMPTY = ""
 test('the file reads as the flags it stands for, and its variables whole', () => {
   toml(FULL);
   expect(readAppFile(dir)).toMatchObject({
-    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile',
+    args: { app: 'shop', port: '3000', 'extra-port': 'admin=9000', 'health-path': 'healthz', cpu: '2', ram: '1024', replicas: '2', region: 'eu', dockerfile: 'docker/web.Dockerfile',
       'start-cmd': "node worker.js --name 'a b'", 'release-cmd': 'psql postgres://shop:$DB_PASSWORD@db/shop -f up.sql',
       volume: ['uploads:/data', 'assets:/srv/assets:ro:subdir=/img'], 'sleep-after': '15', access: 'password' },
     env: { LOG_LEVEL: 'info', LIST: 'a,b=c', EMPTY: '' },
@@ -54,7 +56,7 @@ test('what it cannot mean is refused by name and line, and no value is repeated'
     [`start_cmd = ["node", "${S}"]`, 'start_cmd must be text, in quotes', 1], [`port = 80\nrelease_cmd = ""`, 'release_cmd is empty', 2],
     [`port = 80\nvolumes = "${S}:/data"`, 'volumes must be a list of texts', 2], [`volumes = ["a:/data", 5]`, 'volumes must be a list of texts', 1], [`[volumes]\nA = "${S}"`, 'volumes must be a list of texts', 1],
     [`port = 80\nvolumes = ["a:/data", "a:/b:${S}"]`, '--volume number 2: an app\'s mount takes ro and subdir', 2], [`volumes = ["a:/data", "b:/data"]`, '--volume number 2: another volume is mounted at the same place', 1],
-    [`sleep = "${S}"`, 'sleep must be a whole number, without quotes', 1], [`port = 80\naccess = "${S}"`, 'access is public, password or token', 2], [`access = { password = "${S}" }`, 'access must be text, in quotes', 1],
+    [`sleep = "${S}"`, 'sleep must be a whole number, without quotes', 1], [`port = 80\naccess = "${S}"`, 'access is public, password, token or none', 2], [`access = { password = "${S}" }`, 'access must be text, in quotes', 1],
     [`port = "${S}"`, 'port must be a whole number, without quotes', 1], [`cpu = 2\nname = 5`, 'name must be text, in quotes', 2], [`region = ["${S}"]`, 'region must be text, in quotes', 1], [`name = ""`, 'name is empty', 1],
     [`port = 3000\nname = "${S}"\nport = 80`, '"port" is there twice', 3], [`[env]\nA = "${S}"\nB = "x"\n"A" = "${S}"`, '"A" is there twice', 4], [`[env]\nA = "${S}"\n[env]\nB = "x"`, '"env" is there twice', 3],
     [`env = "${S}"`, 'env must be a table: [env]', 1], [`[[env]]\nA = "${S}"`, 'env must be a table: [env]', 1],
@@ -114,7 +116,7 @@ beforeAll(() => {
     if (req.method === 'GET') return Response.json(app ? [app] : []);
     // An edit of a stopped app is kept for its start: it queues no release.
     if (req.method === 'PATCH') return Response.json(app!.stopped_at ? { ...app, redeploy_queued: false } : { ...app, redeploy_queued: true, deployment });
-    return Response.json({ id: 'app_9', slug: 'shop', deployment, start_cmd: body.start_cmd, release_cmd: body.release_cmd }, { status: 202 });
+    return Response.json({ id: 'app_9', slug: 'shop', deployment, start_cmd: body.start_cmd, release_cmd: body.release_cmd, ports: body.ports }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
@@ -136,7 +138,7 @@ test('the first deploy creates the app the file describes; a flag wins over it',
   toml(FULL.replace('access = "password"', 'access = "public"'));
   const r = await deploy();
   expect([r.code, writes()]).toEqual([0, [{ method: 'POST', path: '/v1/apps', body: {
-    slug: 'shop', port: 3000, health_path: '/healthz', cpu: 2, ram_mb: 1024, region: 'eu',
+    slug: 'shop', port: 3000, ports: { admin: 9000 }, health_path: '/healthz', cpu: 2, ram_mb: 1024, replicas: 2, region: 'eu',
     start_cmd: ['sh', '-c', "node worker.js --name 'a b'"], release_cmd: ['sh', '-c', 'psql postgres://shop:$DB_PASSWORD@db/shop -f up.sql'],
     sleep_after_minutes: 15, access_mode: 'public', volumes: { '/data': { volume: VOLUMES.uploads }, '/srv/assets': { volume: VOLUMES.assets, read_only: true, subdir: '/img' } },
     runtime_env: { LOG_LEVEL: { value: 'info' }, LIST: { value: 'a,b=c' }, EMPTY: { value: '' } } } },
@@ -190,6 +192,8 @@ test('a flag changes an app that exists, as on its first deploy: who can open it
     [guarded, env, ['--access', 'token'], PATCH({ access_secret: 'open-sesame' }), 'changes access secret\n'],
     [guarded, env, ['--access', 'public'], PATCH({ access_mode: 'public' }), 'changes access\n'],
     [{ ...LIVE, sleep_after_minutes: 15 }, {}, ['--sleep-after', '0'], PATCH({ sleep_after_minutes: null }), 'changes sleep_after_minutes\n'],
+    [{ ...LIVE, replicas: 1 }, {}, ['--replicas', '3'], PATCH({ replicas: 3 }), 'changes replicas\n'],
+    [{ ...LIVE, replicas: 3 }, {}, ['--replicas', '3'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
     [{ ...LIVE, sleep_after_minutes: 15 }, {}, ['--sleep-after', '15'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
     [{ ...LIVE, access_mode: 'public', has_access_secret: false }, {}, ['--access', 'public'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
   ] as const) {
@@ -200,6 +204,7 @@ test('a flag changes an app that exists, as on its first deploy: who can open it
   // Nothing is uploaded for what cannot be: no secret for the rule, or an API from before rules, or from before apps slept.
   for (const [on, vars, flags, says] of [
     [guarded, {}, ['--access', 'password'], '--access password needs the password'], [LIVE, env, ['--access', 'password'], 'does not support --access'], [LIVE, {}, ['--sleep-after', '5'], 'does not support apps that sleep'],
+    [LIVE, {}, ['--replicas', '2'], 'does not support apps on several VMs'],
   ] as const) {
     app = on; calls = [];
     expect((await deployWith(vars, '--app', 'shop', ...flags)).err).toContain(says);
@@ -245,6 +250,31 @@ test('the commands in the file change the app once; left out, they stay', async 
     const r = await deploy();
     expect([r.code, r.err.includes(says) || r.err, calls.map((c) => c.method)]).toEqual([1, true, ['GET']]);
   }
+}, 60_000);
+
+test('the extra port in the file changes the app once; left out, it stays', async () => {
+  const has = { ...LIVE, ports: { admin: 9000 }, port_urls: { admin: 'https://shop--admin.apps.test/' } }, SAME = { method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } };
+  for (const [text, wrote] of [
+    ['extra_port = "admin=9000"', SAME], ['port = 8080', SAME],
+    ['extra_port = "admin=9001"', { method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, ports: { admin: 9001 } } }],
+  ] as const) {
+    app = has; calls = []; toml(`name = "shop"\n${text}\n`);
+    const r = await deploy();
+    expect([text, r.code, writes()]).toEqual([text, 0, [wrote]]);
+  }
+  for (const [on, text, says] of [
+    [LIVE, 'extra_port = "admin=9000"', 'this server does not support'], [has, 'port = 80\nextra_port = "admin=80"', 'platinum.toml line 3: --extra-port: 80 is the main port already'],
+    [has, 'port = 80\nextra_port = "Admin=9000"', 'platinum.toml line 3: --extra-port: its name is part of the address'],
+  ] as const) {
+    app = on; calls = []; toml(`name = "shop"\n${text}\n`);
+    const r = await deploy();
+    expect([text, r.code, r.err.includes(says) || r.err, calls.map((c) => c.method)]).toEqual([text, 1, true, ['GET']]);
+  }
+  // What is not name=port at all is said as for the flag.
+  toml('name = "shop"\nextra_port = "9000"\n');
+  calls = [];
+  const r = await deploy();
+  expect([r.code, r.err.includes('write it as NAME=PORT'), writes()]).toEqual([1, true, []]);
 }, 60_000);
 
 test('a volume named in the file is the one the app has by id: only a mount that differs is a change', async () => {

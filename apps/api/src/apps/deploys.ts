@@ -16,7 +16,7 @@ import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
-import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
+import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
@@ -49,8 +49,9 @@ export const onEnqueued = (fn: () => void): void => { wake = fn; };
 function buildSource(source: AppSource): unknown {
   if (source.kind === 'image') return { kind: 'image', image: source.image };
   if (source.kind !== 'git') return source;
-  const { repo, subdir, dockerfile } = source;
-  return { kind: 'git', repo, subdir: subdir ?? null, dockerfile: dockerfile ?? null };
+  const { repo, subdir, dockerfile, static_dir } = source;
+  // Not named where there is none, so that the key of what was built before stays what it was.
+  return { kind: 'git', repo, subdir: subdir ?? null, dockerfile: dockerfile ?? null, ...(static_dir !== undefined ? { static_dir } : {}) };
 }
 /** What gets built, without the build variables. */
 const builtFrom = (source: AppSource, commit: DeployCommit | null) => [buildSource(source), commit?.sha ?? null, source.kind === 'git' && !commit ? source.ref ?? null : null];
@@ -67,9 +68,9 @@ export const sameBuild = (a: Build, b: Build): boolean => sameAs(builtFrom(a.sou
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
- * volumes, of the start command or of ports boots the template already built, and
- * a release command runs on it. None of one is no field, so a release from before
- * apps had them still equals the app it ran.
+ * volumes, of the start or health command or of ports boots the template already
+ * built, and a release command runs on it. None of one is no field, so a release
+ * from before apps had them still equals the app it ran.
  */
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
@@ -78,16 +79,20 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
   ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
   ...(a.releaseCmd?.length ? { release_cmd: a.releaseCmd } : {}),
   ...(a.startCmd?.length ? { start_cmd: a.startCmd } : {}),
+  ...(a.healthCmd?.length ? { health_cmd: a.healthCmd } : {}),
   ...(a.ports && Object.keys(a.ports).length ? { ports: a.ports } : {}),
+  ...(a.startTimeoutMinutes ? { start_timeout_minutes: a.startTimeoutMinutes } : {}),
+  ...(a.releaseTimeoutMinutes ? { release_timeout_minutes: a.releaseTimeoutMinutes } : {}),
 });
 
 /**
  * A release's shape without its sleep policy: what a VM must be rebuilt or
  * booted again for. The policy is set on the live VM in place (apps/monitor.ts),
- * and where its traces go and what its address was are no edit of its owner's.
+ * where its traces go and what its address was are no edit of its owner's, and how long a start may take changes
+ * nothing that runs: the next release has it.
  */
-const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url'> => {
-  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, ...shape } = c;
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url' | 'start_timeout_minutes' | 'release_timeout_minutes'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, start_timeout_minutes: _start, release_timeout_minutes: _release, ...shape } = c;
   return shape;
 };
 
@@ -96,15 +101,15 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
 
 /**
  * A release's own shape; one from before it was recorded ran as the app is now,
- * except that it never slept and had no volumes, no command of its own and no second
- * port: it is older than all of them.
+ * except that it never slept, had no volumes, no command of its own and no second
+ * port, and was asked over HTTP: it is older than all of them.
  */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null, ports: null }));
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null, healthPath: a.healthPath ?? '/', healthCmd: null, ports: null }));
 /**
  * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
  * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.
  */
-export const mountsOf = (source: AppSource, config: Pick<ReleaseConfig, 'volumes'>): ReleaseConfig['volumes'] => (source.kind === 'static' ? undefined : config.volumes);
+export const mountsOf = (source: AppSource, config: Pick<ReleaseConfig, 'volumes'>): ReleaseConfig['volumes'] => (isSite(source) ? undefined : config.volumes);
 /** Whether a VM of this release holds a volume. Two of them at once can be worse than none. */
 export const hasVolumes = (d: DeploymentRow, a: AppRow): boolean => Object.keys(mountsOf(d.source, releaseConfig(d, a)) ?? {}).length > 0;
 /** Everything a release is made from. */
@@ -146,7 +151,7 @@ export class RestoreRefused extends Error {
  * Inside an action, `ex` is its transaction.
  */
 export async function mustNotRestore(d: DeploymentRow, a: AppRow, ex: Tx | typeof db = db): Promise<boolean> {
-  if (d.source.kind === 'static' || !releaseConfig(d, a).release_cmd?.length) return false;
+  if (isSite(d.source) || !releaseConfig(d, a).release_cmd?.length) return false;
   if (d.templateId && !d.templateDeletedAt) {
     const [t] = await ex.select({ state: templates.state }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
     if (t?.state === 'ready') return false;
@@ -192,6 +197,8 @@ export type Acting = {
   unmake(): Promise<void>;
   /** Take the app's custom domains from it, and return them: they are written where its row is. */
   dropDomains(): Promise<string[]>;
+  /** Take away the places where the logs of this app alone are sent. Those of all apps of its organization stay. */
+  dropLogTargets(): Promise<void>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;
   /**
@@ -245,6 +252,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
             },
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
             dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
+            dropLogTargets: async () => { await g.delete(appLogTargets).where(eq(appLogTargets.appId, appId)); },
             commitOf: async (source) => {
               if (source.kind !== 'git') return null;
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
@@ -345,6 +353,7 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<
 
 /** Where the app answers: at the first of its custom domains that serves, else at its own address. */
 async function addressOf(g: Pick<Tx, 'select'>, app: AppRow): Promise<string | undefined> {
+  if (app.accessMode === 'none') return undefined;   // nobody reaches it, at its own hostname either
   const [own] = await g.select({ hostname: appCustomDomains.hostname }).from(appCustomDomains)
     .where(and(eq(appCustomDomains.appId, app.id), inArray(appCustomDomains.status, SERVING))).orderBy(appCustomDomains.createdAt, appCustomDomains.id).limit(1);
   return own ? `https://${own.hostname}` : appsDomain() ? `${appScheme()}://${appAuthority(app.slug)}` : undefined;
@@ -363,8 +372,9 @@ async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<Deployme
   if (early && made.config.release_cmd?.length) throw new RestoreRefused('its image was built before an app could wait for its volumes');
   const { app_url: was, ...config } = made.config;
   // The live release booted again is told what it was, and a VM that is taken over knows it. A rollback is told where the app is now.
-  const at = made.source.kind === 'static' ? undefined : adopted || (o.restore && !o.rollbackOf) ? was : await addressOf(g, app);
-  const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id) : null;
+  const at = isSite(made.source) ? undefined : adopted || (o.restore && !o.rollbackOf) ? was : await addressOf(g, app);
+  const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id)
+    : isSite(made.source) && !o.restore?.templateDeletedAt ? o.restore?.siteId ?? null : null;
   const [d] = await tx.insert(appDeployments).values({
     id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
     source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv,
@@ -403,7 +413,7 @@ async function supersedeQueued(tx: Tx, appId: string): Promise<void> {
   const waiting = await tx.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), eq(appDeployments.status, 'queued')));
   // run_at stays due: the worker gives back whatever the row holds.
   for (const d of waiting) {
-    await tx.update(appDeployments).set({ status: 'superseded', ...finish(d, 'skipped'), runAt: sql`now()` })
+    await tx.update(appDeployments).set({ status: 'superseded', ...finish(d, 'skipped'), errorMessage: null, runAt: sql`now()` })
       .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'queued')));
   }
 }
@@ -426,9 +436,10 @@ async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
     .from(appVms).where(eq(appVms.deploymentId, deploymentId)).for('update');
   if (rows.length > 1 || (rows[0] && (rows[0].sandboxId !== d.sandboxId || !rows[0].drains))) return null;
   // Always on until it is live again, as a VM a deploy boots is (platform.ts
-  // createVm): asleep before its health check, it would fail the rollback.
+  // createVm): asleep before its health check, it would fail the rollback. Not one
+  // whose program was asked to end (platform.ts askToEnd): the app is over there.
   const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0 })
-    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), sql`${sandboxes.metadata}->>'app_asked' IS NULL`)).returning({ id: sandboxes.id });
   if (!vm) return null;
   await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(eq(appDeployments.id, deploymentId));
   return vm.id;

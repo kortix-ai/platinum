@@ -25,7 +25,7 @@ type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 
 /** One release. The simulation runs from `start`; everything the API reports is computed from it and the clock. */
 type Dpl = {
-  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null; startCmd?: string[] | null;
+  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null; startCmd?: string[] | null; ports?: Record<string, number>;
   created: number; start: number | null; outcome: Outcome; took: Record<StepName, number>;   // step lengths, ms
   cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; listens?: number; reused?: number;
 };
@@ -33,8 +33,8 @@ type MockApp = {
   id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
-  vms?: number; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
-  access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null;
+  vms?: number; watch?: string[]; leftOut?: { sha: string; message: string; author: string; files: number; at: string } | null; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
+  access?: 'public' | 'password' | 'token' | 'none'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null; hookMade?: number; ports?: Record<string, number>;
   alerts?: Record<string, Partial<Alert>>;   // by kind: only what differs from the default
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
   /** The pull request that it is a preview of, and of which app. It is in no list of apps. */
@@ -84,7 +84,7 @@ function seed(i: number, now: number, { build: buildVars, ...a }: Partial<Omit<M
     const took = { build: (38 + ((seq * 17 + i * 11) % 60)) * S, release: (6 + (seq % 5)) * S, boot: (4 + (seq % 4)) * S, health: p.outcome === 'health' ? 120 * S : (2 + (seq % 5)) * S, switch: S };
     const next = past.slice(0, k).reverse().find((x) => x.end === 'replaced' || x.end === 'live');
     return {
-      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env, cmd: app.releaseCmd, startCmd: app.startCmd,
+      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env, cmd: app.releaseCmd, startCmd: app.startCmd, ports: app.ports,
       trigger: seq === 1 ? 'create' : app.source.kind === 'git' ? 'push' : 'manual',
       source: app.source, commit: app.source.kind === 'git' ? commitFor(branch, i * 7 + seq) : null,
       ...(end === 'replaced' ? { replaced: next ? now - next.at + 60 * S : created + HOUR } : {}),
@@ -101,7 +101,7 @@ function build(now: number): MockApp[] {
   const add = (a: Parameters<typeof seed>[2], past: Past[]) => seed(i++, now, a, past);
   return [
     add({
-      slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1, pulls: pulls({ env: { NEXT_PUBLIC_SITE_URL: plain('https://preview.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1') }, build: { NODE_ENV: plain('production') } }),
+      slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1, ports: { search: 7700 }, watch: ['apps/docs', 'packages/ui'], leftOut: { sha: '9d41c07be25a86f3120c5e7ad94b8f6031c2ea57', message: 'Invoice totals round per line', author: 'mira', files: 6, at: iso(now - 14 * MIN)! }, pulls: pulls({ env: { NEXT_PUBLIC_SITE_URL: plain('https://preview.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1') }, build: { NODE_ENV: plain('production') } }),
       build: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       env: { NEXT_PUBLIC_SITE_URL: plain('https://docs.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1'), ALGOLIA_ADMIN_KEY: sealed },
       volumes: { '/data': { volume: 'vol_01DEV000000000000000000001' }, '/models': { volume: 'vol_01DEV000000000000000000004', read_only: true, subdir: '/v2' } },   // by id, as the API stores them
@@ -149,7 +149,7 @@ function build(now: number): MockApp[] {
     // Too large for previews. The one before the last has some that wait for a limit.
     add({ slug: 'trial', source: git('trial', 'main'), cpu: 16, ramMb: 32768, age: 2 * DAY, health: 'unknown' }, [{ at: 2 * DAY, end: 'failed', outcome: 'boot', quota: true }]),
     // A release command: it failed on the newest deploy, so the one before it still serves.
-    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'], startCmd: ['node', 'dist/server.js', '--port', '3000'] },
+    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'], startCmd: ['node', 'dist/server.js', '--port', '3000'], ports: { admin: 9000 } },
       [{ at: 25 * MIN, end: 'failed', outcome: 'release' }, { at: DAY, end: 'live' }, { at: 9 * DAY, end: 'replaced' }]),
     add({ slug: 'landing', name: 'Landing page', source: { kind: 'static', bundle_s3_key: 'mock' }, age: 6 * DAY }, [{ at: 20 * HOUR, end: 'live' }, { at: 6 * DAY, end: 'replaced' }]),
     add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown', pulls: pulls() }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
@@ -197,7 +197,7 @@ function enqueue(a: MockApp, over: Partial<Dpl> & Pick<Dpl, 'trigger'>): Dpl {
   const text = JSON.stringify([over.source ?? a.source, a.releaseCmd]);
   const outcome: Outcome = /fail-build/.test(text) ? 'build' : a.releaseCmd && /fail-release|exit 1/.test(text) ? 'release' : /fail-boot/.test(text) ? 'boot' : /fail-health/.test(text) ? 'health' : 'live';
   const d: Dpl = {
-    seq, source: a.source, env: a.env, cmd: a.releaseCmd, startCmd: a.startCmd, created: now, start: null, outcome, took: { ...FAST },
+    seq, source: a.source, env: a.env, cmd: a.releaseCmd, startCmd: a.startCmd, ports: a.ports, created: now, start: null, outcome, took: { ...FAST },
     commit: a.source.kind === 'git' ? commitFor(a.source.ref || 'main', seq + a.slug.length) : null, ...over,
   };
   a.dpls.push(d);
@@ -270,11 +270,11 @@ function appView(a: MockApp, now: number) {
   const state = busy ? 'deploying' : a.stopped ? 'stopped' : live ? (a.asleep && a.sleepAfter ? 'sleeping' : a.health === 'unhealthy' ? 'degraded' : 'running') : a.dpls.length ? 'failed' : 'created';
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
-    cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null,
+    cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, replicas: a.vms ?? 1, watch_paths: a.watch ?? [], state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null, deploy_hook: a.hookMade ? { created_at: iso(a.hookMade) } : null, ports: a.ports ?? {}, port_urls: Object.fromEntries(Object.keys(a.ports ?? {}).map((name) => [name, `https://${a.slug}--${name}.${DOMAIN}/`])),
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
-    url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
+    url: a.access === 'none' ? '' : `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
   };
 }
 
@@ -355,6 +355,8 @@ function metrics(a: MockApp, q: URLSearchParams, now: number) {
     const x = t / step, wave = (Math.sin(x / 5) + Math.sin(x / 2.3 + a.slug.length)) / 2, hot = a.health === 'unhealthy';
     points.push({
       t: iso(t), cpu_pct: Math.round((hot ? 78 + wave * 14 : 18 + wave * 9 + (x % 17 < 1 ? 31 : 0)) * 10) / 10, mem_mb: Math.round(limit * (hot ? 0.91 + wave * 0.03 : 0.42 + wave * 0.04)), mem_limit_mb: limit,
+      // Kept for the last day only.
+      ...((range === '1h' || range === '24h') && !q.get('vm') ? { mem_own_mb: Math.round(limit * (hot ? 0.86 + wave * 0.03 : 0.21 + wave * 0.04)), mem_own_limit_mb: Math.round(limit * 0.96) } : {}),
       disk_used_mb: Math.round(disk * (0.34 + 0.0004 * ((t - (now - span)) / HOUR))), disk_limit_mb: disk,
     });
   }
@@ -427,7 +429,7 @@ function domainsWrite(a: MockApp, method: string, rest: string, body: any, now: 
 type Alert = { on: boolean; threshold: number | null; for_minutes: number | null; email: boolean; webhook: boolean };
 const alertOf = (on: boolean, for_minutes: number | null = null, threshold: number | null = null): Alert => ({ on, threshold, for_minutes, email: true, webhook: true });
 const ALERTS: Record<string, Alert & { unit?: string }> = {
-  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
+  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, memory: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
 };
 const told = (at: number, email: number, webhook: number, of = 'fired') => [['email', email, 'no_mail'], ['webhook', webhook, 'nobody']].map(([channel, sent, skipped]) => ({ channel, of, at: iso(at), to: sent, sent, skipped: sent ? null : skipped }));
 function alertEvents(a: MockApp, now: number) {
@@ -477,7 +479,7 @@ const PULLS: Record<string, Array<[number, string | null, string, number, Became
 /** The app that is the preview of a pull request. */
 const previewApp = (i: number, now: number, a: MockApp, p: Pull, past: Past[], asleep = false) => seed(i, now, {
   slug: `${a.slug}-pr-${p.number}-${shaOf(p.number).slice(0, 8)}`, of: { app: a.id, number: p.number }, source: { ...a.source, ref: p.branch } as Source, age: now - p.at, autoDeploy: false,
-  port: a.port, healthPath: a.healthPath, cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, env: a.pulls!.env, access: a.access, accessSecret: a.accessSecret, sleepAfter: 15, asleep,
+  port: a.port, healthPath: a.healthPath, cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, env: a.pulls!.env, access: a.access, accessSecret: a.accessSecret, ports: a.ports, sleepAfter: 15, asleep,
 }, past);
 function withPulls(list: MockApp[], now: number): MockApp[] {
   const all = [...list];
@@ -498,7 +500,7 @@ function pullView(a: MockApp, p: Pull, now: number) {
   const x = previewOf(a, p), v = x && appView(x, now), d = x?.dpls.at(-1), first = line(a)[0], code = p.limit ?? (p === first && !first.limit ? 'at_work' : 'turn');
   return {
     number: p.number, url: `${(a.source as { repo: string }).repo.replace(/\.git$/, '')}/pull/${p.number}`, title: p.title, author: p.author, branch: p.branch, sha: d?.commit?.sha ?? shaOf(p.number), updated_at: iso(p.at),
-    preview: x && v ? { id: x.id, slug: x.slug, url: v.url, state: v.state, health: v.health, live_sha: liveOf(x, now)?.commit?.sha ?? null, deployment: d ? view(x, d, now) : null } : null,
+    preview: x && v ? { id: x.id, slug: x.slug, url: v.url, port_urls: v.port_urls, state: v.state, health: v.health, live_sha: liveOf(x, now)?.commit?.sha ?? null, deployment: d ? view(x, d, now) : null } : null,
     waits: p.waits ? { code, message: WAITS[code], until: x ? null : iso(p.at + DAY) } : null, held: !x && !p.waits,
   };
 }
@@ -554,8 +556,12 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
     return limit ? { apps: views.slice(from, from + limit), next_cursor: from + limit < views.length ? String(from + limit) : null } : views;
   }
   if (p === '/v1/apps/connections') return { connections: connections(now), github_app: { configured: true, slug: 'platinum-dev', install_path: '/v1/apps/github/install' } };
-  if (p === '/v1/apps/deployments') return list.flatMap((a) => a.dpls.map((d) => ({ ...view(a, d, now), app: (({ id, slug, name, state }) => ({ id, slug, name, state }))(appView(a, now)) })))
-    .sort((x: any, y: any) => Date.parse(y.createdAt) - Date.parse(x.createdAt)).slice(0, 100);
+  if (p === '/v1/apps/deployments') {
+    const all = list.flatMap((a) => a.dpls.map((d) => ({ ...view(a, d, now), app: (({ id, slug, name, state }) => ({ id, slug, name, state }))(appView(a, now)) })))
+      .sort((x: any, y: any) => Date.parse(y.createdAt) - Date.parse(x.createdAt));
+    const limit = Number(url.searchParams.get('limit')), from = Number(url.searchParams.get('cursor'));
+    return limit ? { deployments: all.slice(from, from + limit), next_cursor: from + limit < all.length ? String(from + limit) : null } : all.slice(0, 100);
+  }
   const repos = p.match(/^\/v1\/apps\/connections\/([^/]+)\/repos$/);
   if (repos) {
     const q = (url.searchParams.get('q') ?? '').toLowerCase(), size = q ? 1000 : 100, from = (Number(url.searchParams.get('cursor') ?? 1) - 1) * 100;
@@ -586,7 +592,7 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
     const hook = a.source.kind === 'git' ? { path: `/v1/apps/${a.id}/git-push`, secret: 'mock-webhook-secret', content_type: 'application/json', events: ['push'], via_github_app: a.source.connection_id === 'gc_dev1' } : undefined;
     const live = liveOf(a, now), of = store().find((x) => x.id === a.of?.app);
     return { ...base, ...(a.of ? { preview_of: { app_id: a.of.app, app_slug: of?.slug ?? null, pull_request: a.of.number } } : {}),
-      ...(a.source.kind === 'git' ? { github_access: { pushes: 'yes', commit_statuses: 'yes', pull_requests: a.pulls?.denied ? 'no' : 'yes', approve_url: null } } : {}), deployments: rows, git_webhook: hook, vms: live && !a.stopped ? vmIds(a, live.seq).map((id) => ({ id, state: a.asleep && a.sleepAfter ? 'stopped' : 'running', health: a.health })) : [] };
+      ...(a.source.kind === 'git' ? { github_access: { pushes: 'yes', commit_statuses: 'yes', pull_requests: a.pulls?.denied ? 'no' : 'yes', approve_url: null } } : {}), skipped_push: a.leftOut ?? null, deployments: rows, git_webhook: hook, vms: live && !a.stopped ? vmIds(a, live.seq).map((id) => ({ id, state: a.asleep && a.sleepAfter ? 'stopped' : 'running', health: a.health, detail: a.health === 'unhealthy' ? `${a.healthPath} answered 503` : null })) : [] };
   }
   if (m[2] === 'metrics') return metrics(a, url.searchParams, now);
   if (m[2] === 'logs') {
@@ -622,7 +628,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(nextIndex(), now, {
       slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
-      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), vms: body.replicas ?? 1, sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, ports: body.ports ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
     store().unshift(a);
@@ -641,6 +647,9 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   }
   const hand = p.match(/^\/v1\/apps\/([^/]+)\/previews\/(\d+)\/deploy$/);
   if (hand) { const a = store().find((x) => x.id === hand[1]); return a ? deployByHand(a, Number(hand[2]), now) : refuse(404, 'not_found', 'app not found'); }
+  const hooked = p.match(/^\/v1\/apps\/([^/]+)\/deploy-hook$/), of = hooked && store().find((x) => x.id === hooked[1]);
+  if (of && method === 'POST') { of.hookMade = now; return new MockReply(201, { path: `/v1/apps/${of.id}/deploy-hook/run?key=mock-key-shown-once`, created_at: iso(now) }); }
+  if (of && method === 'DELETE') { of.hookMade = undefined; return { deploy_hook: null }; }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deploy|rollback|stop|start|restart)|\/deployments\/([^/]+)\/cancel)?$/);
   if (!m) return refuse(404, 'not_found', 'The dev tools mock has no such action.');
   const a = store().find((x) => x.id === m[1]);
@@ -659,16 +668,18 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   const endPending = () => { const on = a.dpls.filter((d) => !ended(d, now)); for (const d of on) d.cancelled = now; return mayHaveRun(on); };
   if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted', ...endPending() }; }
   if (method === 'PATCH' && !m[2]) {
-    const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null, a.startCmd ?? null]), before = shape();
+    const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null, a.startCmd ?? null, a.ports ?? {}]), before = shape();
     if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
-      const mode = body.access_mode ?? a.access ?? 'public', secret = mode === 'public' ? null : body.access_secret ?? a.accessSecret ?? null;
-      if (mode === 'public' && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
-      if (mode !== 'public' && !secret) return refuse(400, 'access_secret_required', `access_mode '${mode}' needs an access_secret`);
+      const mode = body.access_mode ?? a.access ?? 'public', open = mode === 'public' || mode === 'none', secret = open ? null : body.access_secret ?? a.accessSecret ?? null;
+      if (open && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
+      if (!open && !secret) return refuse(400, 'access_secret_required', `access_mode '${mode}' needs an access_secret`);
       a.access = mode; a.accessSecret = secret;
     }
     if (body.name !== undefined) a.name = body.name;
     if (body.auto_deploy !== undefined) a.autoDeploy = body.auto_deploy;
     if (body.health_allow_auth !== undefined) a.allowAuth = body.health_allow_auth;
+    if (body.replicas !== undefined) a.vms = body.replicas;
+    if (body.watch_paths) { a.watch = body.watch_paths; a.leftOut = null; }
     if (body.sleep_after_minutes !== undefined) { a.sleepAfter = body.sleep_after_minutes || null; if (!a.sleepAfter) a.asleep = false; }   // applied live, no release
     if (body.source) a.source = toSource(body.source);
     for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];
@@ -677,6 +688,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.volumes !== undefined) a.volumes = body.volumes || {};
     if (body.release_cmd !== undefined) a.releaseCmd = body.release_cmd;
     if (body.start_cmd !== undefined) a.startCmd = body.start_cmd;
+    if (body.ports !== undefined) a.ports = body.ports ?? {};
     if (body.previews) setPreviews(a, body.previews);
     const d = before !== shape() && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
     return { ...appView(a, now), redeploy_queued: !!d, ...(d ? { deployment: brief(a, d, now) } : {}) };
@@ -686,7 +698,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     const to = a.dpls.find((d) => dplId(a, d.seq) === body?.to_deployment_id || d.seq === body?.to_release);
     if (!to) return refuse(409, 'no_rollback_target', 'no rollback target with a built template');
     const ran = endPending();
-    a.autoDeploy = false; a.source = to.source; a.env = to.env; a.releaseCmd = to.cmd; a.startCmd = to.startCmd;
+    a.autoDeploy = false; a.source = to.source; a.env = to.env; a.releaseCmd = to.cmd; a.startCmd = to.startCmd; a.ports = to.ports;
     return answer(enqueue(a, { trigger: 'rollback', reused: to.reused ?? to.seq, source: to.source, commit: to.commit, env: to.env, outcome: 'live', took: { ...FAST, build: 0 } }), { rolling_back_to: to.seq, ...ran });
   }
   const ran = m[2] === 'stop' ? endPending() : {};

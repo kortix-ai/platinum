@@ -294,7 +294,7 @@ func sizeFlags(sizeMb, maxSizeMb int) []string {
 // buildTemplateFromImage makes a template of an image it pulls. With a store of its own
 // the image is pulled into that, and no other build finds it. loginOf is the command
 // whose login the pull needs, or "" (registry_login.go).
-func buildTemplateFromImage(templateID, templateName, image, entrypoint, loginOf string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromImage(ctx context.Context, templateID, templateName, image, entrypoint, loginOf string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	defer store.end()
 	// Runtime brick-guard: heal the canonical guest-kernel modules dir before
 	// the build shells out. If it can't, refuse loudly here rather than let
@@ -331,13 +331,15 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint, loginOf
 	}
 	// Serialize against the host build-concurrency cap so a burst of builds can't
 	// form an I/O storm that starves co-resident guest boots (see buildio.go).
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	if err := store.make(maxSizeMb); err != nil {
 		return err.Error(), err
 	}
 	if loginOf != "" {
-		if err := pullWithLogin(templateID, loginOf, image, store, buildLogSink(templateID)); err != nil {
+		if err := pullWithLogin(asking, templateID, loginOf, image, store, buildLogSink(templateID)); err != nil {
 			return err.Error(), err
 		}
 	}
@@ -615,10 +617,7 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	// Hand off to template-from-docker.sh. Re-uses every code path: extract,
@@ -776,10 +775,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	// 4. Hand the built image to template-from-docker.sh (--skip-pull) — same
@@ -877,7 +873,7 @@ func missingDockerfile(dfPath, name, where string) error {
 // nixpacks (framework auto-detect → generated Dockerfile), or for an app to
 // Railpack (build_railpack.go). Everything from the podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile string, repoTok repoToken, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if railpack != nil && (dockerfile == railpackFence || dockerfile == railpackTrialFence) {
 		dockerfile = ""
 	}
@@ -885,6 +881,8 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if store == nil {
 		defer prunePodmanImages()
 	}
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	defer store.end()
@@ -892,6 +890,10 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		return err.Error(), err
 	}
 	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
+	}
+	token, err := repoTok.get(asking, templateID)
+	if err != nil {
 		return err.Error(), err
 	}
 	work, err := store.workDir("aec-git-*")
@@ -1054,10 +1056,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	return bakeGitImage(store, templateID, localTag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)

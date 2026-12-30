@@ -22,7 +22,7 @@ import { K, appsEnabled, cfgBool } from '../config';
 import { dbGlobal } from '../db/global';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { GitHubError } from '../github/client';
-import { APP_ACCESS_CHANGED } from './access';
+import { APP_ACCESS_CHANGED, accessRule } from './access';
 import { accessChanged } from './accessChange';
 import { AppGone, act, cancelPending, newestRelease, sameAs, type Acting, type Tx } from './deploys';
 import { sameSealed } from './env';
@@ -344,10 +344,11 @@ function allThere() {
 
 /** Who may open a preview is who may open its app. The proxy reads that with each request, so it need not wait for a deploy. */
 async function openAsItsApp(id: string): Promise<void> {
-  accessChanged(await act(id, async (x) => {
+  const now = await act(id, async (x) => {
     const [of] = await x.tx.select(accessOf(apps)).from(apps).where(eq(apps.id, x.app.previewOf!));
     return x.save(of!);
-  }, { preview: true }), APP_ACCESS_CHANGED);
+  }, { preview: true });
+  accessChanged(now, APP_ACCESS_CHANGED, accessRule({ mode: now.accessMode, secretEnc: now.accessSecretEnc ?? null }));
 }
 
 const sweeps = new Places();

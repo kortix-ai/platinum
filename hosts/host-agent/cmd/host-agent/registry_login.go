@@ -19,14 +19,17 @@ package main
 //     below.
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // registryLoginWireVersion is metadata.registryLoginV: this agent can pull an image with
@@ -51,22 +54,9 @@ type registryLogin struct {
 }
 
 // askRegistryLogin is a seam for tests.
-var askRegistryLogin = func(commandID string) (l registryLogin, err error) {
-	err = postJSONTimeout("/internal/hosts/"+hostID+"/build-login", map[string]any{"commandId": commandID}, &l, 15*time.Second)
-	var refused *httpStatusError
-	if errors.As(err, &refused) && refused.status == 409 {
-		// The owner took it away, or the like: the control plane's own sentence.
-		var why struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal([]byte(refused.body), &why) == nil && why.Error != "" {
-			return l, errors.New(why.Error)
-		}
-	}
-	if err != nil {
-		return l, fmt.Errorf("the login of the registry could not be asked for: %w", err)
-	}
-	return l, nil
+var askRegistryLogin = func(ctx context.Context, templateID, commandID string) (l registryLogin, err error) {
+	err = askForBuild(ctx, templateID, commandID, "the login of the registry", &l)
+	return l, err
 }
 
 // covers says whether image is in the login's repository, whatever its tag or digest.
@@ -84,7 +74,7 @@ func (l registryLogin) authFile() []byte {
 }
 
 // pullWithLogin pulls image into the build's store with the login of the command.
-func pullWithLogin(templateID, commandID, image string, store *buildStore, sink func([]byte)) error {
+func pullWithLogin(ctx context.Context, templateID, commandID, image string, store *buildStore, sink func([]byte)) error {
 	if store == nil || registryLoginCapability() == 0 {
 		return errors.New(noRegistryLogin)
 	}
@@ -92,7 +82,10 @@ func pullWithLogin(templateID, commandID, image string, store *buildStore, sink 
 	if err != nil {
 		return err
 	}
-	login, err := askRegistryLogin(commandID)
+	if privateRegistry(image) {
+		return errors.New(pullPrivate + image)
+	}
+	login, err := askRegistryLogin(ctx, templateID, commandID)
 	if err != nil {
 		return err
 	}
@@ -124,8 +117,35 @@ func pullWithLogin(templateID, commandID, image string, store *buildStore, sink 
 	return nil
 }
 
+// lookupRegistry is a seam for tests.
+var lookupRegistry = net.DefaultResolver.LookupNetIP
+
+// privateRegistry says whether every address of image's registry is one that the build
+// guard drops: podman would try them for minutes. When the name is not found, or has a
+// public address too, podman says what happens.
+func privateRegistry(image string) bool {
+	if g, _ := buildGuardConfig(); g.Mode != l2iso.ModeEnforce {
+		return false
+	}
+	registry, _, _ := strings.Cut(image, "/")
+	host, _, err := net.SplitHostPort(registry)
+	if err != nil {
+		host = strings.Trim(registry, "[]")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	addrs, err := lookupRegistry(ctx, "ip", host)
+	for _, a := range addrs {
+		if !l2iso.BuildCannotReach(a) {
+			return false
+		}
+	}
+	return err == nil && len(addrs) > 0
+}
+
 // The refusals the control plane and buildfault.go know as the owner's.
 const (
+	pullPrivate = "the registry is at a private address, which no build can reach: "
 	pullRefused = "the registry refused the login for "
 	pullMissing = "the registry has no image "
 )
