@@ -1,0 +1,95 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "kortix-protected-relay",
+  "pr": 5638,
+  "commit": "332cb412fd64664a179fb146c4894102439486bd",
+  "claim": "The 2 Platinum CP entrypoints now admit 65,536-byte Kortix metadata locally while provider relay opt-ins remain off.",
+  "metrics": [
+    {
+      "name": "CP native parser HTTP status for 65536-byte metadata",
+      "unit": "HTTP status",
+      "before": 431,
+      "after": 200,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "Bun 1.4.2 --no-env-file test src/kortixRelay.headers.test.ts in apps/api; same test copied to untouched origin/main, then candidate; each uses checked-in systemd argv"
+    },
+    {
+      "name": "Focused API tests passing",
+      "unit": "tests",
+      "after": 202,
+      "n": 1,
+      "where": "local",
+      "source": "11 files through apps/api/scripts/test-files.sh /workspace/6305-head-focused 3 using CI-pinned Bun 1.4.2; output: 11 files in 34s, 0 failed"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/kortixRelay.headers.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun --no-env-file test src/kortixRelay.headers.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Both untouched origin/main systemd argv subprocesses return 431 instead of 200 for 65536-byte metadata: 0 pass, 2 fail. Candidate: 2 pass, 0 fail."
+    },
+    {
+      "id": "apps/api/src/kortixRelay.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun --no-env-file test src/kortixRelay.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/kortixRelay.upload.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun --no-env-file test src/kortixRelay.upload.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "host relay lifecycle behavioral race tests",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && CGO_ENABLED=1 GOMAXPROCS=2 go test -race -p 2 ./cmd/host-agent -run '^TestKortixRelay' -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "entire guest module race suite",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && CGO_ENABLED=1 GOMAXPROCS=2 go test -race -p 2 -count=1 -timeout 8m ./...",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [],
+  "not_measured": [
+    {
+      "what": "live Dev and preprod-gate eval",
+      "why": "No approved CP/host rollout or environment-specific integration bearer configuration was performed. Local simulated host completion is not live Dev. The feature gate remains uncleared."
+    },
+    {
+      "what": "dynamic test verify/giga/checks_kortix_relay.py::kortix_relay.lifecycle_binding",
+      "why": "Registered but not run against live Dev/lane. It needs the reviewed host/CP capability and exact opted-in org. No passing giga test entry is fabricated."
+    },
+    {
+      "what": "full guest to CompanyOS ingress and IPv4/IPv6 qualification",
+      "why": "Local Platinum parser accepts 65536 bytes, but CompanyOS receiving Bun parser and every real private/cloud proxy remain unqualified with reserved/auth headers. Canary stays off."
+    },
+    {
+      "what": "clean helper artifact and image provenance",
+      "why": "Clean-source local Go build succeeded but go version -m omitted VCS revision and modified fields. Artifact is ineligible for packaging; reviewed release build and image qualification remain KRTX-6353 work."
+    },
+    {
+      "what": "full package green result",
+      "why": "8 browser files fail on candidate and untouched baseline; 2 host rootfs journal tests fail identically with debugfs 1.47.0. PR-specific audit/runtime/source guard failures were fixed and retested."
+    }
+  ],
+  "rollback": "Disable CP org and host opt-ins or revert PR through normal gates. Keep CompanyOS provider-required fail-closed admission; never accept missing proof.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5638",
+    "https://linear.app/kortix/issue/KRTX-6353/factory-verify-platinum-protected-relay-lifecycle-in-dev",
+    "docs/internal/kortix-protected-relay.md",
+    "hosts/invm-agent/KORTIX-RELAY.md"
+  ]
+}
