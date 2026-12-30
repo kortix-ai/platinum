@@ -1022,7 +1022,7 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	if h.done.Swap(true) {
 		return 0
 	}
-	if h.locked.Load() {
+	if h.locked.Load() || h.dropped.Load() {
 		h.n.c.forgetHandleLocks(h)
 	}
 	fd := h.fd

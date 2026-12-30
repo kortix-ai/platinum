@@ -41,6 +41,7 @@ import (
 // writeLock: the write lock an open file holds.
 type writeLock struct {
 	h     *handle
+	k     lockKey
 	gen   int64  // the lock lease generation it rides on; 0: the lock is gone, or served
 	lease *lease // the directory lease it is served under (dlocks.go), else nil
 }
@@ -72,10 +73,13 @@ func cutSpan(ss []span, a, b int64) []span {
 // leaves what a later request took. An owner that has nothing locked any more is
 // forgotten.
 func (c *Client) noteRange(k lockKey, typ uint32, start, n int64, id uint64) {
+	c.locks.mu.Lock()
+	defer c.locks.mu.Unlock()
+	c.locks.noteRangeLocked(k, typ, start, n, id)
+}
+
+func (t *lockTable) noteRangeLocked(k lockKey, typ uint32, start, n int64, id uint64) {
 	end := rangeEnd(start, n)
-	t := &c.locks
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	e := t.held[k]
 	if e == nil {
 		return
@@ -108,6 +112,14 @@ func (c *Client) hasLocked(k lockKey, start, n int64) []lockedRange {
 	return nil
 }
 
+// holdsBeside: k's owner holds more than [start, start+n) (n 0: to the end).
+func (c *Client) holdsBeside(k lockKey, start, n int64) bool {
+	c.locks.mu.Lock()
+	defer c.locks.mu.Unlock()
+	e := c.locks.held[k]
+	return e != nil && slices.ContainsFunc(e.ranges, func(r lockedRange) bool { return r.a < start || rangeEnd(start, n) < r.b })
+}
+
 // noteBack: k's owner has had again instead of what request id took.
 func (c *Client) noteBack(k lockKey, id uint64, had []lockedRange) {
 	t := &c.locks
@@ -133,8 +145,8 @@ func (c *Client) writeLock(h *handle) *writeLock {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		for k := range t.byH[h] {
-			if e := t.held[k]; e != nil && !e.lost && e.writes() {
-				return &writeLock{h: h, gen: e.gen}
+			if e := t.held[k]; e != nil && e.told && !e.lost && e.writes() {
+				return &writeLock{h: h, k: k, gen: e.gen}
 			}
 		}
 	}
@@ -144,8 +156,8 @@ func (c *Client) writeLock(h *handle) *writeLock {
 		defer t.mu.Unlock()
 		if f := t.files[h.fd.ino]; f != nil {
 			for i := range f.ents {
-				if f.ents[i].write && f.ents[i].hs[h] {
-					return &writeLock{h: h, lease: f.l}
+				if e := &f.ents[i]; e.write && e.hs[h] {
+					return &writeLock{h: h, k: lockKey{h.fd.ino, e.owner, e.space}, lease: f.l}
 				}
 			}
 		}
@@ -332,12 +344,57 @@ func (c *Client) lockGone(k lockKey) {
 	}
 }
 
+// noteDropped: bytes written under w are gone.
+func (c *Client) noteDropped(w writeLock) {
+	w.h.dropped.Store(true)
+	w.h.lockLost.Store(true)
+	t := &c.locks
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if w.h.done.Load() { // closed: its owner asks no more (forgetHandleLocks)
+		return
+	}
+	if t.dropped == nil {
+		t.dropped = map[lockKey]*handle{}
+	}
+	t.dropped[w.k] = w.h
+}
+
+// unsavedUnder: l goes, and what was written to ino under locks it served could
+// not be saved before. A lock that is held still is at metad now, and its bytes
+// with it. A program that has let go was told that it is done, and the next
+// holder may not see it: it hears of it as if the bytes were gone.
+func (c *Client) unsavedUnder(l *lease, ino uint64) {
+	fd := c.fileIf(ino)
+	if fd == nil {
+		return
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	for _, b := range fd.allLocked() {
+		if b.lease != l {
+			continue
+		}
+		c.locks.mu.Lock()
+		e := c.locks.held[b.k]
+		if held := e != nil && !e.lost && e.writes(); held {
+			b.lease, b.gen = nil, e.gen
+			c.locks.mu.Unlock()
+			continue
+		}
+		c.locks.mu.Unlock()
+		c.noteDropped(b.writeLock)
+	}
+}
+
 // lockDropped: bytes written under k, or through an open file that took it,
-// were dropped. h is the one that asks: k may be forgotten by now, as metad had
-// no lock of it any more (locksRenewed).
+// are gone. h is the one that asks.
 func (c *Client) lockDropped(k lockKey, h *handle) bool {
 	c.locks.mu.Lock()
 	defer c.locks.mu.Unlock()
+	if c.locks.dropped[k] != nil {
+		return true
+	}
 	e := c.locks.held[k]
 	if e == nil {
 		return h != nil && h.dropped.Load()
@@ -377,7 +434,7 @@ func (fd *fileData) dropLocked() syscall.Errno {
 	if errno := fd.resolveUnknown(); errno != 0 {
 		return errno
 	}
-	x := fd.refused
+	c, x := fd.c, fd.refused
 	fd.refused = nil
 	if x == nil || fd.appendOnly {
 		return 0 // another publisher dropped them during the wait, or published the rest
@@ -416,8 +473,7 @@ func (fd *fileData) dropLocked() syscall.Errno {
 			fd.sizeDirty, fd.fullNext, fd.grown = false, false, 0
 			resized = true
 		}
-		b.h.dropped.Store(true)
-		b.h.lockLost.Store(true)
+		c.noteDropped(b.writeLock)
 		return true
 	})
 	if resized { // the cache was cut too: only what is still to be published is as it says
@@ -436,7 +492,6 @@ func (fd *fileData) dropLocked() syscall.Errno {
 			}
 		}
 	}
-	c := fd.c
 	if x.gen != 0 {
 		c.locks.mu.Lock()
 		for k, e := range c.locks.held {
