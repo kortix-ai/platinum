@@ -3033,7 +3033,7 @@ var (
 //
 // It runs off the heartbeat, once per sandbox however often the list repeats
 // it. The guest, the volume daemon and the kill each take their time, and a VM
-// whose disk does not answer takes a minute (killCHAndWait): five of those in a
+// whose disk does not answer takes a minute (chReapTimeout): five of those in a
 // row on the beat are five silent minutes, and then the control plane gives the
 // host up with every sandbox on it. One that finds no slot free is left for the
 // next beat, which names it again.
@@ -3070,7 +3070,7 @@ func volReapFenced(sandboxID string, reported reportedVM) {
 		return
 	}
 	mounts := len(volSandboxMounts(sandboxID)) > 0
-	alive := reported.vm != nil
+	alive := reported.vm != nil || reported.pending != nil
 	// A VM held for re-adoption does not say whether it has GPUs.
 	if reported.pending != nil || alive && reported.vm.gpus > 0 {
 		// A hung guest cannot sync or freeze: what reached its disk is kept. It
@@ -3090,8 +3090,8 @@ func volReapFenced(sandboxID string, reported reportedVM) {
 			volHoldForTeardown(sandboxID)
 		}
 	}
-	if !reapStaleVM(sandboxID, reported) {
-		log.Printf("[host-agent] %s: booted or torn down during its stale reap; left as it is", sandboxID)
+	if err := reapStaleVM(sandboxID, reported); err != nil {
+		log.Printf("[host-agent] %s: not reaped, its volumes stay open: %v", sandboxID, err)
 		return
 	}
 	if mounts {

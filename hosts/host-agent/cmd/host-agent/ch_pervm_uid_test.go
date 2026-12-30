@@ -527,7 +527,10 @@ func TestCHPerVMReleaseOnExitHandsJailBack(t *testing.T) {
 	// could run e2fsprogs over it as capability-less uid 0).
 	delete(h.procs, old.UID)
 	h.alive[100] = false
-	chUIDJailReleased("sbx_a")
+	track(t, "sbx_a", &vmEntry{jailDir: j})
+	if err := endVM("sbx_a", true, "test", nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, p := range h.tree(j) {
 		if o := h.owner(p); o != [2]int{0, 0} {
 			t.Fatalf("after teardown %s still owned by %v", p, o)

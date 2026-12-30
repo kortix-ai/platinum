@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -73,7 +74,7 @@ func TestStaleReapSparesAVMAStartWasJustAnsweredWith(t *testing.T) {
 	r.releaseLifecycle()
 	volReapStaleVM(id, reported) // the start is still running
 	waitReaped(t, id)
-	if reapStaleVM(id, reported) || !isTracked(id) {
+	if reapStaleVM(id, reported) == nil || !isTracked(id) {
 		t.Fatal("reaped the VM a start still running was answered with")
 	}
 	release()
@@ -89,6 +90,14 @@ func TestStaleReapSparesAVMAStartWasJustAnsweredWith(t *testing.T) {
 	}
 }
 
+// atTheKill runs wait as a hypervisor is about to be signalled.
+func atTheKill(t *testing.T, wait func()) {
+	t.Helper()
+	old := signalCH
+	signalCH = func(p *os.Process, sig syscall.Signal) error { wait(); return old(p, sig) }
+	t.Cleanup(func() { signalCH = old })
+}
+
 // A start that comes once the kill has begun boots only after the reap is done
 // with the jail and the volumes.
 func TestAStartDuringTheStaleReapBootsAfterIt(t *testing.T) {
@@ -97,10 +106,11 @@ func TestAStartDuringTheStaleReapBootsAfterIt(t *testing.T) {
 	calls := recordingVold(t, id, "vm_fence_after")
 	noteTeardownSandbox(t, id)
 	recordVolReports(t)
-	cmd := startProcessGroup(t)
 	killing, exit := make(chan struct{}), make(chan struct{})
-	withReapTimings(t, 10*time.Second, 10*time.Second, func(p *os.Process) { close(killing); <-exit; _, _ = p.Wait() })
-	track(t, id, &vmEntry{cmd: cmd, jailDir: filepath.Join(dataRoot, "vms", id)})
+	told := sync.OnceFunc(func() { close(killing) })
+	atTheKill(t, func() { told(); <-exit })
+	jail := vmJail(t, id)
+	track(t, id, &vmEntry{cmd: startFakeCH(t, jail, withVCPU), jailDir: jail})
 
 	volReapStaleVM(id, beat()[id])
 	<-killing
@@ -144,9 +154,10 @@ func TestTheHeartbeatWaitsForNoStaleReap(t *testing.T) {
 	ids := []string{"sbx_beat_first", "sbx_beat_second"}
 	for name, slow := range map[string]func(t *testing.T, wait func()){
 		"a VM that does not end": func(t *testing.T, wait func()) {
-			withReapTimings(t, 10*time.Second, 10*time.Second, func(p *os.Process) { wait(); _, _ = p.Wait() })
+			atTheKill(t, wait)
 			for _, id := range ids {
-				track(t, id, &vmEntry{cmd: startProcessGroup(t), jailDir: filepath.Join(dataRoot, "vms", id)})
+				jail := vmJail(t, id)
+				track(t, id, &vmEntry{cmd: startFakeCH(t, jail, withVCPU), jailDir: jail})
 			}
 		},
 		"a volume daemon that does not answer": func(t *testing.T, wait func()) {
