@@ -417,7 +417,7 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 	}
 	buildPGMu.Unlock()
 	if inBuildVM != nil {
-		roots = []int{inBuildVM.init}
+		roots = inBuildVM.started()
 	}
 	var s buildResSample
 	seen := map[int]bool{}
@@ -431,9 +431,6 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 				continue
 			}
 			seen[pid] = true
-			if inBuildVM != nil && inBuildVM.notBuild[pid] {
-				continue
-			}
 			if cpu, ok := readCPUJiffies(pid); ok {
 				s.cpuJiffies += cpu
 				s.ok = true
