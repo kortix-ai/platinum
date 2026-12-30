@@ -216,6 +216,7 @@ State: `running → migrating → starting → running` (migration.ts).
 | `PT_CH_UID_PER_VM` | off | host-agent: `1` runs every cloud-hypervisor as its own uid from `1610612736:65536` (gid = uid), its jail `0700` and owned by it, restore sources read through per-uid ACL entries; layered on the two above, unset falls back to them for the next launch; needs `infra/scripts/ensure-ch-uid-range.sh`; a host offers GPUs only with it; see `ch_pervm_uid.go` |
 | `PT_BUILD_USERNS` | off | host-agent: `1` runs `template-from-docker.sh`'s package-install chroot in its own user and PID namespace (`--userns`); needs `infra/scripts/ensure-build-userns.sh`; see `build_userns.go` |
 | `PT_BUILD_ROOTLESS` | off | host-agent: `1` runs spec, context and git builds' `podman build` rootless as `pt-builder` (`infra/scripts/pt-builder-podman.sh`, wrapper `--rootless`); needs `infra/scripts/ensure-build-rootless.sh`; see `build_rootless.go` |
+| `PT_BUILD_VM` | off | host-agent: `1` runs every template build in a VM made for it, and no other way; the first such host switches its region; see `build_vm_room.go` and `docs/runbooks/build-vms.md` |
 | `EDGE_HMAC_SECRET` / `EDGE_HINT_SECRET` / `AUTO_RESUME_MS` | — / — / 30000 | edge |
 | `PT_SIG_PRIVATE_KEY` / `PT_SIG_REQUIRED` / `PT_SIG_RETIRED_KEYS` | — / prod=1 | snapshot signing |
 | `PT_ADMIN_IP_ALLOWLIST` / `PT_SIGNUP_MODE` | — / open | auth |
