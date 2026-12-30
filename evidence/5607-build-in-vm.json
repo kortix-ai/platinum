@@ -2,14 +2,14 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "build-in-vm",
   "pr": 5607,
-  "commit": "500d941c329d4687eb5108474eddaa2d837e3127",
-  "claim": "On a host with PT_BUILD_VM=1 every template build runs in a VM of its own: 11 of 11 live runs, each with a sandbox that has what the build made and no VM left; hosts without it build as before.",
+  "commit": "49ccb4b12adbec97cd78bbc1555e6d72c1221acb",
+  "claim": "On a host with PT_BUILD_VM=1 every template build runs in a VM of its own: 13 of 13 live runs, each with a sandbox that has what the build made and no VM left; hosts without it build as before.",
   "metrics": [
     {
       "name": "builds whose step ran in a build VM, per run of the live check",
       "unit": "builds",
       "after": 1,
-      "n": 11,
+      "n": 13,
       "where": "local",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check template.build_in_vm --cost light on a single-server install whose host is a VM of 24 GB with PT_BUILD_VM=1: built_in_vm"
     },
@@ -24,8 +24,8 @@
     {
       "name": "time from a restart of the host agent to vmBuildV 1 in the control plane, a VM having done a small build's work",
       "unit": "s",
-      "after": 7.0,
-      "n": 2,
+      "after": 7.1,
+      "n": 3,
       "where": "local",
       "source": "hosts.metadata read every 0.3 s on a single-server install whose host is a VM of 24 GB with PT_BUILD_VM=1; the VM itself took 4.5 s. With /dev/kvm taken from the VMs it was 0 within 5.4 s of the next build, and 1 again 48 s after it was given back"
     },
@@ -111,7 +111,7 @@
       "command": "go test -race ./cmd/host-agent -run 'BuildVM|VMs|HostSays|OwnSteps|ACancelEnds|HalfMade|WholeResult|InTheGuest|ObjectStore'",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "15 changes that each take one of the parts out again (only what the build started counts in the VM, its containers do too, progress of the host's own steps, a download that stands still, vmBuildV before a VM was tried, vmBuildV after one failed, a cancel of the tools disk and of its copy, a result cut short or with an error, leftovers, a build without an object store): each fails its test"
+      "without_change": "19 changes that each take one of the parts out again (only what the build started counts in the VM, its containers do too, progress of the host's own steps, a download that stands still, vmBuildV before a VM was tried, vmBuildV after one failed, a cancel of the tools disk and of its copy, a result cut short or with an error, leftovers, a build without an object store): each fails its test"
     },
     {
       "id": "apps/api/src/buildVmHosts.int.test.ts: a heartbeat moves what the host can do, and one without it leaves the region switched",
@@ -119,15 +119,15 @@
       "command": "cd apps/api && bun test src/buildVmHosts.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the heartbeat's vmBuildV not stored no host is found after it says 1: expected the host, received null"
+      "without_change": "with the heartbeat's vmBuildV not stored no host is found after it says 1. With the key looked up before the write, the late heartbeat of an agent that was replaced puts it back: expected false, received true"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "500d941c329d4687eb5108474eddaa2d837e3127",
+      "commit": "49ccb4b12adbec97cd78bbc1555e6d72c1221acb",
       "result": "pass",
-      "detail": "template.build_in_vm passed 2 of 2 times with this commit and 9 of 9 times with earlier ones on a single-server install whose host builds in VMs, with a sandbox of its template each time, and was skipped on one whose host does not.",
+      "detail": "template.build_in_vm passed 2 of 2 times with this commit and 11 of 11 times with earlier ones on a single-server install whose host builds in VMs, with a sandbox of its template each time, and was skipped on one whose host does not.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check template.build_in_vm --cost light"
     }
   ],
