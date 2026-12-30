@@ -28,13 +28,20 @@ export const draftOf = (a: App): SettingsDraft => ({
   run: { port: String(a.port ?? ''), health: a.healthPath === null ? '' : a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas) },
 });
 
+/** What of an app is asked for with these edits: its health path over HTTP, and a port, which its address needs too. */
+export const asksFor = (d: SettingsDraft): { http: boolean; port: boolean } => {
+  const open = d.access.mode !== 'none', http = !d.health.trim() && (open || !!d.run.health.trim());
+  return { http, port: open || http };
+};
+
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
  *  The rest does not: the API applies the name, the paths a push has to touch, the number of VMs, sleeping and who can open it to the running app as it is. */
 export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
   const was = draftOf(a), body: Record<string, unknown> = {};
   if (!fromFolder(a.source) && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
   const num = (key: keyof RuntimeForm, to: string) => { if (d.run[key] !== was.run[key] && d.run[key] !== '') body[to] = Number(d.run[key]); };
-  num('port', 'port'); num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
+  if (asksFor(d).port) num('port', 'port');
+  num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
   if (d.run.health.trim() !== was.run.health) body.health_path = !d.run.health.trim() && d.access.mode === 'none' ? null : healthPath(d.run.health);
   if (d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
   if (a.ports !== undefined && JSON.stringify(d.extra) !== JSON.stringify(was.extra)) body.ports = portsValue(d.extra);
@@ -64,13 +71,13 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
     const begun = next.volumes.length !== volumeRows(next.from.volumes).length || (next.access.secret !== null && !!next.from.has_access_secret);
     form.edit(begun || Object.keys(settingsPatch(next.from, next).body).length ? next : null);
   };
-  const { body, deploys } = settingsPatch(d.from, d);
+  const { body, deploys } = settingsPatch(d.from, d), asks = asksFor(d);
   // A static site's files are served with no VM: nothing listens, sleeps, mounts a volume or runs a command.
   const isGit = app.source?.kind === 'git', hasVm = app.source?.kind !== 'static';
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || (hasVm && app.ports !== undefined ? extraPortProblem(d.extra, d.run.port, app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || cmdProblem('health', d.health) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source ? sourceProblem(d.source) : null) || (asks.port ? portProblem(d.run.port) : null) || (hasVm && app.ports !== undefined ? extraPortProblem(d.extra, d.run.port, app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || cmdProblem('health', d.health) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
@@ -110,8 +117,8 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
       {app.deploy_hook !== undefined && <DeployHook app={app} change={send} />}
-      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} noPath={d.access.mode === 'none' ? 'None: its program runs' : undefined} usual={usualSize(app)} onChange={(p) => change({ run: { ...d.run, ...p } })} />
-        {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
+      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} port={asks.port} noPath={d.access.mode === 'none' ? 'None: its program runs' : undefined} pathHelp={d.access.mode === 'none' && asks.http ? 'Leave it empty if the app answers no HTTP.' : undefined} usual={usualSize(app)} onChange={(p) => change({ run: { ...d.run, ...p } })} />
+        {asks.http && app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
       {hasVm && app.ports !== undefined && <section><h2 className="ap-h">Extra port</h2>
         <PortFields app={app} value={d.extra} onChange={(extra) => change({ extra })} /></section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
@@ -231,14 +238,14 @@ const MAX_VMS = 10;
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
-/** `asked` false: nothing opens the app, so it needs neither a port nor a path. `noPath`: what a blank path means, when that is not `/`.
+/** `asked` false: nothing opens the app, so it needs neither a port nor a path; `port` false: no port. `noPath`: what a blank path means, when that is not `/`.
  *  `anyPort`: it may be left to the Dockerfile. `usual`: what a field that is not set stands for, shown in it. */
-export function RuntimeFields({ form, onChange, asked = true, noPath = '/', anyPort = false, usual = {} }: { form: RuntimeForm; asked?: boolean; noPath?: string; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; usual?: { cpu?: string; ram?: string; disk?: string } }) {
+export function RuntimeFields({ form, onChange, asked = true, port = true, noPath = '/', pathHelp, anyPort = false, usual = {} }: { form: RuntimeForm; asked?: boolean; port?: boolean; noPath?: string; pathHelp?: string; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; usual?: { cpu?: string; ram?: string; disk?: string } }) {
   return (
     <>
-      {asked && <div className="ap-two ap-two-even">
-        <Field label="Port" error={(anyPort && !form.port ? null : portProblem(form.port)) ?? undefined}><Input value={form.port} placeholder={anyPort ? 'From the Dockerfile' : undefined} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
-        <Field label="Health path"><Input value={form.health} placeholder={noPath} spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
+      {asked && <div className={port ? 'ap-two ap-two-even' : undefined}>
+        {port && <Field label="Port" error={(anyPort && !form.port ? null : portProblem(form.port)) ?? undefined}><Input value={form.port} placeholder={anyPort ? 'From the Dockerfile' : undefined} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>}
+        <Field label="Health path" help={pathHelp}><Input value={form.health} placeholder={noPath} spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
       </div>}
       <div className={form.vms !== undefined ? 'ap-three ap-four' : 'ap-three'}>
         <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
