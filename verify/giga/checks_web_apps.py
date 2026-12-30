@@ -22,6 +22,7 @@ MARKERS = (
     " vCPU (default)",
     "No watched file changed",
     "ap-three ap-four",  # the number of VMs, beside the size
+    "Create deploy hook",
     "Release command",
     "Start command",
     '"Use port "',
