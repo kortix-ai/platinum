@@ -1,0 +1,97 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "quiet-volume-save",
+ "pr": 5639,
+ "commit": "0525c125dd0c978271f98223af161ad309fece56",
+ "claim": "A one-file save on a quiet volume lands in 34 ms, not 26.1 s, while eight writers of two other volumes wait 26 s for their merges.",
+ "metrics": [
+  {
+   "name": "one-file save, plan to commit, while eight writers of two other volumes wait 26 s for their merges, median",
+   "unit": "ms",
+   "before": 26076,
+   "after": 34,
+   "n": 3,
+   "where": "local",
+   "window": "2026-12-30",
+   "source": "bun test of a measuring copy of apps/api/src/vol/quietVolumeSave.int.test.ts that holds the other volumes' merges for 26 s; origin/main fb514d34d and this head, alternating"
+  },
+  {
+   "name": "commit call of a one-file save on a 1,200-file block volume, no other load, p50",
+   "unit": "ms",
+   "before": 155,
+   "n": 20,
+   "where": "dev",
+   "window": "2026-12-30, Dev at 0dd14b012",
+   "source": "slots.ts: POST /v1/volumes/:v/files/upload, PUT the block, POST the commit, timed at the client, no load volumes"
+  },
+  {
+   "name": "commit call of the same save while four other volumes take 24 writes at a time, p50",
+   "unit": "ms",
+   "before": 522,
+   "n": 20,
+   "where": "dev",
+   "window": "2026-12-30, Dev at 0dd14b012",
+   "source": "slots.ts with 4 load volumes x 6 writers of PUT /v1/volumes/:v/files/content; plan p50 68 ms and block PUT p50 50 ms in the same run"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/vol/quietVolumeSave.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/quietVolumeSave.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main fb514d34d both tests fail: the quiet volume's commit had not answered after 5 s (received null), with eight writers waiting for merges and with eight held at the gateway."
+  },
+  {
+   "id": "apps/api/src/vol/writeSlots.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/vol/writeSlots.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "withoutClassSlot does not exist on main, so the three new tests throw a TypeError; the six tests that main has pass on both."
+  },
+  {
+   "id": "verify/giga/checks_volume_quiet_save.py::volume.quiet_save",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check volume.quiet_save",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "0525c125dd0c978271f98223af161ad309fece56",
+   "detail": "The body of volume.quiet_save run twice against Development, which ran main without this change: 16 of 16 saves landed on the head in 226-420 ms beside 98 writes of two other volumes. It proves the check, not the change.",
+   "source": "a driver that calls checks_volume_quiet_save.quiet_save with this run's own volume names, 2026-12-30 19:02 UTC",
+   "result": "pass"
+  },
+  {
+   "kind": "ci",
+   "commit": "41692aaa47fa09f2f6e97b33f13586634c2e671b",
+   "detail": "apps/api: 173 volume integration files, 0 failed, on Postgres 16 with both migration lanes; tsc --noEmit exits 0.",
+   "source": "apps/api/scripts/test-files.sh in the PR worktree, before the push",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the save on Development with this change",
+   "why": "Development runs main; the same slots.ts run is repeated after the merge deploys there"
+  },
+  {
+   "what": "how often this wait delays a save on Production",
+   "why": "no Production log access in this session; the slots= time in the new [perf] lines shows it once released"
+  },
+  {
+   "what": "pre-prod gate on this head",
+   "why": "not run by hand; the gate runs at release on the candidate, with volume.quiet_save"
+  }
+ ],
+ "rollback": "Revert this PR. No migration, no setting.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/issues/5633",
+  "https://github.com/kortix-ai/platinum/pull/5636"
+ ]
+}
