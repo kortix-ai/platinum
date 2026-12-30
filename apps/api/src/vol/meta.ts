@@ -360,7 +360,7 @@ export function storedHolds(stored: Uint8Array, sha: string): boolean {
   try { return sha256(decodeEnvelope(stored)) === sha; } catch { return false; }
 }
 
-export type HeldCheck = { checked: number; passed: number; lost: number; healed: number; dropped: number; retried: number; pruned: number };
+export type HeldCheck = { checked: number; passed: number; lost: number; healed: number; dropped: number; retried: number; pruned: number; pruneStatements: number };
 
 type DueRow = {
   commit_id: string; volume_id: string; org_id: string; kind: MetaKind; sha: string; checks: number; flushed_at: Date | string;
@@ -387,7 +387,7 @@ type DueRow = {
  * undo them).
  */
 export async function verifyHeldMeta(o: { limit?: number; parallel?: number; maxBytes?: number; pruneBatch?: number; prunePauseMs?: number } = {}): Promise<HeldCheck> {
-  const out: HeldCheck = { checked: 0, passed: 0, lost: 0, healed: 0, dropped: 0, retried: 0, pruned: 0 };
+  const out: HeldCheck = { checked: 0, passed: 0, lost: 0, healed: 0, dropped: 0, retried: 0, pruned: 0, pruneStatements: 0 };
   const s3 = volS3();
   if (!s3) return out;
   const rows = await db.execute(sql`
@@ -470,7 +470,9 @@ export async function verifyHeldMeta(o: { limit?: number; parallel?: number; max
       objects: lostRows.slice(0, 20).map((x) => `${x.r.org_id}/${x.r.kind}/${x.r.sha}${x.healed ? '' : ' (NOT restored)'}`),
     });
   }
-  out.pruned += await pruneHeldMetaOverCap(o.maxBytes ?? META_HOLD_MAX_BYTES, o.maxBytes !== undefined, o.pruneBatch, o.prunePauseMs);
+  const prune = await pruneHeldMetaOverCap(o.maxBytes ?? META_HOLD_MAX_BYTES, o.maxBytes !== undefined, o.pruneBatch, o.prunePauseMs);
+  out.pruned += prune.dropped;
+  out.pruneStatements += prune.statements;
   return out;
 }
 
@@ -504,12 +506,12 @@ const PRUNE_PAUSE_MS = 200;
  * time with a pause between, each delete checking again that its row still
  * qualifies (a check may have found it lost meanwhile).
  */
-async function pruneHeldMetaOverCap(maxBytes: number, force = false, batch = PRUNE_BATCH, pauseMs = PRUNE_PAUSE_MS): Promise<number> {
-  if (!force && Date.now() - lastSizeCheck < SIZE_CHECK_MS) return 0;
+async function pruneHeldMetaOverCap(maxBytes: number, force = false, batch = PRUNE_BATCH, pauseMs = PRUNE_PAUSE_MS): Promise<{ dropped: number; statements: number }> {
+  if (!force && Date.now() - lastSizeCheck < SIZE_CHECK_MS) return { dropped: 0, statements: 0 };
   lastSizeCheck = Date.now();
   const [size] = await db.execute(sql`SELECT COALESCE(sum(pg_column_size(body)), 0)::bigint AS b FROM volume_commit_meta`) as unknown as Array<{ b: string | number }>;
   const bytes = Number(size?.b ?? 0);
-  if (bytes <= maxBytes) return 0;
+  if (bytes <= maxBytes) return { dropped: 0, statements: 0 };
   const keys = await db.execute(sql`
     SELECT commit_id, kind, sha FROM volume_commit_meta
      WHERE flushed_at IS NOT NULL AND checks >= 1 AND lost_at IS NULL
@@ -529,5 +531,5 @@ async function pruneHeldMetaOverCap(maxBytes: number, force = false, batch = PRU
     dropped += gone.length;
   }
   captureMessage('volume held metadata past its ceiling', 'warning', { alertKey: 'vol_meta_hold_over_cap', bytes, maxBytes, dropped, statements });
-  return dropped;
+  return { dropped, statements };
 }

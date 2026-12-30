@@ -214,7 +214,7 @@ dbTest('past the ceiling the oldest checked bodies go first; one never checked s
   expect((await rows(fresh)).length).toBe(2);
 });
 
-dbTest('past the ceiling the prune drops rows in small statements, oldest first, until none is left to drop', async () => {
+dbTest('past the ceiling the prune drops checked rows in small statements, not one big one', async () => {
   const old = [await heldCommit('8'), await heldCommit('9'), await heldCommit('a')];
   for (const [i, h] of old.entries()) {
     await meta.flushCommitMeta({ id: h.commitId, volumeId: h.volumeId, orgId });
@@ -222,9 +222,10 @@ dbTest('past the ceiling the prune drops rows in small statements, oldest first,
   }
   const fresh = await heldCommit('b');
   await meta.flushCommitMeta({ id: fresh.commitId, volumeId: fresh.volumeId, orgId });
-  // One row a statement: the loop, not one big statement, drops all six checked rows (two kinds each).
+  // One row a statement: six checked rows (two kinds each) take at least six deletes, each dropping one.
   const r = await meta.verifyHeldMeta({ maxBytes: 1, pruneBatch: 1, prunePauseMs: 0 });
   expect(r.pruned).toBeGreaterThanOrEqual(6);
+  expect(r.pruneStatements).toBe(r.pruned);
   for (const h of old) expect((await rows(h)).length).toBe(0);
   expect((await rows(fresh)).length).toBe(2);
 });
