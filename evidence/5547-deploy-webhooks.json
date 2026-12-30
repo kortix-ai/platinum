@@ -31,7 +31,15 @@
    "command": "cd apps/api && bun test src/apps/deployWebhooks.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with the call right after the switch taken out, 3 of its 4 tests fail: a rollback that went live is not told, nor is the deploy of an app without an address, and one that could not be written down is not tried again. With the rule for an app without an address taken out, 1 of 4 fails: the call names an address that nobody can reach"
+   "without_change": "with the call right after the switch taken out, 3 of its 4 tests fail: a rollback that went live is not told, nor is the deploy of an app without an address, and one that could not be written down is not tried again. With the rule for an app without an address taken out, 1 of 4 fails: the call names an address that nobody can reach. With the second try taken out, 1 of 4 fails"
+  },
+  {
+   "id": "apps/api/src/webhookEmitter.subs.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/webhookEmitter.subs.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the rule in enabledSubscriptions taken out, 1 of its 5 tests fails: a list read before a webhook was made is kept, and the webhook is not in it"
   }
  ],
  "eval": [
