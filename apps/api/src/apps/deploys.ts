@@ -413,7 +413,7 @@ async function supersedeQueued(tx: Tx, appId: string): Promise<void> {
   const waiting = await tx.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), eq(appDeployments.status, 'queued')));
   // run_at stays due: the worker gives back whatever the row holds.
   for (const d of waiting) {
-    await tx.update(appDeployments).set({ status: 'superseded', ...finish(d, 'skipped'), runAt: sql`now()` })
+    await tx.update(appDeployments).set({ status: 'superseded', ...finish(d, 'skipped'), errorMessage: null, runAt: sql`now()` })
       .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'queued')));
   }
 }
