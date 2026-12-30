@@ -296,7 +296,7 @@ func TestACancelEndsTheMakingOfTheTools(t *testing.T) {
 	hostForBuildVMs(t)
 	buildVMChecked.ok.Store(true)
 	made := filepath.Join(dataRoot, "started")
-	mksquashfs(t, "touch "+made+"; sleep 60")
+	mksquashfs(t, "touch "+made+"; sleep 30")
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		for {
@@ -330,6 +330,39 @@ func TestACancelEndsTheMakingOfTheTools(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(jail, "build-tools.ro.raw")); string(b) != "disk\n" {
 		t.Errorf("the VM's tools are %q", b)
+	}
+}
+
+// endsAfter is a context that ends once it was looked at so often.
+type endsAfter struct {
+	context.Context
+	looks int
+}
+
+func (c *endsAfter) Err() error {
+	if c.looks--; c.looks < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestACancelEndsACopy(t *testing.T) {
+	from, to := filepath.Join(t.TempDir(), "from"), filepath.Join(t.TempDir(), "to")
+	if err := newDisk(from, 100<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFileTo(&endsAfter{context.Background(), 1}, from, to, 0o600); err == nil {
+		t.Error("the copy went on to its end")
+	}
+	if st, err := os.Stat(to); err != nil || st.Size() >= 100<<20 {
+		t.Errorf("%v, %v", st, err)
+	}
+	to += "-whole"
+	if err := copyFileTo(context.Background(), from, to, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(to); err != nil || st.Size() != 100<<20 {
+		t.Errorf("%v, %v", st, err)
 	}
 }
 
