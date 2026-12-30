@@ -90,11 +90,12 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
     ? await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id })
     : await reserveStoredBytes(vol, adding, { hostId: gw.id, commitId, baseCommitId: base.id, baseImageSha: base.imageSha });
   const tPrep = Date.now() - t0;
+  const slotsBefore = writeSlotWaitMs();
   let res: MutationResult;
   // An upload's commit is built already (commitUpload): `run` only hands it over.
   try { res = await (preset ? run(base, commitId) : withoutClassSlot(() => run(base, commitId))); }
   catch (e) { await finishIntent(intent.intentId, 'released').catch(() => {}); throw volumeFull(vol, e, adding); }
-  const tRun = Date.now() - t0;
+  const tRun = Date.now() - t0, reslot = writeSlotWaitMs() - slotsBefore;
   const out = (r: Partial<CommitResultApi>): CommitResultApi & { extra: MutationResult } => ({
     commit_id: r.commit_id ?? commitId, outcome: r.outcome ?? 'fast', head_commit_id: r.head_commit_id ?? base.id,
     overwritten: r.overwritten ?? [], skipped: r.skipped ?? [], overwritten_count: r.overwritten_count ?? 0,
@@ -133,14 +134,14 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
   }
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
   const overwrittenCount = Math.max(overwritten.length, Number(res.overwrittenCount ?? 0));
-  console.log(`[perf] vol mutate ${vol.id} ${sub.outcome} prep=${tPrep}ms gateway=${tRun - tPrep}ms submit=${Date.now() - t0 - tRun}ms total=${Date.now() - t0}ms slots=${writeSlotWaitMs()}ms ${commitId}`);
+  console.log(`[perf] vol mutate ${vol.id} ${sub.outcome} prep=${tPrep}ms gateway=${tRun - tPrep - reslot}ms submit=${Date.now() - t0 - tRun}ms total=${Date.now() - t0}ms slots=${writeSlotWaitMs()}ms ${commitId}`);
   const record = sub.record ?? null;
   if (sub.outcome !== 'queued' || !sub.mergeJobId) {
     return { result: out({ commit_id: sub.commitId, outcome: sub.outcome, head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount }), record };
   }
   const { mergeJobId } = sub, tMerge = Date.now();
-  const merged = await withoutClassSlot(() => awaitMerge(vol.id, mergeJobId, sub.commitId, MERGE_WAIT_MS))
-    .finally(() => console.log(`[perf] vol merge wait ${vol.id} ${sub.commitId} ${Date.now() - tMerge}ms`));
+  const merged = await withoutClassSlot(() => awaitMerge(vol.id, mergeJobId, sub.commitId, MERGE_WAIT_MS)
+    .finally(() => console.log(`[perf] vol merge wait ${vol.id} ${sub.commitId} ${Date.now() - tMerge}ms`)));
   // What this request replaced on purpose (overwrite) stays in the answer
   // next to what its merge replaced.
   return { result: out(merged
@@ -908,11 +909,11 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     }
   }
   let built: MutationResult;
-  const tBuild = Date.now();
+  const tBuild = Date.now(), slots = writeSlotWaitMs();
   try {
     built = await withoutClassSlot(() => gatewayCall(vol, 'POST', `uploads/${encodeURIComponent(uploadId)}/commit`, {
       json: {}, write: true, timeoutMs: UPLOAD_COMMIT_TIMEOUT_MS, hostId: it?.hostId,
-    })).finally(() => console.log(`[perf] vol upload build ${vol.id} ${it?.commitId ?? uploadId} check=${tBuild - t0}ms gateway=${Date.now() - tBuild}ms slots=${writeSlotWaitMs()}ms`));
+    }).finally(() => console.log(`[perf] vol upload build ${vol.id} ${it?.commitId ?? uploadId} slots=${slots}ms check=${tBuild - t0}ms gateway=${Date.now() - tBuild}ms`)));
   } catch (e) {
     // Another commit call of this upload built its commit while this one
     // waited for the volume's lock on the gateway: once that call has

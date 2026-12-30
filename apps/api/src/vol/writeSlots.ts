@@ -56,12 +56,13 @@ const globalCap = () => {
 const classes = { api: new Gate(globalCap), host: new Gate(globalCap) };
 const classOf = (key: string) => (key.startsWith('host:') ? classes.host : classes.api);
 
-type Slot = { cls: Gate; held: boolean; waitedMs: number };
-const slotHere = new AsyncLocalStorage<Slot>();
+type Slot = { cls: Gate; held: boolean; done: boolean; waitedMs: number };
+const slotHere = new AsyncLocalStorage<Slot | undefined>();
 
 async function takeClass(slot: Slot): Promise<void> {
   const t0 = Date.now();
   await slot.cls.acquire();
+  if (slot.done) return slot.cls.release();   // its writer ended while this waited
   slot.held = true;
   slot.waitedMs += Date.now() - t0;
 }
@@ -72,14 +73,14 @@ export async function withVolumeWriteSlot<T>(volumeId: string, fn: () => Promise
   if (!gate) { gate = new Gate(() => PER_VOLUME); perVolume.set(volumeId, gate); }
   const t0 = Date.now();
   await gate.acquire();
-  const slot: Slot = { cls: classOf(volumeId), held: false, waitedMs: Date.now() - t0 };
+  const slot: Slot = { cls: classOf(volumeId), held: false, done: false, waitedMs: Date.now() - t0 };
   try {
     await takeClass(slot);
     try {
       return await slotHere.run(slot, fn);
     } finally {
-      slot.held = false;   // work left running after `fn` has no slot to give up
-      slot.cls.release();
+      slot.done = true;
+      if (slot.held) slot.cls.release();
     }
   } finally {
     gate.release();
@@ -90,16 +91,19 @@ export async function withVolumeWriteSlot<T>(volumeId: string, fn: () => Promise
 /**
  * Run `fn`, a wait that holds no database connection, without the caller's
  * class slot, and take one again before returning. Outside a slot, just `fn`.
+ * One writer's calls may nest but not overlap: the one that returned first
+ * would go on without a slot, past the cap.
  */
 export async function withoutClassSlot<T>(fn: () => Promise<T>): Promise<T> {
   const slot = slotHere.getStore();
-  if (!slot?.held) return fn();
+  if (!slot || slot.done) return fn();
+  if (!slot.held) throw new Error('withoutClassSlot: calls of one writer overlap');
   slot.held = false;
   slot.cls.release();
   try {
-    return await fn();
+    return await slotHere.run(undefined, fn);
   } finally {
-    await takeClass(slot);
+    if (!slot.done) await takeClass(slot);
   }
 }
 

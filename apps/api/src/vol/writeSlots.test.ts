@@ -91,6 +91,44 @@ describe('the process-wide class cap (limits.vol_write_global_slots)', () => {
     expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });
   });
 
+  test('one writer\'s waits may nest but not overlap, and none of it moves the count', async () => {
+    const { volumeWriteClassState, withoutClassSlot } = await import('./writeSlots');
+    const idle = { held: 0, waiting: 0 };
+    await withVolumeWriteSlot('vol_nest', async () => {
+      expect(await withoutClassSlot(() => withoutClassSlot(async () => volumeWriteClassState().api))).toEqual(idle);
+      expect(volumeWriteClassState().api).toEqual({ held: 1, waiting: 0 });
+    });
+    // The second call is refused; the writer ends while its first still waits.
+    const g = gate();
+    let first!: Promise<string>;
+    await expect(withVolumeWriteSlot('vol_overlap', () => Promise.all([
+      first = withoutClassSlot(async () => { await g.p; return 'late'; }),
+      withoutClassSlot(async () => 'second'),
+    ]))).rejects.toThrow('overlap');
+    expect(volumeWriteClassState().api).toEqual(idle);
+    g.open();
+    expect(await first).toBe('late');
+    expect(volumeWriteClassState().api).toEqual(idle);
+  });
+
+  test('the wait to take the slot again is counted as a slot wait', async () => {
+    const { volumeWriteClassState, withoutClassSlot, writeSlotWaitMs } = await import('./writeSlots');
+    const wait = gate(), full = gate();
+    const writer = withVolumeWriteSlot('vol_timed', async () => {
+      await withoutClassSlot(() => wait.p);
+      return writeSlotWaitMs();
+    });
+    await Bun.sleep(5);
+    const others = Array.from({ length: 8 }, (_, i) => withVolumeWriteSlot(`vol_fill_${i}`, () => full.p));
+    await Bun.sleep(5);
+    wait.open();
+    await Bun.sleep(60);
+    expect(volumeWriteClassState().api).toEqual({ held: 8, waiting: 1 });
+    full.open();
+    expect(await writer).toBeGreaterThanOrEqual(50);
+    await Promise.all(others);
+  });
+
   test('host submits have their own class: a full /v1 class never blocks them', async () => {
     const { volumeWriteClassState } = await import('./writeSlots');
     const g = gate();
