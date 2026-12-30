@@ -516,9 +516,11 @@ function abruptEdge(says: Uint8Array, after = 0) {
   return { url: `ws://127.0.0.1:${e.port}/`, has: has.promise };
 }
 
-/** From now on each half of the kernel's table of connections comes `ms` late. */
-function lateTable(ms: number) {
-  const late = spyOn(files, 'readFile').mockImplementation((async (path: string) => { const rows = readFileSync(path, 'latin1'); await Bun.sleep(ms); return rows; }) as unknown as typeof files.readFile);
+/** From now on each half of the kernel's table of connections comes `ms` late. `fresh`: it says how things are by then, not how they
+ *  were when it was asked. */
+function lateTable(ms: number, fresh = false) {
+  const read = (path: string) => readFileSync(path, 'latin1');
+  const late = spyOn(files, 'readFile').mockImplementation((async (path: string) => { const rows = fresh ? '' : read(path); await Bun.sleep(ms); return rows || read(path); }) as unknown as typeof files.readFile);
   cleanups.push(() => late.mockRestore());
 }
 
@@ -558,6 +560,26 @@ for (const [much, size, table, took = '0.4 s, '] of [
     expect([stalled().length, ing.stats().connections]).toEqual([1, 0]);
   }, 20_000);
 }
+
+test.skipIf(process.platform !== 'linux')('a client that takes so little at a time that only the kernel knows of it is not let go. Once it takes nothing it is', async () => {
+  // It reads nothing at all, but the kernel's table says a little less each time.
+  let asked = 0, takes = true;
+  const table = spyOn(files, 'readFile').mockImplementation((async (path: string) => {
+    if (takes && path.endsWith('tcp')) asked++;
+    return readFileSync(path, 'latin1').replace(/^( *\d+: \S+ \S+ \S+ )([0-9A-F]{8})/gm, (_, row, left) => row + Math.max(0, parseInt(left, 16) - 1_000 * asked).toString(16).toUpperCase().padStart(8, '0'));
+  }) as unknown as typeof files.readFile);
+  cleanups.push(() => table.mockRestore());
+  const log: string[] = [], publicPort = await freePort(), stalled = () => log.filter((l) => l.includes('took nothing'));
+  const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(pattern(1 << 20)).url, undefined, undefined, undefined, { stalledMs: 100, log: (l) => log.push(l) });
+  await ing.refresh();
+  slowLinkSendBuffer(publicPort);
+  await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { open(s) { ciReceiveBuffer(s); s.pause(); }, data() {} } });
+  await until('the kernel was asked ten times', () => asked >= 10 || stalled().length > 0);
+  expect([stalled(), ing.stats().connections]).toEqual([[], 1]);
+  takes = false;
+  await until('it is let go', () => ing.stats().connections === 0);
+  expect(stalled()).toEqual([expect.stringMatching(/ took nothing for 0\.1 s, \d+ bytes not delivered$/)]);
+});
 
 test('a client that had stopped reading and has taken everything since is not let go, however quiet its connection is', async () => {
   const publicPort = await freePort(), log: string[] = []; let got = 0;
@@ -684,7 +706,7 @@ test('a client that had just sent a lot and says one more word when its guest ha
 });
 
 test.skipIf(process.platform !== 'linux')('a client that answers while it reads a long answer gets all of it and a normal end, however late the kernel says what is left', async () => {
-  lateTable(300);
+  lateTable(300, true);   // the client has read everything by then
   const answer = pattern(1 << 20), publicPort = await freePort(), heard: Uint8Array[] = []; let saw = '';
   await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(answer).url).refresh();
   slowLinkSendBuffer(publicPort);   // so the last words of the guest wait in the control plane
