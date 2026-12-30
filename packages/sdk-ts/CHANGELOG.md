@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- `health_cmd` on `apps.create` and `apps.update`: a command that says whether the app is well, in place of its health path. With
+  neither (`health_path: null`) it is well while its program runs. `port` is optional with `access_mode: 'none'`.
 - `access_mode: 'none'` on `apps.create` and `apps.update`: the app has no address, for a worker, a bot or a database. Its `url`
   is then an empty string.
 - `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.

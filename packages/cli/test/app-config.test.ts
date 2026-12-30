@@ -43,6 +43,8 @@ test('the file reads as the flags it stands for, and its variables whole', () =>
       volume: ['uploads:/data', 'assets:/srv/assets:ro:subdir=/img'], 'sleep-after': '15', access: 'password' },
     env: { LOG_LEVEL: 'info', LIST: 'a,b=c', EMPTY: '' },
   });
+  toml('access = "none"\nhealth_cmd = "pg_isready -q"\nhealth_path = "none"\n');
+  expect(readAppFile(dir).args).toEqual({ access: 'none', 'health-cmd': 'pg_isready -q', 'health-path': 'none' });
   rmSync(join(dir, 'platinum.toml'));
   expect(readAppFile(dir)).toMatchObject({ args: {}, env: {} });
   toml('\ufeff');

@@ -56,7 +56,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   build_failed: 'the build failed: read its build log with app_logs and the deployment_id',
   release_failed: 'its release command failed: read the build log with app_logs and the deployment_id',
   boot_failed: 'the release was built but its VM did not boot',
-  health_failed: 'the app did not answer its health path in time: check port and health_path, then its build log',
+  health_failed: 'the app did not pass its health check: check port and health_path, or health_cmd, or that its program keeps running, then its build log',
   quota: 'a quota was reached',
   cancelled: 'the release was cancelled',
   internal: 'the platform failed the release: deploy again',
@@ -476,6 +476,7 @@ const portsSchema = firstIssue(z.record(z.string(), z.number().int().min(1).max(
 const NOT_YET = {
   start_cmd: "start_cmd is not available yet on this API: the app starts with its image's own command",
   ports: 'ports is not available yet on this API: the app answers on its main port',
+  health_cmd: 'health_cmd is not available yet on this API: the app is asked for its health_path',
 } as const;
 type NotYet = keyof typeof NOT_YET;
 const LATER = Object.keys(NOT_YET) as NotYet[];
@@ -492,7 +493,7 @@ const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
   'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths', 'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes',
-  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'ports',
+  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
 const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret']);
@@ -559,7 +560,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   const lines = [
     `${a.id}  ${a.slug}${a.name ? ` (${a.name})` : ''}  state=${a.state} health=${a.health}`,
     `url: ${urlLine(a)}`,
-    `source: ${sourceLine(a.source)}  port=${a.port} health_path=${a.healthPath}`,
+    `source: ${sourceLine(a.source)}  port=${a.port} health_path=${a.healthPath ?? 'none'}`,
     `size: ${a.size === null ? 'none: a static site has no VM' : `cpu=${sizeWord(a.cpu, a.size?.cpu)} ram_mb=${sizeWord(a.ramMb, a.size?.ram_mb)} disk_gb=${sizeWord(a.diskGb, a.size?.disk_gb)} replicas=${a.replicas ?? 1}`}${a.region ? ` region=${a.region}` : ''}`,
   ];
   lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
@@ -567,6 +568,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   lines.push(`volumes: ${namesLine(mountNames(a))}`);
   lines.push(`release_cmd: ${a.release_cmd ? JSON.stringify(a.release_cmd) : 'none'}`);
   lines.push(`start_cmd: ${a.start_cmd ? JSON.stringify(a.start_cmd) : "the image's own"}`);
+  lines.push(`health_cmd: ${a.health_cmd ? JSON.stringify(a.health_cmd) : a.healthPath === null ? 'none: well while its program runs' : 'none'}`);
   lines.push(`ports: ${namesLine(Object.entries(a.ports ?? {}).map(([name, port]) => `${name}=${port}${a.port_urls?.[name] ? ` at ${a.port_urls[name]}` : ''}`))}`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
@@ -611,13 +613,13 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command, other ports and its latest releases.",
+    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release, start and health command, other ports and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
     try {
       const got = await client.apps.get(app_id);
-      const a = { ...got, healthPath: scrubLogText(got.healthPath ?? ''), release_cmd: got.release_cmd?.map(scrubLogText) ?? null, start_cmd: got.start_cmd?.map(scrubLogText) ?? null };
+      const a = { ...got, healthPath: got.healthPath === null ? null : scrubLogText(got.healthPath ?? ''), health_cmd: got.health_cmd?.map(scrubLogText) ?? null, release_cmd: got.release_cmd?.map(scrubLogText) ?? null, start_cmd: got.start_cmd?.map(scrubLogText) ?? null };
       const deployments = recentDeployments(a, 10);
       const rt = envKeys(a.runtime_env), bt = envKeys(a.build_env);
       const lines = [...appLines(a, rt, bt), '--- releases ---', ...(deployments.length ? deployments.map(deploymentLine) : ['(none)'])];
@@ -630,8 +632,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath, size: a.size ?? null, replicas: a.replicas ?? 1,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by, watch_paths: a.watch_paths ?? [], skipped_push: skippedPush(a), deploy_hook: a.deploy_hook ?? null,
-        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, ports: a.ports ?? {}, port_urls: a.port_urls ?? {}, runtime_env: rt, build_env: bt, deployments,
-      }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'volumes']);
+        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, health_cmd: a.health_cmd, ports: a.ports ?? {}, port_urls: a.port_urls ?? {}, runtime_env: rt, build_env: bt, deployments,
+      }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'health_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
       return data?.volumes && Object.keys(data.volumes).length < mounts.length ? { ...r, structuredContent: { ...data, volumes_cut: true } } : r;
     } catch (e) { return errResult(e, app_id); }
@@ -846,7 +848,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
   if (can('manage')) server.registerTool('app_deploy', {
     title: 'Create or deploy app',
     description:
-      'Without app_id: CREATE an app (slug required, and port unless its source is a git repository) and deploy its source; it bills while it runs. '
+      'Without app_id: CREATE an app (slug required, and port unless its source is a git repository or access_mode is none) and deploy its source; it bills while it runs. '
       + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, replicas, "
       + 'sleep_after_minutes, access_mode, access_secret, auto_deploy or watch_paths it is an EDIT: nothing is deployed or started. A '
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
@@ -860,8 +862,10 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         .describe('New app only: its URL is <slug>.<apps domain>.'),
       name: z.string().max(128).optional(),
       source: sourceSchema.optional(),
-      port: z.number().int().min(1).max(65535).optional().describe('The port the app serves HTTP on. A new app from a git repository can leave it out: the one its Dockerfile exposes, else 3000.'),
-      health_path: z.string().min(1).max(512).optional(),
+      port: z.number().int().min(1).max(65535).optional().describe('The port the app serves HTTP on. A new app from a git repository can leave it out: the one its Dockerfile exposes, else 3000. Nor does one with access_mode none need it.'),
+      health_path: z.string().min(1).max(512).nullable().optional().describe('Must answer 2xx or 3xx (default /). null: not asked over HTTP; without a health_cmd the app is well while its program runs.'),
+      health_cmd: releaseCmdSchema.optional().describe('A command run in the app to see whether it is well, in place of health_path (pg_isready for a database): '
+        + 'the program and its arguments, not a shell line; it must exit 0 within 5 s. app_get masks credentials in it, so do not send that back. null: none.'),
       health_allow_auth: z.boolean().optional().describe('Let the health path answer 401 or 403 too.'),
       auto_deploy: z.boolean().optional().describe("Deploy on a push to the source's branch (default true)."),
       watch_paths: z.array(z.string().min(1).max(200)).max(20).optional()
@@ -898,7 +902,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     try {
       const wait = { waitForLive: a.wait };
       if (!a.app_id) {
-        if (!a.slug || (a.port === undefined && a.source?.kind !== 'git')) throw refuse('a new app needs slug and port; only one from a git repository can leave port out (or pass app_id to deploy an existing one)');
+        if (!a.slug || (a.port === undefined && a.source?.kind !== 'git' && a.access_mode !== 'none')) throw refuse('a new app needs slug and port; only one from a git repository, or with access_mode none, can leave port out (or pass app_id to deploy an existing one)');
         const spec: AppCreateOptions = { slug: a.slug, ...(a.port === undefined ? {} : { port: a.port }) };
         for (const k of ['region', 'build_env', ...SETTINGS] as const) {
           if (a[k] !== undefined) (spec as unknown as Record<string, unknown>)[k] = a[k];

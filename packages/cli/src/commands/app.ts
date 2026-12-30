@@ -109,7 +109,8 @@ const ENV_FILE_ARGS = {
   plain: { type: 'string', repeatable: true, description: 'The variables of --env-file that are no secrets, "K,K2": their values can be read again. Repeatable' },
 } as const;
 const RUNTIME_ARGS = {
-  'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
+  'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx. none: well while its program runs, as for an app without a port' },
+  'health-cmd': { type: 'string', description: 'Command run with sh -c in the app to see whether it is well, in place of the health path, e.g. "pg_isready -q"; it must exit 0 within 5 s' },
   env: { type: 'string', repeatable: true, description: 'Runtime env "K=V,K2=V2". Repeatable' },
   secret: { type: 'string', repeatable: true, description: 'Runtime secrets "K=V,K2=V2" (never shown again). Repeatable' },
   ...ENV_FILE_ARGS,
@@ -124,7 +125,7 @@ const RUNTIME_ARGS = {
 } as const;
 
 /** Settings that came later, and what an API from before one does not support. */
-const LATER = [['release_cmd', 'release commands'], ['start_cmd', 'start commands'], ['ports', 'an extra port']] as const;
+const LATER = [['release_cmd', 'release commands'], ['start_cmd', 'start commands'], ['ports', 'an extra port'], ['health_cmd', 'health commands']] as const;
 /** The address of each port beside the main one. */
 const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null | undefined): void => {
   for (const [name, url] of Object.entries(app?.port_urls ?? {})) note(ctx, `  ${name}: ${url}`);
@@ -136,7 +137,7 @@ const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null |
  * An app with an access rule or a setting of LATER is created empty, and `source`
  * is not even called before the answer shows it: an API from before one ignores it,
  * and would put the app online for anyone, without its migration, running something
- * else, or without its other address. An app whose first release could not be queued is deleted
+ * else, without its other address, or restart it for want of an answer over HTTP. An app whose first release could not be queued is deleted
  * again; it never ran.
  *
  * One with no port is made in one request: only a server that knows all of these takes it.
@@ -172,14 +173,14 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     slug: { type: 'positional', required: true, description: 'DNS label (lowercase, hyphens)' },
     ...SOURCE_ARGS,
-    port: { type: 'string', description: 'Port the app listens on (0.0.0.0). With --repo it can be left out: the EXPOSE of its Dockerfile, else 3000' },
+    port: { type: 'string', description: 'Port the app listens on (0.0.0.0). With --repo it can be left out: the EXPOSE of its Dockerfile, else 3000. An app with --access none needs none' },
     ...WATCH_ARG, ...RUNTIME_ARGS, region: { type: 'string' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
-    if (args.port === undefined && source.kind !== 'git') throw new CliError('which port does the app listen on?', 'give --port 80; only an app from a repository can leave it out');
+    if (args.port === undefined && source.kind !== 'git' && args.access !== 'none') throw new CliError('which port does the app listen on?', 'give --port 80; only an app from a repository can leave it out, or one that nobody opens: --access none');
     if (args['watch-path'] && !args.repo) throw new CliError('--watch-path goes with --repo: only an app from a repository is deployed by a push');
     const fromFile = envFileOf(args), { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args, {}, fromFile) });
     const r = await createApp(ctx, settings, async () => from);
@@ -191,7 +192,7 @@ const create = defineCommand({
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'env-file', 'plain', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'health-cmd', 'env', 'secret', 'env-file', 'plain', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
 
 /** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
  *  there is told before anything is uploaded. */
@@ -209,7 +210,7 @@ async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts>
 }
 
 /** Options that configure a process: a static site runs none. */
-const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env-file', 'plain', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume'] as const;
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'health-cmd', 'env-file', 'plain', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume'] as const;
 /** The API asks an app for a port until it has a source that needs none. */
 const UNUSED_PORT = 80;
 /** What an app deploys from, for a refusal to replace it. */
@@ -259,14 +260,16 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
       delete settings.access_secret;
     }
   }
-  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile ?? '', Object.values((settings.ports ?? {}) as Record<string, number>));
-  if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', dockerfile === null ? 'give --port 3000' : 'give --port 3000, or add EXPOSE to the Dockerfile');
+  // Nobody opens it, so what it exposes is not taken for a port that answers HTTP: a database exposes one too.
+  const noPort = settings.access_mode === 'none' && !args.static;
+  const port = args.static ? UNUSED_PORT : noPort ? undefined : exposedPort(dockerfile ?? '', Object.values((settings.ports ?? {}) as Record<string, number>));
+  if (!app && !args.port && port === undefined && !noPort) throw new CliError('which port does the app listen on?', dockerfile === null ? 'give --port 3000' : 'give --port 3000, or add EXPOSE to the Dockerfile');
   if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
   // All that will be sent; of an app that exists, what differs is.
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', ports: 'extra-port', source: 'dockerfile' };
-  const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', health_cmd: 'health-cmd', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', ports: 'extra-port', source: 'dockerfile' };
+  const body = checkSettings(app ? { ...settings, source: from } : { slug, ...(port === undefined ? {} : { port }), ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
   // One that is named and one that is not differ even when both are `Dockerfile`: only the second may be missing.
@@ -308,14 +311,14 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, extra_port, health_path, cpu, ram (MB), replicas, region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, extra_port, health_path, health_cmd, cpu, ram (MB), replicas, region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
       + 'With --static its files are served as they are, with no VM. '
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
   args: {
     ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder (with a Dockerfile or without, or --static), or an app id' }, ...SOURCE_ARGS,
     app: { type: 'string', description: `Folder only: the app to deploy to (default: the name in ${APP_FILE}, else the folder's); created if there is none` },
-    port: { type: 'string', description: 'Folder only: port the app listens on (default for a new app: the Dockerfile\'s EXPOSE)' },
+    port: { type: 'string', description: 'Folder only: port the app listens on (default for a new app: the Dockerfile\'s EXPOSE; none is needed with --access none)' },
     static: { type: 'boolean', description: 'Folder only: serve its files as a static site, with no Dockerfile and no VM' },
     spa: { type: 'boolean', description: 'With --static: a path with no file answers with index.html (single-page apps)' },
     ...RUNTIME_ARGS, ...WAIT_ARG,
@@ -367,7 +370,9 @@ const env = defineCommand({
 const SET_ARGS = {
   name: { type: 'string', empty: true, description: 'Display name ("" clears it)' },
   port: { type: 'string', description: 'Port the app listens on' },
-  'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
+  'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx. none: well while its program runs' },
+  'health-cmd': RUNTIME_ARGS['health-cmd'],
+  'clear-health-cmd': { type: 'boolean', description: 'Ask the health path again, or whether the program runs if it has none' },
   ...REPLICAS_ARG, ...SLEEP_ARG,
   'watch-path': { ...WATCH_ARG['watch-path'], description: 'A folder or file, from the top of the app\'s repository, that a push has to change to be deployed. Repeatable (at most 20); replaces every one the app has' },
   'clear-watch-paths': { type: 'boolean', description: 'Deploy on every push again' },
@@ -383,7 +388,7 @@ const SET_ARGS = {
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, health command, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
@@ -391,8 +396,10 @@ const set = defineCommand({
     if (args['release-cmd'] !== undefined && args['clear-release-cmd']) throw new CliError('--release-cmd and --clear-release-cmd: give one');
     if (args['start-cmd'] !== undefined && args['clear-start-cmd']) throw new CliError('--start-cmd and --clear-start-cmd: give one');
     if (args['extra-port'] !== undefined && args['clear-extra-port']) throw new CliError('--extra-port and --clear-extra-port: give one');
+    if (args['health-cmd'] !== undefined && args['clear-health-cmd']) throw new CliError('--health-cmd and --clear-health-cmd: give one');
     const body: Record<string, unknown> = checkSettings({
       ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}),
+      ...(args['clear-health-cmd'] ? { health_cmd: null } : {}),
     });
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     // Asked first: one from before one of these would save the rest of the edit, and deploy it without.
