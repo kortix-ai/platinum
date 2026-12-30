@@ -30,19 +30,19 @@ import { isPureRead } from './readOnlyRetry';
 // connection failure like any other, and it is what trips the breaker for the
 // calls behind it.
 //
-// THE DEADLINE CANCELS WHAT IT GIVES UP ON. It used to reject the caller and leave
-// the statement running: withReadOnlyRetry (inside this wrapper) went on retrying
-// a CONNECT_TIMEOUT, and a later attempt ran the write after the caller had been
-// answered "retry". Reproduced against a real Postgres behind a proxy that
-// blackholed new connections for 2.3 s, with a 1.5 s deadline: the caller got
-// CONNECT_TIMEOUT at 1,504 ms and the row was in the table afterwards. Since
-// #5590 every drizzle `... RETURNING` write meets the deadline too. So on the
-// deadline the call is cancelled (readOnlyRetry.ts: no other attempt, the
-// attempt in flight cancelled in the driver), and the caller is told what is
-// known: a statement no connection had taken, or a read, is the retryable
-// CONNECT_TIMEOUT it always was; a write or transaction a connection had taken
-// may have been applied before the cancel reached it, and says so
-// (DB_OUTCOME_UNKNOWN, apiOnError.ts: 500 outcome_unknown, never "retry").
+// THE DEADLINE STOPS WHAT WAS NOT SENT, AND SAYS WHAT IS KNOWN. It used to reject
+// the caller and leave the call running: withReadOnlyRetry (inside this wrapper)
+// went on retrying a CONNECT_TIMEOUT, and a later attempt ran the write after the
+// caller had been answered "retry". Reproduced against a real Postgres behind a
+// proxy that blackholed new connections for 2.3 s, with a 1.5 s deadline: the
+// caller got CONNECT_TIMEOUT at 1,504 ms and the row was in the table afterwards.
+// Since #5590 every drizzle `... RETURNING` write meets the deadline too. So on
+// the deadline no other attempt starts and an attempt no connection has taken is
+// dropped (readOnlyRetry.ts ptCancelUnsent), and the caller is told what is known:
+// a statement that was not sent, or a read, is the retryable CONNECT_TIMEOUT it
+// always was; a write or transaction a connection had taken may be applied, and
+// says so (DB_OUTCOME_UNKNOWN, apiOnError.ts: 500 outcome_unknown, never
+// "retry"). That one is left to finish.
 const CALL_TIMEOUT_MS = Math.max(1_000, parseInt(process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS ?? '10000') || 10_000);
 const OPEN_MS = 5_000;        // first cooldown
 const MAX_OPEN_MS = 30_000;   // cap after repeated failures
@@ -203,6 +203,18 @@ function maybeSent(q: any): boolean {
   return true;
 }
 
+/**
+ * Stop what the deadline gave up on, unless it was sent: readOnlyRetry's
+ * ptCancelUnsent() (no other attempt; an attempt no connection has taken is
+ * dropped), else a bare postgres.js query no connection has taken. A statement
+ * that was sent is left to finish: cancelling it would turn a slow success into
+ * a rollback, after its caller was told the outcome is unknown.
+ */
+function cancelUnsent(q: any, sent: boolean): void {
+  if (typeof q?.ptCancelUnsent === 'function') return q.ptCancelUnsent();
+  if (!sent && typeof q?.cancel === 'function') q.cancel()?.catch?.(() => {});
+}
+
 /** The deadline's error: retryable CONNECT_TIMEOUT, or DB_OUTCOME_UNKNOWN for a write that may have been applied. */
 function deadlineError(label: string, unknown: boolean): Error {
   if (!unknown) {
@@ -254,9 +266,9 @@ export function withCircuitBreaker<T extends object>(
     const withDeadline = (p: any) => new Promise<any>((resolve, reject) => {
       const t = setTimeout(() => {
         // Read before cancelling: a cancel can move the query on.
-        const unknown = !read && maybeSent(p);
-        try { const c = p.cancel?.(); c?.catch?.(() => {}); } catch { /* the deadline answers either way */ }
-        reject(deadlineError(label, unknown));
+        const sent = maybeSent(p);
+        try { cancelUnsent(p, sent); } catch { /* the deadline answers either way */ }
+        reject(deadlineError(label, !read && sent));
       }, CALL_TIMEOUT_MS);
       (t as any).unref?.();
       p.then(

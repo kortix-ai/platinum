@@ -248,10 +248,10 @@ describe('global database circuit breaker', () => {
     });
   });
 
-  // #5590 review: the deadline rejected the caller and left the statement running, so a write
+  // #5590 review: the deadline rejected the caller and left the call running, so a write
   // retried after a CONNECT_TIMEOUT inside withReadOnlyRetry ran after its caller had been told
-  // to retry. The deadline now cancels the call and says what is known about it.
-  test('the deadline cancels the call: not sent or a read is CONNECT_TIMEOUT, a sent write or transaction is DB_OUTCOME_UNKNOWN', async () => {
+  // to retry. The deadline now stops what was not sent and says what is known about the call.
+  test('the deadline stops the call: not sent or a read is CONNECT_TIMEOUT, a sent write or transaction is DB_OUTCOME_UNKNOWN', async () => {
     const prev = process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS;
     process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS = '1000';
     const mod = await import(`./breaker?cancel=${Date.now()}`);
@@ -260,12 +260,13 @@ describe('global database circuit breaker', () => {
       const hanging = (name: string, sent: boolean) => ({
         then: (_ok: any, _err: any) => new Promise(() => {}),
         values() { return this; },
-        cancel() { cancels.push(name); },
+        cancel() { throw new Error('a retrying query is stopped through ptCancelUnsent, never cancel()'); },
+        ptCancelUnsent() { cancels.push(name); },
         ptSent: () => sent,
       });
       const fn: any = (strings: any) => hanging(String(strings.raw[0]).trim(), true);
       fn.unsafe = (text: string, _p?: unknown, sent = text.includes('sent')) => hanging(text, sent);
-      fn.begin = (_cb: unknown) => Object.assign(new Promise(() => {}), { cancel: () => cancels.push('tx'), ptSent: () => true });
+      fn.begin = (_cb: unknown) => Object.assign(new Promise(() => {}), { ptCancelUnsent: () => cancels.push('tx'), ptSent: () => true });
       const { client, state } = mod.withCircuitBreaker(fn, 'global database');
       const fail = (p: PromiseLike<unknown>) => Promise.resolve(p).then(() => null, (e: any) => e);
       const [notSent, sentWrite, sentRead, tagged, tx] = await Promise.all([
@@ -288,6 +289,31 @@ describe('global database circuit breaker', () => {
         'select id from t -- sent', 'tx', 'update t set x = 1'].sort());
       expect(state().consecutiveFailures).toBe(5);                   // every deadline still counts for the breaker
       expect(state().open).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS;
+      else process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS = prev;
+    }
+  });
+
+  test('a bare postgres.js query: the deadline cancels it only when no connection had taken it', async () => {
+    const prev = process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS;
+    process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS = '1000';
+    const mod = await import(`./breaker?bare=${Date.now()}`);
+    try {
+      const cancelled: string[] = [];
+      const bare = (name: string, state: object | null) => ({
+        state,
+        then: (_ok: any, _err: any) => new Promise(() => {}),
+        cancel() { cancelled.push(name); return Promise.resolve(); },
+      });
+      const fn: any = () => null;
+      fn.unsafe = (text: string) => bare(text, text.startsWith('queued') ? null : { pid: 1, secret: 2 });
+      const { client } = mod.withCircuitBreaker(fn, 'global database');
+      const fail = (p: PromiseLike<unknown>) => Promise.resolve(p).then(() => null, (e: any) => e);
+      const [queued, running] = await Promise.all([fail((client as any).unsafe('queued insert')), fail((client as any).unsafe('running insert'))]);
+      expect(queued.code).toBe('CONNECT_TIMEOUT');
+      expect(running.code).toBe('DB_OUTCOME_UNKNOWN');
+      expect(cancelled).toEqual(['queued insert']);   // a sent statement is left to finish
     } finally {
       if (prev === undefined) delete process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS;
       else process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS = prev;

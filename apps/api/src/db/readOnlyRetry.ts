@@ -516,12 +516,15 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
 
   const q: any = new RetryingQuery((res, rej) => { resolve = res; reject = rej; });
   let started = false;
-  // CANCEL. The global database's breaker (db/breaker.ts) stops waiting after
-  // its call deadline and cancels the statement: no other attempt starts, and
-  // the attempt in flight is cancelled in the driver (postgres.js drops a query
-  // no connection has taken; for one a connection took, it sends a
-  // CancelRequest). Without it, an attempt retried after a CONNECT_TIMEOUT ran
-  // a write after its caller had been answered "retry" (#5590 review).
+  // CANCEL WHAT WAS NOT SENT. The global database's breaker (db/breaker.ts)
+  // stops waiting after its call deadline. Then no other attempt starts, and an
+  // attempt no connection has taken yet is dropped in the driver (postgres.js
+  // removes it from the pool's queue, or, when it was opening a connection,
+  // never runs it and hands the connection to the pool). An attempt a connection
+  // has taken is left to finish: it may already be running, and a CancelRequest
+  // would turn a slow success into a rollback after its caller was told the
+  // outcome is unknown. Without this, an attempt retried after a CONNECT_TIMEOUT
+  // ran a write after its caller had been answered "retry" (#5590 review).
   let cancelled = false;
   const inFlight = new Set<any>();
   q.start = () => {
@@ -550,10 +553,10 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
   // .execute() means "start now, await later" — it must drive the SAME retrying
   // path, not a second query alongside it.
   q.execute = () => (q.start(), q);
-  q.cancel = () => {
+  q.cancel = () => live?.cancel?.();
+  q.ptCancelUnsent = () => {
     cancelled = true;
-    for (const x of inFlight) x.cancel?.();
-    return live?.cancel?.();
+    for (const x of inFlight) if (x?.state == null) x.cancel?.();
   };
   // Whether an attempt in flight was taken by a connection (postgres.js sets
   // `state` when a connection executes it), so it may have reached the server.
@@ -729,14 +732,16 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T, opts: { hedge?:
             return fn(declared ? watched : watchFirstStatement(watched, () => { readOnly = true; }), ...a);
           };
           const call = () => {
+            // Cancelled during a retry's backoff: no other BEGIN.
+            if (cancelled) throw cancelledError();
             entered = false;
             readOnly = declared;
             return (target as any).begin(...args.slice(0, -1), body);
           };
           const p: any = retrying(call, () => (readOnly ? 'read-only transaction' : 'transaction'),
             () => readOnly || !entered, () => !entered, () => cancelled);
-          // A body that started may still commit: cancel cannot stop it.
-          p.cancel = () => { cancelled = true; };
+          // A body that started may still commit: this cannot stop it.
+          p.ptCancelUnsent = () => { cancelled = true; };
           p.ptSent = () => entered;
           return p;
         };
