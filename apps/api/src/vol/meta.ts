@@ -492,6 +492,19 @@ const PRUNE_MAX_ROWS = 20_000;
  */
 const PRUNE_BATCH = 500;
 const PRUNE_PAUSE_MS = 200;
+/**
+ * The pause after a delete is at least as long as that delete took (up to
+ * PRUNE_PAUSE_MAX_MS), so the prune holds the database at most half the
+ * time however slow it is. A fixed 200 ms after a 1 s delete is 83 % of the
+ * single vCPU and its disk for the whole pass: prod 2026-12-30 at 18-19Z took
+ * in ~2.7 GiB an hour of bodies, about 13,000 rows past the ceiling every
+ * 10 minutes, 26 deletes in a row.
+ */
+export const PRUNE_PAUSE_MAX_MS = 5_000;
+export function prunePauseMs(pauseMs: number, lastDeleteMs: number): number {
+  if (pauseMs <= 0) return 0;
+  return Math.max(pauseMs, Math.min(Math.max(0, lastDeleteMs), PRUNE_PAUSE_MAX_MS));
+}
 
 /**
  * Past the ceiling, drop the oldest bodies that passed at least one check,
@@ -519,17 +532,22 @@ async function pruneHeldMetaOverCap(maxBytes: number, force = false, batch = PRU
   const step = Math.max(1, batch);
   let dropped = 0;
   let statements = 0;
+  let lastMs = 0;
+  let slowestMs = 0;
   for (let i = 0; i < keys.length; i += step) {
-    if (statements++ && pauseMs > 0) await new Promise((r) => setTimeout(r, pauseMs));
+    if (statements++ && pauseMs > 0) await new Promise((r) => setTimeout(r, prunePauseMs(pauseMs, lastMs)));
     const part = keys.slice(i, i + step);
+    const t0 = Date.now();
     const gone = await db.execute(sql`
       DELETE FROM volume_commit_meta m
        USING unnest(${sql.param(part.map((k) => k.commit_id))}::text[], ${sql.param(part.map((k) => k.kind))}::text[], ${sql.param(part.map((k) => k.sha))}::text[]) AS d(commit_id, kind, sha)
        WHERE m.commit_id = d.commit_id AND m.kind = d.kind AND m.sha = d.sha
          AND m.flushed_at IS NOT NULL AND m.checks >= 1 AND m.lost_at IS NULL
       RETURNING 1`) as unknown as unknown[];
+    lastMs = Date.now() - t0;
+    slowestMs = Math.max(slowestMs, lastMs);
     dropped += gone.length;
   }
-  captureMessage('volume held metadata past its ceiling', 'warning', { alertKey: 'vol_meta_hold_over_cap', bytes, maxBytes, dropped, statements });
+  captureMessage('volume held metadata past its ceiling', 'warning', { alertKey: 'vol_meta_hold_over_cap', bytes, maxBytes, dropped, statements, slowestMs });
   return { dropped, statements };
 }
