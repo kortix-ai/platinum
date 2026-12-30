@@ -1932,6 +1932,7 @@ export type {
   GitConnection, GitConnectionList, GitRepository,
   AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView, AppPreviews, AppPullRequest,
   AppAlert, AppAlertEvent, AppAlertKind, AppAlertOptions, AppAlerts,
+  AppLogTarget, AppLogTargetCreateOptions, AppLogTargetUpdateOptions, AppLogTargetTest,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export { SandboxAgents, AgentRun } from './agent-runs.js';

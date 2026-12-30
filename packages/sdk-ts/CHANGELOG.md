@@ -18,6 +18,8 @@
   back to its default (`reset`).
 - `apps.domains.update(id, domainId, { redirect_to })` sends visitors of one hostname of an app to another, `null` ends it;
   `apps.domains.list` shows it.
+- `apps.logTargets`: send the log lines of your apps, or of one, to a service of yours (`create`, `update`, `delete`), see how that
+  goes (`list`), and send one line now (`test`). The address and the headers can hold a token, so no answer has them.
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
 - `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.
