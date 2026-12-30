@@ -236,3 +236,148 @@ func TestCutByAnotherWhileASaveHasNoAnswer(t *testing.T) {
 		}
 	}
 }
+
+// A write that reaches the end of the file is uploaded ahead, with the rest of its
+// piece as the cache has it. If an earlier save is settled only then, the other
+// sandbox's bytes in that piece are in the version, not in the upload: a save under
+// a lease, which names whole pieces, does not name the upload.
+func TestUploadAheadOfALateAnswer(t *testing.T) {
+	for _, first := range []int64{3000, 2*cs + 3000} { // the save without an answer: in another piece, in the same
+		for _, refused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("first save at %d, refused %v", first, refused), func(t *testing.T) {
+				tr := newTruth(t, true)
+				if _, err := tr.run([]step{
+					{who: 1, do: "write", n: 3*cs + 5000},
+					{who: 1, do: "save"},
+					{do: "read", n: 1 << 30},
+					{do: "write", off: first, n: 60},
+					{do: "save", failAt: 1, refused: refused},
+					{who: 1, do: "write", off: 2 * cs, n: 100},
+					{who: 1, do: "save"},
+					{do: "write", off: 3*cs - 50, n: 5050},
+					{do: "lease"},
+					{do: "save"},
+				}); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+}
+
+// A truncate makes the file longer, and the answer to its save is lost. The other
+// sandbox cuts the file before the next save here. That one asks for the end of its
+// own bytes, not for the length of the truncate again: this would undo the cut.
+func TestALengthIsAskedForOnce(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for _, n := range []int64{2*cs + 20, 2*cs + 700, 3 * cs} { // the last piece longer, one more
+			for _, refused := range []bool{false, true} {
+				t.Run(fmt.Sprintf("whole chunks %v, made %d long, refused %v", whole, n, refused), func(t *testing.T) {
+					tr := newTruth(t, false)
+					for _, w := range tr.w {
+						w.c.noMerge.Store(whole)
+					}
+					for k := range 4 { // the last save: goes through, or fails at its k-th request
+						if _, err := tr.run([]step{
+							{who: 1, do: "write", n: 2*cs + 10},
+							{who: 1, do: "save"},
+							{do: "truncate", n: n},
+							{do: "save", failAt: 1, refused: refused},
+							{who: 1, do: "truncate", n: cs + 50},
+							{who: 1, do: "save"},
+							{do: "write", off: cs + 70, n: 60},
+							{do: "save", failAt: k, refused: true},
+						}); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// While a save has no answer the other sandbox makes the file longer, and this one
+// writes to the end that it knows. That is a part of the last piece now: the rest
+// of it is the other sandbox's.
+func TestLastPieceGrowsWhileASaveHasNoAnswer(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for _, end := range []int64{cs + 100, 3*cs + 5000} { // the other makes the last piece longer, or more of them
+			for _, refused := range []bool{false, true} {
+				t.Run(fmt.Sprintf("whole chunks %v, made %d long, refused %v", whole, end, refused), func(t *testing.T) {
+					tr := newTruth(t, false)
+					for _, w := range tr.w {
+						w.c.noMerge.Store(whole)
+					}
+					for k := range 4 { // the last save: goes through, or fails at its k-th request
+						if _, err := tr.run([]step{
+							{who: 1, do: "write", n: cs + 50},
+							{who: 1, do: "save"},
+							{do: "write", off: 700, n: 60},
+							{do: "save", failAt: 1, refused: refused},
+							{who: 1, do: "write", off: 3000, n: end - 3000},
+							{who: 1, do: "save"},
+							{do: "write", off: cs - 50, n: 100},
+							{do: "save", failAt: k, refused: true},
+							{do: "read", n: 1 << 30},
+						}); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// A program makes the file longer, and another sandbox's version is that long
+// already: the save has nothing to do. The next one does not ask for that length
+// again, which would undo a cut that comes between.
+func TestALengthThatWasThereIsForgotten(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for _, n := range []int64{3000, cs + 50} { // one piece, two
+			tr := newTruth(t, false)
+			for _, w := range tr.w {
+				w.c.noMerge.Store(whole)
+			}
+			if _, err := tr.run([]step{
+				{do: "truncate", n: n},
+				{who: 1, do: "write", off: n, n: 200},
+				{who: 1, do: "save"},
+				{do: "save"},
+				{do: "write", off: 2950, n: 20},
+				{who: 1, do: "truncate", n: n / 2},
+				{who: 1, do: "save"},
+				{do: "save"},
+			}); err != nil {
+				t.Errorf("whole chunks %v, %d long: %v", whole, n, err)
+			}
+		}
+	}
+}
+
+// Appended bytes fill a piece up, which is uploaded ahead. The service places them
+// in the version of another sandbox, which has cut the file. A later write leaves a
+// gap over the same place: it is zeros, and does not name that upload.
+func TestUploadAheadOfAnAppendPlacedElsewhere(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for _, more := range []bool{false, true} { // appended while the first is under way
+			tr := newTruth(t, false)
+			for _, w := range tr.w {
+				w.c.noMerge.Store(whole)
+			}
+			if _, err := tr.run([]step{
+				{do: "write", n: 2*cs - 600},
+				{do: "save"},
+				{who: 1, do: "truncate", n: 0},
+				{who: 1, do: "save"},
+				{do: "append", n: 5000},
+				{do: "save", more: more},
+				{do: "write", off: 3*cs + 700, n: 4300},
+				{do: "save"},
+			}); err != nil {
+				t.Errorf("whole chunks %v, more %v: %v", whole, more, err)
+			}
+		}
+	}
+}

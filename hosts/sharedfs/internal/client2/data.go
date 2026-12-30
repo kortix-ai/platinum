@@ -355,9 +355,7 @@ func (fd *fileData) markLost() {
 
 func (fd *fileData) markLostLocked() {
 	fd.lost = true
-	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
-	fd.locked = nil
-	fd.appendOnly, fd.appendBuf = false, nil
+	fd.nothingUnsaved()
 	fd.noDoubt()
 	if fd.opens == 0 {
 		fd.dropCache()
@@ -498,7 +496,20 @@ func (fd *fileData) ensureCurrent() error {
 	return fd.ensureShas()
 }
 
+// nothingUnsaved: the file is what the version is, or what was written is given
+// up. All that says what is unsaved goes together: a part of it that stays, like
+// an upload made ahead or a length asked for, gets into a later save. fd.mu held.
+func (fd *fileData) nothingUnsaved() {
+	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
+	fd.unfilled, fd.wlast, fd.pre = nil, nil, nil
+	fd.sizeDirty, fd.cut, fd.grown, fd.fullNext = false, 0, 0, false
+	fd.appendOnly, fd.appendBuf = false, nil
+	fd.locked, fd.mtime = nil, 0
+}
+
+// adopt makes the file version in, with nothing unsaved. fd.mu held.
 func (fd *fileData) adopt(in *wire2.Inode) error {
+	fd.nothingUnsaved()
 	if fd.f == nil && !fd.onDisk && in.Size > 0 && in.Size <= wire2.InlineMax {
 		fd.smallRead = true // its bytes never touch the local disk (memfile.go)
 	}
@@ -1062,11 +1073,8 @@ func (fd *fileData) writeLockedL(data []byte, off int64, counted, lazy bool) (in
 	if end > fd.size {
 		fd.size = end
 	}
-	if len(later) > 0 && fd.unfilled == nil {
-		fd.unfilled = map[int]bool{}
-	}
 	for _, i := range later {
-		fd.unfilled[i] = true
+		fd.unfill(i)
 	}
 	for i := i0; i <= i1; i++ {
 		if fd.unfilled[i] && fd.spanFull(i) {
@@ -1453,10 +1461,6 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) {
 	c := fd.c
 	rest := append([]byte(nil), fd.appendBuf[min(alen, len(fd.appendBuf)):]...)
 	// our ranges were placed by metad, maybe elsewhere: none is ours now
-	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
-	fd.locked = nil
-	fd.appendOnly, fd.appendBuf = false, nil
-	fd.mtime = 0
 	if err := fd.adopt(r.Inode); err != nil {
 		// committed: the round's callers get 0. The local copy is not
 		// metad's version; bytes appended since stay pending, and the next
@@ -1501,10 +1505,7 @@ func (fd *fileData) layPending(rest []byte, lazy bool) {
 // whoever needs the file before (ensureCurrent) lays it on the current
 // version first. fd.mu held.
 func (fd *fileData) keepPending(rest []byte) {
-	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
-	fd.locked = nil
-	fd.appendOnly, fd.appendBuf = false, nil
-	fd.mtime = 0
+	fd.nothingUnsaved()
 	if len(rest) > 0 {
 		fd.appendOnly, fd.appendBuf = true, rest
 		fd.sizeDirty, fd.cut = true, 0
@@ -1688,9 +1689,6 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 	if size > in.Size && in.Size%cs != 0 {
 		theirs-- // their last one goes on with zeros
 	}
-	if fd.unfilled == nil {
-		fd.unfilled = map[int]bool{}
-	}
 	if fd.holes == nil {
 		fd.holes = map[int]bool{}
 	}
@@ -1700,8 +1698,7 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 		switch {
 		case int64(i)*cs < size && fd.dirty[i] && !fd.holes[i]:
 			if !fd.spanFull(i) && !(fd.shasKnown && same(i)) {
-				fd.unfilled[i] = true
-				delete(fd.pre, i) // its write-behind upload holds the bytes before
+				fd.unfill(i)
 			}
 			continue
 		case i < theirs || int64(i)*cs >= size:
@@ -1710,7 +1707,8 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 			delete(fd.holes, i)
 			delete(fd.unfilled, i)
 		default:
-			fd.dirty[i], fd.holes[i], fd.unfilled[i] = true, true, true
+			fd.dirty[i], fd.holes[i] = true, true
+			fd.unfill(i)
 		}
 		delete(fd.spans, i)
 		delete(fd.pre, i)
@@ -1718,6 +1716,9 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 	fd.nbase, fd.ver, fd.baseInline = in.NChunks, in.Ver, in.NChunks == 0
 	fd.shas, fd.leaves, fd.shasKnown = shas, leaves, true
 	fd.oldShas, fd.oldLeaves, fd.known = nil, nil, nil
+	if !fd.isDirty() { // its version has all that we asked for, zeros and a length
+		fd.nothingUnsaved()
+	}
 	cp := *in
 	fd.last = &cp
 	// pages the kernel read here since the other writer published are of the
@@ -1807,8 +1808,6 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 		}
 		in = r.Inode
 	}
-	fd.dirty, fd.holes, fd.spans, fd.locked = map[int]bool{}, nil, nil, nil
-	fd.sizeDirty, fd.grown = false, 0
 	err := fd.adopt(in)
 	if err == nil {
 		err = fd.ensureShas()
@@ -1833,7 +1832,7 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 func (fd *fileData) dropGone(r *wire2.Resp) syscall.Errno {
 	fd.c.vlogf("publish ino=%d: gone at metad: %s (unpublished data dropped)", fd.ino, detail(r))
 	fd.gone = true
-	fd.dirty, fd.sizeDirty, fd.locked = map[int]bool{}, false, nil
+	fd.nothingUnsaved()
 	fd.noDoubt()
 	fd.c.unholdCreate(fd.ino)
 	return 0
@@ -1850,7 +1849,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		return 0
 	}
 	if fd.gone {
-		fd.dirty, fd.sizeDirty, fd.grown, fd.locked = map[int]bool{}, false, 0, nil
+		fd.nothingUnsaved()
 		if !fd.unheld {
 			fd.c.unholdCreate(fd.ino)
 		}

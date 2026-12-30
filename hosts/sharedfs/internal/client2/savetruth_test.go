@@ -690,7 +690,11 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 			if inside {
 				n = min(n, size-off)
 			}
-			out = append(out, step{who: a, do: "write", off: off, n: n}, step{who: a, do: "save", failAt: 1 + r.Intn(3)},
+			change := step{who: a, do: "write", off: off, n: n}
+			if r.Intn(4) == 0 {
+				change = step{who: a, do: "truncate", n: size + int64(r.Intn(3))*cs/2} // longer, mostly
+			}
+			out = append(out, change, step{who: a, do: "save", failAt: 1 + r.Intn(3), refused: r.Intn(3) == 0},
 				step{who: 1 - a, do: "read", n: 1 << 30})
 			if cut := at(); r.Intn(3) > 0 {
 				out = append(out, step{who: 1 - a, do: "write", off: off, n: n})
@@ -700,8 +704,13 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 				out = append(out, step{who: 1 - a, do: "truncate", n: cut})
 			}
 			out = append(out, step{who: 1 - a, do: "save"})
-			if r.Intn(2) == 0 {
-				out = append(out, step{who: a, do: "write", off: at(), n: 60})
+			if off := at(); r.Intn(4) == 0 { // to the end: uploaded ahead
+				out = append(out, step{who: a, do: "write", off: off, n: size - off})
+			} else if r.Intn(2) == 0 {
+				out = append(out, step{who: a, do: "write", off: off, n: 60})
+			}
+			if leases && r.Intn(3) == 0 {
+				out = append(out, step{who: a, do: "lease"})
 			}
 			out = append(out, step{who: a, do: "save"})
 		}

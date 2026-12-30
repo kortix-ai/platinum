@@ -439,9 +439,6 @@ func (fd *fileData) dropLocked() syscall.Errno {
 	if x == nil || fd.appendOnly {
 		return 0 // another publisher dropped them during the wait, or published the rest
 	}
-	if fd.unfilled == nil {
-		fd.unfilled = map[int]bool{}
-	}
 	var n int64
 	resized := false
 	fd.locked = slices.DeleteFunc(fd.locked, func(b *lockedBytes) bool {
@@ -455,10 +452,10 @@ func (fd *fileData) dropLocked() syscall.Errno {
 				n += s.b - s.a
 			}
 			// the cache holds the dropped bytes: it is no copy of the chunk
-			delete(fd.pre, i)
+			fd.unfill(i)
 			delete(fd.known, i)
 			if len(left) > 0 {
-				fd.spans[i], fd.unfilled[i] = left, true
+				fd.spans[i] = left
 				continue
 			}
 			delete(fd.spans, i)
@@ -482,9 +479,8 @@ func (fd *fileData) dropLocked() syscall.Errno {
 				continue
 			}
 			fd.present[i] = false
-			delete(fd.pre, i)
 			delete(fd.known, i)
-			if fd.unfilled[i] = fd.dirty[i] && len(fd.spans[i]) > 0; !fd.unfilled[i] {
+			if fd.unfill(i); !fd.dirty[i] || len(fd.spans[i]) == 0 {
 				delete(fd.unfilled, i)
 				delete(fd.dirty, i)
 				delete(fd.holes, i)

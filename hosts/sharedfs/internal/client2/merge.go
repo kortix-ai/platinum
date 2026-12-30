@@ -77,6 +77,17 @@ func (fd *fileData) spanFull(i int) bool {
 	return len(ss) == 1 && ss[0].a == 0 && ss[0].b >= l
 }
 
+// unfill: only the ranges this mount wrote are right in the cache's chunk i, the
+// rest is the version's (fill). An upload of it made ahead (wbehind.go) holds what
+// the rest was before. fd.mu held.
+func (fd *fileData) unfill(i int) {
+	if fd.unfilled == nil {
+		fd.unfilled = map[int]bool{}
+	}
+	fd.unfilled[i] = true
+	delete(fd.pre, i)
+}
+
 // noteWrite records a write (or truncate) of chunks [i0, i1]. fd.mu held.
 func (fd *fileData) noteWrite(i0, i1 int) {
 	fd.wseq++
@@ -107,6 +118,7 @@ type mflight struct {
 	first  map[int]uint64
 	locked []*lockedBytes // the marks of what it carries (lockbytes.go)
 	full   map[int]bool   // the chunks it names whole
+	grown  int64          // the length it asks for, if a truncate made the file longer
 	req    wire2.Req
 	snap   map[string][]byte // whole chunks to upload before it goes
 	t0     time.Time
@@ -487,8 +499,9 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 		}
 	}
-	fl := &mflight{spans: pub, first: map[int]uint64{}, locked: fd.takeLocked(pub), full: full, snap: snap, t0: t0,
+	fl := &mflight{spans: pub, first: map[int]uint64{}, locked: fd.takeLocked(pub), full: full, grown: fd.grown, snap: snap, t0: t0,
 		req: wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: data}}
+	fd.grown = 0 // asked for once: with the next publish as well it would undo a cut that comes between
 	if fd.wlast == nil {
 		fd.wlast = map[int]wmark{}
 	}
@@ -568,6 +581,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 			m.first = fl.first[i]
 			fd.wlast[i] = m
 		}
+		fd.grown = max(fd.grown, fl.grown)
 		fd.locked = append(fd.locked, withBytes(fl.locked)...)
 		if errno == syscall.ENOLCK && r != nil {
 			fd.refused = &refusal{r.Inode, fl.req.HeldGen, r.Detail}
@@ -615,10 +629,7 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 				fd.known[i] = names[i] // the version names exactly these bytes
 			}
 		} else if !full[i] {
-			if fd.unfilled == nil {
-				fd.unfilled = map[int]bool{}
-			}
-			fd.unfilled[i] = true // written again meanwhile: only the new ranges are ours
+			fd.unfill(i) // written again meanwhile: only the new ranges are ours
 		}
 	}
 	c.stats.publishes.Add(1)
@@ -639,21 +650,10 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 	// their bytes too, which pages the kernel cached from our view do not.
 	// Those pages are dropped (async: a reader may hold their locks while
 	// it waits for fd.mu) and no open keeps them meanwhile (pageVer 0).
-	// The same goes for our other dirty chunks: their cached bytes outside
-	// what we wrote are the old version's, so they are unfilled now (a read
-	// lays our ranges over the new version's chunk).
 	mixed := in.Ver != fd.ver+1 || fl.tries > 0 // others may have saved since, too
 	if mixed {
 		fd.others = true
 		c.notif.content(fd.ino)
-		for i := range fd.dirty {
-			if !fd.spanFull(i) {
-				if fd.unfilled == nil {
-					fd.unfilled = map[int]bool{}
-				}
-				fd.unfilled[i] = true
-			}
-		}
 	}
 	fd.ver, fd.have, fd.nbase = in.Ver, true, in.NChunks
 	lcp := *in
@@ -665,8 +665,7 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 			}
 			fd.size = in.Size
 		}
-		fd.grown, fd.mtime = 0, 0
-		fd.wlast, fd.locked = nil, nil
+		fd.nothingUnsaved()
 		defer func() {
 			if err := fd.ensureShas(); err != nil { // as a classic publish knows its list
 				c.vlogf("publish ino=%d: list: %v", fd.ino, err)
@@ -680,6 +679,17 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 			}
 			fd.size = size
 		}
+		// The same goes for our other dirty chunks: their cached bytes outside
+		// what we wrote are the old version's, so they are unfilled now (a read
+		// lays our ranges over the new version's chunk). All of a chunk as the
+		// file was may be a part of it now: others made the file longer.
+		if mixed {
+			for i := range fd.dirty {
+				if !fd.spanFull(i) {
+					fd.unfill(i)
+				}
+			}
+		}
 		// others cut the file, and what is unsaved here goes on behind its new
 		// end: zeros are in between, not what the cache has there of before
 		if mixed && size > in.Size {
@@ -690,15 +700,10 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 				if fd.holes == nil {
 					fd.holes = map[int]bool{}
 				}
-				if fd.unfilled == nil {
-					fd.unfilled = map[int]bool{}
-				}
-				fd.dirty[i], fd.holes[i], fd.unfilled[i] = true, true, true
+				fd.dirty[i], fd.holes[i] = true, true
+				fd.unfill(i)
 			}
 		}
-	}
-	if fd.grown <= fd.size && !fd.isDirty() {
-		fd.grown = 0
 	}
 	fd.growPresent()
 	fd.c1Keep(in, whole0)
