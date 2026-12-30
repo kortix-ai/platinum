@@ -961,3 +961,55 @@ URLs of the ones still live and restarts a running one's CDP proxy. Production h
 - "How do I ship new code without dropping users (blue-green, rolling, rollback)?" → `UPGRADE.md`.
 
 If a file you need isn't here, it isn't load-bearing. Read the code.
+
+### Fixed-class request reliability diagnostics (KRTX-6310)
+
+`flags.reliability_metrics` is **off by default**. An existing operator can enable
+it with `PUT /internal/admin/config/flags.reliability_metrics {"value":true}`;
+`{"value":false}` stops collection and hides retained samples on the next
+config refresh. This is deployment-wide, not a per-customer flag. Do not enable
+it on Production as part of a development task.
+
+The existing admin-only `/metrics` publishes process-local counters and bucketed
+seconds, with fixed classes only (no SQL, raw error, token, sandbox/customer id,
+URL, path or content):
+
+- `platinum_request_db_phase_seconds{pool,phase,outcome}`: `request` or
+  `overflow`, `driver_wait` (lazy execution requested → connection assigned) and
+  `assigned_round_trip` (assignment → settlement), `ok` or `error`. The first
+  includes pool queue, connection establishment and warm-up. The second includes
+  pipelining behind earlier statements, Describe round trips, transport, server
+  execution and server waits. **Neither is pure server SQL execution**:
+  `platinum_request_db_server_execution_available 0` says it is unavailable,
+  not zero. Each actual driver query/retry is an observation; transactions,
+  savepoints and reserved statements use the same hooks, not an extra reserve
+  or query. Cursor iterators are not measured (they replace their resolvers).
+- `platinum_revocation_lookup_seconds{outcome}`: `ok`, `error` or `deadline`
+  at the existing 2 second bound. Concurrent reads of one token count once;
+  completed answers are never cached. `ok` includes a revoked answer.
+- `platinum_preview_revocation_requests_total{verdict}` counts requests at the
+  guard: `public`, `unverified`, `bad_token`, `allowed`, `revoked`, `error`,
+  `deadline`. Error and deadline still answer 503 before guest forwarding;
+  revoked still answers 404. Count requests separately from coalesced reads.
+
+Scrape every CP process and sum counters; a scrape of one load-balanced node is
+not a fleet total. Histograms are cumulative since process start and reset on
+exit. Disabled and pre-instrumentation windows are **unknown**, never zero.
+No sampling, new timer, statement replay, pool/timeout/admission change, or
+per-query log/export is added. Off: one hook boolean read and no observer/clock
+allocation. Already-running observations are dropped on switch-off.
+
+Visibility boundary: ordinary operational logs remain in the systemd journals;
+`PT_SENTRY_DSN` sends explicit errors to the Sentry-compatible Better Stack
+backend, not every metric/journal line. `PT_TELEMETRY_WRITE_URL` spools tenant
+`app_*` telemetry to its ClickHouse store; it is not a shared operations sink.
+The authorized Better Stack inventory checked for this investigation has five
+Kortix API/canary sources and **no Platinum Production source**, so these
+Platinum measurements cannot be queried there, nor recovered historically.
+The smallest existing-pipeline fix is an operator's sanitized read-only ops
+view if a collector already retains these series; otherwise allowlist only the
+new fixed-class series from an existing admin-authorized scrape into shared ops
+storage. Do not grant the whole `/metrics` response (other sections contain IP,
+fleet and billing data), forward raw journals, create a second telemetry stack,
+or confuse tenant app telemetry with operator diagnostics. Collection/access
+setup is not part of this change.

@@ -201,6 +201,7 @@ import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { joinMetricsText } from './metricsText';
+import { reliabilityMetricsLines } from './reliabilityMetrics';
 import { readBillingHealth } from './billingHealth';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
@@ -3624,6 +3625,7 @@ app.get('/metrics', async (c) => {
     ...egressMetricsLines(),
     // The acquire deadline's refusals and the stall overflow (db/acquireDeadline.ts, db.stall_overflow).
     ...stallOverflowMetricsLines(),
+    ...reliabilityMetricsLines(),
     ...userAgentMetricsLines(),
     ...metricsQueryDurationLines(),
     ...hostLines,

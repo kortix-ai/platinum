@@ -31,6 +31,7 @@ import { capabilityLost } from './capabilityLoss';
 import { s3Cfg } from './s3';
 import { privateKeyProblem } from './github/client';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
+import { syncReliabilityMetrics } from './reliabilityMetrics';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -1603,6 +1604,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
   'flags.exec_route_prime': { type: 'boolean', default: false, category: 'flags', description: 'PERF: when a host reports a sandbox running, the state UPDATE that records it also returns the row (without env_vars) and its host\'s address, in the same statement, and this control plane stores them in the three per-sandbox caches POST /:id/exec reads before it dials the host: the row (1 s), the host address (5 s) and the host region (30 s). Each holds exactly what its own read would have returned at that commit, for the same TTL as that read, and a lifecycle write in between wins (invalidateSbx). A host report that moves the sandbox to any other state drops the row and the address. A warm-pool claim (sandboxPool.ts) primes the same: its statement returns the host address and region, and it reads the row without waiting. The first exec after a create, start, resume or warm-pool claim then waits for no database round trip before its RPC instead of three (region, row, address; 14 ms each on prod, longer when the pool is busy). Per org: limits.org_overrides[org].execRoutePrime (true/false) wins over this. OFF (default) = every one of these reads as before.' },
   'flags.exec_wait_coming_up': { type: 'boolean', default: false, category: 'flags', description: 'POST /:id/exec on a sandbox in provisioning, starting, resuming or restoring waits for it (up to 30 s, inside the request budget) instead of answering 409 sandbox_not_running. Per org: limits.org_overrides[org].execWaitComingUp (true/false) wins over this. OFF = 409 at once, as before.' },
+  'flags.reliability_metrics': { type: 'boolean', default: false, category: 'flags', description: 'Fixed-class in-process reliability counts and durations on admin /metrics. No identifiers, SQL, paths, raw errors or customer content. Measurement only; no pool, deadline or routing change. Off stops collection and hides retained samples.' },
   'db.stall_overflow': { type: 'boolean', default: false, category: 'flags', description: 'RELIABILITY: while the request pool is stalled (db/acquireDeadline.ts: a statement waited past the deadline and nothing on the pool answered for it), a NEW request statement or transaction goes to a small pool of fresh connections (db/client.ts stallOverflowClient, at most STALL_OVERFLOW_DB_MAX = 4, closed after 5 s idle) instead of failing with 503. Prod EU 2026-12-25 10:50:03: the request pool answered SELECT 1 in 5,556 ms (re-check 5,008) while the status client answered in 131 ms; 33 request connections were silent at the provider. A statement already sent stays where it is, nothing is sent twice, a transaction stays on one connection, and if the overflow answers nothing either the statement fails 503 exactly as before. Not in the boot budget: the overflow takes a connection only when a reading of the database (status client, at most 10 s old) shows 4 + 10 free connections, else 503 as before (db/stallOverflowRoom.ts). While stalled, the pool (and the overflow) send one SELECT 1 of their own per deadline from outside any request, so a stall whose statements only expire still ends. The status probe stays on the request pool (its timings are the pool\'s); when it is slow, one more SELECT 1 goes the way requests go and decides the public verdict, so a stall users were served through reads operational and is warned in the journal. OFF = today: a request statement during a stall fails 503; no reading, no probe, no client.' },
   'db.background_pool': { type: 'boolean', default: false, category: 'flags', description: 'PERF: statements a timer, sweeper or leader loop sends from outside any request go to a small background pool (db/lane.ts, db/client.ts syncBackgroundPool) instead of the request pool, where they queued users behind them. Off: everything as before. Takes effect within one config refresh.' },
   'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
@@ -2408,6 +2410,7 @@ export const K = {
   TEMPLATE_HOT_REFINE: 'flags.template_hot_refine',
   DB_BACKGROUND_POOL: 'db.background_pool',
   DB_STALL_OVERFLOW: 'db.stall_overflow',
+  RELIABILITY_METRICS: 'flags.reliability_metrics',
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
   SCHED_BURST_SPREAD_ADAPTIVE: 'flags.sched_burst_spread_adaptive',
   ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
@@ -2833,6 +2836,7 @@ async function loadConfigOnce(): Promise<void> {
   } catch (e: any) {
     console.warn(`[config] load failed (${e?.message ?? e}); using ${everLoaded ? 'last-known cache' : 'code defaults'}`);
   }
+  syncReliabilityMetrics(cfgBool(K.RELIABILITY_METRICS));
   // Auto-tier assignments live in their own table; refresh them on the same beat.
   await loadAutoTiers();
   // The default background lane follows db.background_pool on every refresh (db/client.ts). A test's partial stub

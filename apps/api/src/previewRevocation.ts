@@ -12,6 +12,11 @@
 import { sql } from './db/client';
 import { extractPreviewToken, previewTokenSignedFor } from '../../edge/src/previewToken';
 import { previewTokenSecret } from './hmac';
+import { reliabilityMetricsEnabled, recordRevocation, recordPreviewVerdict } from './reliabilityMetrics';
+
+class RevocationDeadline extends Error {
+  constructor() { super('preview revocation lookup timed out'); }
+}
 
 // replica-local: concurrent lookups of one token share one query. A Kortix App
 // page sends ~200 requests at once with the same token, and each ran its own
@@ -30,18 +35,23 @@ export function tokenRevoked(token: string): Promise<boolean> {
   if (running) return running;
   const lookup = (async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = reliabilityMetricsEnabled() ? performance.now() : null;
     try {
       const query = sql`SELECT true AS revoked FROM token_revocations WHERE token = ${token} LIMIT 1`;
       const rows = await Promise.race([
         query,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            reject(new Error('preview revocation lookup timed out'));
+            reject(new RevocationDeadline());
             try { void Promise.resolve(query.cancel?.()).catch(() => {}); } catch {}
           }, 2000);
         }),
       ]);
+      recordRevocation(start, 'ok');
       return rows.some((row: any) => row.revoked === true);
+    } catch (e) {
+      recordRevocation(start, e instanceof RevocationDeadline ? 'deadline' : 'error');
+      throw e;
     } finally {
       clearTimeout(timer);
     }
@@ -69,19 +79,22 @@ export function startRevocationRead(token: string, sbxId: string): EarlyRevocati
 /** `early`: a read startRevocationRead started for this request. Used only for the very token and sandbox
  *  judged here, once the same signature check has passed; else the read is made now, as without it. */
 export async function previewRevocationDenial(req: Request, isPublic: boolean, sandboxId: string, early?: EarlyRevocation): Promise<Response | null> {
-  if (isPublic) return null;
+  if (isPublic) { recordPreviewVerdict('public'); return null; }
   const token = extractPreviewToken(req.headers, new URL(req.url));
-  if (!token) return null; // The edge rejects missing/invalid signatures.
+  if (!token) { recordPreviewVerdict('unverified'); return null; } // The edge rejects missing/invalid signatures.
   const denied = (status: number, verdict: string) => new Response('Preview access denied', {
     status, headers: { 'x-pt-edge-verdict': verdict, 'cache-control': 'no-store' },
   });
-  if (token.length > 8192) return denied(404, 'bad-token');
+  if (token.length > 8192) { recordPreviewVerdict('bad_token'); return denied(404, 'bad-token'); }
   const secret = previewTokenSecret();
-  if (!secret || !(await previewTokenSignedFor(token, secret, sandboxId))) return null;
+  if (!secret || !(await previewTokenSignedFor(token, secret, sandboxId))) { recordPreviewVerdict('unverified'); return null; }
   try {
     const revoked = early && early.token === token && early.sbxId === sandboxId ? early.revoked : tokenRevoked(token);
-    return (await revoked) ? denied(404, 'bad-token') : null;
-  } catch {
+    const answer = await revoked;
+    recordPreviewVerdict(answer ? 'revoked' : 'allowed');
+    return answer ? denied(404, 'bad-token') : null;
+  } catch (e) {
+    recordPreviewVerdict(e instanceof RevocationDeadline ? 'deadline' : 'error');
     // Never turn an unavailable revocation catalogue into authorized traffic.
     return denied(503, 'revocation-unavailable');
   }
@@ -93,17 +106,22 @@ export async function revokedAmong(tokens: string[]): Promise<Set<string>> {
   const uniq = [...new Set(tokens)].filter((t) => t.length <= 8192);
   if (!uniq.length) return new Set();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const start = reliabilityMetricsEnabled() ? performance.now() : null;
   const query = sql`SELECT token FROM token_revocations WHERE token = ANY(${uniq})`;
   try {
     const rows = await Promise.race([
       query,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          reject(new Error('preview revocation lookup timed out'));
+          reject(new RevocationDeadline());
           try { void Promise.resolve(query.cancel?.()).catch(() => {}); } catch {}
         }, 2000);
       }),
     ]);
+    recordRevocation(start, 'ok');
     return new Set(rows.map((r: any) => String(r.token)));
+  } catch (e) {
+    recordRevocation(start, e instanceof RevocationDeadline ? 'deadline' : 'error');
+    throw e;
   } finally { clearTimeout(timer); }
 }
