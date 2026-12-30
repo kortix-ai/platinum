@@ -7,6 +7,7 @@
 //   health_path = "/healthz"
 //   cpu = 2
 //   ram = 1024                 MB
+//   replicas = 2               how many VMs run it, each of that size
 //   region = "eu"
 //   dockerfile = "Dockerfile"
 //   start_cmd = "node worker.js"     in place of the image's own command; both are run with sh -c
@@ -29,7 +30,7 @@ export const APP_FILE = 'platinum.toml';
 /** A key of the file: the flag of `pt app deploy` it stands for, and the type its value has. */
 const KEYS: Record<string, { flag: string; type: 'string' | 'number' | 'list' }> = {
   name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, extra_port: { flag: 'extra-port', type: 'string' }, health_path: { flag: 'health-path', type: 'string' },
-  cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
+  cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, replicas: { flag: 'replicas', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
   start_cmd: { flag: 'start-cmd', type: 'string' }, release_cmd: { flag: 'release-cmd', type: 'string' },
   volumes: { flag: 'volume', type: 'list' }, sleep: { flag: 'sleep-after', type: 'number' }, access: { flag: 'access', type: 'string' },
 };

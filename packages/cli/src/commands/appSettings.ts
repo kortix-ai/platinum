@@ -75,6 +75,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   if (args['health-path'] !== undefined) body.health_path = `/${args['health-path'].trim().replace(/^\/+/, '')}`;
   if (args.cpu !== undefined) body.cpu = digits(args.cpu);
   if (args.ram !== undefined) body.ram_mb = digits(args.ram);
+  if (args.replicas !== undefined) body.replicas = digits(args.replicas);
   if (args['sleep-after'] !== undefined) body.sleep_after_minutes = digits(args['sleep-after']) || (/^0+$/.test(args['sleep-after']) ? null : NaN);   // null: always on
   const plain = Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }]));
   if (args.env || args.secret || Object.keys(env).length) body.runtime_env = { ...plain, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
@@ -153,6 +154,7 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   health_path: upTo('the health path', 512),
   cpu: whole('cpu', 1, 16),
   ram_mb: whole('ram', 384, 32768),
+  replicas: whole('--replicas', 1, 10),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   watch_paths: (v: string[]) => (v.length > 20 ? `--watch-path: at most 20, and these are ${v.length}` : v.map(upTo('a --watch-path', 200)).find(Boolean) ?? null),
   region: upTo('the region', 64),

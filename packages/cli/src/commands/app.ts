@@ -101,6 +101,7 @@ const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and w
 
 const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
 const WATCH_ARG = { 'watch-path': { type: 'string', repeatable: true, description: 'With --repo: a folder or file, from the top of the repository, that a push has to change to be deployed. Repeatable (at most 20). None: every push deploys' } } as const;
+const REPLICAS_ARG = { replicas: { type: 'string', description: 'How many VMs run the app (1-10), each of its whole size and billed as one' } } as const;
 const VOLUME_ARG = { volume: { type: 'string', alias: 'v', repeatable: true, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable. Writing needs a shared volume' } } as const;
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
@@ -111,7 +112,7 @@ const RUNTIME_ARGS = {
   'start-cmd': { type: 'string', description: 'Command the app starts with, run with sh -c, in place of its image\'s own, e.g. "node worker.js"' },
   'extra-port': { type: 'string', description: 'Also answer on another port, at an address of its own: NAME=PORT, e.g. admin=9000. One at most' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
-  ...SLEEP_ARG, ...VOLUME_ARG,
+  ...REPLICAS_ARG, ...SLEEP_ARG, ...VOLUME_ARG,
   access: { type: 'string', description: 'Who may open the URL: public (default), password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
@@ -178,7 +179,7 @@ const create = defineCommand({
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
 
 /** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
  *  there is told before anything is uploaded. */
@@ -196,7 +197,7 @@ async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts>
 }
 
 /** Options that configure a process: a static site runs none. */
-const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume'] as const;
 /** The API asks an app for a port until it has a source that needs none. */
 const UNUSED_PORT = 80;
 /** What an app deploys from, for a refusal to replace it. */
@@ -236,7 +237,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
     // An API from before access rules would put the new code online for anyone, one from before release
     // commands without its migration, one from before start commands running something else, one from before extra ports without the address, and none says that it left a setting out.
-    for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep', volumes: 'volumes in an app', ...Object.fromEntries(LATER) })) {
+    for (const [k, what] of Object.entries({ access_mode: '--access', replicas: 'apps on several VMs', sleep_after_minutes: 'apps that sleep', volumes: 'volumes in an app', ...Object.fromEntries(LATER) })) {
       if (settings[k] !== undefined && app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
     // Who can open it is as asked already: there is no secret to ask for, and the variable's is for a rule that a flag names.
@@ -293,7 +294,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, extra_port, health_path, cpu, ram (MB), region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, extra_port, health_path, cpu, ram (MB), replicas, region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
       + 'With --static its files are served as they are, with no VM. '
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
@@ -350,7 +351,7 @@ const SET_ARGS = {
   name: { type: 'string', empty: true, description: 'Display name ("" clears it)' },
   port: { type: 'string', description: 'Port the app listens on' },
   'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
-  ...SLEEP_ARG,
+  ...REPLICAS_ARG, ...SLEEP_ARG,
   'watch-path': { ...WATCH_ARG['watch-path'], description: 'A folder or file, from the top of the app\'s repository, that a push has to change to be deployed. Repeatable (at most 20); replaces every one the app has' },
   'clear-watch-paths': { type: 'boolean', description: 'Deploy on every push again' },
   volume: { ...VOLUME_ARG.volume, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable; replaces every mount the app has' },
@@ -365,7 +366,7 @@ const SET_ARGS = {
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command, start command or extra port deploy again; a name, --sleep-after, --watch-path or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
@@ -389,7 +390,7 @@ const set = defineCommand({
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
     if (body.ports) sayPorts(ctx, r);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
-    const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
+    const now = Object.keys(body).every((k) => ['name', 'replicas', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.
     if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
