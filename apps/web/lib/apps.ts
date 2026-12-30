@@ -43,6 +43,8 @@ export type App = {
   size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   /** The range in which the platform moves that number by itself, to keep the CPU under `cpu` percent. null: it does not. An API that cannot leaves it out. */
   autoscale?: { min: number; max: number; cpu: number } | null;
+  /** The last time the platform changed that number, and why it leaves it for now though it would change it. */
+  autoscale_last?: { at: string; from: number; to: number; reason: string } | null; autoscale_waits?: string | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];

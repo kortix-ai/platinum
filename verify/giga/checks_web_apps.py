@@ -45,6 +45,7 @@ MARKERS = (
     " healthy`",  # of the VMs of an app, how many
     "ap-why",  # what a failing health check saw
     "Automatic number of VMs",
+    "The number of VMs stays as it is",
 )
 
 
