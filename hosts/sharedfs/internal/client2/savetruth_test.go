@@ -341,6 +341,19 @@ func diff(got, want []byte) string {
 	return fmt.Sprintf("%d bytes, want %d", len(got), len(want))
 }
 
+// fetched waits until no piece is on its way here.
+func (w *writer) fetched() {
+	for {
+		w.fd.mu.Lock()
+		n := len(w.fd.inflight)
+		w.fd.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (w *writer) unsaved() bool {
 	w.fd.mu.Lock()
 	defer w.fd.mu.Unlock()
@@ -573,6 +586,9 @@ func (tr *truth) step(i int, s step) (int, error) {
 		}
 	}
 	took := time.Since(t0)
+	if s.failAt > 0 { // a piece fetched ahead is refused too: the next read would join that fetch
+		w.fetched()
+	}
 	w.l.mu.Lock()
 	reqs, failed, went := w.l.n, w.l.failAt > 0 && w.l.n >= w.l.failAt, w.l.sent
 	w.l.mu.Unlock()
