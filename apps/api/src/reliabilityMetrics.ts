@@ -72,14 +72,14 @@ export const operationStageSeconds = new Histogram('platinum_operation_stage_sec
   [0.001, 0.005, 0.025, 0.1, 0.5, 1, 2, 5, 20, 60]);
 
 // A generation is captured by reliabilityStart: switch-off invalidates in-flight work.
-export type OperationStart = { operation: Operation; start: ReliabilityStart };
+export type OperationStart = { operation: Operation; start: ReliabilityStart; context: { active: boolean } };
 export function operationStart(): OperationStart | null {
   if (!reliabilityMetricsEnabled()) return null;
   const context = scope.getStore(), start = reliabilityStart();
-  return context?.active && start ? { operation: context.operation, start } : null;
+  return context?.active && start ? { operation: context.operation, start, context } : null;
 }
 export function noteOperationStage(mark: OperationStart | null, stage: Stage, outcome: Outcome, seconds?: number): void {
-  if (!mark || !reliabilityMetricsEnabled()) return;
+  if (!mark || !mark.context.active || !reliabilityMetricsEnabled()) return;
   const current = reliabilityStart();
   if (!current || current.generation !== mark.start.generation) return;
   operationStageSeconds.observe(seconds ?? (performance.now() - mark.start.at) / 1000, { operation: mark.operation, stage, outcome });

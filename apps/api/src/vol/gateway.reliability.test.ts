@@ -4,11 +4,12 @@ import { operationMetrics, operationStageSeconds, syncReliabilityMetrics } from 
 
 // Only dependencies are synthetic: real gatewayCall request/retry/response code runs.
 mock.module('../db/client', () => ({ db: { execute: async () => [{ internal_ip: '127.0.0.1', public_ip: '127.0.0.1', commandable: true, reachable: true }] } }));
-mock.module('../invmAgent', () => ({ hostDialIp: () => '127.0.0.1', vsockProxyTLSOpts: async () => ({}), VSOCK_PROXY_TOKEN_EXPORT: 'synthetic-only', VSOCK_PROXY_PORT_EXPORT: 18048 }));
+let tlsBroken = false;
+mock.module('../invmAgent', () => ({ hostDialIp: () => '127.0.0.1', vsockProxyTLSOpts: async () => { if (tlsBroken) throw new Error('private-tls-path'); return {}; }, VSOCK_PROXY_TOKEN_EXPORT: 'synthetic-only', VSOCK_PROXY_PORT_EXPORT: 18048 }));
 mock.module('../cacheGrant', () => ({ signPurposeGrant: () => 'synthetic-only' }));
 const { gatewayCall } = await import('./gateway');
 const original = globalThis.fetch;
-afterEach(() => { globalThis.fetch = original; syncReliabilityMetrics(false); operationStageSeconds.reset(); });
+afterEach(() => { globalThis.fetch = original; tlsBroken = false; syncReliabilityMetrics(false); operationStageSeconds.reset(); });
 const vol = { id: 'private-volume', orgId: 'private-org', gatewayHostId: 'private-host', storageConfigFingerprint: null, region: null };
 const label = (outcome: string) => ({ operation: 'volume_attach', stage: 'storage_gateway_round_trip', outcome });
 
@@ -36,4 +37,7 @@ test('gateway measures each actual attempt to headers; success/error/deadline/re
   expect(operationStageSeconds.count(label('error'))).toBe(2);
   expect(operationStageSeconds.count(label('deadline'))).toBe(1);
   expect(operationStageSeconds.render().join('\n')).not.toMatch(/private-|synthetic-only|stat/);
+  operationStageSeconds.reset(); tlsBroken = true; calls = 0; scenario = 'ok';
+  expect((await call()).status).toBe(503); expect(calls).toBe(0);
+  expect(operationStageSeconds.count(label('error'))).toBe(0);
 });

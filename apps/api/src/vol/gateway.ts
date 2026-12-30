@@ -184,12 +184,14 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
   const replayable = !(body instanceof ReadableStream);
   const started = Date.now();
   for (;;) {
-    const metric = operationStart();
+    let metric: ReturnType<typeof operationStart> = null;
     try {
+      const tls = await vsockProxyTLSOpts();
+      metric = operationStart();
       res = await fetch(url, {
         method, headers, body, signal: ctl.signal,
         // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
-        tls: await vsockProxyTLSOpts(),
+        tls,
         // A streamed request body needs half-duplex.
         ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as any);

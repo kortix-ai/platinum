@@ -44,3 +44,18 @@ test('fire-and-forget work inherited from a completed request is not a request s
   expect(operationStageSeconds.count(labels('expose', 'api_total'))).toBe(1);
   expect(operationStageSeconds.count(labels('expose', 'db_driver_wait'))).toBe(0);
 });
+
+
+test('already-started detached work settling after the response is excluded', async () => {
+  syncReliabilityMetrics(true); operationStageSeconds.reset();
+  const app = new Hono(); app.use('*', operationMetrics);
+  let done: Promise<void> = Promise.resolve();
+  app.post('/v1/sandboxes/:id/expose', (c) => {
+    const o = requestQueryObserver('request', () => true)(); o?.assigned();
+    done = Bun.sleep(20).then(() => { o?.done('ok'); });
+    return c.json({ ok: true });
+  });
+  await app.request('/v1/sandboxes/synthetic/expose', { method: 'POST' }); await done;
+  expect(operationStageSeconds.count(labels('expose', 'api_total'))).toBe(1);
+  expect(operationStageSeconds.count(labels('expose', 'db_assigned_round_trip'))).toBe(0);
+});

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 import checks_meta
@@ -22,6 +23,8 @@ class ReliabilityMetricsTest(unittest.TestCase):
                 pass
 
             def do_POST(self):
+                if owner.increment:
+                    owner.scrape = owner.scrape.replace('} 1\n', '} 2\n')
                 self.send_response(404)
                 self.end_headers()
                 self.wfile.write(b'{}')
@@ -52,6 +55,7 @@ class ReliabilityMetricsTest(unittest.TestCase):
         os.unlink(cls.key.name)
 
     def setUp(self):
+        type(self).increment = False
         type(self).scrape = ('platinum_reliability_metrics_enabled 1\n'
                             'platinum_request_db_server_execution_available 0\n'
                             'unrelated_sensitive_fleet_identity 1\n')
@@ -93,8 +97,17 @@ class OperationMetricsTest(ReliabilityMetricsTest):
             type(self).scrape += f'platinum_operation_stage_seconds_count{{operation="expose",stage="{stage}",outcome="{outcome}"}} 1\n'
         target = Target('local', f'http://127.0.0.1:{self.server.server_port}', 'synthetic-org',
                         meta={'admin_key_file': self.key.name, 'reliability_metrics_enabled': True})
+        type(self).increment = True
         result = run_check(REGISTRY['meta.reliability_operation_stages'], target, 'fixture')
         self.assertEqual(result['status'], 'pass', result)
         self.assertEqual(result['metrics']['operation_series'], 3)
+        type(self).increment = False
+        self.assertEqual(run_check(REGISTRY['meta.reliability_operation_stages'], target, 'fixture')['status'], 'fail')
         type(self).scrape = self.scrape.replace('stage="api_total"', 'stage="private-path"')
         self.assertEqual(run_check(REGISTRY['meta.reliability_operation_stages'], target, 'fixture')['status'], 'fail')
+
+    def test_production_alias_is_rejected_without_http(self):
+        target = Target('local', 'https://api.platinum.dev', 'synthetic-org', meta={'reliability_metrics_enabled': True, 'admin_key_file': self.key.name})
+        with patch.object(checks_meta, '_http', side_effect=AssertionError('must not send')) as http:
+            self.assertEqual(run_check(REGISTRY['meta.reliability_operation_stages'], target, 'fixture')['status'], 'skip')
+            http.assert_not_called()
