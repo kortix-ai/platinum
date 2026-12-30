@@ -27,9 +27,12 @@ export async function readListening(vm: string): Promise<Listening | null> {
   } catch { return null; }
 }
 
-/** The one other port the app can be reached on, when nothing answers on `port`. Null when something is on that, or when there are several: which is the app's is not to be guessed. */
-export const listensInstead = (on: Listening | null, port: number): number | null =>
-  (on && on.open.length === 1 && ![...on.open, ...on.local].includes(port) ? on.open[0]! : null);
+/** The one other port the app can be reached on, when nothing answers on its main one. Null when something is on that, or when there are several: which is the app's is not to be guessed. One that the app has beside the main one is known, and is not it. */
+export function listensInstead(on: Listening | null, cfg: Pick<ReleaseConfig, 'port' | 'ports'>): number | null {
+  if (!on || [...on.open, ...on.local].includes(cfg.port)) return null;
+  const [only, ...more] = on.open.filter((port) => !Object.values(cfg.ports ?? {}).includes(port));
+  return only !== undefined && !more.length ? only : null;
+}
 
 /** What a release's log says of the app's other ports that no visitor can reach; null when there are none. Nothing is said when the main port is closed too: then the app is not up, and that is another matter. */
 export function notListening(on: Listening | null, cfg: Pick<ReleaseConfig, 'port' | 'ports'>): string | null {

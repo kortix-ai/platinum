@@ -761,7 +761,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (spent() < TUNING.healthMaxMs) return { v };
   // At once: a VM that does not answer costs either of them seconds.
   const [printed, listening] = await Promise.all([on.appLog(v.sandboxId!), seen.kind === 'no_answer' ? on.listening(v.sandboxId!) : null]);
-  const elsewhere = listensInstead(listening, cfg.port);
+  const elsewhere = listensInstead(listening, cfg);
   if (elsewhere) {
     return { v, failed: { code: 'health_failed', message: `the app listens on port ${elsewhere}, but it is set to ${cfg.port}`,
       hint: `Set the app's port to ${elsewhere}, or have the app listen on the port that PORT names.`, printed, listensOn: elsewhere } };

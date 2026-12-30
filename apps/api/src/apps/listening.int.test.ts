@@ -49,6 +49,18 @@ dbTest('guesses nothing: when several ports could be it, when the VM does not sa
   }
 });
 
+dbTest('names the right main port of an app that has a second one open, and never that one', async () => {
+  const failed = async (open: number[]) => {
+    on = { open, local: [] };
+    const slug = rig.slug(), { id } = (await rig.call('POST', '/', { slug, port: 8080, ports: { admin: 9000 }, runtime_env: { RELEASE: { value: slug } } })).body;
+    rig.answers.set(slug, { down: true });
+    await rig.ended(await rig.deploy(id, `web:${slug}`));
+    return (await deployed(id)).error;
+  };
+  expect(await failed([80, 9000])).toMatchObject({ code: 'health_failed', message: 'the app listens on port 80, but it is set to 8080', listens_on: 80 });
+  expect(await failed([9000])).not.toHaveProperty('listens_on');
+});
+
 dbTest('says in the log of a live release, once, that nothing listens on its other port, and never fails it', async () => {
   const live = async (ports: Record<string, number> | null, table: Listening | null) => {
     on = table; looks = 0;
