@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -62,7 +63,7 @@ func buildVMBuilds(t *testing.T) (build func(ctx context.Context, req buildVMReq
 		if req.Op == "" {
 			req.Op = "template.build_from_context"
 		}
-		req.TemplateID, req.TemplateName = "tpl_vm", "vmtest"
+		req.TemplateID, req.TemplateName = cmp.Or(req.TemplateID, "tpl_vm"), cmp.Or(req.TemplateName, "vmtest")
 		rootfs := filepath.Join(dataRoot, "templates", req.TemplateName, "rootfs.ext4")
 		t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(rootfs)) })
 		t0 := time.Now()
@@ -145,6 +146,7 @@ func TestBuildVME2EBuildFails(t *testing.T) {
 	for _, c := range []struct{ name, run, want string }{
 		{"a step", "RUN echo what went wrong >&2; exit 3", "podman build: exit status 3"},
 		{"memory", "RUN tail /dev/zero", "the build needed more memory than the "},
+		{"disk", "RUN fallocate -l 300G /big", "the build ran out of disk space, of which it can use 64 GiB"},
 		{"too large", "RUN head -c 700M /dev/urandom > /big", "the template size cap is 512 MB"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -174,6 +176,32 @@ func TestBuildVME2EBuildFails(t *testing.T) {
 			t.Errorf("err = %v\n%s", err, logs)
 		}
 	})
+}
+
+// Two builds asked for at the same time: one waits for the other, and each makes its own template.
+func TestBuildVME2ETwoAtOnce(t *testing.T) {
+	build, _ := buildVMBuilds(t)
+	boot := buildVMOps.boot
+	t.Cleanup(func() { buildVMOps.boot = boot })
+	buildVMOps.boot = func(id string, cid uint32, ipIdx, rootDiskGb int) error {
+		if jails, _ := filepath.Glob(filepath.Join(dataRoot, "vms", buildVMPrefix+"*")); len(jails) != 1 {
+			t.Errorf("VMs at once: %v", jails)
+		}
+		return boot(id, cid, ipIdx, rootDiskGb)
+	}
+	var wg sync.WaitGroup
+	for _, id := range []string{"one", "two"} {
+		wg.Go(func() {
+			rootfs, logs, err := build(context.Background(), buildVMRequest{Op: "template.build_from_spec", TemplateID: "tpl_vm_" + id, TemplateName: "vmtest-" + id,
+				BaseImage: "mirror.gcr.io/library/debian:12-slim", MaxSizeMb: 2048, Steps: []map[string]any{{"op": "run", "cmd": "echo " + id + " > /srv/which"}}}, nil)
+			if err != nil {
+				t.Errorf("%s: %v\n%s", id, err, logs)
+			} else if out, _ := exec.Command("debugfs", "-R", "cat /srv/which", rootfs).Output(); string(out) != id+"\n" {
+				t.Errorf("the template of %s holds %q", id, out)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestBuildVME2ESpec(t *testing.T) {
