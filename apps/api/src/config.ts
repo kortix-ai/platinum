@@ -32,6 +32,7 @@ import { s3Cfg } from './s3';
 import { privateKeyProblem } from './github/client';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 import { syncReliabilityMetrics } from './reliabilityMetrics';
+import { VOLUME_ID_RE } from './vol/paths';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -338,6 +339,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Live runner VMs one org may have at once (orgMaxRunners).
   'maxRunners',
   'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  'volStoredBudget',
   'sfsWriteOpsPerSec',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
@@ -720,6 +722,11 @@ export function validateOrgOverrides(v: unknown): string | null {
       }
       if (ORG_BOOL_FIELDS.has(field)) {
         if (typeof raw !== 'boolean') return `${at}.${field} must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'volStoredBudget') {
+        const bad = volStoredBudgetError(raw);
+        if (bad) return `${at}.volStoredBudget ${bad}`;
         continue;
       }
       if (field === 'spawnBurstQueue') {
@@ -5506,6 +5513,21 @@ const GIB_BYTES = 1024 ** 3;
  * "stored_bytes"); a mount commit is never refused. Per org: volMaxStoredGiB.
  */
 export const STORED_BYTES_FACTOR = 4;
+/** One bounded, exact-volume incident recovery grant per org; absent means the normal budget. */
+export const VOL_STORED_BUDGET_MAX = 10 * 1024 * GIB_BYTES;
+type VolStoredBudgetGrant = { volumeId: string; bytes: number };
+export function volStoredBudgetError(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'must be {volumeId, bytes}';
+  const o = value as Record<string, unknown>;
+  if (Object.keys(o).length !== 2 || typeof o.volumeId !== 'string' || !VOLUME_ID_RE.test(o.volumeId)) return 'must name one immutable volumeId and bytes, with no other fields';
+  if (typeof o.bytes !== 'number' || !Number.isSafeInteger(o.bytes) || o.bytes < GIB_BYTES || o.bytes > VOL_STORED_BUDGET_MAX) return `bytes must be an integer from ${GIB_BYTES} to ${VOL_STORED_BUDGET_MAX}`;
+  return null;
+}
+/** No database read on a file write: the existing runtime-config refresh distributes the grant. */
+export function volumeStoredBudgetGrant(orgId: string, volumeId: string): number | null {
+  const value = cfgJson<Record<string, { volStoredBudget?: VolStoredBudgetGrant }>>(K.ORG_OVERRIDES)?.[orgId]?.volStoredBudget;
+  return value && !volStoredBudgetError(value) && value.volumeId === volumeId ? value.bytes : null;
+}
 export const volStoredBytesFactor = (): number => Math.max(1, retiredNumber(K.VOL_STORED_BYTES_FACTOR, STORED_BYTES_FACTOR));
 /** Folder cap for a sub_path mount's folder through the file API. Per org: volSubPathMaxGiB. */
 export const SUBDIR_MAX_BYTES = 10 * GIB_BYTES;
@@ -6202,6 +6224,17 @@ export async function patchOrgOverride(
   }
   for (const [field, value] of Object.entries(set)) {
     if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
+  }
+  if (set.volStoredBudget !== undefined) {
+    const bad = volStoredBudgetError(set.volStoredBudget);
+    if (bad) throw new Error(`set.volStoredBudget ${bad}`);
+    const grant = set.volStoredBudget as VolStoredBudgetGrant;
+    // volumes is regional; app_config is global. Validate here, never through dbGlobal.
+    // The resolver also binds org + immutable id + block type if the volume moves/deletes later.
+    const live = await db.execute(sql`SELECT id FROM volumes WHERE id = ${grant.volumeId}
+      AND org_id = ${orgId} AND driver = 'vold' AND fs_type = 'block'
+      AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/'`);
+    if (!live.length) throw new Error('volStoredBudget must name an existing live block data volume of this organization on this region');
   }
   const unlimited = unlimitedPoolWriteError('set', set);
   if (unlimited) throw new Error(unlimited);
