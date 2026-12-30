@@ -31,7 +31,7 @@ const again = async (appId: string, d: string) => {
 };
 const drop = (id: string) => rig.call('DELETE', `/${id}`);
 
-beforeAll(async () => { if (DB_READY) await rig.up(); (await import('./worker')).TUNING.drainMs = 200; });
+beforeAll(async () => { if (DB_READY) await rig.up(); Object.assign((await import('./worker')).TUNING, { pollMs: 60, drainMs: 200, tellAgainMs: 300, healthMaxMs: 1500, leaseMs: 3000 }); });
 beforeEach(async () => {
   if (!DB_READY) return;
   await pg`DELETE FROM webhooks WHERE org_id = ${rig.org}`;
@@ -119,8 +119,9 @@ dbTest('one that could not be written down is told later, and holds nobody up; a
   try {
     a = await rig.create('web:1', 'one');
     expect((await rig.ended(a.d)).status).toBe('live');
-    // The release asks again by itself.
-    await rig.until('it to be due again', async () => { const d = await rig.release(a.d); return d.run_at && !d.lease_owner && d.run_at > new Date(Date.now() + 5000); });
+    // The release asks again by itself, as often as it takes.
+    const due = new Set<number>();
+    await rig.until('it to be due again, three times', async () => { const { run_at } = await rig.release(a.d); return run_at && due.add(run_at.getTime()).size >= 3; });
     expect((await rig.visit(a.slug)).status).toBe(200);
     expect(mine()).toEqual([]);
   } finally { await pg`ALTER TABLE webhook_deliveries DROP CONSTRAINT dw_refuses`; }

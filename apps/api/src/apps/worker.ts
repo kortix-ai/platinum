@@ -73,6 +73,8 @@ export const TUNING = {
   overdueMs: 10 * 60_000,
   pollMs: 1500,
   drainMs: DRAIN_MS,
+  /** Webhooks of an ended release that could not be written down are tried again this long after (ended). */
+  tellAgainMs: 30_000,
   /** How many more VMs than it wants may run for an app that loses one after the other while no host answers (tend). */
   maxExtra: 2,
   /** The host gives a build 90 minutes of wall time; past this it is not coming back. A preview's has less (previews.ts PREVIEWS). */
@@ -341,9 +343,8 @@ async function step(c: Claim): Promise<Next> {
 async function ended(c: Claim, app: AppRow, rest: (c: Claim, app: AppRow) => Promise<Next>): Promise<Next> {
   const told = await tellDeployEnded(c.d, app);
   const next = await rest(c, app);
-  return told ? next : Math.min(next ?? TELL_AGAIN_MS, TELL_AGAIN_MS);
+  return told ? next : Math.min(next ?? TUNING.tellAgainMs, TUNING.tellAgainMs);
 }
-const TELL_AGAIN_MS = 30_000;
 
 /** Take the release off the queue, at the first step it needs. */
 async function begin(c: Claim, app: AppRow): Promise<Next> {
