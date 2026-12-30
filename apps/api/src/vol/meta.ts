@@ -494,9 +494,10 @@ const PRUNE_BATCH = 500;
 const PRUNE_PAUSE_MS = 200;
 /**
  * The pause after a delete is at least as long as that delete took (up to
- * PRUNE_PAUSE_MAX_MS), so the prune holds the database at most half the
- * time however slow it is. A fixed 200 ms after a 1 s delete is 83 % of the
- * single vCPU and its disk for the whole pass: prod 2026-12-30 at 18-19Z took
+ * PRUNE_PAUSE_MAX_MS), so while deletes take 5 s or less the deletes hold
+ * the database at most half the time (past that, D/(D+5); the size sum and
+ * the key read before them are not paced). A fixed 200 ms after a 1 s delete
+ * is 83 % of the single vCPU and its disk for the whole pass: prod 2026-12-30 at 18-19Z took
  * in ~2.7 GiB an hour of bodies, about 13,000 rows past the ceiling every
  * 10 minutes, 26 deletes in a row.
  */
