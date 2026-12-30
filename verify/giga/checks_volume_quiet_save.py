@@ -70,8 +70,8 @@ def _quiet_save(ctx, quiet, busy):
                 started.wait(60)
             except threading.BrokenBarrierError:
                 raise Fail("the busy volumes' writers did not all land a first write in 60 s") from None
-            slow, before = [], len(writes)
-            for i in range(SAVES):
+            slow, before, judged = [], len(writes), 0
+            for i in range(3 * SAVES):   # one that met a 429 is made again
                 limited = ctx.rate_limited[0]
                 ms = _save(ctx, quiet, {"/d1/f1.txt": f"save {i}".encode()})
                 if ctx.rate_limited[0] != limited:   # its time may hold the client's 429 pauses: not a timing
@@ -80,6 +80,9 @@ def _quiet_save(ctx, quiet, busy):
                 ctx.time("quiet_save_busy", ms)
                 if ms >= LIMIT_MS:
                     slow.append(round(ms))
+                judged += 1
+                if judged == SAVES:
+                    break
             beside = len(writes) - before
         finally:
             stop.set()
@@ -89,11 +92,13 @@ def _quiet_save(ctx, quiet, busy):
     ctx.metric("busy_writes", beside)
     if not beside:
         raise Fail("no write of the busy volumes landed during the saves: nothing was measured")
+    if not judged:
+        raise Fail(f"all {i + 1} saves met a 429 of the org's write limit: the time of a save was not measured")
     if slow:
-        raise Fail(f"{len(slow)} of {SAVES} saves took {slow} ms while other volumes were written (limit {LIMIT_MS})")
-    if get(ctx, quiet, "/d1/f1.txt")[1] != f"save {SAVES - 1}".encode():
+        raise Fail(f"{len(slow)} of {judged} saves took {slow} ms while other volumes were written (limit {LIMIT_MS})")
+    if get(ctx, quiet, "/d1/f1.txt")[1] != f"save {i}".encode():
         raise Fail("the quiet volume does not read its last save")
     for v, w, n in landed:
         if get(ctx, v, f"/w{w}.txt")[1] != f"{n}".encode():
             raise Fail(f"writer {w} of a busy volume: its last write does not read back")
-    return f"{SAVES} saves landed beside {beside} writes of {BUSY} other volumes"
+    return f"{judged} saves landed beside {beside} writes of {BUSY} other volumes"

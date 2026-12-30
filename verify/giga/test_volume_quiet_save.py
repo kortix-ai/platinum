@@ -1,5 +1,5 @@
 """Local tests for volume.quiet_save's verdict against fake saves and writes: a slow save fails it, a save slowed by
-the client's own 429 pauses does not, and busy volumes that take no writes fail it. They do not replace the live check."""
+the client's own 429 pauses is made again, and a run that could judge none fails. They do not replace the live check."""
 import time
 import unittest
 from unittest.mock import patch
@@ -9,16 +9,18 @@ from core import Ctx, Fail, Target
 
 
 class QuietSave(unittest.TestCase):
-    def run_check(self, save_ms, limited=False, put=None):
+    def run_check(self, save_ms, limited=0, put=None):
         ctx = Ctx(Target(name="t", api="https://api.example", key="k", allow=("light",)), "t")
-        files = {}
+        files, left = {}, [limited]   # how many of the saves meet a 429, and then take far too long
 
         def save(ctx, v, up):
             files.update({(v, p): d for p, d in up.items()})
             if len(up) == 1:
                 time.sleep(0.01)   # the writers run meanwhile
-                if limited:
+                if "quiet_save_alone" in ctx.timings and len(ctx.timings["quiet_save_alone"]) == 3 and left[0]:
+                    left[0] -= 1
                     ctx.rate_limited[0] += 1
+                    return 10 * qs.LIMIT_MS
             return save_ms
 
         def must_put(ctx, v, path, data):
@@ -38,10 +40,14 @@ class QuietSave(unittest.TestCase):
         with self.assertRaisesRegex(Fail, "saves took"):
             self.run_check(qs.LIMIT_MS)
 
-    def test_a_save_slowed_by_429_pauses_is_not_judged(self):
-        ctx, _ = self.run_check(qs.LIMIT_MS, limited=True)
-        self.assertNotIn("quiet_save_busy", ctx.timings)
-        self.assertEqual(len(ctx.notes), qs.SAVES)
+    def test_a_save_slowed_by_429_pauses_is_made_again(self):
+        ctx, _ = self.run_check(300, limited=3)
+        self.assertEqual(ctx.timings["quiet_save_busy"], [300] * qs.SAVES)
+        self.assertEqual(len(ctx.notes), 3)
+
+    def test_a_run_that_could_judge_no_save_fails(self):
+        with self.assertRaisesRegex(Fail, "was not measured"):
+            self.run_check(300, limited=1000)
 
     def test_a_busy_write_that_fails_fails_the_check(self):
         def refuse(*_):
