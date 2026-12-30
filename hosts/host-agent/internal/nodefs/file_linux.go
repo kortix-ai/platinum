@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -27,9 +28,9 @@ import (
 // if that path still names the same inode (number and birth time). If the
 // file was deleted, or replaced by another file under its name, meanwhile,
 // the handle answers ESTALE from then on: its data is gone (the host fd was
-// what kept an unlinked inode alive) or belongs to another file. Locks are
-// not taken again: a guest that held one must assume it lost it, as after
-// an NFS server reboot without lock recovery.
+// what kept an unlinked inode alive) or belongs to another file. If the guest
+// had a lock on it, the next use waits until that is taken again, and answers
+// EIO from then on if somebody changed the file meanwhile (regain_linux.go).
 type file struct {
 	n     *node
 	id    fileID     // the file it is on: n's, but for an open of a replaced one
@@ -41,10 +42,15 @@ type file struct {
 	// io is held shared by every op using the host fd and exclusively by a
 	// Reroot moving the file (rehome), which must not close the fd under a
 	// write it has not flushed yet.
-	io       sync.RWMutex
-	mu       sync.Mutex // reopen and release
-	gone     bool       // a reopen failed: ESTALE for good
+	io sync.RWMutex
+	mu sync.Mutex // reopen and release
+	// Set under mu and the session's lockMu, read under either.
+	gone     bool // a reopen failed: ESTALE for good
 	released bool
+	// Under the session's lockMu: the set f waits in for its locks, and what it
+	// answers for good if they are lost (regain_linux.go).
+	away *awaySet
+	lost syscall.Errno
 
 	// pending is set while an invalidation for this file's writes is
 	// queued, so a stream of WRITEs costs one notification per drain of the
@@ -70,6 +76,8 @@ type hostFile struct {
 	// found by path on the new one). Under file.mu.
 	root *rootRef
 	kept bool
+	// locks are the ones the guest has on it. Under the session's lockMu.
+	locks heldLocks
 }
 
 func newHostFile(fd int, root *rootRef) *hostFile {
@@ -106,16 +114,27 @@ var (
 // use returns the live host fd (host) and holds it until done: a Reroot
 // does not move the file meanwhile.
 func (f *file) use() (*hostFile, func(), syscall.Errno) {
-	f.io.RLock()
-	h, errno := f.host()
-	return h, f.io.RUnlock, errno
+	for {
+		f.io.RLock()
+		h, away, errno := f.host()
+		if away == nil {
+			return h, f.io.RUnlock, errno
+		}
+		f.io.RUnlock()
+		if !away.wait() {
+			return nil, func() {}, syscall.EIO
+		}
+	}
 }
 
 // host returns the live host fd, reopening it by path after dormancy (or
-// on the new mount after a Reroot).
-func (f *file) host() (*hostFile, syscall.Errno) {
+// on the new mount after a Reroot), or the set to wait for first.
+func (f *file) host() (*hostFile, *awaySet, syscall.Errno) {
 	if h := f.cur.Load(); h != nil {
-		return h, 0
+		return h, nil, 0
+	}
+	if away, errno := f.isAway(); away != nil || errno != 0 {
+		return nil, away, errno
 	}
 	// The root first: it may wait for a Reroot (rerootGate), which takes
 	// f.mu to open the file itself (reopenMoved).
@@ -124,22 +143,41 @@ func (f *file) host() (*hostFile, syscall.Errno) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if h := f.cur.Load(); h != nil {
-		return h, 0
+		return h, nil, 0
+	}
+	if away, errno := f.isAway(); away != nil || errno != 0 {
+		return nil, away, errno
 	}
 	if f.released {
-		return nil, syscall.EBADF
+		return nil, nil, syscall.EBADF
 	}
 	if f.gone {
-		return nil, syscall.ESTALE
+		return nil, nil, syscall.ESTALE
 	}
-	return f.reopenAt(r)
+	h, errno := f.reopenAt(r)
+	return h, nil, errno
 }
 
 // reopenAt opens f's file again by its path on the root r (f.mu held) and
 // makes it f's host fd.
 func (f *file) reopenAt(r *rootRef) (*hostFile, syscall.Errno) {
-	var h *hostFile
-	errno := f.n.withFdAt(r, true, func(fd int, st *syscall.Stat_t) syscall.Errno {
+	h, errno := f.openAt(r)
+	if errno == syscall.ESTALE {
+		f.n.s.lockMu.Lock()
+		f.gone = true
+		f.n.s.lockMu.Unlock()
+	}
+	if errno != 0 {
+		f.n.s.opts.Logger.Printf("nodefs: session %x: reopen %q: %v", f.n.s.id, f.n.rel(), errno)
+		return nil, errno
+	}
+	f.cur.Store(h)
+	return h, 0
+}
+
+// openAt opens f's file by its path on the root r once more.
+func (f *file) openAt(r *rootRef) (h *hostFile, errno syscall.Errno) {
+	errno = f.n.withFdAt(r, true, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			return syscall.ESTALE
 		}
@@ -150,29 +188,31 @@ func (f *file) reopenAt(r *rootRef) (*hostFile, syscall.Errno) {
 		h = newHostFile(hfd, r)
 		return 0
 	})
-	if errno == syscall.ESTALE {
-		f.gone = true
-	}
-	if errno != 0 {
-		f.n.s.opts.Logger.Printf("nodefs: session %x: reopen %q: %v", f.n.s.id, f.n.rel(), errno)
-		return nil, errno
-	}
-	f.cur.Store(h)
-	return h, 0
+	return h, errno
 }
 
 // lockGrant is the lock a reply says the guest has: it is one of host fd h of
-// f, and gone once f has another (dormancy, a Reroot).
+// f, and gone once f has another (dormancy, a Reroot), unless it was taken again
+// on that (regain).
 type lockGrant struct {
-	f      *file // nil: nothing is granted yet
-	h      *hostFile
-	unique uint64 // of the request
+	f       *file       // nil: nothing is granted yet
+	h       *hostFile   // under the session's lockMu, as void
+	unique  uint64      // of the request
+	void    bool        // the reply says ENOLCK
+	arrived atomic.Bool // the guest has the reply
 }
 
 // check makes msg, which says that g is granted, say ENOLCK if g is gone. The
 // guest may get msg long after it was made, on its next connection.
 func (g *lockGrant) check(msg []byte) {
-	if g != nil && g.f.cur.Load() != g.h {
+	if g == nil {
+		return
+	}
+	s := g.f.n.s
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if g.f.cur.Load() != g.h {
+		g.void = true
 		errno := int32(syscall.ENOLCK)
 		binary.LittleEndian.PutUint32(msg[4:], uint32(-errno))
 	}
@@ -185,13 +225,37 @@ func (f *file) lockAnswer(ctx context.Context) *lockGrant {
 			return g.(*lockGrant)
 		}
 	}
-	return new(lockGrant)
+	g := new(lockGrant)
+	g.arrived.Store(true)
+	return g
 }
 
-// noteGrant: the request under ctx took a lock on h.
-func (f *file) noteGrant(ctx context.Context, h *hostFile) {
+// noteGrant: the request under ctx took l on h. false: h is not f's host fd any
+// more, and l went with it.
+func (f *file) noteGrant(ctx context.Context, h *hostFile, l heldLock) bool {
 	g := f.lockAnswer(ctx)
-	g.f, g.h = f, h
+	s := f.n.s
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if f.cur.Load() != h {
+		return false
+	}
+	g.f, g.h, l.answer = f, h, g
+	h.locks = h.locks.and(l)
+	return true
+}
+
+// noteUnlock: l, on h, ended locks. false: h is not f's host fd any more, and
+// they are to be taken again.
+func (f *file) noteUnlock(h *hostFile, l heldLock) bool {
+	s := f.n.s
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if f.cur.Load() == h {
+		h.locks = h.locks.and(l)
+		return true
+	}
+	return f.away == nil
 }
 
 // parks: the request under ctx waits for the guest from here on, if for anything.
@@ -330,6 +394,9 @@ func (f *file) gate(ctx context.Context, h *hostFile, lk *fuse.FileLock, wait bo
 // gone by then.
 func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32, wait bool) syscall.Errno {
 	for {
+		if m := f.n.s.moving.Load(); m != nil {
+			<-m.open // gate would wait for it, and it for this op's end
+		}
 		h, done, errno := f.use()
 		if wait {
 			// A blocking lock does not hold off a Reroot (it may wait for
@@ -352,7 +419,10 @@ func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 			done()
 		}
 		if lk.Typ == syscall.F_UNLCK {
-			return errno
+			if h == nil || f.noteUnlock(h, heldLockOf(lk, flags)) {
+				return errno
+			}
+			continue
 		}
 		f.parks(ctx)
 		if errno != 0 {
@@ -362,16 +432,15 @@ func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 			return errno
 		}
 		fresh := f.fresh(h, asked, time.Now().Add(dropLimit))
-		if f.cur.Load() == h {
-			if !fresh {
-				f.lose()
-				return syscall.ESTALE
-			}
-			f.noteGrant(ctx, h)
+		if !fresh && f.cur.Load() == h {
+			f.lose()
+			return syscall.ESTALE
+		}
+		if fresh && f.noteGrant(ctx, h, heldLockOf(lk, flags)) {
 			return 0
 		}
 		// The host fd closed meanwhile (dormancy, a Reroot), and the lock
-		// went with it: once more, on the new one, but not for a guest that
+		// goes with it: once more, on the new one, but not for a guest that
 		// is away.
 		if !f.n.s.back(time.Now().Add(f.n.s.hub.cfg.DormantTTL)) {
 			return syscall.ENOLCK
@@ -402,18 +471,40 @@ func (f *file) fresh(h *hostFile, asked under, by time.Time) bool {
 }
 
 // lose gives f's locks back, for a guest that does not say it is ready for
-// them. The handle answers ESTALE from then on: another writer may have the
-// lock next, so what the guest did under those it held must not go on. If the
-// guest is there and only silent, its connection is cut.
+// them. The handle answers ESTALE from then on, and EIO the others that a lock on
+// it was for: another writer may have the lock next, so what the guest did under
+// those it held must not go on. If the guest is there and only silent, its
+// connection is cut.
 func (f *file) lose() {
+	s, name := f.n.s, f.covers()
+	files, _ := s.openHandles()
+	files = slices.DeleteFunc(files, func(o *file) bool { return o == f || o.covers() != name })
 	f.mu.Lock()
+	s.lockMu.Lock()
 	f.gone = true
+	var old []*hostFile
+	take := func(f *file, h *hostFile) {
+		if h != nil && f.cur.CompareAndSwap(h, nil) {
+			old = append(old, h)
+		}
+	}
+	h := f.cur.Load()
+	take(f, h)
+	for _, o := range files {
+		if g := o.cur.Load(); h != nil && len(h.locks) > 0 && g != nil && o.covered(g.locks) {
+			o.lost = syscall.EIO
+			take(o, g)
+		}
+	}
+	s.lockMu.Unlock()
 	f.mu.Unlock()
-	if h := f.cur.Swap(nil); h != nil {
+	for _, h := range old {
 		h.lf.Release(context.Background())
 	}
-	f.gateLeave()
-	f.n.s.Disconnect()
+	for _, o := range append(files, f) {
+		o.gateLeave()
+	}
+	s.Disconnect()
 }
 
 // sole is the lease under which nobody but the guest changes f, and the guest
@@ -516,8 +607,10 @@ func (f *file) close() syscall.Errno {
 		defer f.noteClosed()
 		f.hold.release()
 		f.mu.Lock()
+		f.n.s.lockMu.Lock()
 		f.released = true
 		h := f.cur.Swap(nil)
+		f.n.s.lockMu.Unlock()
 		f.mu.Unlock()
 		if h != nil {
 			f.closeErr = h.lf.Release(context.Background())

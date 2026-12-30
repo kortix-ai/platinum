@@ -256,6 +256,48 @@ func TestOpenGoesByTheTimesOfTheOpenedFile(t *testing.T) {
 	}
 }
 
+// Without the times of the opened file nobody knows whether the guest's pages
+// are its bytes: the open fails and does not go by the older times.
+func TestAnOpenWhoseFileHasNoTimesFails(t *testing.T) {
+	root := t.TempDir()
+	f := filepath.Join(root, "f")
+	if err := os.WriteFile(f, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	var save atomic.Bool
+	hostOpen = func(p string, mode int, perm uint32) (int, error) {
+		if !save.Load() {
+			return unix.Open(p, mode, perm)
+		}
+		if err := os.WriteFile(f, []byte("new"), 0o644); err != nil {
+			t.Error(err)
+		}
+		return 1 << 20, nil // no descriptor: its fstat fails
+	}
+	t.Cleanup(func() { hostOpen = unix.Open }) // once the guest is gone
+	g := mountGuest(t, newTestHub(), Options{Root: root})
+	for range 2 {
+		if v, err := readFile(g.path("f")); string(v) != "old" {
+			t.Fatal(string(v), err)
+		}
+	}
+	notifyOff.Store(true)
+	defer notifyOff.Store(false)
+	save.Store(true)
+	fd, err := unix.Open(g.path("f"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err == nil {
+		defer unix.Close(fd)
+		b := make([]byte, 3)
+		n, err := unix.Pread(fd, b, 0)
+		t.Fatalf("opened, and read %q (%v)", b[:max(n, 0)], err)
+	}
+	save.Store(false)
+	if v, err := readFile(g.path("f")); string(v) != "new" {
+		t.Fatalf("the next open read %q (%v)", v, err)
+	}
+}
+
 func backToBackSaves(t *testing.T) {
 	root, a, b := pair(t, Options{})
 	c := mountGuest(t, b.sess.hub, Options{Root: root})

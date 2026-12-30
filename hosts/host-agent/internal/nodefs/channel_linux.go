@@ -266,6 +266,10 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 	}
 
 	c.trim(relayRecv)
+	if wasDormant {
+		c.checkGrants()
+		s.guestIsBack()
+	}
 	c.wmu.Lock()
 	recv := c.recvSeqA.Load()
 	w := nodefswire.WelcomeMsg{Session: s.id, Token: s.token, Epoch: gen, Resumed: resumed, FlushBehind: true, WriteBehind: !testNoWriteBehind.Load()}
@@ -1034,6 +1038,9 @@ func (c *channel) trim(ack uint64) {
 	c.rmu.Lock()
 	i := 0
 	for i < len(c.retained) && c.retained[i].seq <= ack {
+		if g := c.retained[i].lock; g != nil {
+			g.arrived.Store(true)
+		}
 		c.retainedBytes -= cap(c.retained[i].msg)
 		c.peerRetained.add(-cap(c.retained[i].msg))
 		putBuf(c.retained[i].msg)
@@ -1044,6 +1051,16 @@ func (c *channel) trim(ack uint64) {
 		c.retained = append(c.retained[:0], c.retained[i:]...)
 	}
 	c.rmu.Unlock()
+}
+
+// checkGrants: of the locks let go while the guest was away, it has none that no
+// answer told it of.
+func (c *channel) checkGrants() {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	for _, r := range c.retained {
+		r.lock.check(r.msg)
+	}
 }
 
 func (c *channel) kickAck() {

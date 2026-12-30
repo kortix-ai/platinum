@@ -76,16 +76,45 @@ func (f *file) gateEnter(ctx context.Context, h *hostFile, wait bool) syscall.Er
 }
 
 func (f *file) gateTry(h *hostFile) syscall.Errno {
-	n := f.n
-	g := &n.gate
+	r := f.n.s.rootGet()
+	defer r.put()
+	g := &f.n.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if f.cur.Load() != h {
 		return syscall.EBADF // closed meanwhile, and the lock would go with it
 	}
+	return f.gateTake(h, r)
+}
+
+// gateRegain takes the gate for h, which is not f's host fd yet. turn is the one
+// that began with it, if one did.
+func (f *file) gateRegain(h *hostFile, r *rootRef) (turn uint64, errno syscall.Errno) {
+	g := &f.n.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	was := g.held
+	if errno = f.gateTake(h, r); errno == 0 && !was {
+		turn = g.turn
+	}
+	return turn, errno
+}
+
+// isClean: nobody else changed what this guest has of the files since its turn
+// before this one.
+func (g *shmGate) isClean(turn uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.clean = max(g.clean, turn)
+}
+
+// gateTake makes f a user of the gate, which it takes on r if the guest does not
+// have it. g.mu is held.
+func (f *file) gateTake(h *hostFile, r *rootRef) syscall.Errno {
+	g := &f.n.gate
 	if !g.held {
 		fd := -1
-		errno := n.withFd(func(pfd int, st *syscall.Stat_t) syscall.Errno {
+		errno := f.n.withFdAt(r, true, func(pfd int, st *syscall.Stat_t) syscall.Errno {
 			if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 				return syscall.ESTALE
 			}
@@ -120,22 +149,25 @@ func (f *file) gateTry(h *hostFile) syscall.Errno {
 // gateLeave: f no longer counts (it closed, or its host fd and so its locks
 // went with a dormant session); the last user's leave releases the gate. It
 // still counts if it took a lock on the host fd it has now: the guest was back
-// before the old one was closed.
-func (f *file) gateLeave() {
+// before the old one was closed. clean: it did count, and the guest had no older
+// pages of the files.
+func (f *file) gateLeave() (clean bool) {
 	g := &f.n.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if h, ok := g.users[f]; !ok || h == f.cur.Load() {
-		return
+		return false
 	}
+	clean = g.held && g.clean == g.turn
 	delete(g.users, f)
 	if len(g.users) > 0 || !g.held {
-		return
+		return clean
 	}
 	lk := unix.Flock_t{Type: unix.F_UNLCK, Start: gateByte, Len: 1}
 	unix.FcntlFlock(uintptr(g.fd), unix.F_OFD_SETLK, &lk) // the close below releases it anyway
 	unix.Close(g.fd)
 	g.fd, g.held = -1, false
+	return clean
 }
 
 // gateDrop drops this guest's cached pages of the -shm file and of the

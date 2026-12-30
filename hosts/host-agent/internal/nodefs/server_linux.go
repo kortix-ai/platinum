@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -322,6 +324,13 @@ type Session struct {
 	files   map[*file]struct{}      // nil once torn down
 	dirs    map[*dirStream]struct{} // nil once torn down
 
+	// lockMu guards what is known of the guest's locks, and is held for no I/O:
+	// away are the files that wait for theirs, asleep says that the guest is
+	// away itself (regain_linux.go).
+	lockMu sync.Mutex
+	away   map[*awaySet]struct{}
+	asleep bool
+
 	events  chan event
 	evSeq   atomic.Uint64 // the last number enqueue gave an event
 	dropped atomic.Uint64
@@ -591,6 +600,7 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 		born:     time.Now(),
 		handles:  h.peerHandles(peer),
 		files:    make(map[*file]struct{}),
+		away:     make(map[*awaySet]struct{}),
 		dirs:     make(map[*dirStream]struct{}),
 		events:   make(chan event, 4096),
 		done:     make(chan struct{}),
@@ -1255,39 +1265,40 @@ func (s *Session) removeDir(d *dirStream) {
 var testSuspendHook atomic.Pointer[func()]
 
 // suspendFiles closes the host fd of every open file (releasing its locks)
-// and directory, and leaves each to be reopened by path on its next use. freed
+// and directory, and leaves each to be reopened by path on its next use, but one
+// that a lock is for to guestIsBack. freed
 // is called as soon as no file has a lock of before, which is known sooner than
 // its host fd is closed: that can take as long as publishing what was written.
 // An op running on an old fd keeps it open until it returns (os.File defers the
 // close), so no op ever lands on a reused fd number.
 func (s *Session) suspendFiles(freed func()) {
-	s.filesMu.Lock()
-	files := make([]*file, 0, len(s.files))
-	for f := range s.files {
-		files = append(files, f)
-	}
-	dirs := make([]*dirStream, 0, len(s.dirs))
-	for d := range s.dirs {
-		dirs = append(dirs, d)
-	}
-	s.filesMu.Unlock()
-	old := make([]*hostFile, len(files))
-	for i, f := range files {
-		old[i] = f.cur.Swap(nil)
-	}
+	files, dirs := s.openHandles()
+	s.lockMu.Lock()
+	s.asleep = true
+	s.lockMu.Unlock()
+	plain, sets := s.takeAway(files)
+	plain.end(0)
 	freed()
+	for _, set := range sets {
+		go set.letGo()
+	}
 	if h := testSuspendHook.Load(); h != nil {
 		(*h)()
 	}
-	for i, f := range files {
-		if h := old[i]; h != nil {
-			h.lf.Release(context.Background())
-		}
-		f.gateLeave() // the guest's locks on the file are gone with the fd
+	for _, a := range plain.files {
+		a.h.lf.Release(context.Background())
+		a.f.gateLeave() // the guest's locks on the file are gone with the fd
 	}
 	for _, d := range dirs {
 		d.suspend()
 	}
+}
+
+// openHandles are the session's open files and directories.
+func (s *Session) openHandles() (files []*file, dirs []*dirStream) {
+	s.filesMu.Lock()
+	defer s.filesMu.Unlock()
+	return slices.Collect(maps.Keys(s.files)), slices.Collect(maps.Keys(s.dirs))
 }
 
 // cleanSubdir checks a subdir is relative and stays below the root before
