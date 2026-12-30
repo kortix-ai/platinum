@@ -13,6 +13,8 @@ import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationSt
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
 import { createWsBudget, type WsBudget } from '../../edge/src/wsBudget';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
+import { ENDING_MAX_EACH, endsWaiting } from '../../edge/src/endSocket';
+import { ciReceiveBuffer } from '../../edge/src/receiveBuffer.fixture';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
@@ -283,11 +285,12 @@ test('public ports come from PT_TCP_PORT_RANGE, lowest free first', () => {
   expect(picks.size).toBeGreaterThan(150); // not lowest-first: a freed port is not handed straight back
 });
 
-/** A guest that writes `bytes` the moment a client connects, then closes. */
-function burstGuest(bytes: Uint8Array) {
-  const g = Bun.listen<{ off: number }>({ hostname: '127.0.0.1', port: 0, socket: {
-    open(s) { s.data = { off: s.write(bytes) }; if (s.data.off >= bytes.byteLength) s.end(); },
-    drain(s) { s.data.off += s.write(bytes.subarray(s.data.off)); if (s.data.off >= bytes.byteLength) s.end(); },
+/** A guest that writes its answer the moment a client connects, then closes. Several answers: one per connection, in turn. */
+function burstGuest(...answers: Uint8Array[]) {
+  let n = 0;
+  const g = Bun.listen<{ bytes: Uint8Array; off: number }>({ hostname: '127.0.0.1', port: 0, socket: {
+    open(s) { const bytes = answers[n++ % answers.length]!; s.data = { bytes, off: s.write(bytes) }; if (s.data.off >= bytes.byteLength) s.end(); },
+    drain(s) { const { bytes } = s.data; s.data.off += s.write(bytes.subarray(s.data.off)); if (s.data.off >= bytes.byteLength) s.end(); },
     data() {},
   } });
   cleanups.push(() => g.stop(true));
@@ -313,25 +316,75 @@ async function until(what: string, cond: () => boolean, ms = 5000) {
   for (const end = Date.now() + ms; !cond(); await Bun.sleep(5)) if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
 }
 
-test('a guest that writes 8 MiB and closes at once: the client still receives every byte, then EOF', async () => {
-  const body = pattern(8 << 20);
-  const e = edge(burstGuest(body).port);
+// The client has the CI machines' receive buffer here, so that the end is not simply with its kernel already. It reads
+// nothing at first: at one or two of these sizes the CP itself still has the last bytes when the guest's close arrives.
+test('a guest that writes its answer and closes at once: a client that answers still receives every byte, then EOF', async () => {
+  const body = pattern(8 << 20), sizes = [2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 8].map((mib) => mib * (1 << 20));
+  const e = edge(burstGuest(...sizes.map((n) => body.subarray(0, n))).port);
+  const publicPort = await freePort();
+  await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`).refresh();
+  const seen = await Promise.all(sizes.map(async () => {
+    const cs: Uint8Array[] = [];
+    const end = await new Promise<string>((resolve, reject) => {
+      Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+        open(s) { ciReceiveBuffer(s); s.pause(); setTimeout(() => s.resume(), 500); },
+        data(s, b) { cs.push(b.slice()); s.write('ok'); },
+        close(_s, err: any) { resolve(err ? err.code : 'normal end'); },
+      } }).catch(reject);
+    });
+    const got = concat(cs);
+    return { bytes: got.byteLength, right: Bun.hash(got) === Bun.hash(body.subarray(0, got.byteLength)), end };
+  }));
+  expect(seen.sort((a, b) => a.bytes - b.bytes)).toEqual(sizes.map((bytes) => ({ bytes, right: true, end: 'normal end' })));
+}, 40_000);
+
+test('a client that has not read the end of a download yet holds no place on the port, and gets all of it', async () => {
+  const body = pattern(1 << 20), e = edge(burstGuest(body).port);
   const publicPort = await freePort();
   const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`);
   await ing.refresh();
-  // Read slowly at first so the CP queue is non-empty when the guest's close arrives.
-  const r = await new Promise<{ got: Uint8Array; closed: boolean }>((resolve, reject) => {
-    const cs: Uint8Array[] = [];
-    setTimeout(() => reject(new Error('timeout')), 30_000);
-    Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
-      open(s) { s.pause(); setTimeout(() => s.resume(), 500); },
-      data(_s, b) { cs.push(b.slice()); },
-      close() { resolve({ got: concat(cs), closed: true }); },
-    } }).catch(reject);
-  });
-  expect(r.got.byteLength).toBe(body.byteLength);
-  expect(Bun.hash(r.got)).toBe(Bun.hash(body));
-}, 40_000);
+  const cs: Uint8Array[] = []; let end = '';
+  const client = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+    open(s) { s.pause(); }, data(_s, b) { cs.push(b.slice()); }, close(_s, err: any) { end = err ? err.code : 'normal end'; },
+  } });
+  await until('the end waits for the client', () => endsWaiting() > 0);
+  expect([ing.stats().connections, cs.length]).toEqual([0, 0]);
+  client.resume();
+  await until('the client sees an end', () => end !== '');
+  expect([Bun.hash(concat(cs)), end]).toEqual([Bun.hash(body), 'normal end']);
+  await until('the wait is over because the client closed', () => endsWaiting() === 0, 3000);
+}, 20_000);
+
+test.skipIf(process.platform !== 'linux')('players on two ports of a sandbox share its places among those that wait for their end', async () => {
+  const e = edge(burstGuest(pattern(1000)).port), ports = [await freePort(), await freePort()];
+  await ingress(ports.map((publicPort) => ({ sbxId: 'sbx_a', port: 80, publicPort })), `ws://127.0.0.1:${e.port}/`, 1000, 1000).refresh();
+  let over = 0;
+  const players = await Promise.all(Array.from({ length: ENDING_MAX_EACH + 20 }, (_, i) => Bun.connect({
+    hostname: '127.0.0.1', port: ports[i % 2]!, allowHalfOpen: true, socket: { data() {}, end() { over++; } },
+  })));
+  cleanups.push(() => players.forEach((p) => p.terminate()));
+  await until('every player has seen the end', () => over === players.length);
+  // Fewer once the leg to the edge waits as well (guestWebSocket.ts): it takes a place of its sandbox until the edge has closed.
+  expect(endsWaiting()).toBeLessThanOrEqual(ENDING_MAX_EACH);
+  expect(endsWaiting()).toBeGreaterThanOrEqual(ENDING_MAX_EACH / 2);
+}, 20_000);
+
+test('a client that never closes its side and sends for ever: it holds no place on the port, is not read at full speed, and is let go after the wait', async () => {
+  const flood = new Uint8Array(1 << 20), e = edge(burstGuest(pattern(1000)).port);
+  const publicPort = await freePort();
+  const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`);
+  await ing.refresh();
+  let sent = 0, over = false, gone = false;
+  const pour = (s: any) => { for (let n = 1; n > 0;) { n = s.write(flood); sent += Math.max(n, 0); } };
+  await Bun.connect({ hostname: '127.0.0.1', port: publicPort, allowHalfOpen: true, socket: {
+    data() {}, end(s) { over = true; pour(s); }, drain(s) { if (over) pour(s); }, close() { gone = true; },
+  } });
+  await until('the download is over', () => over);
+  expect(ing.stats().connections).toBe(0);
+  const t0 = performance.now();
+  await until('the client is let go', () => gone, 14_000);
+  expect(sent / (performance.now() - t0)).toBeLessThan(100_000);   // bytes per ms
+}, 20_000);
 
 test('the player sees a normal end only when the guest closed; an edge that lost bytes, or died, is a reset', async () => {
   const seen: string[] = [];
