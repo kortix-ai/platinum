@@ -21,9 +21,10 @@ type cutOff struct {
 	kv     metad.KV
 	c, see *Client
 	line   *netfault.Proxy // c's
+	tap    *callTap        // c's
 }
 
-func newCutOff(t *testing.T) *cutOff {
+func newCutOff(t *testing.T, wait time.Duration) *cutOff { // wait: for an answer to c
 	keep := metad.OpRetain
 	metad.OpRetain = 0
 	t.Cleanup(func() { metad.OpRetain = keep })
@@ -44,6 +45,7 @@ func newCutOff(t *testing.T) *cutOff {
 	mk := func(id, addr string, d time.Duration) *Client {
 		c, err := New(Config{Metad: addr, HTTP: hl.Addr().String(), Vol: "cut", Cache: t.TempDir(), ID: id, Mountpoint: "/x", ReqTimeout: d})
 		if err == nil {
+			x.tap = newCallTap(c) // the last one's: c's
 			err = c.Start()
 		}
 		if err != nil {
@@ -52,7 +54,7 @@ func newCutOff(t *testing.T) *cutOff {
 		return c
 	}
 	x.see = mk("see", ol.Addr().String(), 10*time.Second)
-	x.c = mk("c", x.line.Addr(), 300*time.Millisecond)
+	x.c = mk("c", x.line.Addr(), wait)
 	t.Cleanup(func() { x.c.Close(); x.see.Close(); x.line.Close(); s.Close() })
 	return x
 }
@@ -101,7 +103,7 @@ func TestAppendWithoutAnAnswerAfterItsRecordIsDeleted(t *testing.T) {
 		{"applied, records deleted, an older service", true, false, true, 0, "a;b;b;"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			x := newCutOff(t)
+			x := newCutOff(t, 300*time.Millisecond)
 			ino := create(t, x.see, "log")
 			waitFor(t, func() bool { _, e := x.c.getattr(ino, true); return e == 0 })
 			h := openAppend(t, x.c, ino)
@@ -112,7 +114,7 @@ func TestAppendWithoutAnAnswerAfterItsRecordIsDeleted(t *testing.T) {
 			var away atomic.Bool // metad, for c
 			away.Store(true)
 			sent := !tc.done
-			x.c.testCall = func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+			x.tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
 				if q.Op == wire2.OAppend && away.Load() {
 					if !sent {
 						send()
@@ -124,7 +126,7 @@ func TestAppendWithoutAnAnswerAfterItsRecordIsDeleted(t *testing.T) {
 					q.Since = ""
 				}
 				return send()
-			}
+			})
 			x.append(h, "b;")
 			if errno := h.Fsync(bg, 0); errno != syscall.ETIMEDOUT {
 				t.Fatalf("the fsync without an answer: %v", errno)
@@ -174,8 +176,7 @@ func TestAppendWithoutAnAnswerAfterItsRecordIsDeleted(t *testing.T) {
 // Every request that a new connection sends again names what was known as it was
 // sent first: here an unlink, and another mount has made the name anew.
 func TestUnlinkSentAgainByANewConnection(t *testing.T) {
-	x := newCutOff(t)
-	x.c.cfg.ReqTimeout = 20 * time.Second
+	x := newCutOff(t, 20*time.Second)
 	create(t, x.see, "f")
 	waitFor(t, func() bool { _, e := x.c.call(wire2.Req{Op: wire2.OLookup, Parent: 1, Name: "f"}); return e == 0 })
 	x.line.SetDelay(200 * time.Millisecond) // the cut comes before the answer
@@ -220,9 +221,8 @@ func TestRequestOfADirectorysHolderAfterRecordsAreDeleted(t *testing.T) {
 		{"not applied, and the directory is another's", false, true, 0o640},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			x := newCutOff(t)
+			x := newCutOff(t, 2*time.Second)
 			a, b := x.c, x.see
-			a.cfg.ReqTimeout = 2 * time.Second
 			out, d := sharedMkdir(t, a, 1, "outside"), sharedMkdir(t, a, 1, "inside")
 			fi, errno := a.call(wire2.Req{Op: wire2.OCreate, Parent: out, Name: "f", Mode: 0o644, Excl: true})
 			if errno != 0 {
@@ -242,7 +242,7 @@ func TestRequestOfADirectorysHolderAfterRecordsAreDeleted(t *testing.T) {
 			a.setParent(f, d)
 
 			asked := 0
-			a.testCall = func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+			x.tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
 				if q.Op != wire2.OSetattr {
 					return send()
 				}
@@ -270,7 +270,7 @@ func TestRequestOfADirectorysHolderAfterRecordsAreDeleted(t *testing.T) {
 				}
 				x.trim()
 				return nil, syscall.ETIMEDOUT
-			}
+			})
 			if tc.gone {
 				a.testNoRenew = true
 			}
