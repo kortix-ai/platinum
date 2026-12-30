@@ -242,7 +242,8 @@ func TestNothingStartsBeforeTheLastWriteHasLanded(t *testing.T) {
 // is done.
 func TestTwoThatEndTheSameVM(t *testing.T) {
 	const id = "sbx_twice"
-	for name, stopFirst := range map[string]bool{"a stop, then a delete": true, "a delete, then a stop": false} {
+	for name, keeps := range map[string][]bool{"a stop, then a delete": {true, false}, "a delete, then a stop": {false, true},
+		"a stop, then a stale reap": {true, true}} {
 		t.Run(name, func(t *testing.T) {
 			_, jail := trackedVM(t, id, withVCPU+","+slowToTERM)
 			sent := signalsSent(t)
@@ -253,7 +254,7 @@ func TestTwoThatEndTheSameVM(t *testing.T) {
 				keepIP(endedIP) // the next sandbox
 			})
 			var both sync.WaitGroup
-			for _, keep := range []bool{stopFirst, !stopFirst} {
+			for _, keep := range keeps {
 				both.Go(func() {
 					if err := endVM(id, keep, "test", nil); err != nil {
 						t.Error(err)
@@ -266,8 +267,8 @@ func TestTwoThatEndTheSameVM(t *testing.T) {
 			if got := sent(); !slices.Equal(got, []syscall.Signal{syscall.SIGTERM}) {
 				t.Errorf("signals %v", got)
 			}
-			if isThere(jail) {
-				t.Error("the delete left its files")
+			if deleted := slices.Contains(keeps, false); isThere(jail) == deleted {
+				t.Errorf("its files are there=%v, deleted=%v", !deleted, deleted)
 			}
 			wantLeft(t, id, false, false, true, false)
 		})

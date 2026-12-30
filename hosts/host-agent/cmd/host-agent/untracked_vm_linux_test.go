@@ -213,9 +213,18 @@ func TestDeleteEndsAVMThatIsNotTracked(t *testing.T) {
 	}
 }
 
+// customersDisk puts a root disk into the VM's jail; kept says that it is still there.
+func (v untrackedVM) customersDisk(t *testing.T) (kept func() bool) {
+	t.Helper()
+	disk, holds := filepath.Join(v.jail, "rootfs.ext4"), "all that the customer has"
+	writeRestoreTestFile(t, disk, holds)
+	return func() bool { b, _ := os.ReadFile(disk); return string(b) == holds }
+}
+
 // What a restored VM runs on stands in no file of its jail here: only the held
 // entry knows it. It goes back once, the TAP first: a start that is given the
-// address brings up a TAP of the same name.
+// address brings up a TAP of the same name. Its disk goes with a delete and with
+// nothing else: the control plane may have only marked the sandbox failed-start.
 func TestAHeldVMsNetworkGoesBackOnceTheTAPFirst(t *testing.T) {
 	const tap = "pt-tap-held"
 	for name, end := range map[string]func(t *testing.T, v untrackedVM){
@@ -238,6 +247,7 @@ func TestAHeldVMsNetworkGoesBackOnceTheTAPFirst(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackednet", true)
+			kept := v.customersDisk(t)
 			if err := os.RemoveAll(filepath.Join(v.jail, "stop-snap")); err != nil {
 				t.Fatal(err)
 			}
@@ -267,6 +277,9 @@ func TestAHeldVMsNetworkGoesBackOnceTheTAPFirst(t *testing.T) {
 			}
 			if !givenAway || !isReserved(untrackedIP) {
 				t.Fatalf("address given back=%v, still the next sandbox's=%v", givenAway, isReserved(untrackedIP))
+			}
+			if deleted := name == "delete"; kept() == deleted {
+				t.Fatalf("its disk is there=%v, deleted=%v", !deleted, deleted)
 			}
 		})
 	}
@@ -618,6 +631,7 @@ func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackeddeaf", true)
+			kept := v.customersDisk(t)
 			resetCellS3(t)
 			mustMintCellS3(t, v.id, "org_1", untrackedIP)
 			heal := withDeafKill(t)
@@ -630,6 +644,9 @@ func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 			v.wantGone(t)
 			if isCellSandbox(v.id) {
 				t.Fatal("its storage identity outlived the address it was bound to")
+			}
+			if !kept() {
+				t.Fatal("its disk went with a VM that ended late")
 			}
 		})
 	}
