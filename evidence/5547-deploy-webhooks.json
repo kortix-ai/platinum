@@ -31,7 +31,7 @@
    "command": "cd apps/api && bun test src/apps/deployWebhooks.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with the call right after the switch taken out, 2 of its 3 tests fail: a rollback that went live is not told, and one that could not be written down is not tried again"
+   "without_change": "with the call right after the switch taken out, 3 of its 4 tests fail: a rollback that went live is not told, nor is the deploy of an app without an address, and one that could not be written down is not tried again. With the rule for an app without an address taken out, 1 of 4 fails: the call names an address that nobody can reach"
   }
  ],
  "eval": [
@@ -44,6 +44,10 @@
   }
  ],
  "not_measured": [
+  {
+   "what": "the live check again after main came in with deploy hooks, apps without an address and log targets",
+   "why": "it needs a single-server install with real VMs, and was run on the commit named above; what changed since in this feature is the url of an app without an address, which the integration test covers"
+  },
   {
    "what": "pre-prod gate run on this head",
    "why": "the release gate runs on staging's head after the merge, and runs the dynamic check named in tests"
