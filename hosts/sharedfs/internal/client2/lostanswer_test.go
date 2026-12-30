@@ -2,6 +2,10 @@ package client2
 
 import (
 	"bytes"
+	"fmt"
+	"io"
+	"net"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -155,4 +159,107 @@ func (fd *fileData) readAt(off int64, n int) ([]byte, error) {
 	b := make([]byte, n)
 	k, err := fd.read(b, off)
 	return b[:k], err
+}
+
+// door is a way to the service that can be shut: what a mount sends waits in it.
+type door struct {
+	sync.Mutex // held while it is shut
+	addr       string
+}
+
+func newDoor(t *testing.T, to string) *door {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &door{addr: l.Addr().String()}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			s, err := net.Dial("tcp", to)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			go func() { io.Copy(c, s); c.Close() }()
+			go func() {
+				defer s.Close()
+				for b := make([]byte, 1<<16); ; {
+					n, err := c.Read(b)
+					if err != nil {
+						return
+					}
+					g.Lock()
+					g.Unlock()
+					s.Write(b[:n])
+				}
+			}()
+		}
+	}()
+	return g
+}
+
+// A save comes to the service only after its program has given up, and is asked
+// for again by then. The service does nothing with the first copy, and its answer
+// arrives while the program waits for the second one's.
+func TestAnswerToAnEarlierCopyOfASave(t *testing.T) {
+	for _, size := range []int{3000, 2*int(cs) + 5000} {
+		for _, whole := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%d bytes, whole pieces %v", size, whole), func(t *testing.T) {
+				r, _, _ := realPair(t, nil)
+				g := newDoor(t, r.cfg.Metad)
+				a, err := New(Config{Metad: g.addr, HTTP: r.cfg.HTTP, Vol: r.cfg.Vol, Cache: t.TempDir(), ID: "a", Mountpoint: "/x", NoLeases: true, ReqTimeout: time.Second})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(a.Close)
+				a.noMerge.Store(whole)
+				ino := create(t, r, "f")
+				want := rnd(size)
+				writeAll(t, r, ino, 0, want)
+				waitFor(t, func() bool { return bytes.Equal(readAll(t, a, "f"), want) })
+				h := openH(t, a, ino)
+				for i := range 3 {
+					p := rnd(50)
+					if _, errno := h.Write(bg, p, 100); errno != 0 {
+						t.Fatal(errno)
+					}
+					copy(want[100:], p)
+					waiting := func() (n int) {
+						a.k.pmu.Lock()
+						defer a.k.pmu.Unlock()
+						for _, c := range a.k.inflight {
+							if c.req.Op == wire2.OPublish {
+								n++
+							}
+						}
+						return n
+					}
+					g.Lock()
+					errno := h.Fsync(bg, 0)
+					waitFor(t, func() bool { return waiting() == 0 })
+					again := make(chan syscall.Errno, 1)
+					go func() { again <- h.Fsync(bg, 0) }()
+					waitFor(t, func() bool { return waiting() > 0 })
+					g.Unlock()
+					if errno == 0 {
+						t.Fatal("saved without the service")
+					}
+					if errno := <-again; errno != 0 {
+						t.Fatalf("save %d: the service is back, and it says %v", i, errno)
+					}
+					if got := readAll(t, r, "f"); !bytes.Equal(got, want) {
+						t.Fatalf("save %d is not in the file", i)
+					}
+				}
+			})
+		}
+	}
 }

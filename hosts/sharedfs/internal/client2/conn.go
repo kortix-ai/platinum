@@ -604,6 +604,10 @@ func (c *Client) call(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 	return c.callNow(req)
 }
 
+// lateWait: a request goes out again after so long when it got the answer of an
+// earlier copy.
+const lateWait = 20 * time.Millisecond
+
 func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 	deadline := c.deadline()
 	// one id for every retry: an EBUSY shed did nothing THIS time, but an
@@ -631,6 +635,13 @@ func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 			c.logf("%s p=%d n=%q id=%d: shed after a resend: outcome unknown", req.Op, req.Parent, req.Name, req.ID)
 			c.abandon(&req)
 			return nil, syscall.ETIMEDOUT
+		}
+		if errno == syscall.ETIMEDOUT && r != nil && req.Since != "" && time.Until(deadline) > lateWait {
+			// Not our time is up but that of an earlier copy under this id,
+			// which the service came to only now. It did nothing with that
+			// one, and its answer took the place of ours.
+			time.Sleep(lateWait)
+			continue
 		}
 		if errno != syscall.EBUSY || time.Now().After(deadline) {
 			return r, errno
