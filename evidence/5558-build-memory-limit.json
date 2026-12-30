@@ -1,0 +1,108 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "build-memory-limit",
+  "pr": 5558,
+  "commit": "9a83931a8f5e044fb3f16890c4108faba88c91b5",
+  "claim": "A build that takes memory without end is ended at a quarter of its host's memory, at most 32 GiB, and says so: 3 of 3 on a real host, 0 of 2 before; the build beside it became ready each time.",
+  "metrics": [
+    {
+      "name": "builds without end that were ended with the reason, per run",
+      "unit": "builds",
+      "before": 0,
+      "after": 1,
+      "n_before": 2,
+      "n_after": 3,
+      "where": "local",
+      "source": "build_memory_ended_with_reason of template.build_memory on a single-server install whose host is a VM of 26 GB. Before: the same install with the host agent and pt-builds.slice of main da1d311aa5"
+    },
+    {
+      "name": "memory one build held when it was ended or, before, stopped by itself",
+      "unit": "GiB",
+      "before": 7,
+      "after": 6,
+      "n_before": 2,
+      "n_after": 3,
+      "where": "local",
+      "source": "the same runs: before, the step's own stop 1 GiB past the limit; after, the limit named in the message (a quarter of 25 GiB), with 5 GiB the last whole GiB the step said it held"
+    },
+    {
+      "name": "small builds beside it that became ready, per run",
+      "unit": "builds",
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "build_memory_beside_ready of the same runs; build_memory_side_by_side was 1 in each: the big build started while the small one ran"
+    },
+    {
+      "name": "times such a build was given to a host again",
+      "unit": "retries",
+      "before": 2,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "build_memory_retries of the same check. Before: this host agent under a control plane with the buildRetry.ts from before #5554"
+    },
+    {
+      "name": "most memory a large real build needed, page cache left out (C++ project, 48 jobs)",
+      "unit": "GiB",
+      "after": 12.5,
+      "n": 2,
+      "where": "local",
+      "source": "anon + shmem + kernel of the build's cgroup memory.stat, sampled through the build: 12.3 GiB without a limit, 12.5 GiB and a pass under a limit of 13 GiB"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_build_memory.py::template.build_memory",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check template.build_memory --cost heavy",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "2 of 2 runs with the host agent and slice file of main fail: nothing ended the build, its step stopped by itself at 7.0 GiB"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/build_memory_test.go TestBuildMemoryE2E",
+      "kind": "e2e",
+      "command": "PT_BUILD_MEMORY_E2E=1 PT_BUILD_ROOTLESS=1 PT_TEMPLATE_BUILDER=infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestBuildMemoryE2E -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with memory.max left at max it fails: the builds that take 1.5 GB of process memory and 1.5 GB of in-memory files both end well and become templates, no error"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackE2E and TestOwnStoreE2E, their cases over the build's memory",
+      "kind": "e2e",
+      "command": "the commands in the comments of build_railpack_e2e_test.go and build_store_e2e_test.go",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "9a83931a8f5e044fb3f16890c4108faba88c91b5",
+      "result": "pass",
+      "detail": "template.build_memory passed 3 of 3 times on a single-server install of this commit, its host enrolled with the installer the control plane serves: limit 6 GiB, 0 retries.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check template.build_memory --cost heavy"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a build that is ended at 32 GiB itself, on a host of production size",
+      "why": "the largest machine used has 32 GB; the limit was hit at 1 GiB and at 6 GiB, and real builds were measured up to 12.5 GiB"
+    },
+    {
+      "what": "builds as root (PT_BUILD_ROOTLESS unset)",
+      "why": "they have no cgroup of their own; only the limit for all builds together applies to them"
+    },
+    {
+      "what": "a rollout to hosts that already run",
+      "why": "hosts are updated separately after the merge; on a running host a changed slice file applied with systemctl daemon-reload"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit and roll the host agent back. Nothing is stored."
+}

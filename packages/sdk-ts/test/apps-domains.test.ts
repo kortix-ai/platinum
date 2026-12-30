@@ -27,6 +27,17 @@ describe('apps: custom domains', () => {
     expect(calls[1].body).toEqual({ hostname: 'app.example.com' });
   });
 
+  test('update says where a hostname sends its visitors, and null that it serves the app again; anything else never leaves', async () => {
+    const { pt, calls } = client({ id: 'dom_1', hostname: 'example.com', redirect_to: 'www.example.com' });
+    expect((await pt.apps.domains.update('app_1', 'dom_1', { redirect_to: ' www.example.com ' })).redirect_to).toBe('www.example.com');
+    await pt.apps.domains.update('app_1', 'dom_1', { redirect_to: null });
+    const path = '/v1/apps/app_1/domains/dom_1', sent = calls.splice(0);
+    expect(sent).toEqual([{ method: 'PATCH', path, body: { redirect_to: 'www.example.com' } }, { method: 'PATCH', path, body: { redirect_to: null } }]);
+    for (const bad of [{ redirect_to: '  ' }, {}, undefined, { redirect_to: 7 }]) await expect(pt.apps.domains.update('app_1', 'dom_1', bad as any)).rejects.toBeInstanceOf(ValidationError);
+    await expect(pt.apps.domains.update('app_1', '../d', { redirect_to: null })).rejects.toBeInstanceOf(ValidationError);
+    expect(calls).toEqual([]);
+  });
+
   test('a bad id or hostname never leaves, and a change is sent once though the client retries', async () => {
     const { pt, calls } = client({ error: 'unavailable', code: 'unavailable' }, 503);
     for (const p of [pt.apps.domains.list('../a'), pt.apps.domains.verify('app_1', '../d'), pt.apps.domains.remove('app_1', 'd%2F'), pt.apps.domains.add('app_1', '  ')]) {

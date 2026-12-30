@@ -33,6 +33,18 @@ dbTest('an app of the smallest size goes live in a VM of that size; one that nam
   await Promise.all([done(small.id), done(usual.id)]);
 });
 
+dbTest('the answer says the size that a VM gets, also when the platform asks for more than usual, and beside it what its owner set', async () => {
+  const seen = async (id: string) => { const { cpu, ramMb, diskGb, size } = (await rig.call('GET', `/${id}`)).body; return [cpu, ramMb, diskGb, size]; };
+  const a = await rig.create('web:1', 'none');
+  expect(await seen(a.id)).toEqual([null, null, null, await sizeOf(await rig.ended(a.d))]);
+  await setConfig(K.MIN_RAM_MB, 768, 'size-test');
+  try {
+    const d = await rig.ended((await rig.call('PATCH', `/${a.id}`, { disk_gb: 4 })).body.deployment.id);
+    expect([await seen(a.id), await sizeOf(d)]).toEqual([[null, null, 4, { cpu: 1, ram_mb: 768, disk_gb: 4 }], { cpu: 1, ram_mb: 768, disk_gb: 4 }]);
+  } finally { await resetConfig(K.MIN_RAM_MB, 'size-test'); }
+  await done(a.id);
+});
+
 dbTest('too small a size is refused on create and on edit, before anything is queued', async () => {
   const a = await rig.create('web:1', 'one');
   expect((await rig.ended(a.d)).status).toBe('live');
