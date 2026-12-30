@@ -23,12 +23,11 @@ const target = await client.apps.logTargets.create({
 
 ```python
 import os
-# the Python SDK has no apps: use client.request()
-target = client.request("POST", "/v1/apps/log-targets", json={
-    "format": "otlp",
-    "url": "https://logs.example.com/v1/logs",
-    "headers": {"authorization": f"Bearer {os.environ['LOGS_TOKEN']}"},
-})
+target = client.apps.log_targets.create(
+    format="otlp",
+    url="https://logs.example.com/v1/logs",
+    headers={"authorization": f"Bearer {os.environ['LOGS_TOKEN']}"},
+)
 ```
 
 ```bash
@@ -67,7 +66,7 @@ const { ok, http_status, error } = await client.apps.logTargets.test(target.id);
 ```
 
 ```python
-answer = client.request("POST", f"/v1/apps/log-targets/{target['id']}/test")
+answer = client.apps.log_targets.test(target["id"])
 ```
 
 ```bash
@@ -97,7 +96,7 @@ for (const t of log_targets) console.log(t.host, t.status, t.last_sent_at, t.dro
 ```
 
 ```python
-for t in client.request("GET", "/v1/apps/log-targets")["log_targets"]:
+for t in client.apps.log_targets.list()["log_targets"]:
     print(t["host"], t["status"], t["last_sent_at"], t["dropped_lines"])
 ```
 
@@ -129,10 +128,9 @@ await client.apps.logTargets.delete(target.id);
 ```
 
 ```python
-path = f"/v1/apps/log-targets/{target['id']}"
-client.request("PATCH", path, json={"headers": {"authorization": f"Bearer {os.environ['LOGS_TOKEN']}"}})
-client.request("PATCH", path, json={"resume": True})  # turn on one that is off
-client.request("DELETE", path)
+client.apps.log_targets.update(target["id"], headers={"authorization": f"Bearer {os.environ['LOGS_TOKEN']}"})
+client.apps.log_targets.update(target["id"], resume=True)  # turn on one that is off
+client.apps.log_targets.delete(target["id"])
 ```
 
 ```bash
