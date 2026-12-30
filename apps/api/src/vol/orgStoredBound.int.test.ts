@@ -243,6 +243,32 @@ dbTest('a sweep or a delete since the snapshot does not send the next budget che
   await settleOrgGrowthForTests();
 }, 60_000);
 
+dbTest('a volume measured larger since the snapshot counts at its new size: no write passes over the budget', async () => {
+  const { assertStoredBudget, orgStoredBytes, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');
+  resetOrgGrowthForTests();
+  const w = await volume('fits', 0);
+  const grown = await volume('grown', MIB);
+  await assertStoredBudget(await rec(w), 0);
+  await settleOrgGrowthForTests();
+  // Its measure rises with no upload to show for it (a Drive's meter does this), to 10 MiB under the cap.
+  const room = 1024 * MIB - await orgStoredBytes(ORG);
+  await pg!`UPDATE volumes SET unique_bytes = ${MIB + room - 10 * MIB} WHERE id = ${grown}`;
+  expect(await codeOf(assertStoredBudget(await rec(w), 20 * MIB))).toMatch(/quota_exceeded/);
+  await settleOrgGrowthForTests();
+  await pg!`UPDATE volumes SET deleted_at = now() WHERE id = ${grown}`;
+}, 60_000);
+
+dbTest('a slow budget check logs the step that took the time, also when it fails', async () => {
+  const { underStoredBudget } = await import('./service');
+  const v = await rec(await volume('slowlog', 0));
+  const lines: string[] = [];
+  const spy = spyOn(console, 'log').mockImplementation(((...a: unknown[]) => { lines.push(a.join(' ')); }) as any);
+  try {
+    await expect(underStoredBudget(v, 0, 'vc_slowlog', async () => { await Bun.sleep(1_050); throw new Error('boom'); })).rejects.toThrow('boom');
+  } finally { spy.mockRestore(); }
+  expect(lines.filter((l) => l.startsWith('[perf] vol reserve')).join()).toMatch(/vc_slowlog lock=\d+ms budget=\d+ms write=1\d{3}ms\(failed\) total=/);
+}, 60_000);
+
 dbTest('a budget check after a quiet hour answers from the snapshot; one after two hours reads exactly', async () => {
   const { assertStoredBudget, growthSnapshotPath, orgStoredBytes, resetOrgGrowthForTests, saveOrgGrowth, settleOrgGrowthForTests } = await import('./service');
   await inStateDir(async () => {
@@ -287,7 +313,7 @@ function nodes(plan: Node, out: Node[] = []): Node[] {
 }
 
 dbTest('the uploads after a cutoff are read by time, not by probing each of the org\'s volumes', async () => {
-  const { uploadsAfterCutoff } = await import('./service');
+  const { GROWTH_BUDGET_WINDOW, uploadsAfterCutoff } = await import('./service');
   // An org with many volumes and a long upload history (the prod shape),
   // freshly analyzed.
   const many = Array.from({ length: 300 }, (_, i) => `vol_obp_${RUN}_${i}`.slice(0, 40));
@@ -297,25 +323,28 @@ dbTest('the uploads after a cutoff are read by time, not by probing each of the 
   await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written, stats, created_at)
             SELECT 'vc_obp_' || ${RUN} || '_' || g, (${pg!.array(many)}::text[])[1 + g % 300], ${ORG}, NULL, false, 'side', 'sandbox', 'vm_obp',
                    'img_' || g, 'idx_' || g, 1, true, jsonb_build_object('uploadedBytes', 1), now() - (g || ' seconds')::interval
-              FROM generate_series(1, 30000) g`;
+              FROM generate_series(1, 200000) g`;
   await pg!.unsafe('ANALYZE volume_commit_uploads');
   await pg!.unsafe('ANALYZE volumes');
-  const [{ cutoff }] = await pg!`SELECT (now() - interval '5 minutes')::text AS cutoff` as any[];
-  const q = new PgDialect().sqlToQuery(uploadsAfterCutoff(ORG, cutoff, null));
-  const args = q.params.map((p) => `'${String(p).replace(/'/g, "''")}'`).join(', ');
-  // Prepared, the way the app sends it: as a custom plan, and as the generic
-  // plan Postgres may switch to, where the cutoff is a parameter it cannot see.
-  for (const mode of ['force_custom_plan', 'force_generic_plan']) {
-    await one!.unsafe(`SET plan_cache_mode = ${mode}`);
-    await one!.unsafe(`PREPARE ob_plan AS SELECT ${q.sql}`);
-    try {
-      const [row] = await one!.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE ob_plan(${args})`) as any[];
-      const reads = nodes(row['QUERY PLAN'][0].Plan).filter((n) => n['Relation Name'] === 'volume_commit_uploads');
-      expect(reads.length, `${mode}: the uploads were never read`).toBeGreaterThan(0);
-      for (const n of reads) expect(n['Index Name'], `${mode}: read through ${n['Index Name'] ?? n['Node Type']}`).toBe('volume_commit_uploads_created_idx');
-    } finally {
-      await one!.unsafe('DEALLOCATE ob_plan');
-      await one!.unsafe('RESET plan_cache_mode');
+  // An answer's window, and the budget check's longer one.
+  for (const [age, window] of [['5 minutes', undefined], ['125 minutes', GROWTH_BUDGET_WINDOW]] as const) {
+    const [{ cutoff }] = await pg!`SELECT (now() - ${age}::interval)::text AS cutoff` as any[];
+    const q = new PgDialect().sqlToQuery(uploadsAfterCutoff(ORG, cutoff, null, window));
+    const args = q.params.map((p) => `'${String(p).replace(/'/g, "''")}'`).join(', ');
+    // Prepared, the way the app sends it: as a custom plan, and as the generic
+    // plan Postgres may switch to, where the cutoff is a parameter it cannot see.
+    for (const mode of ['force_custom_plan', 'force_generic_plan']) {
+      await one!.unsafe(`SET plan_cache_mode = ${mode}`);
+      await one!.unsafe(`PREPARE ob_plan AS SELECT ${q.sql}`);
+      try {
+        const [row] = await one!.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE ob_plan(${args})`) as any[];
+        const reads = nodes(row['QUERY PLAN'][0].Plan).filter((n) => n['Relation Name'] === 'volume_commit_uploads');
+        expect(reads.length, `${mode}: the uploads were never read`).toBeGreaterThan(0);
+        for (const n of reads) expect(n['Index Name'], `${mode}: read through ${n['Index Name'] ?? n['Node Type']}`).toBe('volume_commit_uploads_created_idx');
+      } finally {
+        await one!.unsafe('DEALLOCATE ob_plan');
+        await one!.unsafe('RESET plan_cache_mode');
+      }
     }
   }
 }, 120_000);

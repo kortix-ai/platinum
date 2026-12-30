@@ -1412,7 +1412,7 @@ const orgCounted = (orgId: string) => sql`v.org_id = ${orgId} AND v.driver = 'vo
  * took 10-26 s.
  */
 const GROWTH_SLACK_S = 300;
-/** A snapshot this old is read again in the background; one older than GROWTH_MAX_AGE_MS is not used. */
+/** A snapshot this old is read again in the background; one older than GROWTH_MAX_AGE_MS is used by the budget check only. */
 const GROWTH_RETAKE_MS = 10 * 60_000;
 /**
  * An org's own retake age: GROWTH_RETAKE_MS within ±20%, fixed by its id. Snapshots taken together
@@ -1462,7 +1462,8 @@ let growthChain: Promise<unknown> = Promise.resolve();
  *
  * Nothing about a snapshot depends on the process that read it: its cutoff and
  * its `at` are absolute, its age limit still applies, and orgStoredBound still
- * checks its swept bytes and cutoff against the database before using it.
+ * checks its cutoff, and for all but the budget check its swept bytes, against
+ * the database before using it.
  */
 const GROWTH_SAVE_MS = 5_000;
 let growthLoaded = false;
@@ -1528,7 +1529,7 @@ function saveOrgGrowthSoon(): void {
  */
 const GROWTH_WINDOW = sql`interval '45 minutes'`;
 /** The budget check's window: past GROWTH_BUDGET_MAX_AGE_MS plus the slack. */
-const GROWTH_BUDGET_WINDOW = sql`interval '135 minutes'`;
+export const GROWTH_BUDGET_WINDOW = sql`interval '135 minutes'`;
 export const uploadsAfterCutoff = (orgId: string, cutoff: string, except: string | null, window: SQL = GROWTH_WINDOW) => sql`(SELECT COALESCE(sum(cu.uploaded_bytes), 0)::bigint
     FROM volume_commit_uploads cu JOIN volumes v ON v.id = cu.volume_id
    WHERE cu.created_at > ${cutoff}::timestamptz AND cu.created_at > now() - ${window}
@@ -2034,8 +2035,9 @@ export async function orgStoredExactMarked(orgId: string, ex: Tx = db): Promise<
  * read; swept_at only moves forward, so a volume swept since counts its new
  * unique_bytes plus a growth the mark still holds; a volume deleted or made a
  * root disk since leaves the swept bytes and its growth stays in the mark; a
- * volume made since has every upload after the cutoff. Unlike a snapshot it
- * does not need the swept bytes unchanged: it reads them now.
+ * volume made since has every upload after the cutoff. Like the
+ * budget check's use of a snapshot, it does not need the swept bytes unchanged:
+ * it reads them now.
  */
 export async function orgStoredFromMark(orgId: string, mark: OrgStoredMark, ex: Tx = db): Promise<number | null> {
   const [o] = await ex.execute(sql`
@@ -2059,29 +2061,42 @@ export async function reserveStoredBytes(vol: VolumeRecord, adding: number, inte
   baseImageSha?: string | null;
 }): Promise<{ intentId: string }> {
   const { beginIntent } = await import('./commits');
-  return db.transaction(async (tx: Tx) => {
-    const t0 = Date.now();
-    let tLock = t0, tBudget = t0;
-    try {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
-      tLock = tBudget = Date.now();
-      await assertStoredBudget(vol, adding, tx);
-      tBudget = Date.now();
-      const r = await beginIntent({ volumeId: vol.id, orgId: vol.orgId, ...intent, pendingBytes: adding }, tx);
-      return { intentId: r.intentId };
-    } finally {
-      // The wait a write or an upload plan spends before its gateway hears of
-      // it: no other line shows it (#5633).
-      const total = Date.now() - t0;
-      if (total >= RESERVE_SLOW_MS) {
-        console.log(`[perf] vol reserve ${vol.id} ${intent.commitId} lock=${tLock - t0}ms budget=${tBudget - tLock}ms intent=${t0 + total - tBudget}ms total=${total}ms`);
-      }
-    }
+  return underStoredBudget(vol, adding, intent.commitId, async (tx) => {
+    const r = await beginIntent({ volumeId: vol.id, orgId: vol.orgId, ...intent, pendingBytes: adding }, tx);
+    return { intentId: r.intentId };
   });
 }
 
-/** A reservation at least this slow is logged with its steps. */
+/** A budget check at least this slow is logged with its steps. */
 const RESERVE_SLOW_MS = 1_000;
+
+/**
+ * Run `write` in the transaction that checked `adding` bytes against the
+ * budget, under the org's budget lock. A slow one is logged with the time of
+ * each step it reached, the last one marked when it threw: a write or an
+ * upload plan waits here before its gateway hears of it, and no other line
+ * shows that wait (#5633).
+ */
+export async function underStoredBudget<T>(vol: VolumeRecord, adding: number, commitId: string, write: (tx: Tx) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx: Tx) => {
+    const t0 = Date.now();
+    const steps: string[] = [];
+    const step = async <R>(name: string, run: () => Promise<R>): Promise<R> => {
+      const at = Date.now();
+      let failed = '(failed)';
+      try { const out = await run(); failed = ''; return out; }
+      finally { steps.push(`${name}=${Date.now() - at}ms${failed}`); }
+    };
+    try {
+      await step('lock', () => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`));
+      await step('budget', () => assertStoredBudget(vol, adding, tx));
+      return await step('write', () => write(tx));
+    } finally {
+      const total = Date.now() - t0;
+      if (total >= RESERVE_SLOW_MS) console.log(`[perf] vol reserve ${vol.id} ${commitId} ${steps.join(' ')} total=${total}ms`);
+    }
+  });
+}
 
 // ── legacy volumes (the retired engines) ──────────────────────────────────
 
