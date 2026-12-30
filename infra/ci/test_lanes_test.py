@@ -213,6 +213,8 @@ class Wiring(unittest.TestCase):
         for job, lane in owner.items():
             self.assertIn(job, jobs, f"{workflow} has no job {job} (lane {lane})")
             self.assertIn(f"needs.changes.outputs.{lane} == 'true'", jobs[job], f"{workflow}:{job} is not gated on lane {lane}")
+            if "infra/ci/bun-install.sh" in jobs[job]:
+                self.assertTrue(tl.reads(suite, lane, "infra/ci/bun-install.sh"), f"lane {lane} does not read its install")
         for job, block in jobs.items():
             if job not in owner:
                 self.assertNotRegex(block, r"needs\.changes\.outputs\.\w+ == 'true'", f"{workflow}:{job} is gated but in no lane")

@@ -69,6 +69,9 @@ func migrateAllGuestsTmp() {
 	vmsMu.Lock()
 	ids := make([]string, 0, len(vms))
 	for id := range vms {
+		if isBuildVM(id) { // build_vm.go: no guest of an older agent's
+			continue
+		}
 		ids = append(ids, id)
 	}
 	vmsMu.Unlock()

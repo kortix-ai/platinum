@@ -157,7 +157,7 @@ test('a player that stops reading pauses the chain back to the guest: the CP hol
   // Before: the CP's edge leg was Bun's WebSocket client, which cannot be paused,
   // so a player that stopped reading had up to 16 MiB queued on the CP per
   // connection (256 per port: 4 GiB of a 7G control plane) and was then cut off.
-  const total = 48 << 20;
+  let total = 512 << 20;
   let written = 0;
   const flood = Bun.listen<{ off: number }>({ hostname: '127.0.0.1', port: 0, socket: {
     open(s) { s.data = { off: 0 }; pump(s); }, drain(s) { pump(s); }, data() {},
@@ -184,17 +184,19 @@ test('a player that stops reading pauses the chain back to the guest: the CP hol
       close() { closed = true; },
     } });
   });
-  await Bun.sleep(1500);
-  // The guest is held back: socket buffers along the way, not the whole 48 MiB.
-  expect(paused).toBe(true);
-  expect(closed).toBe(false);
-  expect(written).toBeLessThan(total);
+  const until = async (done: () => boolean) => { for (const end = Date.now() + 30_000; !done() && !closed && Date.now() < end;) await Bun.sleep(20); };
+  // The guest sends until it is held back: for a second it cannot send a byte. How much that takes is up to the machine.
+  // Linux lets each socket along the way grow, and together they have held 45 to 98 MiB.
+  let still = 0, seen = 0;
+  await until(() => { still = paused && written === seen ? still + 1 : 0; seen = written; return still === 50; });
+  expect({ paused, closed, held: still === 50 && written < total }).toEqual({ paused: true, closed: false, held: true });
+  // The player reads again: all of that arrives, and what the guest sends once it can.
+  total = (Math.floor(written / chunk.byteLength) + 4) * chunk.byteLength;
   player.resume();
-  const end = Date.now() + 30_000;
-  while (got < total && !closed && Date.now() < end) await Bun.sleep(20);
+  await until(() => got >= total);
   expect({ got, closed }).toEqual({ got: total, closed: false });
   player.end();
-}, 40_000);
+}, 70_000);
 
 test('a refused route closes the client without a byte', async () => {
   const publicPort = await freePort();

@@ -160,7 +160,8 @@ describe('apps: routes', () => {
     const { pt, calls } = client();
     await pt.apps.update('app_1', { access_mode: 'public' });
     await pt.apps.update('app_1', { access_secret: 'a new token' });
-    expect(calls.map((c) => c.body)).toEqual([{ access_mode: 'public' }, { access_secret: 'a new token' }]);
+    await pt.apps.update('app_1', { access_mode: 'none' });
+    expect(calls.map((c) => c.body)).toEqual([{ access_mode: 'public' }, { access_secret: 'a new token' }, { access_mode: 'none' }]);
   });
 
   test('connections: list, create, delete, repos', async () => {
