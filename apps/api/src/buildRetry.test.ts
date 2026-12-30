@@ -55,6 +55,7 @@ const TERMINAL: Array<[string, string, string]> = [
   ['boot-test failure (rootfs built but won\'t boot)',
     'template built but failed boot test: guest did not reach vsock-ready', `...\n\n[boot-test] FAILED: template failed boot test after 3 attempts`],
   ['disk full', 'template build failed', `write /rootfs.ext4: no space left on device\nexit status 1`],
+  ['an image behind a login', 'template build failed: exit status 125', 'Error: initializing source docker://r.example.com/acme/web:1: reading manifest 1 in r.example.com/acme/web: authentication required'],
   ['unauthorized base image', 'template build failed', `Error: initializing source: unauthorized: authentication required`],
 ];
 for (const [name, err, logs] of TERMINAL) {
@@ -612,6 +613,7 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     for (const log of [
       'Error: reading manifest v99 in docker.io/acme/app: manifest unknown',
       'Error: initializing source: unauthorized: authentication required',
+      'Error: initializing source docker://r.example.com/acme/web:1: reading manifest 1 in r.example.com/acme/web: authentication required',
       'Error: invalid reference format',
       "fatal: repository 'https://github.com/acme/private.git/' not found",
     ]) {

@@ -255,3 +255,24 @@ dbTest('nothing keeps the password: a deploy that ran, one that failed, and all 
     await remove(a.id);
   } finally { for (const s of spies) s.mockRestore(); }
 });
+
+dbTest('an image whose registry wants a login that the app does not have: the owner reads that, and how to give one', async () => {
+  const pulled = async (said: string, username?: string) => {
+    rig.builds.set('*', { log: `Trying to pull ${NAME}:1...\n${said}\n`, fail: 'template build failed: exit status 125' });
+    const id = (await rig.call('POST', '/', { slug: rig.slug(), port: 8080 })).body.id as string;
+    await pg`UPDATE apps SET source = ${pg.json({ kind: 'image', image: `${NAME}:1` })} WHERE id = ${id}`;
+    if (username) await login(id, username, 'pass');
+    const d = (await rig.call('POST', `/${id}/deploy`)).body.deployment.id as string;
+    await rig.settled(id);
+    const { status, error } = await rig.release(d);
+    await remove(id);
+    return [status, error.message, error.hint];
+  };
+  const wanted = `Error: initializing source docker://${NAME}:1: reading manifest 1 in ${NAME}: authentication required`;
+  for (const said of [wanted, 'Error: requested access to the resource is denied', 'Error: requesting bearer token: invalid status code from registry 403 (Forbidden)']) {
+    expect(await pulled(said), said).toEqual(['failed', `the registry asks for a login for ${NAME}:1`, expect.stringMatching(/app's settings.*pt app deploy ID --image IMAGE --image-user NAME/)]);
+  }
+  for (const [said, username] of [['Error: connection refused'], [wanted, 'robot']] as const) {
+    expect((await pulled(said, username))[1]).toBe('template build failed: exit status 125');
+  }
+});
