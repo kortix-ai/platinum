@@ -660,6 +660,19 @@ onLinux('a program that has closed while its socket is paused is done with once 
   expect(await look()).toEqual(['gone', 'gone', 'here']);
 });
 
+onLinux('an answer of the kernel that takes longer than the wait does not end what came after the question', async () => {
+  const { by, forward } = await byHand(), late = Promise.withResolvers<void>();
+  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => { const rows = readFileSync(path, 'latin1'); await late.promise; return rows; }) as unknown as typeof files.readFile);
+  cleanups.push(() => { late.resolve(); read.mockRestore(); });
+  const one = () => ended(1, { by, stallMs: 1000 }), [asked] = await one(), gone = async (ms: number) => { await forward(ms); await Bun.sleep(20); return [asked!, next!].map((x) => x.gone > 0); };
+  await forward(500);
+  const [next] = await one();
+  expect([read.mock.calls.length, ...await gone(2000)]).toEqual([1, false, false]);
+  late.resolve();
+  expect(await gone(500)).toEqual([false, false]);
+  expect(await gone(2000)).toEqual([true, true]);   // no byte is taken any more
+});
+
 onLinux('a table that never comes: the limits hold without it', async () => {
   const { by, warn, forward } = await byHand();
   const read = spyOn(files, 'readFile').mockImplementation((() => new Promise(() => {})) as unknown as typeof files.readFile);

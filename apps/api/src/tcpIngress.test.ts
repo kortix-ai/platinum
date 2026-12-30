@@ -349,6 +349,7 @@ test('a guest that writes its answer and closes at once: a client that answers s
 }, 40_000);
 
 test('a client that has not read the end of a download yet holds no place on the port, and gets all of it', async () => {
+  await until('nothing waits from the tests before', () => endsWaiting() === 0);
   const body = pattern(1 << 20), e = edge(burstGuest(body).port);
   const publicPort = await freePort();
   const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`);

@@ -154,10 +154,10 @@ function hurry() {
 
 function check() {
   const now = clock.now();
-  letGo(askedAt !== undefined && now - askedAt >= END_STALL_MS);   // no answer for so long: the limits hold without it
+  letGo(askedAt !== undefined && now - askedAt >= END_STALL_MS ? now : -Infinity);   // no answer for so long: the limits hold without it
   if (!waiting.size || askedAt !== undefined || now < askAt) return;
   askedAt = now;
-  ask().catch(() => {}).finally(() => { askedAt = undefined; letGo(true); });
+  ask().catch(() => {}).finally(() => { askedAt = undefined; letGo(now); });
 }
 
 /** What the kernel still has to deliver on every connection, by the inode of its socket. `took`: the time of this thread. */
@@ -199,13 +199,14 @@ async function ask() {
   }
 }
 
-/** Closes those that are over, or whose time is. `stalled`: also those without progress. The kernel must have been asked for that just now. */
-function letGo(stalled: boolean) {
+/** Closes those that are over, or whose time is. `asked`: when the kernel was asked whether they made progress. Its answer can take
+ *  long, and says nothing about one that has come since. */
+function letGo(asked: number) {
   const now = clock.now(), secs = (since: number) => `${Math.round((now - since) / 1000)} s`;
   for (const [socket, w] of waiting) {
     if (due(w) && w.left <= w.flies) { close(socket); continue; }
     const over = w.missed > 1;   // once can be a row that was skipped, as others went while the table was read
-    if (!over && w.late < LATE && now - w.began < w.maxMs && !(stalled && now - w.movedAt >= w.stallMs)) continue;
+    if (!over && w.late < LATE && now - w.began < w.maxMs && asked - w.movedAt < w.stallMs) continue;
     if (over || w.left > 1) console.warn(`[end-socket] sandbox ${w.of.sandbox}, ${w.who}: closed ${over ? 'as the kernel does not list the connection any more' : `with ${w.left === Infinity ? 'an unknown number of' : w.left} bytes not delivered yet, ${secs(w.movedAt)} after the last progress`}, ${secs(w.began)} after its end`);
     close(socket);
   }
