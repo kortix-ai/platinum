@@ -7,6 +7,7 @@ import time
 import uuid
 
 from checks_apps import IMAGE, _name, _named, _until, apps_on
+from checks_apps_alerts import alert_kinds
 from checks_apps_observe import STORED_S, Printing, Tracing, _iso, _needs_store
 from checks_apps_vms import _two
 from core import Fail, check
@@ -202,9 +203,9 @@ async def _alerts(pt, slug, saw):
 
 @check("apps.sdk_py_alerts", "lifecycle", kind="correctness", cost="light", serial=True)
 def sdk_py_alerts(ctx):
-    """This revision's Python SDK, sync and async, lists an app's alerts, changes one a field at a time, turns it off and puts
-    it back to its default, and is told about a field or an alert that is not there."""
-    _both(ctx, "apps_sdk_py_alerts", _alerts, {"list": (["app_down", "cpu", "deploy_failed", "disk"], {True}), "set": (True, 80, 5, False), "off, and the rest kept": ("off", (False, 80, 5, False)),
+    """This revision's Python SDK, sync and async, lists an app's alerts, one of each kind the API names, changes one a field
+    at a time, turns it off and puts it back to its default, and is told about a field or an alert that is not there."""
+    _both(ctx, "apps_sdk_py_alerts", _alerts, {"list": (alert_kinds(), {True}), "set": (True, 80, 5, False), "off, and the rest kept": ("off", (False, 80, 5, False)),
                                                "reset": True, "a threshold where there is none": 400, "no such alert": 404})
 
 
