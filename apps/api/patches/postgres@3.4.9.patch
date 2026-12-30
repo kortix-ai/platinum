@@ -1,4 +1,4 @@
-Platinum patch revision 22. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 23. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
 index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..e200f63dfd54a83406d58aa24b646faee07e804a 100644
 --- a/src/connection.js
@@ -907,7 +907,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..e200f63dfd54a83406d58aa24b646fae
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..11e50f2d0cebea113151492c704eaa005bd234cc 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..3289d0305f018360b557f5e37c695ff764526506 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -107,9 +107,14 @@ function Postgres(a, b) {
@@ -940,7 +940,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..11e50f2d0cebea113151492c704eaa00
        return query
      }
  
-@@ -237,45 +242,173 @@ function Postgres(a, b) {
+@@ -237,45 +242,175 @@ function Postgres(a, b) {
      let savepoints = 0
        , connection
        , prepare = null
@@ -953,6 +953,8 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..11e50f2d0cebea113151492c704eaa00
 +      , tailRegistered = false
 +      , commitAcknowledged = false
 +      , commitEnded = false
++      , aborted = false
++      , ended = false
  
      try {
 -      await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
@@ -1125,7 +1127,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..11e50f2d0cebea113151492c704eaa00
        }
  
        return result
-@@ -290,6 +423,35 @@ function Postgres(a, b) {
+@@ -290,18 +425,99 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -1154,14 +1156,59 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..11e50f2d0cebea113151492c704eaa00
 +          // statement that cannot be pipelined (a describe round trip, a full
 +          // pipeline): the rest wait in `queries` exactly as before, so no
 +          // statement ever overtakes another.
-+          c.execute(q) || (behindBegin = false)
++          send(c, q) || (behindBegin = false)
 +          return
 +        }
 +        behindBegin = false
          c.queue === full
            ? queries.push(q)
-           : c.execute(q) || move(c, full)
-@@ -299,9 +461,19 @@ function Postgres(a, b) {
+-          : c.execute(q) || move(c, full)
++          : send(c, q) || move(c, full)
+       }
+     }
+ 
++    // Platinum: a statement of this transaction cancelled before a connection
++    // took it (index.js cancel: no state, so `cancelled = true` and a 57014 to
++    // its caller) is still in `queries`: cancel() looks for it in the pool's
++    // queue, not this one. connection.js execute() skips it and returns
++    // nothing, which the drain below read as "written, wait for its reply":
++    // nothing more of the transaction was sent, its ROLLBACK included, and
++    // begin() held its connection until max_lifetime (#5602, reachable through
++    // db/lane.ts withStatementDeadline).
++    //
++    // Here it takes its turn like a statement the server cancelled: nothing is
++    // written for it, the transaction is aborted from that point, and every
++    // later statement of it fails with 25P02, as the server would fail it,
++    // until a ROLLBACK or a ROLLBACK TO SAVEPOINT. So its COMMIT never runs,
++    // even one already queued behind it, and a savepoint around it can still
++    // recover the transaction. After COMMIT has gone out there is no
++    // transaction left to abort (commitWithTail's statements run on their
++    // own), and a cancelled statement only fails itself.
++    //
++    // Returns like connection.js execute(): falsy only when a statement went
++    // out and the next must wait for its reply. Nothing written is true: the
++    // caller goes on to the next statement.
++    function send(c, q) {
++      if (q.cancelled) {
++        ended || (aborted = true)
++        return true
++      }
++      if (aborted) {
++        if (!/^\s*rollback\b/i.test(q.strings[0])) {
++          q.reject(Errors.postgres({
++            severity: 'ERROR',
++            code: '25P02',
++            message: 'current transaction is aborted, commands ignored until end of transaction block'
++          }))
++          return true
++        }
++        aborted = false
++      }
++      if (q.strings.length === 1 && /^\s*(commit|rollback)\s*;?\s*$/i.test(q.strings[0]) || /^\s*prepare\s+transaction\b/i.test(q.strings[0]))
++        ended = true
++      return c.execute(q)
++    }
++
      function onexecute(c) {
        connection = c
        move(c, reserved)
@@ -1177,14 +1224,14 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..11e50f2d0cebea113151492c704eaa00
 +      // connection takes statements directly again, as before.
 +      c.reserved = ownReserved = () => {
 +        while (queries.length)
-+          if (!c.execute(queries.shift()))
++          if (!send(c, queries.shift()))
 +            return
 +        move(c, reserved)
 +      }
      }
    }
  
-@@ -495,7 +667,49 @@ function parseOptions(a, b) {
+@@ -495,7 +711,49 @@ function parseOptions(a, b) {
      socket          : o.socket,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
