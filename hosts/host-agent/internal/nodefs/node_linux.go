@@ -437,6 +437,11 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			if err != nil {
 				return fs.ToErrno(err)
 			}
+			// The volume client asks for the newest version when a file is opened.
+			// Until then this host may show the times of an older one.
+			if now := (syscall.Stat_t{}); flags&syscall.O_TRUNC == 0 && syscall.Fstat(hfd, &now) == nil {
+				st = &now
+			}
 			fh = newFile(n, hfd, r, flags)
 			if replaced {
 				fh.id, sole = fileID{st.Ino, generation(hfd)}, under{}

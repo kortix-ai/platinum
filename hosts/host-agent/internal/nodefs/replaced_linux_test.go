@@ -223,6 +223,35 @@ func TestOpensWhenTheResolvedFileCanNeverBeOpenedOnTheHost(t *testing.T) {
 	backToBackSaves(t)
 }
 
+// The host opens a newer version than the one whose times were read before the
+// open: the guest's pages of the older one do not stay.
+func TestOpenGoesByTheTimesOfTheOpenedFile(t *testing.T) {
+	root := t.TempDir()
+	g := mountGuest(t, newTestHub(), Options{Root: root})
+	f := filepath.Join(root, "f")
+	if err := os.WriteFile(f, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	for range 2 {
+		if v, err := os.ReadFile(g.path("f")); string(v) != "old" {
+			t.Fatal(string(v), err)
+		}
+	}
+	notifyOff.Store(true)
+	defer notifyOff.Store(false)
+	hostOpen = func(p string, mode int, perm uint32) (int, error) {
+		if err := os.WriteFile(f, []byte("new"), 0o644); err != nil {
+			t.Error(err)
+		}
+		return unix.Open(p, mode, perm)
+	}
+	defer func() { hostOpen = unix.Open }()
+	if v, err := os.ReadFile(g.path("f")); string(v) != "new" {
+		t.Fatalf("the open read %q (%v)", v, err)
+	}
+}
+
 func backToBackSaves(t *testing.T) {
 	root, a, b := pair(t, Options{})
 	c := mountGuest(t, b.sess.hub, Options{Root: root})

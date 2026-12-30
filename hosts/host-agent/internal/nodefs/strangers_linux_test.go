@@ -190,3 +190,42 @@ func changedFromElsewhere(t *testing.T, a, b *guest, way, by, name string) (kept
 	}
 	return kept
 }
+
+// Another host saves a file and closes it, and then this guest opens it. The
+// file's times on this host may still be the ones from before for a moment:
+// only the open itself asks for the newest version. The open must not keep the
+// guest's pages by those times.
+func TestAnOpenSeesWhatAnotherHostClosed(t *testing.T) {
+	start := sharedfsRig(t)
+	a := mountGuest(t, newTestHub(), Options{Root: start("a").mnt})
+	b := mountGuest(t, newTestHub(), Options{Root: start("b").mnt})
+	notifyOff.Store(true)
+	defer notifyOff.Store(false)
+	if err := writeFile(a.path("f"), []byte("version 0000"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read := func() string { v, _ := os.ReadFile(b.path("f")); return string(v) }
+	waitFor(t, "the file's name", 5*time.Second, func() bool { return read() != "" })
+	old, rounds := 0, 400
+	for i := range rounds {
+		read()
+		read() // from here on its pages are kept
+		v := fmt.Sprintf("version %04d", i+1)
+		fd := mustOpen(t, a.path("f"), unix.O_WRONLY)
+		if _, err := unix.Pwrite(fd, []byte(v), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Close(fd); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(); got != v {
+			old++
+			if old < 4 {
+				t.Errorf("round %d: %q", i, got)
+			}
+		}
+	}
+	if old > 0 {
+		t.Errorf("%d of %d opens read what was there before", old, rounds)
+	}
+}
