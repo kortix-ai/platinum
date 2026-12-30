@@ -429,6 +429,9 @@ func TestOnlyTheBuildsWorkIsProgressInTheGuest(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs /proc")
 	}
+	if os.Getpid() == 1 {
+		t.Skip("what others let go of is a child of process 1")
+	}
 	defer func() { inBuildVM = nil; forgetBuildProgress("tpl_g") }()
 	inBuildVM = &buildVMGuest{init: os.Getppid()}
 	burn := func() {
