@@ -87,8 +87,9 @@ function look() {
   ask().catch(() => {}).finally(() => { askedAt = undefined; letGo(true); });
 }
 
-async function ask() {
-  const began = clock.now(), table = new Map<string, number>();
+/** What the kernel still has to deliver on every connection, by the inode of its socket. */
+async function readTable() {
+  const table = new Map<string, number>();
   let whole = true;
   for (const half of ['tcp', 'tcp6']) {
     const [, ...rows] = (await files.readFile(`/proc/self/net/${half}`, 'latin1').catch(() => '')).split('\n');   // not Linux: no rows
@@ -99,7 +100,15 @@ async function ask() {
       if (row) table.set(row[2]!, parseInt(row[1]!, 16)); else whole = false;
     }
   }
-  const now = clock.now();
+  return { table, whole };
+}
+
+const inodeOf = (socket: Socket<any>) => String(fstatSync((socket as Socket<any> & { fd?: number }).fd ?? -1).ino);   // `fd` is not in Bun's types
+/** What the kernel still has to deliver on this one, NaN if it does not say. */
+export const undelivered = async (socket: Socket<any>) => { try { const inode = inodeOf(socket); return (await readTable()).table.get(inode) ?? NaN; } catch { return NaN; } };
+
+async function ask() {
+  const began = clock.now(), { table, whole } = await readTable(), now = clock.now();
   askAt = now + Math.min(END_STALL_MS, 20 * (now - began));   // about 2 ms for every 1,000 connections of the machine, most of it in another thread
   for (const [socket, w] of waiting) {
     const left = table.get(w.inode);
@@ -170,8 +179,7 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
     full(of.waiting >= ENDING_MAX_EACH ? `${of.waiting} sockets of sandbox ${sandbox}` : `${ENDING_MAX} sockets`);
     close(socket);
   } else try {
-    const { fd = -1 } = socket as Socket<any> & { fd?: number };   // not in Bun's types
-    waiting.set(socket, { who, of, inode: String(fstatSync(fd).ino), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began });
+    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began });
     of.waiting++;
     shares.set(sandbox, of);
     timer ??= clock.later(look, LOOK_MS);

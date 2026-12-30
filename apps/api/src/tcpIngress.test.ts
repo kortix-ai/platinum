@@ -13,8 +13,9 @@ import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationSt
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
 import { createWsBudget, type WsBudget } from '../../edge/src/wsBudget';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
+import { acceptFor } from '../../edge/src/guestWebSocket';
 import { ENDING_MAX_EACH, endsWaiting } from '../../edge/src/endSocket';
-import { ciReceiveBuffer } from '../../edge/src/receiveBuffer.fixture';
+import { ciReceiveBuffer, slowLinkSendBuffer } from '../../edge/src/receiveBuffer.fixture';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
@@ -70,7 +71,7 @@ async function freePort(): Promise<number> {
   const p = l.port; l.stop(true); return p;
 }
 
-function ingress(bindings: TcpBinding[], edgeUrl: string | null, maxConnsPerPort?: number, maxConnsPerIp?: number, proxyClaimSecret?: string) {
+function ingress(bindings: TcpBinding[], edgeUrl: string | null, maxConnsPerPort?: number, maxConnsPerIp?: number, proxyClaimSecret?: string, more: Partial<Parameters<typeof createTcpIngress>[0]> = {}) {
   const ing = createTcpIngress({
     hostname: '127.0.0.1',
     maxConnsPerPort, maxConnsPerIp, proxyClaimSecret,
@@ -79,6 +80,7 @@ function ingress(bindings: TcpBinding[], edgeUrl: string | null, maxConnsPerPort
       ? { ok: true, url: edgeUrl, headers: { 'x-pt-tcp': '1' }, sbxId, orgId: 'org_t', userId: null, internalOrg: false }
       : { ok: false, reason: 'port-not-tcp' },
     log: () => {},
+    ...more,
   });
   cleanups.push(() => ing.stop());
   return ing;
@@ -458,6 +460,67 @@ test('an upload that is cut off reaches the guest as a reset; only one the playe
     exposureRemoved: { queued: true, guest: 'ECONNRESET', player: 'ECONNRESET' },
   });
 }, 20_000);
+
+const ZEROS = new Uint8Array(1 << 20);
+
+/** An edge that sends its answer, what the guest says and the guest's end in one go, `after` ms after the request. `has`: the control
+ *  plane has all of it, as it has answered that end. */
+function abruptEdge(says: Uint8Array, after = 0) {
+  const has = Promise.withResolvers<void>(), length = Buffer.alloc(8);
+  length.writeBigUInt64BE(BigInt(says.byteLength));
+  const send = (s: any) => { s.data = s.data.subarray(s.write(s.data)); };
+  const e = Bun.listen<Buffer>({ hostname: '127.0.0.1', port: 0, socket: { drain: send, data(s, b) {
+    const key = /sec-websocket-key: (\S+)/i.exec(b.toString())?.[1];
+    if (!key) return has.resolve();
+    s.data = Buffer.concat([
+      Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(key)}\r\n\r\n`),
+      ...(says.byteLength ? [Buffer.from([0x82, 127]), length, says] : []), Buffer.from([0x88, 2, 1000 >> 8, 1000 & 255]),
+    ]);
+    setTimeout(send, after, s);
+  } } });
+  cleanups.push(() => e.stop(true));
+  return { url: `ws://127.0.0.1:${e.port}/`, has: has.promise };
+}
+
+/** Two clients with a tiny receive buffer. One reads 1 KiB every 25 ms at first: for a second at a time the kernel of the sender has no room for more. */
+const SLOW = `
+import select, socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); s.connect(('127.0.0.1', int(sys.argv[1]))); got = 0
+if sys.argv[2] == 'reads':
+    while b := s.recv(1024 if got < 100_000 else 1 << 20): got += len(b); time.sleep(.025 if got < 100_000 else 0)
+    print(got, 'normal end')
+else:
+    p = select.poll(); p.register(s, 0); p.poll(); print('reset' if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) else 'closed')
+`;
+for (const [much, size] of [['', 1 << 18], [', also if so much waits that this end is not even seen', 4 << 20]] as const) {
+  test.skipIf(process.platform !== 'linux')(`a client that stops reading is let go after a while when its guest has closed${much}, and the log says so. One that reads slowly gets everything`, async () => {
+    const log: string[] = [], publicPort = await freePort(), stalled = () => log.filter((l) => l.includes('took nothing'));
+    const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(pattern(size)).url, undefined, undefined, undefined, { stalledMs: 400, log: (l) => log.push(l) });
+    await ing.refresh();
+    slowLinkSendBuffer(publicPort);
+    const [reads, takesNothing] = ['reads', 'takes nothing'].map((how) => new Response(Bun.spawn(['python3', '-c', SLOW, String(publicPort), how], { stdout: 'pipe' }).stdout).text());
+    expect(await takesNothing).toBe('reset\n');
+    expect(stalled()).toEqual([expect.stringMatching(/^\[tcp-ingress\] :\d+ → sbx_a:80 reset a client that took nothing for 0.4 s, \d{6,7} bytes not delivered$/)]);
+    expect(await reads).toBe(`${size} normal end\n`);
+    expect([stalled().length, ing.stats().connections]).toEqual([1, 0]);
+  }, 20_000);
+}
+
+test('a client that had stopped reading and has taken everything since is not let go, however quiet its connection is', async () => {
+  const publicPort = await freePort(), log: string[] = []; let got = 0;
+  const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${edge(echoGuest().port).port}/`, undefined, undefined, undefined, { stalledMs: 800, log: (l) => log.push(l) });
+  await ing.refresh();
+  slowLinkSendBuffer(publicPort);
+  const client = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { open(s) { ciReceiveBuffer(s); s.pause(); }, data(_s, b) { got += b.byteLength; } } });
+  for (let left = 3 << 20; left; await Bun.sleep(5)) left -= Math.max(0, client.write(ZEROS.subarray(0, Math.min(left, 1 << 20))));
+  await Bun.sleep(100);
+  client.resume();
+  await until('it has all', () => got === 3 << 20);
+  await Bun.sleep(2_000);
+  client.write('x');
+  await until('the guest still answers', () => got === (3 << 20) + 1);
+  expect(log.filter((l) => l.includes('took nothing'))).toEqual([]);
+});
 
 test('one public port holds at most maxConnsPerPort connections; the next is closed before any lookup', async () => {
   const guest = echoGuest();
