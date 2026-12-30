@@ -52,13 +52,13 @@ import { answersRefusal, appTemplates, fillIn, templateView } from '../apps/temp
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
-import { spendRefusal } from '../apps/spend';
+import { forget } from '../apps/autoscale';
+import { moreVmsRefusal, spendRefusal } from '../apps/spend';
 import { WatchPathsZ, skips } from '../apps/watchPaths';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
-import { olderRuns, vmsOf } from '../apps/vms';
-import { orgPoolViolation, poolExceededBody } from '../orgPool';
+import { vmsOf } from '../apps/vms';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
@@ -253,7 +253,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, autoscale: _autoscale, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -705,6 +705,8 @@ const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no proj
 const NoHealthCmdYetZ = z.null({ message: 'not available yet; the app is asked for its health path' }).optional();
 /** How long a release may take, which a control plane from before does not know: it would keep to the usual time. */
 const NoLimitYetZ = z.null({ message: 'not available yet; an app has 3 minutes to start, and a release command 5' }).optional();
+/** Refused until every control plane keeps to it (apps/autoscale.ts): one from before this would drop it without a word. */
+const NoAutoscaleYetZ = z.null({ message: 'not available yet; set `replicas`' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -718,6 +720,14 @@ export const UPLOAD_GONE = { error: 'this upload has expired; upload the folder 
 
 /** How many VMs the app runs on, each of its whole size. No part of a release: a change of it deploys nothing. */
 const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
+const AUTOSCALE_ON = { error: 'the platform sets the number of VMs of this app; change the range in `autoscale`, or send `autoscale: null` with `replicas` to set it yourself', code: 'autoscale_on' } as const;
+type Several = Pick<AppRow, 'replicas' | 'autoscale'>;
+/** What an edit makes of the number of VMs and its range, or null: the number was sent, and the range decides. The same number again is no edit. */
+function severalEdit(had: Several, edit: Partial<Several>): Several | null {
+  const range = edit.autoscale === undefined ? had.autoscale : edit.autoscale, n = edit.replicas ?? had.replicas;
+  if (!range) return { replicas: n, autoscale: null };
+  return n === had.replicas ? { replicas: Math.min(range.max, Math.max(range.min, n)), autoscale: range } : null;
+}
 
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
@@ -738,6 +748,7 @@ const CreateBody = z.object({
   health_cmd: NoHealthCmdYetZ,
   start_timeout_minutes: NoLimitYetZ,
   release_timeout_minutes: NoLimitYetZ,
+  autoscale: NoAutoscaleYetZ,
   auto_deploy: z.boolean().optional(),
   watch_paths: WatchPathsZ,
   build_env: EnvInZ.optional(),
@@ -786,6 +797,7 @@ const PatchBody = z.object({
   health_cmd: NoHealthCmdYetZ,
   start_timeout_minutes: NoLimitYetZ,
   release_timeout_minutes: NoLimitYetZ,
+  autoscale: NoAutoscaleYetZ,
   auto_deploy: z.boolean().optional(),
   watch_paths: WatchPathsZ,
   cpu: z.number().int().max(16).nullable().optional(),
@@ -825,18 +837,7 @@ async function portNameTaken(slug: string, ports: Record<string, number> | null 
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
-
-/** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
-async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
-  if (more <= 0) return null;
-  const older = await olderRuns();
-  if (older) return { status: 409, body: { error: 'the platform is being updated, and part of it cannot run an app on several VMs yet; try again in a few minutes', code: 'update_in_progress' } };
-  if (older === null) return { status: 409, body: { error: 'this installation cannot run an app on several VMs: its control plane needs a direct connection to its database, not one through a pooler', code: 'several_vms_unsupported' } };
-  const size = vmSize({ cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb });
-  const full = await orgPoolViolation(db, a.orgId, more * size.cpu, more * size.ram_mb, more * size.disk_gb);
-  return full && { status: 429, body: poolExceededBody(full) };
-}
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews']);
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
@@ -1227,7 +1228,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
       if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
-      const no = await moreVmsRefusal((body.replicas ?? app.replicas) - app.replicas, { ...app, ...size });
+      const several = severalEdit(app, body);
+      if (!several) return c.json(AUTOSCALE_ON, 409);
+      const no = await moreVmsRefusal(several.replicas - app.replicas, { ...app, ...size });
       if (no) return c.json(no.body, no.status);
       // A new source is checked before it is saved, as on create.
       if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
@@ -1247,7 +1250,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(volumes !== undefined ? { volumes } : {}),
         ...(previews !== undefined ? { previews } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
-        ...(body.replicas !== undefined ? { replicas: body.replicas } : {}),
+        ...several,
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
@@ -1261,6 +1264,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw new AccessRefused('previews_need_address', 'a preview is there to be looked at, so an app with previews needs an address: turn its previews off, or give it another access_mode');
       }
       if (x.app.replicas !== app.replicas && !x.app.stoppedAt && x.app.currentSandboxId) resized = x.app.currentDeploymentId;
+      if (app.autoscale && !x.app.autoscale) await forget(x.tx, app.id);
       const since = x.app.previews?.on_since ?? null;
       if (since !== (app.previews?.on_since ?? null)) turned = since ? 'on' : 'off';
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no

@@ -3471,6 +3471,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   -- From when cpuPct is the average: the report before, which is longer ago if one was missed.
+                   'since', s.metadata->'res'->'at',
                    -- memLimitBytes is memory.max for the same scope, so a
                    -- consumer has a denominator from the same domain as
                    -- memCurrentBytes. COALESCE keeps the last known limit when
