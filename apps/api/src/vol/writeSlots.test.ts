@@ -65,6 +65,32 @@ describe('the process-wide class cap (limits.vol_write_global_slots)', () => {
     expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });
   });
 
+  test('a wait outside the class slot lets other volumes run, and the cap still holds once it is over', async () => {
+    const { volumeWriteClassState, withoutClassSlot } = await import('./writeSlots');
+    const cap = 8;
+    const waits = Array.from({ length: cap + 4 }, gate), ends = gate();
+    let running = 0, peak = 0;
+    const runs = waits.map((g, i) => withVolumeWriteSlot(`vol_wait_${i}`, async () => {
+      await withoutClassSlot(() => g.p);
+      running++; peak = Math.max(peak, running);
+      await ends.p;
+      running--;
+    }));
+    await Bun.sleep(5);
+    expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });   // all of them wait, none holds a slot
+    expect(await withVolumeWriteSlot('vol_wait_other', async () => 'ran')).toBe('ran');
+    for (const g of waits) g.open();
+    await Bun.sleep(5);
+    expect(volumeWriteClassState().api).toEqual({ held: cap, waiting: 4 });
+    ends.open();
+    await Promise.all(runs);
+    expect(peak).toBe(cap);
+    expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });
+    // A wait that throws takes its slot back too.
+    await expect(withVolumeWriteSlot('vol_wait_0', () => withoutClassSlot(async () => { throw new Error('gone'); }))).rejects.toThrow('gone');
+    expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });
+  });
+
   test('host submits have their own class: a full /v1 class never blocks them', async () => {
     const { volumeWriteClassState } = await import('./writeSlots');
     const g = gate();
