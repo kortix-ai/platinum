@@ -116,6 +116,8 @@ async function enrollNode(storageMode?: 'device' | 'directory'): Promise<{ nodeI
     body: JSON.stringify({
       agent_version: 'cache-agent/int', endpoint, capacity_bytes: ENROLLED_CAPACITY,
       storage_kind: 'nvme', filesystem: 'ext4',
+      // Hosts accept no network endpoint without a pin, so topology ships none.
+      spki_pin_sha256: 'cd'.repeat(32),
       ...(storageMode ? { storage_mode: storageMode } : {}),
     }),
   });
