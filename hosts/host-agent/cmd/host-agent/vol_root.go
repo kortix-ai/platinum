@@ -51,7 +51,9 @@ func volHasRootMount(sandboxID string) bool {
 // commit failed keeps its overlay and keeps retrying, crash-consistently,
 // with the VM gone). Nothing of the sandbox stays on this host.
 func stopRootVolume(sandboxID string) error {
-	running := vmMayRun(sandboxID)
+	vmsMu.Lock()
+	_, running := vms[sandboxID]
+	vmsMu.Unlock()
 	if hung, why := stopTakesHungPath(sandboxID, running); hung {
 		return stopRootVolumeHung(sandboxID, why)
 	}
@@ -78,9 +80,7 @@ func stopRootVolume(sandboxID string) error {
 		return stopRootVolumeHungBy(sandboxID, fmt.Sprintf("the freeze-commit did not finish in %s", n.freezeBudget), t0.Add(hungStopBudget))
 	}
 	if running {
-		if err := stopVM(sandboxID); err != nil {
-			return err // it may still write: not stopped, and its disk stays open
-		}
+		stopVM(sandboxID)
 	}
 	tKill := time.Since(t0)
 	volCloseAll(sandboxID, false)
@@ -126,9 +126,7 @@ func stopRootVolumeHungBy(sandboxID, why string, by time.Time) error {
 	}
 	log.Printf("[host-agent] %s: root-volume stop of a guest that does not answer (%s): killing the VM first, then a crash-consistent commit", sandboxID, why)
 	noteStopOutcome(sandboxID, stopPathHung)
-	if err := h.kill(sandboxID); err != nil {
-		return err
-	}
+	h.kill(sandboxID)
 	tKill := time.Since(t0)
 	failed, commitAt, closeDone := h.commitAndClose(sandboxID, deadline)
 	tCommit, tClose := commitAt.Sub(t0), time.Since(t0)
@@ -185,8 +183,7 @@ var hungStopCloseReserve = 3 * time.Second
 // rule as ublk.DeleteWithin.
 type hungStop struct {
 	budget, closeReserve time.Duration
-	kill                 func(sandboxID string) error
-	killKeepDisk         func(sandboxID string)
+	kill, killKeepDisk   func(sandboxID string)
 	commit               func(sandboxID string, budget, daemonWait time.Duration) map[string]bool
 	close                func(sandboxID string)
 }
@@ -220,7 +217,7 @@ func (h hungStop) commitAndClose(sandboxID string, deadline time.Time) (failed m
 
 // The hung path's steps, swappable so a test can follow their order and time.
 var (
-	hungStopKill   = func(sandboxID string) error { return stopVM(sandboxID) }
+	hungStopKill   = func(sandboxID string) { stopVM(sandboxID) }
 	hungStopCommit = func(sandboxID string, budget, daemonWait time.Duration) map[string]bool {
 		return volFinalCommitWithin(sandboxID, false, budget, daemonWait)
 	}

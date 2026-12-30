@@ -56,7 +56,25 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 // fit that server even once, and nothing checked — see assertPoolFitsServer and
 // the 2026-08-04 incident. Raise it per-environment via PT_DB_POOL_MAX when the
 // server genuinely has the headroom; the boot guard will confirm.
-const poolRequested = parseInt(process.env.PT_DB_POOL_MAX ?? '8');
+//
+// A SCRIPT'S POOLS. PT_DB_SCRIPT_POOL_MAX caps the request and control pools of
+// a process that is not the API server: the script units (infra/systemd:
+// alert-cron, vol-sweep, cas-gc and its tick; deploy-bundle.sh's template
+// prebuild and telemetry schema steps) set it. They load node.env, which sizes
+// the API (PT_DB_POOL_MAX 12-24 on us-east), and a script's pools have no reason
+// to grow that far on a database that 100 connections serve. Its own variable,
+// not PT_DB_POOL_MAX overridden: alert-cron reads PT_DB_POOL_MAX to size
+// db_conn_leak's threshold (db/poolSize.ts controlPlaneDbConnections), so it
+// must still read the API's number. The API server ignores it (Bun.main is
+// src/server.ts), so a copy that lands in node.env cannot shrink the API's pools.
+const serverMain = /[\\/]src[\\/]server\.ts$/.test(Bun.main);
+const scriptPoolMaxSet = Math.max(0, parseInt(process.env.PT_DB_SCRIPT_POOL_MAX ?? '0') || 0);
+if (serverMain && scriptPoolMaxSet > 0) {
+  console.error(`[db] PT_DB_SCRIPT_POOL_MAX=${scriptPoolMaxSet} is in the API server's environment: ignored. It caps script units only; set it in their unit files, never in /etc/platinum.env or node.env`);
+}
+const scriptPoolMax = serverMain ? 0 : scriptPoolMaxSet;
+const capForScript = (n: number) => (scriptPoolMax > 0 ? Math.min(n, scriptPoolMax) : n);
+const poolRequested = capForScript(parseInt(process.env.PT_DB_POOL_MAX ?? '8'));
 
 /**
  * Ask the server how many connections exist, BEFORE building the real pool.
@@ -147,7 +165,7 @@ function poolerHost(u: string): string {
  * into no control plane at all.
  */
 const _limit = await probeServerConnLimit();
-const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
+const controlMaxRequested = capForScript(parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8'));
 // Account for the independently cancellable request-meter connection, the
 // block sweep's own client (vol/gc.ts), the status page's (status.ts), the
 // billing sampler's read client (billing.ts), the admin panel's analytics
@@ -417,8 +435,21 @@ export function syncBackgroundPool(on: boolean): void {
 // PARALLEL every idle_timeout/2 — parallel is what makes N distinct
 // connections carry the ping instead of the same one N times. Default 0: prod
 // is never idle long enough to matter; a regional CP with one host is.
+//
+// Started by the API server only (server.ts), as startPoolMonitor is. It used to
+// start on import, so every script that imports this module held the API's
+// floor too, from node.env, whatever its own work needed. Prod us-east
+// 2026-12-29 22:02:19Z: alert-cron and vol-sweep started in the same second,
+// each opened PT_DB_POOL_MIN (16 on the NYC control plane; 12 on Ashburn, whose
+// alert-cron and vol-sweep journals logged "pool floor 12" every run), and
+// the regional database (max_connections 100, ~45 in normal use) refused a
+// status sample: "remaining connection slots are reserved for roles ...". A
+// script's pool opens what its statements use and closes it after idle_timeout.
 const poolMin = Math.min(poolMax, Math.max(0, parseInt(process.env.PT_DB_POOL_MIN ?? '0') || 0));
-if (poolMin > 0) {
+let poolFloorStarted = false;
+export function startPoolFloor(): void {
+  if (poolFloorStarted || poolMin <= 0) return;
+  poolFloorStarted = true;
   // On the REQUEST pool: from outside a request the lane router would send the pings to the background lane.
   const warm = () => warmRequestPool(sql, poolMin);
   void warm();

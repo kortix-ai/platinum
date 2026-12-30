@@ -89,7 +89,7 @@ func TestReapStaleVMTakesOnlyTheReportedVM(t *testing.T) {
 	late := beat()[id]
 	now := &vmEntry{}
 	track(t, id, now)
-	if reapStaleVM(id, late) == nil {
+	if reapStaleVM(id, late) {
 		t.Fatal("reaped on an answer about an earlier VM")
 	}
 	vmsMu.Lock()

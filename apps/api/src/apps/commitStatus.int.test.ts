@@ -4,6 +4,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, setDefaultTimeout, setSystemTime, spyOn } from 'bun:test';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { encodeTime } from 'ulid';
+import { db } from '../db/client';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { CommitStatuses, STATUS, startCommitStatuses } from './commitStatus';
@@ -288,6 +289,23 @@ dbTest('a new leader asks first what GitHub shows, and once more a minute later'
   expect((await pass(s, 1_000)).toSorted()).toEqual(['ask a', 'ask b', 'ask c', 'ask d', 'd success', 'e pending']);
   expect([shows(r), shows(r, B), shows(r, C), shows(r, D)]).toEqual([
     { [untold.slug]: 'pending: Deploying' }, { [same.slug]: 'pending: Deploying' }, { [moved.slug]: 'success: Deployed' }, { [done.slug]: 'success: Deployed', [other.slug]: 'success: Deployed' }]);
+});
+
+dbTest('a read that the database does not answer keeps the others waiting for two minutes, and is worth nothing when it is answered after all', async () => {
+  const s = await leader(), r = await connect(), d = await release(await newApp(), r, 'building'), ask = db.execute.bind(db);
+  let comes!: () => void, was!: () => void;
+  const answer = new Promise<void>((ok) => { comes = ok; }), read = new Promise<void>((ok) => { was = ok; });
+  const reads = spyOn(db, 'execute').mockImplementationOnce((async (q: Parameters<typeof ask>[0]) => { const rows = await ask(q); was(); await answer; return rows; }) as any);
+  try {
+    // It reads that the release is being built, and is told so when that is long over.
+    const first = s.pass();
+    await Promise.race([read, first]);
+    await becomes(d, 'live');
+    expect([await pass(s), await pass(s, 114_000), await pass(s, 1_000)]).toEqual([[], [], ['a success']]);
+    asked = []; comes();
+    await first;
+    expect([asked, Object.values(shows(r))]).toEqual([[], ['success: Deployed']]);
+  } finally { comes(); reads.mockRestore(); }
 });
 
 dbTest('two that lead at once, for a moment, end up saying the same', async () => {

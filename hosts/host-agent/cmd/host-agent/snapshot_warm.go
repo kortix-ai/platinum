@@ -516,7 +516,7 @@ var warmOps = struct {
 		return nil
 	},
 	punch: punchTemplateZeroHoles,
-	stop:  func(id string) { _ = stopVM(id) },
+	stop:  stopVM,
 }
 
 // chSourceKernel is the kernel the running sandbox booted with, from its CH's

@@ -76,11 +76,20 @@ func chScopeIndexHolds(procRoot, scopeDir string, readFile func(string) ([]byte,
 			}
 			return false
 		}
-		if !strings.Contains(string(cg), "/"+filepath.Base(scopeDir)+"/pt-vm-"+sbx+"-") {
+		if !strings.Contains(string(cg), "/"+filepath.Base(chScopeDirOf(scopeDir, sbx))+"/pt-vm-"+sbx+"-") {
 			return false
 		}
 	}
 	return true
+}
+
+// chScopeDirOf is the slice directory that holds the VM id's scopes: vmsDir, or
+// for a build VM (build_vm.go) the builds' slice beside it.
+func chScopeDirOf(vmsDir, id string) string {
+	if isBuildVM(id) {
+		return filepath.Join(filepath.Dir(vmsDir), buildsSlice)
+	}
+	return vmsDir
 }
 
 // chPidForSockInScope looks for the hypervisor serving apiSock among the
@@ -91,51 +100,14 @@ func chPidForSockInScope(procRoot, scopeDir, apiSock string, readFile func(strin
 	if sbx == "" {
 		return 0, false
 	}
-	procs, ok := chScopeProcs(scopeDir, sbx)
-	if !ok {
-		return 0, false
-	}
-	for _, p := range procs {
-		if !procMayBeCH(procRoot, p) {
-			continue
-		}
-		cmd, err := readFile(filepath.Join(procRoot, p, "cmdline"))
-		if err != nil {
-			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) ||
-				errors.Is(err, errProcWedged) || errors.Is(err, errProcExiting) {
-				continue // the same processes scanCHProcsWith passes over
-			}
-			return 0, false
-		}
-		fields := strings.Split(strings.TrimRight(string(cmd), "\x00"), "\x00")
-		if len(fields) == 0 || !isCHArgv0(fields[0]) {
-			continue
-		}
-		for i, f := range fields {
-			if f == "--api-socket" && i+1 < len(fields) {
-				if fields[i+1] == apiSock {
-					n, err := strconv.Atoi(p)
-					if err != nil {
-						return 0, false
-					}
-					return n, true
-				}
-				break
-			}
-		}
-	}
-	return 0, true
-}
-
-// chScopeProcs lists the processes in a sandbox's scopes; ok is false when they
-// could not all be read.
-func chScopeProcs(scopeDir, sandboxID string) (pids []string, ok bool) {
+	scopeDir = chScopeDirOf(scopeDir, sbx)
 	ents, err := os.ReadDir(scopeDir)
 	if err != nil {
-		return nil, false
+		return 0, false
 	}
+	prefix := "pt-vm-" + sbx + "-"
 	for _, e := range ents {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "pt-vm-"+sandboxID+"-") {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(scopeDir, e.Name(), "cgroup.procs"))
@@ -143,23 +115,39 @@ func chScopeProcs(scopeDir, sandboxID string) (pids []string, ok bool) {
 			if os.IsNotExist(err) {
 				continue // collected since the listing
 			}
-			return nil, false
+			return 0, false
 		}
-		pids = append(pids, strings.Fields(string(b))...)
+		for _, p := range strings.Fields(string(b)) {
+			if !procMayBeCH(procRoot, p) {
+				continue
+			}
+			cmd, err := readFile(filepath.Join(procRoot, p, "cmdline"))
+			if err != nil {
+				if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) ||
+					errors.Is(err, errProcWedged) || errors.Is(err, errProcExiting) {
+					continue // the same processes scanCHProcsWith passes over
+				}
+				return 0, false
+			}
+			fields := strings.Split(strings.TrimRight(string(cmd), "\x00"), "\x00")
+			if len(fields) == 0 || !isCHArgv0(fields[0]) {
+				continue
+			}
+			for i, f := range fields {
+				if f == "--api-socket" && i+1 < len(fields) {
+					if fields[i+1] == apiSock {
+						n, err := strconv.Atoi(p)
+						if err != nil {
+							return 0, false
+						}
+						return n, true
+					}
+					break
+				}
+			}
+		}
 	}
-	return pids, true
-}
-
-// chInScopeOf reports whether a process sits in a scope of sandboxID, for one
-// whose argv cannot be read: its cgroup needs nothing of its memory. known is
-// false when it sits in no VM's scope.
-func chInScopeOf(pid, sandboxID string) (in, known bool) {
-	cg, err := os.ReadFile(filepath.Join(chProcRoot, pid, "cgroup"))
-	if err != nil {
-		return false, os.IsNotExist(err) || errors.Is(err, syscall.ESRCH)
-	}
-	_, unit, ok := strings.Cut(string(cg), "/"+filepath.Base(chScopeDir)+"/pt-vm-")
-	return ok && strings.HasPrefix(unit, sandboxID+"-"), ok
+	return 0, true
 }
 
 // sandboxOfSock names the sandbox whose jail holds apiSock

@@ -139,6 +139,15 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // whose source could not be planned. It keeps no layers, so another attempt
   // is the whole build again.
   { name: 'railpack_failed', re: /railpack build failed: /, sample: 'Railpack build failed: a step exited with status 1' },
+  // A build that needs more memory than a host lets one build use (host-agent
+  // build_memory.go): another attempt needs as much.
+  { name: 'build_memory', re: /the build needed more memory than the \d+ gib a build may use/, sample: 'the build needed more memory than the 32 GiB a build may use' },
+  // A build with a store of its own (host-agent build_store.go) that needs more
+  // disk than the store has, which is the same on every host. What follows can
+  // say "no space left on device", which alone would be one host's full disk.
+  { name: 'own_store_full', re: /the build ran out of disk space, of which it can use \d+ gib: /, sample: 'the build ran out of disk space, of which it can use 64 GiB: podman build: exit status 125' },
+  // The same registry, image and login on every host (IMAGE_NOT_GIVEN below).
+  { name: 'image_not_given', re: /the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app/, sample: 'the registry refused the login for registry.example.com/acme/web:1' },
 ];
 
 /**
@@ -326,13 +335,27 @@ const CONTAINERFILE_REFUSED = /^Containerfile refused( at line \d+)?: /;
 // The same for a Railpack build (host-agent build_railpack.go).
 const RAILPACK_FAILED = /^Railpack build failed: /;
 
+// And for one that needs more disk than its own store has (own_store_full above).
+const OWN_STORE_FULL = /^the build ran out of disk space, of which it can use \d+ GiB: /;
+
+// And for one that needs more memory than a build may use (build_memory above).
+const BUILD_MEMORY = /^the build needed more memory than the \d+ GiB a build may use$/;
+
 /**
  * What a build says when its host cannot build an app without a Dockerfile: one that
  * was not rolled yet, or was rolled back. Put in place of the host's own words
- * (hostLacksRailpack), so it is the platform's fault wherever it is judged: not
+ * (hostRefusal), so it is the platform's fault wherever it is judged: not
  * billed, and retried on a host that can.
  */
 export const NO_RAILPACK_HOST = 'The host that took this build cannot build an app without a Dockerfile yet';
+/** The same of a build that must have a store of its own, on a host that gives none. */
+export const NO_OWN_STORE_HOST = 'The host that took this build cannot give it a store of its own';
+/** The same of an image that is pulled with a login, on a host that cannot. */
+export const NO_LOGIN_HOST = 'The host that took this build cannot pull an image with a login yet';
+/** And on a host with too little free disk for one. How much it has is not for the tenant to read. */
+export const NO_ROOM_HOST = 'The host that took this build has no room for it';
+/** And on a host whose builds run in VMs, which cannot start one now (host-agent build_vm_room.go). */
+export const NO_VM_HOST = 'The host that took this build cannot run one now, try again';
 
 /**
  * Whether a host refused an app's build because it has no Railpack. The command says
@@ -340,18 +363,48 @@ export const NO_RAILPACK_HOST = 'The host that took this build cannot build an a
  * mistake. The second form is an older agent's of a build Railpack was to do, which
  * names a path no source has (api/templates.ts RAILPACK_FENCE).
  */
-export const hostLacksRailpack = (payload: unknown, errorMessage?: string | null): boolean =>
+const hostLacksRailpack = (payload: unknown, errorMessage?: string | null): boolean =>
   (payload as { noDockerfile?: unknown } | null)?.noDockerfile === true
   && /^Containerfile refused: there is no "[^"]*" in the (repository|uploaded context)|^dockerfile "[^"]*this-host-agent-cannot-build/.test(errorMessage ?? '');
+
+/**
+ * Why a host refused a build that another host may take, in the words kept of it, or null.
+ *
+ * An agent older than such stores refuses the path of a build that must have its own
+ * (api/templates.ts OWN_STORE_FENCE). It quotes the path resolved, where nothing of the
+ * fence may be left, so the whole sentence is what tells. It is never about a path of the
+ * tenant's: the API takes none that leaves the source (buildPaths.ts).
+ */
+export function hostRefusal(payload: unknown, errorMessage?: string | null, buildLogs?: string | null): string | null {
+  const said = errorMessage ?? '';
+  // Each older agent in its own words. One from before a build had a store of its own gives the whole reference to podman,
+  // which quotes it.
+  if ((payload as { login?: unknown } | null)?.login === true
+    && (/^this host cannot (pull an image with a login|give a build a store of its own)|^only a git or a context build can have a store of its own/.test(said) || `${said}\n${buildLogs ?? ''}`.includes('this-host-agent-cannot-give-a-build-its-own-store'))) return NO_LOGIN_HOST;
+  if (/^this host (cannot build in a VM now: |builds in VMs, and cannot do this build)/.test(said)) return NO_VM_HOST;
+  if (/^no room on this host for a build: /.test(said)) return NO_ROOM_HOST;
+  if ((payload as { store?: unknown } | null)?.store === 'own') {
+    if (/^no room on this host for a build with a store of its own: /.test(said)) return NO_ROOM_HOST;
+    if (/^this host cannot give a build a store of its own: |^dockerfile ".*" escapes the build context$/.test(said)) return NO_OWN_STORE_HOST;
+  }
+  return hostLacksRailpack(payload, said) ? NO_RAILPACK_HOST : null;
+}
+
+// An image that its registry does not give (host-agent registry_login.go; apps/imageLogin.ts loginGone): the
+// host's own words, at the start.
+const IMAGE_NOT_GIVEN = /^(the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app)/;
 
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
   // Their RUN step exited non-zero or hung past the active ceiling, their
   // image/repo reference was unusable, the build context they uploaded is not
-  // a .tar.gz, or the host refused their Containerfile before podman ran.
+  // a .tar.gz, the host refused their Containerfile before podman ran, or the
+  // build outgrew its own store or the memory a build may use, or the registry
+  // did not give the image.
   return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
-    || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '');
+    || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '')
+    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '') || BUILD_MEMORY.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
@@ -579,8 +632,7 @@ export function isVolOpOfEndedSandbox(op: string | null | undefined, sandbox: { 
 }
 
 /**
- * The host refused a delete because another command still owns that sandbox, or
- * because its VM has not ended yet: the host goes on ending that one itself.
+ * The host refused a delete because another command still owns that sandbox.
  * This is expected safety behaviour, but it is intentionally NOT part of
  * isBenignCommandFailure: callers use that predicate to suppress retries for a
  * subject that has already gone away. A deferred delete still needs delivery
@@ -602,7 +654,7 @@ export function isVanishedJailResume(op?: string | null, errorMessage?: string |
 
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
   return (op === 'sandbox.delete'
-    && /deferred: another command is still executing|deferred: its VM has not ended/i.test(errorMessage ?? ''))
+    && /deferred: another command is still executing/i.test(errorMessage ?? ''))
     || (op === 'template.evict' && (errorMessage ?? '').includes('template.evict deferred: materialize in flight'));
 }
 

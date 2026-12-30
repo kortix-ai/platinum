@@ -1096,6 +1096,8 @@ func main() {
 		// host + drain/delete it from the dashboard.
 	}
 
+	// 1.49. Build VMs of the agent before this one end here (build_vm_leftovers.go).
+	endLeftBuildVMs()
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
@@ -1393,9 +1395,11 @@ func main() {
 	ensureRootlessBuildDirs()
 	go func() {
 		defer guard("reapOrphanedBuilds")
+		sweepBuildStores() // here: the start does not wait for it
 		t := time.NewTicker(5 * time.Minute)
 		for range t.C {
 			reapOrphanedBuilds("periodic")
+			sweepBuildStores()
 		}
 	}()
 	// 1.75. Runtime capability watcher. The self-test proves every boot-critical
@@ -1801,6 +1805,12 @@ func register() (string, error) {
 			// Builds of apps that have no Dockerfile (build_railpack.go). Dropped by
 			// the control plane at every register, as cpuBurstV.
 			"railpackV": railpackCapability(),
+			// A build with a store of its own (build_store.go).
+			"ownStoreV": ownStoreCapability(),
+			// An image pulled with a login (registry_login.go).
+			"registryLoginV": registryLoginCapability(),
+			// A repository's token, asked for when the build starts (repo_token.go).
+			"repoTokenV": repoTokenWireVersion,
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -2555,8 +2565,7 @@ func heartbeatLoop(ctx context.Context) {
 // Without them the control plane flips them to failed-start, releases their
 // capacity, and then hands them back as stale, which reaps the very VMs
 // recovery just spared. Deletion authority is unaffected: a genuinely deleted
-// sandbox is still returned as stale and still reaped. Not one that a kill failed
-// on: this host ends it, and the control plane moves the sandbox on meanwhile.
+// sandbox is still returned as stale and still reaped.
 func ownedSandboxSnapshot() (owned []string, inMap map[string]reportedVM) {
 	vmsMu.Lock()
 	owned = make([]string, 0, len(vms))
@@ -2565,7 +2574,8 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]reportedVM) {
 		// A warm-capture builder is no sandbox of the control plane's, and the
 		// beat's per-sandbox guest probes must not reach it while it is frozen
 		// and paused for its capture (snapshot_warm.go).
-		if isWarmBuilder(id) {
+		// Nor is a build VM (build_vm.go).
+		if isWarmBuilder(id) || isBuildVM(id) {
 			continue
 		}
 		owned = append(owned, id)
@@ -2573,7 +2583,7 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]reportedVM) {
 	}
 	vmsMu.Unlock()
 	for id, p := range pendingSnapshot() {
-		if _, dup := inMap[id]; dup || p.ending {
+		if _, dup := inMap[id]; dup {
 			continue
 		}
 		owned = append(owned, id)
@@ -2615,17 +2625,14 @@ func jailDirsNotInVMs(inMap map[string]reportedVM) []string {
 // removes the vmEntry, and best-effort-cleans the on-disk vmdir. Used by the
 // heartbeat reconciliation path to drain orphans left over from races between
 // host-agent restarts and sandbox deletes. Only the VM the verdict was about
-// goes (reportedVM), and not under a boot or teardown. An error means that it was
-// not reaped: the sandbox has moved on from it, or it may still run (endLater).
-// The caller holds the sandbox's staleReapFence.
-func reapStaleVM(sandboxID string, reported reportedVM) error {
-	adoptMu.Lock() // one look at both maps, as in teardownVM
+// goes (reportedVM), and not under a boot or teardown; false means the sandbox
+// has moved on from it. The caller holds the sandbox's staleReapFence.
+func reapStaleVM(sandboxID string, reported reportedVM) bool {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if !stillStaleLocked(sandboxID, reported) {
 		vmsMu.Unlock()
-		adoptMu.Unlock()
-		return errors.New("booted or torn down meanwhile, left as it is")
+		return false
 	}
 	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
 	defer forgetSandboxGuestSRSO(sandboxID)  // guest_srso.go
@@ -2633,31 +2640,40 @@ func reapStaleVM(sandboxID string, reported reportedVM) error {
 		untrackVM(sandboxID)
 	}
 	vmsMu.Unlock()
-	held := dropPending(sandboxID)
-	adoptMu.Unlock()
 	if !ok {
 		// Held for re-adoption and the control plane says it is gone (the row
 		// was deleted while this agent was down). The CP is the authority on
 		// deletion, so take it down now instead of waiting out the retry
 		// budget. forceKillWedgedCHFromDisk kills every CH on the jail, tears
 		// down the TAP and releases the IP.
-		//
-		// A stopped/deleted sandbox has no vmEntry either. Do not infer that from
-		// a missing map entry alone: endUntrackedVM asks for its hypervisor.
-		if err := endUntrackedVM(sandboxID, held); err != nil {
-			return err
+		if p := dropPending(sandboxID); p != nil {
+			log.Printf("[host-agent] reapStaleVM: %s was held for recovery retry; force-killing", sandboxID)
+			// forceKillWedgedCHFromDisk owns the address: it releases it when the
+			// VM is confirmed dead and HOLDS it when the VM outlived SIGKILL.
+			// The unconditional releaseIP that used to follow undid the hold and
+			// double-released the ordinary case.
+			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
+				log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
+			}
+			return true
 		}
-		releaseCellS3Identity(sandboxID) // bound to the address that went back, as below
-		return nil
+		// A stopped/deleted sandbox has no vmEntry.  Do not infer that from a
+		// missing map entry alone: if a CH still owns its api socket, make the
+		// verified wedge killer prove death first.
+		jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+		if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
+			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
+				log.Printf("[host-agent] reapStaleVM: %s live untracked CH not reclaimed: %v", sandboxID, err)
+			}
+			return true
+		}
+		return true
 	}
 	// Use the verified jail-scoped killer rather than an unbounded pgrep loop.
-	if survivors, alive := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 || alive != nil {
+	if survivors := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "stale reap")
-		if alive == nil {
-			return nil // one stuck in its own exit, as in teardownVM
-		}
-		endLater(sandboxID, heldFrom(v))
-		return fmt.Errorf("sandbox %s: %w", sandboxID, alive)
+		log.Printf("[host-agent] reapStaleVM: %s CH pid(s) %v survived; retained for retry", sandboxID, survivors)
+		return true
 	}
 	// Full TAP teardown, not a bare `ip link del`: teardownTAP also drops the
 	// per-TAP egress jump+chain (in the right order — nft won't delete a
@@ -2696,7 +2712,7 @@ func reapStaleVM(sandboxID string, reported reportedVM) error {
 	// deleted sandbox is handed to reapDisk within 30 minutes of its tombstone,
 	// so this leaks a jail dir for at most that long — bounded, and paid in disk
 	// rather than in someone's work.
-	return nil
+	return true
 }
 
 // Long-poll tuning for command pickup.
@@ -3535,26 +3551,20 @@ func handle(ctx context.Context, c hostCommand) {
 		// Final commit of every volume mount while the guest can still freeze.
 		// A failed one keeps its overlay and keeps retrying through the merge
 		// path; the delete itself goes on.
-		volGuestAlive := vmMayRun(p.SandboxID)
+		vmsMu.Lock()
+		_, volGuestAlive := vms[p.SandboxID]
+		vmsMu.Unlock()
 		volFinalCommit(p.SandboxID, volGuestAlive)
 		volHoldForTeardown(p.SandboxID)
 		// PT_TEARDOWN_YIELD=1 (teardown_yield.go): while VMs are coming up on
 		// this host, the TAP, the address and the jail's bytes wait for them.
 		yield, yieldWhy := teardownYieldDecide()
 		vmT := planDeleteTeardown(p.SandboxID, yield)
-		var alive error
 		func() {
 			// stopVM takes the plan; this forgets it whatever stopVM did.
 			defer dropDeleteTeardownPlan(p.SandboxID)
-			alive = stopVM(p.SandboxID)
+			stopVM(p.SandboxID)
 		}()
-		if alive != nil {
-			// "deleted" says that the VM has ended. Its volumes stay open and its
-			// files stay where they are: the control plane sends the delete again,
-			// and this host goes on ending the VM (endLater).
-			errMsg = fmt.Sprintf("sandbox.delete deferred: its VM has not ended: %v", alive)
-			break
-		}
 		clearVMCPUMax(p.SandboxID) // its burst record (cpu_burst.go) goes with it
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}
@@ -4805,12 +4815,7 @@ func handle(ctx context.Context, c hostCommand) {
 		if len(volSandboxMounts(p.SandboxID)) > 0 {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
-		if serr := stopVM(p.SandboxID); serr != nil { // safe even if not running
-			_ = os.RemoveAll(stageDir)
-			errMsg = fmt.Sprintf("restore_from_backup: %v", serr)
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-			break
-		}
+		stopVM(p.SandboxID) // safe even if not running
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); verr != nil {
 			_ = os.RemoveAll(stageDir)
@@ -5474,11 +5479,6 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
-		if vmRunsUntracked(p.SandboxID) {
-			errMsg = fmt.Sprintf("resize_boot: %v", errEarlierVMRuns)
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-			break
-		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		resizeMounts := volParseMounts(p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, resizeMounts); verr != nil {
@@ -5607,8 +5607,14 @@ func handle(ctx context.Context, c hostCommand) {
 			MaxSizeMb    int              `json:"maxSizeMb"`
 			RootfsPath   string           `json:"rootfsPath"`
 			CacheScope   string           `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
+			Store        string           `json:"store"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if err := refuseOwnStore(p.Store); err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+			break
+		}
 		res, err := buildTemplateFromSpec(p.TemplateID, p.CacheScope, p.TemplateName, p.BaseImage, p.Steps, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
@@ -5650,6 +5656,7 @@ func handle(ctx context.Context, c hostCommand) {
 			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
 			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
+			Store   string `json:"store"` // "own" for a store of its own (build_store.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil {
@@ -5660,8 +5667,13 @@ func handle(ctx context.Context, c hostCommand) {
 		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
 		defer done()
 		var logs string
+		var store *buildStore
 		if err == nil {
-			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
+		}
+		if err == nil {
+			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		if err == nil {
@@ -5697,13 +5709,21 @@ func handle(ctx context.Context, c hostCommand) {
 			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
 			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
+			Store   string `json:"store"` // "own" for a store of its own (build_store.go)
+
+			TokenSealed json.RawMessage `json:"tokenSealed"` // the token is asked for (repo_token.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
 		defer done()
 		var logs string
+		var store *buildStore
 		if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
+		}
+		if err == nil {
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, repoTokenOf(c.ID, p.Token, p.TokenSealed), railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		if err == nil {
@@ -5724,9 +5744,25 @@ func handle(ctx context.Context, c hostCommand) {
 			SizeMb       int    `json:"sizeMb"`
 			MaxSizeMb    int    `json:"maxSizeMb"`
 			RootfsPath   string `json:"rootfsPath"`
+			Store        string `json:"store"` // "own" for a store of its own (build_store.go)
+			Login        bool   `json:"login"` // the image is pulled with a login (registry_login.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		res, err := buildTemplateFromImage(p.TemplateID, p.TemplateName, p.Image, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		if p.Login && registryLoginCapability() == 0 {
+			errMsg = noRegistryLogin
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+			break
+		}
+		store, image, err := startBuildStore(p.Store, p.Image, nil)
+		loginOf := ""
+		if p.Login {
+			loginOf = c.ID
+		}
+		var res string
+		if err == nil {
+			res, err = buildTemplateFromImage(ctx, p.TemplateID, p.TemplateName, image, p.Entrypoint, loginOf, store, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			err = store.explain(err, res)
+		}
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
@@ -6231,11 +6267,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 // instead of a fresh allocIP. The address stays the caller's on failure: it is
 // never released here, so the caller can put its reservation back.
 func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, ipIdx int, egress *egresspolicy.Wire) (string, error) {
-	// Not beside a VM of the same sandbox that still runs, or may: an attempt
-	// before this one whose guest did not answer can outlive its kill.
-	if isPendingRecovery(sandboxID) {
-		return "", errEarlierVMRuns
-	}
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -6661,6 +6692,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if spec := scratchDiskSpec(sandboxID, blkQueues); spec != "" {
 		diskArgs = append(diskArgs, spec)
 	}
+	diskArgs = append(diskArgs, buildDiskSpecs(sandboxID, blkQueues)...) // build_vm_disks.go: a build VM's, else none
 	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
 	// above and the NIC below, never on the module disk or the vsock. All off
 	// leaves every spec exactly as built. The sandbox's org may have its own
@@ -7057,9 +7089,14 @@ func releaseDeadVM(sandboxID, who string, clean bool, epoch uint64) {
 	retrying := isBootRetrying(sandboxID)
 	// A warm-capture builder (snapshot_warm.go) is no sandbox of the control
 	// plane's: nothing to publish and nothing to page. Its TAP and address go
-	// back as below; its capture fails and removes its jail.
-	if isWarmBuilder(sandboxID) {
-		log.Printf("[snapshot-warm] builder %s: CH died (%s); its capture fails", sandboxID, who)
+	// back as below; its capture fails and removes its jail. The same for a build
+	// VM (build_vm.go) and its build.
+	if isWarmBuilder(sandboxID) || isBuildVM(sandboxID) {
+		if isBuildVM(sandboxID) {
+			log.Printf("[build-vm] %s: CH died (%s); its build fails", sandboxID, who)
+		} else {
+			log.Printf("[snapshot-warm] builder %s: CH died (%s); its capture fails", sandboxID, who)
+		}
 		if v != nil {
 			if v.tapName != "" {
 				teardownTAPBehindStarts(v.tapName)
@@ -7687,7 +7724,6 @@ func holdStoppedIP(sandboxID string, idx int) {
 	defer ipMu.Unlock()
 	recordStopClaimLocked(sandboxID, idx)
 	usedIPs[idx] = true
-	delete(liveHeldIP, idx)
 	if stoppedIPOwner[idx] == nil {
 		stoppedIPOwner[idx] = map[string]struct{}{}
 	}
@@ -7866,9 +7902,7 @@ func dropStoppedIPClaim(sandboxID string) {
 
 // liveHeldIP is the set of pool indices a RUNNING hypervisor held at recovery,
 // filled by reserveIPsFromLiveCH (which runs first) and read by
-// reserveIPsFromStoppedSnaps (which runs second). Guarded by ipMu. An index
-// leaves it with that hypervisor (releaseIP, holdStoppedIP): unheldVM reads it
-// for as long as this agent runs.
+// reserveIPsFromStoppedSnaps (which runs second). Guarded by ipMu.
 //
 // usedIPs alone cannot answer the question that matters here. It says "taken";
 // it does not say "taken by something that is running right now". Both
@@ -8078,15 +8112,9 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	adoptMu.Lock()
-	if isPendingRecovery(sandboxID) {
-		adoptMu.Unlock()
-		return nil, errors.New("its kill has failed meanwhile, and it is ended again")
-	}
 	markAdoptedUnhydrated(sandboxID)
 	trackVM(sandboxID, v)
 	rehydrateAdoptedVM(sandboxID)
-	adoptMu.Unlock()
 	if pid := findCHPidForSock(v.apiSock); pid > 0 {
 		go watchCHByPid(sandboxID, pid, v.epoch) // FMEA G8: death-watcher for the re-adopted CH
 	}
@@ -8119,10 +8147,7 @@ func untrackVM(sandboxID string) {
 // are coming up, sends the TAP's teardown and the address's release to the
 // deferred queue once the hypervisor is reaped and moves the jail out of vms/
 // by a rename into vms-trash.
-//
-// An error means the VM may still be running: its hypervisor outlived the kill,
-// or nothing here proves it gone. Its disks and files are then still in use.
-func teardownVM(sandboxID string, keepDisk bool) error {
+func teardownVM(sandboxID string, keepDisk bool) {
 	t := takeDeleteTeardownPlan(sandboxID, keepDisk)
 	deferNet := t.deferNet
 	// Credentials go first, unconditionally and before the early return: a
@@ -8134,27 +8159,24 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 	forgetGuestLiveness(sandboxID)
 	dropStagedRunEnv(sandboxID) // bootenv.go: it holds the boot's credentials
 	dropGuestChores(sandboxID)  // guest_chores.go: a guest going away needs no upkeep
-	// One look at both maps: the recovery loop must not adopt it in between.
-	adoptMu.Lock()
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
 		untrackVM(sandboxID)
 	}
 	vmsMu.Unlock()
-	held := dropPending(sandboxID)
-	adoptMu.Unlock()
 	if !ok {
-		return endUntrackedVM(sandboxID, held)
+		return
 	}
 	t.tracked = true
 	// A tracked child's TAP goes while the kernel tears the killed VM down.
 	// That teardown (unmapping guest RAM, destroying the KVM VM) took 124-270
 	// ms after SIGTERM on prod, and the TAP's ip/nft work (~230 ms) used to
-	// wait behind it (2026-10-29). Nobody takes that kill back: a guest that
-	// outlives it goes on without a network, and its held entry names no TAP,
-	// so that nothing takes down one of the same name later. A recovery-rebuilt
-	// entry (cmd == nil) keeps the old order below.
+	// wait behind it (2026-10-29). For a tracked child the Wait inside
+	// killCHAndWait is proof of death, and the only survivor it can report is
+	// one wedged in its own exit with no vCPU left, so taking its TAP early
+	// cannot cut off a running guest. A recovery-rebuilt entry (cmd == nil)
+	// has no such proof and keeps the old order below.
 	var tapGone chan struct{}
 	if v.tapName != "" && v.cmd != nil && v.cmd.Process != nil && !deferNet {
 		tapGone = make(chan struct{})
@@ -8169,9 +8191,9 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 		endExecPriority(sandboxID, "teardown")
 	}
 	tKill := time.Now()
-	survivors, alive := killCHAndWait(v.cmd, v.jailDir)
+	survivors := killCHAndWait(v.cmd, v.jailDir)
 	t.kill = time.Since(tKill)
-	if len(survivors) == 0 && alive == nil {
+	if len(survivors) == 0 {
 		chUIDJailReleased(sandboxID) // ch_pervm_uid.go: a per-VM uid's jail is root's again
 	}
 	chUIDKick() // ch_pervm_uid.go: the uid itself goes back once nothing runs as it
@@ -8179,27 +8201,20 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 	if tapGone != nil {
 		<-tapGone
 	}
-	if len(survivors) > 0 || alive != nil {
-		// A hypervisor on this jail outlived SIGKILL, or nothing proves that none
-		// did, so the VM may still run. The recovery-rebuilt entries (cmd == nil)
-		// used to walk straight into the teardown below and free a live VM's
-		// address and NIC.
+	if len(survivors) > 0 {
+		// A hypervisor on this jail outlived SIGKILL, so the VM is still
+		// running. For a tracked child the Wait inside killCHAndWait is proof of
+		// death and this never fires; it is the recovery-rebuilt entries
+		// (cmd == nil, which skip that Wait entirely) that used to walk straight
+		// into the teardown below and free a live VM's address and NIC.
 		//
 		// Everything past this point describes a machine that is gone: deleting
 		// its TAP, returning its address to the pool, removing its disk. Do none
-		// of it. Hold it all and report; the retry loop goes on ending the VM and
-		// gives these back once the process is actually dead (endLater).
+		// of it. Hold the address and report; a later teardown, or the next agent
+		// start, reclaims it once the process is actually dead.
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		t.net = time.Since(tNet)
-		if alive == nil {
-			return nil // one stuck in its own exit: no vCPU of it runs
-		}
-		held := heldFrom(v)
-		if tapGone != nil {
-			held.tap = "" // gone above
-		}
-		endLater(sandboxID, held)
-		return fmt.Errorf("sandbox %s: %w", sandboxID, alive)
+		return
 	}
 	if deferNet {
 		// The TAP is dead (its hypervisor is reaped) and stays on the bridge with
@@ -8217,7 +8232,7 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 		t.files = time.Since(tFiles)
 		releaseStoppedIPHold(sandboxID) // an earlier stop's claim lived in this jail
 		log.Printf("[host-agent] sandbox %s stopped (deferred ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
-		return nil
+		return
 	}
 	if v.tapName != "" && tapGone == nil {
 		teardownTAPBehindStarts(v.tapName)
@@ -8232,18 +8247,17 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 	if keepDisk {
 		// jailDir kept on disk so resume can find rootfs + stop-snap.
 		log.Printf("[host-agent] sandbox %s paused (kept disk, ip=%s held for its resume, tap=%s)", sandboxID, v.ip, v.tapName)
-		return nil
+		return
 	}
 	tFiles := time.Now()
 	_ = os.RemoveAll(v.jailDir)
 	t.files = time.Since(tFiles)
 	releaseStoppedIPHold(sandboxID) // an earlier stop's claim lived in this jail
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
-	return nil
 }
 
-func stopVM(sandboxID string) error         { return teardownVM(sandboxID, false) }
-func stopVMKeepDisk(sandboxID string) error { return teardownVM(sandboxID, true) }
+func stopVM(sandboxID string)         { teardownVM(sandboxID, false) }
+func stopVMKeepDisk(sandboxID string) { teardownVM(sandboxID, true) }
 
 // removeSandboxLocalArtifacts force-removes EVERY on-disk home of a sandbox on
 // this host: the jaildir (rootfs.ext4 + stop-snap memory dump), its explicit
@@ -8453,11 +8467,15 @@ var cpTransport = func() *http.Transport {
 }()
 
 func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
+	return postJSONTimeoutCtx(context.Background(), path, body, out, timeout)
+}
+
+func postJSONTimeoutCtx(ctx context.Context, path string, body, out any, timeout time.Duration) error {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
-	req, err := http.NewRequest("POST", cpURL+path, &buf)
+	req, err := http.NewRequestWithContext(ctx, "POST", cpURL+path, &buf)
 	if err != nil {
 		return err
 	}
@@ -8835,7 +8853,7 @@ func markBootReady(sandboxID string) {
 // generic 0-rows-finalized guard SILENTLY DROPS the state update and the row
 // only converges later via the slow reconciler — the ~30-60s lag we observed.
 func publishSandboxFailed(sandboxID, errMsg string) {
-	if isWarmBuilder(sandboxID) { // snapshot_warm.go: no control plane knows it
+	if isWarmBuilder(sandboxID) || isBuildVM(sandboxID) { // snapshot_warm.go, build_vm.go: no control plane knows it
 		return
 	}
 	body := map[string]any{

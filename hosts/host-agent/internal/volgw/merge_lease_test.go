@@ -85,16 +85,16 @@ func TestMergeLeaseLandsAHealthyMergeLongerThanItsDeadline(t *testing.T) {
 		r.must(err)
 		return g
 	}
-	st.lat.Store(int64(2 * time.Millisecond))
-
-	t0 := time.Now()
 	whole, err := gw().Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: b.head, NewCommitID: r.commitID(), Jobs: b.jobs})
 	r.must(err)
-	took := time.Since(t0)
-	window := max(took/4, 100*time.Millisecond)
-	t.Logf("unbounded merge: %s, %d reads; deadline under test %s", took.Round(time.Millisecond), st.reads.Load(), window)
 
-	// What main did: a fixed deadline at a quarter of the work.
+	// From here each read takes so long that the merge needs several windows,
+	// however fast the machine is. The window is long too: a busy machine can
+	// stand still for a few hundred milliseconds, and that is no stalled merge.
+	const window = time.Second
+	st.lat.Store(int64(200 * time.Millisecond))
+
+	// What main did: a fixed deadline, shorter than the work.
 	ctx, cancel := context.WithDeadlineCause(r.ctx, time.Now().Add(window),
 		fmt.Errorf("merge ran past the control plane's %ds deadline: %w", 600, context.DeadlineExceeded))
 	_, err = gw().Merge(ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: b.head, NewCommitID: r.commitID(), Jobs: b.jobs})
@@ -106,7 +106,7 @@ func TestMergeLeaseLandsAHealthyMergeLongerThanItsDeadline(t *testing.T) {
 
 	// Renewed on progress: lands, and lands the same tree.
 	var cp fakeLease
-	t0 = time.Now()
+	t0 := time.Now()
 	leased, err := gw().Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: b.head, NewCommitID: r.commitID(), Jobs: b.jobs,
 		Lease: &MergeLease{Until: time.Now().Add(window), Window: window, Extend: cp.extend}})
 	r.must(err)

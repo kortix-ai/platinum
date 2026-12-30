@@ -234,7 +234,6 @@ func guestMAC(n int) string {
 func releaseIP(o int) {
 	ipMu.Lock()
 	delete(usedIPs, o)
-	delete(liveHeldIP, o) // no hypervisor is on it any more
 	ipMu.Unlock()
 }
 

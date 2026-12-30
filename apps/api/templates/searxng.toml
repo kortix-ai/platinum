@@ -1,0 +1,15 @@
+# Behind a password: an open one is found by bots, which use it until the search engines block its address.
+name = "SearXNG"
+about = "A private search page over many search engines"
+docs = "https://docs.searxng.org"
+image = "docker.io/searxng/searxng:2026.12.26-34c191342"
+port = 8080
+health_path = "/healthz"
+cpu = 1
+ram = 1024
+sleep = 15
+access = "password"
+
+[env]
+SEARXNG_SECRET = { generate = "hex32" }
+SEARXNG_BASE_URL = { url = true }

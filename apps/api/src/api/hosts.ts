@@ -23,8 +23,10 @@ import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { redactError } from '../apps/redact';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostLacksRailpack, NO_RAILPACK_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
-import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { NOT_SHOWN } from '../apps/log';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_PRODUCING_OPS_SQL, ENDED_PAYLOAD_SQL } from '../buildOps';
+import { buildToken, tokenOf } from '../buildToken';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
 import { sha256Hex, b32 } from '../crypto';
@@ -1872,6 +1874,24 @@ export function resumedSnapshotIdentity(result: unknown): ResumedSnapshotIdentit
   return { captureToken, generation, from };
 }
 
+/**
+ * A host's JSON with its text as Postgres takes it. A build prints what it likes
+ * and the host sends it as it is, but Postgres refuses a NUL (text, jsonb) and
+ * half an emoji (jsonb), and with it the whole write, at every resend. A NUL
+ * shows nothing in a log, so it goes; the half becomes U+FFFD. Not in a queued
+ * exec's output (guestExec, vsockclient.go): its caller gets what the command
+ * printed or an error, never a part of it.
+ */
+function parseHostJson(text: string): unknown {
+  if (!/\\u(?:0000|d[89a-f])/i.test(text)) return JSON.parse(text);
+  return JSON.parse(text, (key, v) => {
+    if (typeof v !== 'string' || key === 'stdout' || key === 'stderr') return v;
+    // A log is known as cut by its length: marked before it gets shorter.
+    const said = key === 'buildLogs' ? buildLogsForCompletion(true, v) ?? v : v;
+    return said.replaceAll('\0', '').toWellFormed();
+  });
+}
+
 type BoundedJsonBody =
   | { ok: true; value: unknown; rawBodyHash: string; byteLength: number }
   | { ok: false; tooLarge: boolean; reason?: string };
@@ -1972,7 +1992,7 @@ async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
     return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
   }
   try {
-    return { ok: true, value: JSON.parse(text), rawBodyHash: hash.digest('hex'), byteLength: total };
+    return { ok: true, value: parseHostJson(text), rawBodyHash: hash.digest('hex'), byteLength: total };
   } catch (error: any) {
     return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
   }
@@ -2440,13 +2460,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceId = body.agentInstanceId;
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
-    // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM) and railpackV (host-agent
-    // build_railpack.go) are capabilities that have to be able to fall: an agent rolled back below one registers
-    // without it, and a merged key never falls. Dropped here, so only the registering agent's own body sets them
-    // (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam, templates.ts pickHealthyBuildHost).
+    // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM), railpackV (host-agent
+    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go), repoTokenV (host-agent repo_token.go) and vmBuildV (host-agent build_vm_room.go) are capabilities that have to be able to fall:
+    // an agent rolled back below one registers without it, and a merged key never falls. Dropped here, so only the
+    // registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam,
+    // templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -3450,6 +3471,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   -- From when cpuPct is the average: the report before, which is longer ago if one was missed.
+                   'since', s.metadata->'res'->'at',
                    -- memLimitBytes is memory.max for the same scope, so a
                    -- consumer has a denominator from the same domain as
                    -- memCurrentBytes. COALESCE keeps the last known limit when
@@ -4386,6 +4409,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostReports(id, body.json);
     return c.json(r.body, r.status as any);
   })
+  // What a build on this host needs and its command does not say, asked for as it starts: a repository's
+  // token (buildToken.ts), or the login of an image it pulls for an app (apps/imageLogin.ts).
+  .post('/:id/build-login', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { buildLogin } = await import('../apps/imageLogin');
+    const asked = await c.req.json().catch(() => null);
+    const r = await buildToken(id, asked) ?? await buildLogin(id, asked);
+    c.header('cache-control', 'no-store');
+    return c.json(r.body, r.status as any);
+  })
   // Shared volumes: a credential per volume this host serves an attachment
   // of, for its clients to present to metad (vol/sharedfsAccess.ts).
   .post('/:id/vol/sharedfs/credentials', async (c) => {
@@ -4708,19 +4742,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and STILL RUNNING → two builds racing one rootfs write.
     const isBuild = isBuildOp(origCmd?.op);
     // Said in our words before anything judges, bills or keeps it (buildRetry.ts).
-    const lacksRailpack = isBuild && body.status === 'failed' && hostLacksRailpack(origCmd!.payload, body.errorMessage);
-    if (lacksRailpack) {
+    const refusal = isBuild && body.status === 'failed' ? hostRefusal(origCmd!.payload, body.errorMessage, (body.result as { buildLogs?: string } | undefined)?.buildLogs) : null;
+    if (refusal) {
       const said = body.errorMessage!, r = (body.result ?? {}) as { buildLogs?: unknown };
-      if (typeof r.buildLogs === 'string') r.buildLogs = r.buildLogs.replaceAll(said, NO_RAILPACK_HOST);
-      body.errorMessage = NO_RAILPACK_HOST;
+      if (typeof r.buildLogs === 'string') r.buildLogs = r.buildLogs.replaceAll(said, refusal);
+      body.errorMessage = refusal;
     }
     // An app's build can print what it was given. All of it, plain variables too,
     // stays out of what is told on from here (events, alerts, this log): nothing
     // can take it out of those later. What stays in the build's own rows is masked
     // when its log is closed, and only of secrets, as the log is (apps/platform.ts).
-    const { appId, token, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; token?: string; buildEnv?: Record<string, string> };
+    const { appId, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; buildEnv?: Record<string, string> };
+    const token = appId ? tokenOf(origCmd?.payload) : '';
     const toldError = body.errorMessage && appId
-      ? redactError(body.errorMessage, [token ?? '', ...Object.values(buildEnv ?? {})]) : body.errorMessage;
+      ? token === null ? NOT_SHOWN.trim() : redactError(body.errorMessage, [token, ...Object.values(buildEnv ?? {})]) : body.errorMessage;
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
@@ -4737,7 +4772,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
       : snapshotStartRetryRefs || restoreColdPayload ? 2
       : (origCmd?.maxAttempts ?? 1);
-    const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
+    // A host without room did not try the build. Each is asked once (afterRefusal).
+    const attemptsAfter = (origCmd?.attempts ?? 0) + (refusal === NO_ROOM_HOST ? 0 : 1);
     // A benign failure means the command's subject is already gone (box
     // stopped/deleted between enqueue and execution) — there is nothing a
     // retry can do except send the host another no-op and log another failure.
@@ -4746,15 +4782,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cmd_failed noise the benign classifier exists to suppress.
     const benignFailure = body.status === 'failed'
       && isBenignCommandFailure(origCmd?.op, body.errorMessage);
-    // Such a build is only worth another attempt on a host that has it: this one, if
-    // it was rolled since. It waits there for a slot, as on any host it is given.
-    const railpackHost = lacksRailpack && attemptsAfter < effMaxAttempts
-      ? await import('../buildScheduler').then((m) => m.railpackHostFor((origCmd!.payload as any)?.templateId, hostId)).catch((e: any) => {
-        console.warn(`[hosts] build ${body.commandId}: no host with Railpack picked (${e?.message ?? e})`);
+    // A build its host refused is only worth another attempt on a host that can take it.
+    // It waits there for a slot, as on any host it is given.
+    const taker = refusal && attemptsAfter < effMaxAttempts
+      ? await import('../buildScheduler').then((m) => m.afterRefusal(origCmd!, hostId, refusal)).catch((e: any) => {
+        console.warn(`[hosts] build ${body.commandId}: no host picked after a refusal (${e?.message ?? e})`);
         return null;
       }) : null;
     const willRetry = body.status === 'failed' && !!origCmd
-      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure && (!lacksRailpack || !!railpackHost);
+      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure && (!refusal || !!taker);
     let staleSnapshotStartCompletion = false;
     // The restore's sandbox was deleted, re-placed or otherwise moved on: no
     // cold boot. The completion then finalizes like any other failure.
@@ -4783,9 +4819,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // middle attempt stays to reuse this host's layer cache. Safe to move: the
       // host reported 'failed', so its build has exited, and the payload names no
       // host. A failed pick keeps the retry here.
-      let movedTo: string | null = railpackHost && railpackHost !== hostId ? railpackHost : null;
+      let movedTo: string | null = taker && taker.hostId !== hostId ? taker.hostId : null;
       const movedTemplateId = isBuild ? (origCmd!.payload as any)?.templateId : null;
-      if (isBuild && !lacksRailpack && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
+      if (isBuild && !refusal && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
         try {
           const [t] = await db.execute(sql`
             SELECT t.org_id, t.name, COALESCE(t.region, h.region) AS region
@@ -4794,13 +4830,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           `) as any[];
           if (t) {
             const { buildMoveTarget } = await import('../buildScheduler');
-            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region, builder: (origCmd!.payload as any)?.builder }, hostId, { sourceCanRun: true });
+            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region, payload: origCmd!.payload }, hostId, { sourceCanRun: true });
           }
         } catch (e: any) {
           console.warn(`[hosts] build retry ${body.commandId}: no other host picked (${e?.message ?? e}); retrying on ${hostId}`);
         }
       }
-      const asRailpack = railpackHost ? (await import('./templates')).railpackRetry(origCmd!.op) : null;
       const rotated = await db.transaction(async (tx) => {
         // Match terminal completion's command -> sandbox lock order. Two
         // contradictory completion posts can race, but neither can deadlock
@@ -4858,7 +4893,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await tx.update(sandboxes).set({
             metadata: sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + RESTORE_FALLBACK_META_KEY + '}'}::text[], ${JSON.stringify({
               at: new Date().toISOString(), from: body.commandId, to: retryId,
-              reason: String(body.errorMessage ?? '').slice(0, 300),
+              reason: String(body.errorMessage ?? '').slice(0, 300).toWellFormed(),
             })}::jsonb)`,
           }).where(eq(sandboxes.id, origCmd.sandboxId));
         }
@@ -4874,13 +4909,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ...(restoreColdPayload ? { op: 'sandbox.create', payload: restoreColdPayload } : {}),
           // The row now ends on the target, so lineage health (buildScheduler.ts)
           // reads the source's failure from here. The host ignores the field.
-          ...(railpackHost ? {
-            hostId: railpackHost,
-            payload: sql`${hostCommands.payload} || ${JSON.stringify(asRailpack)}::jsonb`,
+          ...(taker ? {
+            hostId: taker.hostId,
+            payload: sql`${hostCommands.payload} || ${JSON.stringify(taker.payload)}::jsonb`,
           } : movedTo ? {
             hostId: movedTo,
             payload: sql`${hostCommands.payload} || ${JSON.stringify({
-              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300) },
+              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300).toWellFormed() },
             })}::jsonb`,
           } : {}),
         }).where(and(
@@ -4944,7 +4979,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
             context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
-              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300),
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300).toWellFormed(),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
@@ -5027,6 +5062,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       errorMessage: body.errorMessage,
       finishedAt,
       attempts: attemptsAfter,
+      ...(isBuild ? { payload: ENDED_PAYLOAD_SQL } : {}),
     }).where(and(
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),
@@ -6328,7 +6364,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // bumps liveness — but such agents don't send heartbeats at all, and a real
       // output chunk still counts as progress via the `|| chunk<>''` below.
       progress:   z.boolean().optional(),
-    }).parse(await c.req.json());
+    }).parse(parseHostJson(await c.req.text()));
     const { templates } = await import('../db/schema');
     // A real (non-empty) output chunk is ALWAYS progress, regardless of the flag
     // (covers agents that ship output without setting progress). An empty chunk

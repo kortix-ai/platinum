@@ -666,9 +666,9 @@ func runSnapshotStartLifecycleBy(
 		unlock()
 		return snapshotStartLifecycleResult{}, errors.New("a create of this sandbox is still running on this host")
 	}
-	if vmRunsUntracked(sandboxID) {
+	if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
 		unlock()
-		return snapshotStartLifecycleResult{}, errEarlierVMRuns
+		return snapshotStartLifecycleResult{}, errors.New("cloud-hypervisor already exists without a recovered VM entry")
 	}
 	resumedFrom := resumedFromLocal
 	if refs != nil && (refs.HasMemory() || refs.HasRootfs()) {

@@ -17,11 +17,10 @@ package main
 // alive; keep the socket, keep its IP slot reserved, keep advertising it to
 // the control plane, and re-probe in the background until it answers. The
 // control plane stays the only authority on deletion (via the heartbeat's
-// stale list). This file kills only three things: a hypervisor that has failed
-// every re-probe for 30 minutes, which is genuinely wedged, one that DID
-// answer and proved itself the leftover of a stop (recovery.IsGhost), and one
-// that somebody already tried to end (endLater). A failed probe alone never
-// kills anything.
+// stale list). This file kills only two things: a hypervisor that has failed
+// every re-probe for 30 minutes, which is genuinely wedged, and one that DID
+// answer and proved itself the leftover of a stop (recovery.IsGhost). A failed
+// probe alone never kills anything.
 //
 // The pure decision logic lives in internal/recovery so it is unit-testable
 // on a developer Mac (this package does not build for darwin).
@@ -70,7 +69,6 @@ type pendingVM struct {
 	ipOct     int    // (hi<<8)|lo, 0 when the address could not be recovered
 	firstSeen time.Time
 	attempts  int
-	ending    bool // endLater
 }
 
 var (
@@ -108,54 +106,11 @@ func dropPending(sandboxID string) *pendingVM {
 	return p
 }
 
-// takePending is dropPending for a caller about to end the VM. After it the VM
-// is neither adopted nor ended by anybody else.
-func takePending(sandboxID string) *pendingVM {
-	adoptMu.Lock()
-	defer adoptMu.Unlock()
-	return dropPending(sandboxID)
-}
-
-// heldFrom is the held entry of a VM that was tracked.
-func heldFrom(v *vmEntry) *pendingVM {
-	p := &pendingVM{apiSock: v.apiSock, jailDir: v.jailDir, tap: v.tapName, ip: v.ip, mac: v.mac}
-	p.ipOct, _ = recovery.IPOct(v.ip)
-	return p
-}
-
-// endLater holds a VM that its kill did not end, or may not have. It is not
-// adopted any more, and the control plane does not hear of it: the retry loop
-// ends it again at every pass, and only once it is gone do its address, its TAP
-// and its volumes go back.
-func endLater(sandboxID string, p *pendingVM) {
-	p.ending = true
-	addPending(sandboxID, p)
-}
-
-// release gives back what a held VM had, once its hypervisor is gone. Only the
-// one that took the entry out of pendingVMs may call it: a second release would
-// free an address that belongs to a new sandbox by then. The TAP before the
-// address, as every other teardown does: a clone's TAP name comes from its
-// address, so a start given this address could otherwise bring up a TAP of the
-// same name that this teardown then strips.
-func (p *pendingVM) release() {
-	if p.tap != "" {
-		teardownTAP(p.tap)
-	}
-	if p.ipOct != 0 {
-		releaseIP(p.ipOct)
-	}
-	_ = os.Remove(p.apiSock)
-}
-
-func isPendingRecovery(sandboxID string) bool { return pendingEntry(sandboxID) != nil }
-
-// pendingEntry is the held entry itself (nil when absent), for a caller that
-// must know the same one again after a probe (adoptPending).
-func pendingEntry(sandboxID string) *pendingVM {
+func isPendingRecovery(sandboxID string) bool {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
-	return pendingVMs[sandboxID]
+	_, ok := pendingVMs[sandboxID]
+	return ok
 }
 
 // pendingIDs is a snapshot for the heartbeat's owned set.
@@ -281,45 +236,6 @@ func chPidForSock(apiSock string) (pid int, lookupOK bool) {
 	return idx[apiSock], true
 }
 
-// --- a VM that is not in vms[] ------------------------------------------
-//
-// Not being in vms[] does not make a sandbox stopped: a restarted agent holds
-// the VMs that have not answered it yet, and one it lost track of still has its
-// hypervisor. Both go on running, writing and serving.
-
-// vmMayRun reports whether a VM of this sandbox may be running here, tracked or
-// not. The guest of one that is not is reached through the jail as usual.
-func vmMayRun(sandboxID string) bool {
-	vmsMu.Lock()
-	_, tracked := vms[sandboxID]
-	vmsMu.Unlock()
-	return tracked || jailMayHaveCH(jailDirFor(sandboxID))
-}
-
-// vmRunsUntracked reports whether a VM of this sandbox runs here that is not in
-// vms[]: one that is held, or a hypervisor on its jail. No other may start beside
-// it. Unlike vmMayRun it wants proof: one process that cannot be read must not
-// keep every stopped sandbox of this host from starting.
-func vmRunsUntracked(sandboxID string) bool {
-	pids, _ := liveCHPidsForJail(jailDirFor(sandboxID))
-	return len(pids) > 0 || isPendingRecovery(sandboxID)
-}
-
-var errEarlierVMRuns = errors.New("an earlier VM of this sandbox still runs on this host, or may; no other is started beside it")
-
-// endUntrackedVM is teardownVM for a sandbox that is not in vms[]; held is the
-// entry it had here. nil says that no hypervisor of it is left.
-func endUntrackedVM(sandboxID string, held *pendingVM) error {
-	if !jailMayHaveCH(jailDirFor(sandboxID)) {
-		if held != nil {
-			held.release() // it ended by itself while it was held
-		}
-		return nil
-	}
-	log.Printf("[host-agent] sandbox %s: ending a VM this agent had not adopted (held=%v)", sandboxID, held != nil)
-	return forceKillUntracked(sandboxID, held)
-}
-
 // --- recovery failure handling -------------------------------------------
 
 // newHeldVM builds the pending entry for a live hypervisor and reserves its
@@ -329,39 +245,6 @@ func endUntrackedVM(sandboxID string, held *pendingVM) error {
 // 10.42.x.y (duplicate address on the bridge, ARP flap, and the wrong per-TAP
 // egress chain).
 func newHeldVM(sandboxID string, pid int) *pendingVM {
-	p := heldVMOf(sandboxID, pid)
-	if p.ipOct != 0 {
-		ipMu.Lock()
-		usedIPs[p.ipOct] = true
-		ipMu.Unlock()
-	}
-	return p
-}
-
-// unheldVM is newHeldVM for a hypervisor that this agent did not know until now.
-// Its address is its own to give back if nobody has it, or if it is reserved for
-// it: by the look at the running hypervisors at this agent's start (liveHeldIP),
-// or for this sandbox's resume. Otherwise another sandbox may have been given it
-// since, and a TAP of the same name with it: then ending this one gives back
-// neither, and sweepOrphanTaps collects the TAP. Nor is there anything to give
-// back of one that does not name them itself: a stop-meta in the jail says what an
-// earlier stop left behind.
-func unheldVM(sandboxID string, pid int) *pendingVM {
-	p := heldVMOf(sandboxID, pid)
-	ipMu.Lock()
-	defer ipMu.Unlock()
-	_, live := liveHeldIP[p.ipOct]
-	_, mine := stoppedIPOwner[p.ipOct][sandboxID]
-	if p.ipOct == 0 || usedIPs[p.ipOct] && !live && !mine {
-		p.tap, p.ipOct = "", 0
-	} else {
-		usedIPs[p.ipOct] = true
-	}
-	return p
-}
-
-// heldVMOf reads a hypervisor's TAP and guest address off the process itself.
-func heldVMOf(sandboxID string, pid int) *pendingVM {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	p := &pendingVM{apiSock: filepath.Join(jailDir, "api.sock"), jailDir: jailDir, firstSeen: time.Now()}
 	if pid > 0 {
@@ -378,6 +261,9 @@ func heldVMOf(sandboxID string, pid int) *pendingVM {
 	if oct, ok := recovery.IPOct(p.ip); ok {
 		p.ipOct = oct
 		p.mac = guestMAC(oct)
+		ipMu.Lock()
+		usedIPs[oct] = true
+		ipMu.Unlock()
 	}
 	return p
 }
@@ -456,7 +342,9 @@ func handleRecoveryFailure(sandboxID string, probeErr error, sockIdx map[string]
 
 	if recovery.FailureAction(pidAlive) == recovery.RemoveSock {
 		// No hypervisor owns this socket: the VM really is gone. Remove the
-		// stale sock exactly as before: a later stop then has nothing to end.
+		// stale sock exactly as before. This is load-bearing for pauseAndSave,
+		// which reads api.sock ABSENCE as "already stopped" and PRESENCE as
+		// "wedged VMM, force-kill".
 		_ = os.Remove(apiSock)
 		// It was registered as held before the probe, while its hypervisor was
 		// still alive; it has exited since.
@@ -515,18 +403,18 @@ func killIfGhost(sandboxID string, v *vmEntry) (ghost bool, err error) {
 		// say so, because the jail is no longer "cleaned up".
 		log.Printf("[host-agent] recovery: %s ghost survived the force-kill: %v", sandboxID, err)
 	}
+	dropPending(sandboxID)
 	return true, err
 }
 
-// adoptPending commits the probed VM of the held entry was to vms[]. Not when
-// that very entry is gone by now: another path adopted the VM, or is ending it,
-// and an answer from before says nothing about what is held since. trackVM goes
-// FIRST: between dropPending and trackVM the sandbox would be in neither vms[]
-// nor pendingVMs, and a sweep landing in that gap would kill it.
-func adoptPending(id string, v *vmEntry, was *pendingVM) bool {
+// adoptPending commits a probed, held VM to vms[] unless another path adopted
+// it first. trackVM goes FIRST: between dropPending and trackVM the sandbox
+// would be in neither vms[] nor pendingVMs, and a sweep landing in that gap
+// would kill it.
+func adoptPending(id string, v *vmEntry) bool {
 	adoptMu.Lock()
 	defer adoptMu.Unlock()
-	if now := pendingEntry(id); now == nil || now != was || now.ending {
+	if !isPendingRecovery(id) {
 		return false
 	}
 	vmsMu.Lock()
@@ -570,32 +458,39 @@ func pendingRetryOnce(budget time.Duration) {
 	// One /proc walk for the whole pass, not one per held VM.
 	sockIdx, lookupOK := scanCHProcs()
 	retryOne := func(id string) {
-		// Another path may have adopted it already. Then it is a normal tracked
-		// VM and nothing here applies.
+		// Another path (a handler's recover-on-demand) may have adopted it
+		// already. Then it is a normal tracked VM and nothing here applies:
+		// left held, it would eventually be force-killed while healthy.
 		vmsMu.Lock()
-		now := reportedVMLocked(id)
+		_, tracked := vms[id]
 		vmsMu.Unlock()
-		if now.vm != nil {
+		if tracked {
+			dropPending(id)
 			return
 		}
 		p := pendingCopy(id)
 		if p == nil {
 			return
 		}
-		if p.ending {
-			staleReap(id, now)
-			return
-		}
 		pid := sockIdx[p.apiSock]
-		if lookupOK && pid == 0 && !jailMayHaveCH(p.jailDir) {
-			// The hypervisor died on its own while we were holding it, and is not
-			// one that the walk passed over because its argv did not answer. Now
-			// the socket IS stale, so clean up exactly as recovery would have.
-			q := takePending(id)
+		if lookupOK && pid == 0 {
+			// The hypervisor died on its own while we were holding it. Now the
+			// socket IS stale, so clean up exactly as recovery would have.
+			q := dropPending(id)
 			if q == nil {
 				return
 			}
-			q.release()
+			// The TAP before the address, as every other teardown does: a clone's
+			// TAP name comes from its address, so a start given this address
+			// could otherwise bring up a TAP of the same name that this
+			// teardown then strips.
+			if q.tap != "" {
+				teardownTAP(q.tap)
+			}
+			if q.ipOct != 0 {
+				releaseIP(q.ipOct)
+			}
+			_ = os.Remove(q.apiSock)
 			log.Printf("[recover-retry] %s: CH exited while held → released ip=%s tap=%s", id, q.ip, q.tap)
 			return
 		}
@@ -604,8 +499,8 @@ func pendingRetryOnce(budget time.Duration) {
 			if ghost, _ := killIfGhost(id, v); ghost {
 				return
 			}
-			if !adoptPending(id, v, now.pending) {
-				return // a stop adopted it inline meanwhile, or somebody is ending it
+			if !adoptPending(id, v) {
+				return // a stop adopted it inline meanwhile
 			}
 			if pid > 0 {
 				go watchCHByPid(id, pid, v.epoch)
@@ -620,10 +515,6 @@ func pendingRetryOnce(budget time.Duration) {
 				id, n, budget, time.Since(p.firstSeen).Round(time.Second), err)
 			return
 		}
-		q := takePending(id)
-		if q == nil {
-			return // a stop or delete has it
-		}
 		// Alive but has not answered for PendingMaxHeld: a genuinely wedged
 		// VMM. Bound the RAM, TAP and IP leak instead of holding it forever.
 		log.Printf("[recover-retry] %s still unreachable after %d attempts over %s (%v) → force-killing the wedged VMM",
@@ -634,10 +525,16 @@ func pendingRetryOnce(budget time.Duration) {
 		// address only when it proved the VM is dead. This is the population
 		// MOST likely to be wedged in uninterruptible I/O, so it is the last
 		// place that should free an address on an unverified kill.
-		if err := forceKillUntracked(id, q); err != nil {
+		if err := forceKillWedgedCHFromDisk(id); err != nil {
 			// Held, not leaked: the address stays reserved for as long as the
-			// hypervisor is alive (endLater).
+			// hypervisor is alive. Stop retrying anyway — the retry budget is
+			// already spent and re-killing an uninterruptible task every tick
+			// only pages repeatedly. The next agent start re-derives the
+			// reservation from the live hypervisor itself.
 			log.Printf("[recover-retry] %s: %v", id, err)
+			dropPending(id)
+		} else if q := dropPending(id); q != nil && q.ipOct != 0 {
+			releaseIP(q.ipOct)
 		}
 	}
 	sem := make(chan struct{}, pendingRetryParallel)

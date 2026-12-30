@@ -29,12 +29,10 @@ describe('benign command failures', () => {
   });
 
   test('a delete deferral is severity-only, never the no-retry benign class', () => {
-    for (const why of ['another command is still executing on sbx_x', 'its VM has not ended: sandbox sbx_x: ...']) {
-      const deferred = `sandbox.delete deferred: ${why}`;
-      expect(isDeferredDeleteFailure('sandbox.delete', deferred), why).toBe(true);
-      expect(isBenignCommandFailure('sandbox.delete', deferred), why).toBe(false);
-      expect(isDeferredDeleteFailure('sandbox.backup', deferred), why).toBe(false);
-    }
+    const deferred = 'sandbox.delete deferred: another command is still executing on sbx_x';
+    expect(isDeferredDeleteFailure('sandbox.delete', deferred)).toBe(true);
+    expect(isBenignCommandFailure('sandbox.delete', deferred)).toBe(false);
+    expect(isDeferredDeleteFailure('sandbox.backup', deferred)).toBe(false);
   });
 
   test('a volume refusal the user was told about is benign (prod 2026-09-25)', () => {

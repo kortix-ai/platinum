@@ -105,7 +105,7 @@ func TestProcessHardeningRunsAtTheTopOfMain(t *testing.T) {
 func TestTeardownAndStopZeroize(t *testing.T) {
 	src := srcOf(t, "main.go")
 
-	td := funcBody(t, src, "func teardownVM(sandboxID string, keepDisk bool) error {")
+	td := funcBody(t, src, "func teardownVM(sandboxID string, keepDisk bool) {")
 	z := strings.Index(td, "zeroizeSandbox(")
 	early := strings.Index(td, "if !ok {")
 	if z < 0 {
@@ -313,7 +313,7 @@ func TestRehydrationPostsTheAgreedShape(t *testing.T) {
 // closed from the moment it is tracked and get its policy re-applied.
 func TestLateAdoptionFailsClosedAndRehydrates(t *testing.T) {
 	for _, c := range []struct{ file, fn string }{
-		{"recovery_pending.go", "func adoptPending(id string, v *vmEntry, was *pendingVM) bool {"},
+		{"recovery_pending.go", "func adoptPending(id string, v *vmEntry) bool {"},
 		{"main.go", "func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {"},
 	} {
 		body := funcBody(t, srcOf(t, c.file), c.fn)

@@ -92,7 +92,7 @@ func TestScansFinishWithAWedgedProcessOnTheHost(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = liveCHPidsForJail("/nonexistent/jail")
+		_ = liveCHPidsForJail("/nonexistent/jail")
 		_, _ = scanCHProcs()
 	}()
 	select {
@@ -221,7 +221,7 @@ func TestInventoriesDoNotReadCmdlineOfOtherProcesses(t *testing.T) {
 	}
 	mu.Unlock()
 
-	_, _ = liveCHPidsForJail("/nonexistent/jail")
+	_ = liveCHPidsForJail("/nonexistent/jail")
 	_, _ = scanCHProcs()
 	reserveIPsFromLiveCH()
 	_ = voldPids()

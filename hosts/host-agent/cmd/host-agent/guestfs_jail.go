@@ -17,9 +17,10 @@ package main
 //
 // The template-side runs (template.patch, template_journal.go,
 // template_pregrow.go) parse images this host built with mkfs.ext4 -d, not a
-// guest; they share the same helpers and so the same jail. Out of this jail's
-// class: internal/volgw MkRootfs (a host-built template copy), the volume
-// helper pt-volfs (already nobody + seccomp + no env, volimg/volfs.go).
+// guest; they share the same helpers and so the same jail, as does the seed
+// image of a root volume (volImageTool, for internal/volgw MkRootfs). Out of
+// this jail's class: the volume helper pt-volfs (already nobody + seccomp + no
+// env, volimg/volfs.go).
 //
 // Until this file, that e2fsprogs ran with everything the agent holds: root
 // with every capability, the host's filesystem and network, every host
@@ -224,6 +225,19 @@ func (o *guestFSOutput) done() []byte {
 // guestFS is the common case: a tool that may write the image it names.
 func guestFS(image string, argv ...string) guestFSTool {
 	return guestFSTool{Image: image, Argv: argv}
+}
+
+// volImageTool is guestFS for the volume gateway (volgw.Config.ImageTool). The
+// tool is ended at ctx's deadline.
+func volImageTool(ctx context.Context, image string, argv ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t := guestFS(image, argv...)
+	if d, ok := ctx.Deadline(); ok {
+		t.Timeout = max(time.Until(d), time.Millisecond)
+	}
+	return t.combinedOutput()
 }
 
 // readOnly marks a tool that only reads its image.

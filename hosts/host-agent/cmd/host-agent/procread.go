@@ -30,10 +30,9 @@ import (
 // scans skip it at once instead of parking one more thread each. The entry goes
 // when the pid does, which for a wedged process means at reboot.
 //
-// A scan for VMs treats errProcWedged as "not a live process": the ones seen were
-// inside their own exit and ran no vCPU, so they could serve no guest and hold no
-// address a guest could still use. Who needs proof that a VM has ended asks
-// liveCHPidsForJail, which counts only a process that says it is exiting as gone.
+// Callers treat errProcWedged as "not a live process": the process is inside
+// its own exit and runs no vCPU, so it can serve no guest and hold no address a
+// guest could still use.
 var errProcWedged = errors.New("process did not answer a /proc read: it is wedged in uninterruptible sleep")
 
 // A var only so tests need not wait it out.
