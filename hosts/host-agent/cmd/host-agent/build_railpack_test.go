@@ -271,7 +271,7 @@ func TestRailpackEnv(t *testing.T) {
 
 func TestRailpackRefusesASharedBuilder(t *testing.T) {
 	t.Setenv(buildRootlessEnv, "")
-	if _, err := buildWithRailpack(&railpackBuild{}, "tpl", t.TempDir(), t.TempDir(), "", "tag", buildEnv{}, nil); err == nil || !strings.Contains(err.Error(), "refusing to run BuildKit") {
+	if _, err := buildWithRailpack(&railpackBuild{}, "tpl", t.TempDir(), t.TempDir(), "", "tag", buildEnv{}, nil, nil); err == nil || !strings.Contains(err.Error(), "refusing to run BuildKit") {
 		t.Fatalf("a host that builds as root ran it: %v", err)
 	}
 }
@@ -337,13 +337,14 @@ func TestRailpackFailures(t *testing.T) {
 	}
 	// The words of a real build whose vite.config.mjs names another folder.
 	const spa = `{"success":true,"metadata":{"nodeIsSPA":"true","staticOutputDir":"/app/dist"}}`
-	noSource := func(info, line string) error {
+	noSourceOf := func(err error, info, line string) error {
 		file := filepath.Join(t.TempDir(), "info.json")
 		if err := os.WriteFile(file, []byte(info), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		return railpackBuildError(errors.New("exit status 1"), "#21 copy /app/dist\n"+line+"\n", file)
+		return railpackBuildError(err, "#21 copy /app/dist\n"+line+"\n", file)
 	}
+	noSource := func(info, line string) error { return noSourceOf(errors.New("exit status 1"), info, line) }
 	missing := func(path string) string {
 		return `error: failed to solve: failed to compute cache key: failed to calculate checksum of ref k89y::uclg: "` + path + `": not found`
 	}
@@ -360,6 +361,7 @@ func TestRailpackFailures(t *testing.T) {
 		{"a step printed the words", noSource(spa, "#20 0.4 "+missing("/app/dist")), false, "exit status 1"},
 		{"no single-page app", noSource(`{"success":true,"metadata":{"staticOutputDir":"/app/dist"}}`, missing("/app/dist")), false, "exit status 1"},
 		{"no info file", railpackBuildError(errors.New("exit status 1"), missing("/app/dist"), filepath.Join(t.TempDir(), "none")), false, "exit status 1"},
+		{"it ran out of memory, and made no folder", noSourceOf(errBuildMemory{2}, spa, missing("/app/dist")), true, errBuildMemory{2}.Error()},
 		{"no start command", plan(`{"success":false,"logs":[{"level":"error","msg":"No start command detected\n\nadvice"}]}`, "1"), true, "No start command detected"},
 		{"a download failed", plan(`{"success":false}`, "75"), false, "download"},
 		{"podman failed", plan(``, "125"), false, "125"},
@@ -445,7 +447,7 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 		railpack, done, err := startBuilder(context.Background(), "", c.builder)
 		var logs string
 		if err == nil {
-			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, "", railpack, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
+			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, repoToken{}, railpack, nil, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
 		}
 		done()
 		if err == nil {

@@ -51,10 +51,10 @@ const DOWN = { kind: 'app_down', on: true, is_default: true, threshold: null, un
 
 const OFF = (kind: string, threshold: number) => ({ ...DOWN, kind, on: false, threshold, unit: '%', for_minutes: 10, state: 'off' });
 
-dbTest('an app nobody touched: down and deploy failed on, CPU and disk off, nothing fired, nothing stored', async () => {
+dbTest('an app nobody touched: down and deploy failed on, CPU, memory and disk off, nothing fired, nothing stored', async () => {
   const id = await app();
   expect(await call('GET', `/${id}/alerts`)).toEqual({ status: 200, body: {
-    alerts: [DOWN, { ...DOWN, kind: 'deploy_failed', for_minutes: null }, OFF('cpu', 90), OFF('disk', 80)], events: [], channels: { email: false, webhook: false },
+    alerts: [DOWN, { ...DOWN, kind: 'deploy_failed', for_minutes: null }, OFF('cpu', 90), OFF('memory', 90), OFF('disk', 80)], events: [], channels: { email: false, webhook: false },
   } });
   expect(await stored(id)).toEqual({});
 });

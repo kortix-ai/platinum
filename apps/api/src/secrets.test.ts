@@ -32,6 +32,8 @@ describe('parseSecretKeys', () => {
 
   test('refuses a missing or malformed key, and a previous key equal to the current one', () => {
     expect(() => parseSecretKeys({})).toThrow('PT_SECRETS_KEY is required');
+    // No key is in it, not even one made up: what prints this promises to show none.
+    expect(() => parseSecretKeys({})).not.toThrow(/[0-9a-f]{64}/i);
     expect(() => parseSecretKeys({ PT_SECRETS_KEY: 'abc' })).toThrow('PT_SECRETS_KEY must be 64 hex chars');
     expect(() => parseSecretKeys({ PT_SECRETS_KEY: NEW, PT_SECRETS_PREVIOUS_KEY: 'xyz' }))
       .toThrow('PT_SECRETS_PREVIOUS_KEY must be 64 hex chars');

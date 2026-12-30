@@ -93,3 +93,25 @@ export const LAST = 8 * MiB, LAST_MS = 3_000;
 export const FEED_BYTES = 8 * MiB;
 /** Most of what says that one VM is about to go, with its release's secrets. */
 export const LAST_BYTES = 4 * MiB;
+
+// ── logs that go to a place of the owner's (exportQueue.ts) ──
+/** What waits for one target: this much gzipped, in so many files, for so long. Then the oldest goes. */
+export const EXPORT_TARGET = { bytes: 64 * MiB, files: 2_000, ms: 24 * 3600_000 };
+/** What waits for all targets of a box. Then the target with the most gives way. Under MIN_FREE_BYTES it grows no further than LOW_DISK_LANE. */
+export const EXPORT_BOX = GiB;
+/** Lines that are not on the disk yet, of all targets. */
+export const EXPORT_MEMORY = 16 * MiB;
+/** The most of one body before gzip: some services refuse one over 1 MB. */
+export const EXPORT_BODY = 900_000;
+/** How long lines are gathered for a body, and for how long a file that nobody has taken yet is added to: a target that is down gets a few large ones. */
+export const EXPORT_LINGER_MS = 1_000, EXPORT_JOIN_MS = 10 * 60_000;
+/** Requests at once, one for a target at most, and of them those to targets that took over EXPORT_SLOW_MS last time. */
+export const EXPORT_AT_ONCE = 16, EXPORT_SLOW_AT_ONCE = 8, EXPORT_SLOW_MS = 2_000;
+/** For one request: the name lookup, the body and the answer, of which no more is read than EXPORT_REPLY. */
+export const EXPORT_REQUEST_MS = 10_000, EXPORT_REPLY = 4 * KiB;
+/** The first and the longest wait before lines go again. */
+export const EXPORT_RETRY_MS = 5_000, EXPORT_RETRY_MAX_MS = 5 * 60_000;
+/** A target that took nothing for this long is not tried any more, until its owner changes it. */
+export const EXPORT_OFF_MS = 3 * 24 * 3600_000;
+/** Most of the list of targets a control plane sends every few seconds, and how long the process goes by one. */
+export const EXPORT_LIST_BYTES = 8 * MiB, EXPORT_LIST_MS = 60_000;

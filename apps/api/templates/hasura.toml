@@ -1,0 +1,17 @@
+# Always on: its scheduled triggers run by themselves. Public, as every request needs the admin secret.
+name = "Hasura"
+about = "A GraphQL API over your Postgres database"
+docs = "https://hasura.io/docs/2.0/index/"
+image = "docker.io/hasura/graphql-engine:v2.51.10"
+port = 8080
+health_path = "/healthz"
+cpu = 1
+ram = 1024
+sleep = 0
+access = "public"
+note = "The console is at /console. It asks for HASURA_GRAPHQL_ADMIN_SECRET, which is shown once, when the app is made."
+
+[env]
+HASURA_GRAPHQL_DATABASE_URL = { ask = "Your Postgres database: postgres://user:password@host:5432/name" }
+HASURA_GRAPHQL_ADMIN_SECRET = { generate = "hex32" }
+HASURA_GRAPHQL_ENABLE_CONSOLE = "true"

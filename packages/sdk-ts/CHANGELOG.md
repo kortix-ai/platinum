@@ -3,13 +3,35 @@
 ## Unreleased
 
 ### Added
+- `access_mode: 'none'` on `apps.create` and `apps.update`: the app has no address, for a worker, a bot or a database. Its `url`
+  is then an empty string.
 - `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.
   The default stays `control`.
 - `apps.logs` answers `truncated`: the app printed more than the lines returned.
+- `apps.logsSearch` and `apps.logsSummary`: find and count an app's saved lines, also of VMs that are gone. `apps.requests`:
+  its visits, how they were answered and how long they waited. `apps.traces` and `apps.trace`: the requests it sent traces of,
+  and one step by step. `apps.telemetry`: how long that is kept and how much of the day's room is used.
+- `vm` on `apps.logs` and `apps.exec`: which of the app's VMs. Both answers say the VM they are of, and how many more there are.
 - `apps.previews`: list the pull requests that have a preview of an app or wait for one (`list`), and deploy one by its
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
+- `apps.alerts`: what an app's owner is alerted about and what set an alert off (`list`), change one (`set`), and put one
+  back to its default (`reset`).
+- `apps.domains.update(id, domainId, { redirect_to })` sends visitors of one hostname of an app to another, `null` ends it;
+  `apps.domains.list` shows it.
+- `apps.logTargets`: send the log lines of your apps, or of one, to a service of yours (`create`, `update`, `delete`), see how that
+  goes (`list`), and send one line now (`test`). The address and the headers can hold a token, so no answer has them.
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
+- `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.
+- `size` in an app's answer: the CPU, memory and disk each of its VMs gets, also where its owner set none.
+- `apps.get` types `vms`, the VMs that serve an app. Each says why it is unhealthy (`detail`).
+- `watch_paths` on `apps.create` and `apps.update`: the folders and files that a push has to change to be deployed. `apps.get`
+  shows them, and in `skipped_push` the last push that was left out.
+- `apps.deployHook`: make the secret address that deploys an app (`create`, which shows its key this once), and remove it
+  (`remove`). `apps.get` says when it was made.
+- `apps.create` needs no `port` for an app from a git repository: it takes the one its Dockerfile exposes, else 3000.
+- `ports` on `apps.create` and `apps.update`: a port beside the main one, by name (`{ admin: 9000 }`). The app answers on it at
+  an address of its own, which `apps.get` shows in `port_urls`. `null` takes it off. An API that cannot set it yet refuses it with a 400.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
