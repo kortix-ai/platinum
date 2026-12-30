@@ -860,7 +860,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         }
         Command::Link(a) => link(g, a).await,
         Command::Share(a) => crate::ports_cmd::share(g, a).await,
-        Command::Local { action } => local(g, action).await,
+        Command::Local { action } => local(g, action).await.map_err(ptxp_link::local::explain),
         Command::Open => {
             let s = config::resolve(&overrides(g)?);
             let url = format!("{}/ptxp/app", s.web_url.trim_end_matches('/'));
@@ -2723,7 +2723,17 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         return Ok(0);
     }
     if changes || a.status {
-        let v = json!({ "box": name, "running": ptxp_link::daemon::running(&name), "policy": ptxp_link::policy::read() });
+        // Running is this computer's side; `connected` is the box's side too
+        // (2026-12-29: `running true` while main never reached this computer).
+        let running = ptxp_link::daemon::running(&name);
+        let health = if running {
+            let n = name.clone();
+            tokio::task::spawn_blocking(move || ptxp_api::ws::link_health(&n, Duration::from_secs(2))).await.ok().flatten()
+        } else {
+            None
+        };
+        let (connected, line) = ptxp_link::daemon::status_line(&name, running, health.as_ref());
+        let v = json!({ "box": name, "running": running, "connected": connected, "link": health, "policy": ptxp_link::policy::read() });
         if g.output == Output::Json {
             json(&v)?;
         } else {
@@ -2749,7 +2759,7 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
             };
             out(&format!(
                 "box        {name}\nrunning    {}\nfiles      {}\nwrite      {write}\nread-only  {} (on a box: /mac, the same paths as here)\nopen       {}\nclipboard  {}\npaste      {}\nimages     {} (clipboard images, xclip/wl-paste on a box)\nexec       {}\nlocalhost  {} (ptxp local port: boxes reach this computer's localhost ports)\nheld back  {}\n",
-                ptxp_link::daemon::running(&name),
+                line,
                 if p.files.is_empty() { "none".into() } else { p.files.join(", ") },
                 if ro.is_empty() { "none".to_string() } else { ro.join(", ") },
                 p.open,
@@ -3085,14 +3095,26 @@ async fn image_cmd(g: &Global, rebuild: bool) -> anyhow::Result<i32> {
 }
 
 async fn doctor_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Result<i32> {
+    // Every stage has a budget: past it, one row names the stage that
+    // stalled, and the rest still print (2026-12-29: the doctor sat until
+    // Ctrl-C at 28 s while the link was broken, saying nothing).
+    const LOCAL: Duration = Duration::from_secs(15);
+    const API: Duration = Duration::from_secs(30);
+    const WAKE: Duration = Duration::from_secs(180);
     // This computer first, with no network: it is checked (and with --fix
     // repaired) even while Platinum, the box or the network is down.
-    let (local, mut repaired) = crate::selfheal::local(fix);
+    let (local, mut repaired) = doctor::off_thread(move || crate::selfheal::local(fix), LOCAL).unwrap_or_else(|| {
+        (vec![doctor::stalled("This computer", LOCAL, "ptxp link --stop, then ptxp doctor again (this computer's own checks, the link's status among them, did not finish)")], Vec::new())
+    });
     let ui = Ui::new(silent(g), false, None);
     let tk = ui.task("Checking");
     let r: anyhow::Result<Vec<doctor::CheckResult>> = async {
         let c = ctx(g)?;
-        let b = boxes::must(&c, name.as_deref()).await?;
+        tk.set("Platinum: finding the machine");
+        let b = match doctor::within("Platinum", API, "ptxp status   (can this computer reach Platinum?)", boxes::must(&c, name.as_deref())).await {
+            Ok(b) => b?,
+            Err(row) => return Ok(vec![row]),
+        };
         // A box that does not answer is one row with its fix, never minutes
         // of spinner ending in "did not answer in time".
         if b.is_running()
@@ -3110,17 +3132,34 @@ async fn doctor_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Resu
                 fix: hint,
             }]);
         }
-        let b = boxes::wake(&c, b).await?;
-        tk.set(&format!("{}: every check in one round trip", b.name));
-        let rows = doctor::run(&c, &b).await?;
+        tk.set(&format!("{}: waking it", b.name));
+        let b = match doctor::within("Waking the machine", WAKE, &format!("ptxp status; ptxp restart {}", b.name), boxes::wake(&c, b.clone())).await {
+            Ok(b) => b?,
+            Err(row) => return Ok(vec![row]),
+        };
+        // The box's checks run at once (doctor::script): one check's limit, plus the exec.
+        let budget = doctor::BOX_BUDGET + Duration::from_secs(20);
+        let on_box = |what: &str| format!("{what} on {}", b.name);
+        let restart = format!("ptxp restart {}   (if it stalls again)", b.name);
+        tk.set(&format!("{}: every check at once (at most {} s)", b.name, budget.as_secs()));
+        let rows = match doctor::within(&on_box("Checks"), budget, &restart, doctor::run(&c, &b)).await {
+            Ok(r) => r?,
+            Err(row) => return Ok(vec![row]),
+        };
         if !fix {
             return Ok(rows);
         }
         // --fix: the repairs, then every check again.
         tk.set(&format!("{}: repairing", b.name));
-        repaired.extend(doctor::fix(&c, &b, &rows).await?);
+        match doctor::within(&on_box("Repairs"), budget, &restart, doctor::fix(&c, &b, &rows)).await {
+            Ok(r) => repaired.extend(r?),
+            Err(row) => return Ok(vec![row]),
+        }
         tk.set(&format!("{}: checking again", b.name));
-        doctor::run(&c, &b).await
+        match doctor::within(&on_box("Checks"), budget, &restart, doctor::run(&c, &b)).await {
+            Ok(r) => r,
+            Err(row) => Ok(vec![row]),
+        }
     }
     .await;
     tk.clear();

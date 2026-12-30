@@ -237,6 +237,7 @@ fn link(fix: bool, repaired: &mut Vec<String>) -> CheckResult {
     };
     let name = b.name.clone();
     let mut running = ptxp_link::daemon::running(&name);
+    let was_running = running;
     if !running && fix {
         let _ = ptxp_link::daemon::stop(&name);
         if ptxp_link::daemon::ensure_with(&name, None).is_ok() {
@@ -260,6 +261,19 @@ fn link(fix: bool, repaired: &mut Vec<String>) -> CheckResult {
             .take(20)
             .any(|l| l.contains("it stays stopped"))
     });
+    // Running is this computer's side only: the box's side too, or the row
+    // says why not (it said "running" for a week while main's agent never
+    // started, 2026-12-29).
+    // (One just started is still preparing: its start is the row.)
+    if running && was_running {
+        let label = ptxp_api::primary::label(&name);
+        let health = ptxp_api::ws::link_health(&name, Duration::from_secs(2));
+        // No answer: a daemon of an older build (its own row says so).
+        let Some(h) = health else { return row(LINK_ROW, true, format!("running for {label}"), "") };
+        let (ok, line) = ptxp_link::daemon::status_line(&label, true, Some(&h));
+        let fix = format!("ptxp link --stop && ptxp link   (prepares the link again; its log: {})", log.display());
+        return row(LINK_ROW, ok, if ok { format!("running for {label}: {}", line.trim_start_matches("true · ")) } else { line }, fix);
+    }
     let detail = if running {
         format!("running for {}", ptxp_api::primary::label(&name))
     } else if gave_up {

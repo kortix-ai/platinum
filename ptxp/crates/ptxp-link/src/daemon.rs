@@ -480,12 +480,14 @@ pidf={AGENT_PIDFILE}
 pid=$(cat "$pidf" 2>/dev/null || true)
 B={bin}
 {keep}if ptxp_keep "$pid"; then exit 0; fi
-if [ -n "$pid" ]; then for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done; fi
+ptxp_gone "$pid"
 rm -f "$pidf"
 # A log box setup's root shell opened is root's: dev could not append, and the agent never started.
 touch {AGENT_LOG} && chown dev:dev {AGENT_LOG} 2>/dev/null || true
 su - dev -s /bin/sh -c {start}
-for i in $(seq 1 50); do
+# 10 s: a box under I/O pressure took 4 s to start it (2026-12-30), and an
+# agent that finds a stuck one on the port stops it first (takeover.rs).
+for i in $(seq 1 100); do
   p=$(cat "$pidf" 2>/dev/null || true)
   if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then exit 0; fi
   sleep 0.1
@@ -524,6 +526,21 @@ printf '{SECRET_LINE}%s\n' "$(cat {tmp})"
     )
 }
 
+/// Why prepare failed, for the log and the error: the output's end, never
+/// the secret line [`secret_script`] printed (with an empty stderr the
+/// output's end was stdout, and the secret went into the 0644 log,
+/// 2026-12-30).
+pub(crate) fn failure_tail(r: &ptxp_api::exec::ExecResult) -> String {
+    let keep = |t: &str| t.lines().filter(|l| !l.contains(SECRET_LINE.trim_end())).collect::<Vec<_>>().join("\n");
+    let r = ptxp_api::exec::ExecResult { code: r.code, stdout: keep(&r.stdout), stderr: keep(&r.stderr) };
+    let t = r.tail(300);
+    if t.is_empty() {
+        format!("the start script exited {} with nothing on stderr", r.code)
+    } else {
+        t
+    }
+}
+
 /// The secret [`secret_script`] printed.
 pub(crate) fn secret_from(stdout: &str) -> Option<String> {
     stdout.lines().find_map(|l| l.strip_prefix(SECRET_LINE)).map(str::trim).filter(|s| s.len() == 48 && s.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned)
@@ -544,7 +561,7 @@ pub async fn prepare(ctx: &Ctx, b: &DevBox, span: &mut ptxp_api::metrics::Span) 
         let script = format!("{}\n{}\n{}", name_script(&b.name), secret_script(&tmp), prepare_script(&tmp));
         let r = exec::run_long(ctx, b, &script, &|_| {}, Duration::from_secs(30)).await?;
         if !r.ok() {
-            return Err(anyhow::Error::new(CliError::new(format!("the link agent did not start on {}: {}", b.name, r.tail(300)))));
+            return Err(anyhow::Error::new(CliError::new(format!("the link agent did not start on {}: {}", b.name, failure_tail(&r)))));
         }
         let Some(secret) = secret_from(&r.stdout) else {
             return Err(anyhow::Error::new(CliError::new(format!("{} made no link secret", b.name))));
@@ -677,6 +694,11 @@ pub(crate) struct Session {
     pub(crate) terms: super::term::Lifeline,
     /// Commands and connections boxes opened here (stream.rs).
     pub(crate) procs: Arc<super::stream::Procs>,
+    /// The box's `/link` is connected now (the channel the box asks on).
+    link_up: std::sync::atomic::AtomicBool,
+    /// Why the box's side is not connected, and since when: the last
+    /// prepare or `/link` failure (`ptxp link --status`, doctor).
+    down: Mutex<Option<(String, std::time::SystemTime)>>,
     /// This computer slept or its network changed ([`ptxp_api::wake`]):
     /// every connection from before is dropped and redialled at once.
     pub wakes: ptxp_api::wake::Wakes,
@@ -688,6 +710,53 @@ struct Metrics {
     /// The sandbox now behind the name (a first `ptxp save` makes a new one).
     id: Mutex<String>,
     region: Option<String>,
+}
+
+/// The process's descriptor limit raised to what the system allows: soft
+/// to hard (on macOS at most OPEN_MAX, which setrlimit takes). A daemon started from launchd or an app gets macOS's soft 256;
+/// forwarding ~70 box ports (two listeners each) and their connections ran
+/// it out, and every accept failed "Too many open files" (2026-12-29
+/// 23:58Z). Returns (soft before, soft after, hard).
+pub fn raise_fd_limit() -> (u64, u64, u64) {
+    let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: plain query into a local.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) } != 0 {
+        return (0, 0, 0);
+    }
+    let before = r.rlim_cur;
+    // macOS refuses a soft limit past OPEN_MAX (10240) whatever the hard
+    // one says (often infinite); elsewhere at most a million.
+    let cap: libc::rlim_t = if cfg!(target_os = "macos") { 10240 } else { 1 << 20 };
+    let want = r.rlim_max.min(cap);
+    if want > r.rlim_cur {
+        let n = libc::rlimit { rlim_cur: want, rlim_max: r.rlim_max };
+        // SAFETY: raising the soft limit within the hard one.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &n) };
+    }
+    // SAFETY: plain query into a local.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) };
+    (before, r.rlim_cur, r.rlim_max)
+}
+
+/// `ptxp link --status`'s line for the link: whether this computer's
+/// daemon runs and, from its `/status` ([`Session::health`]), whether the
+/// box's side is connected. A daemon that runs is never just "true": the
+/// box may not reach this computer at all (2026-12-29: `running true` for
+/// a week while every agent start on main failed). The bool is end to end.
+pub fn status_line(box_name: &str, running: bool, health: Option<&serde_json::Value>) -> (bool, String) {
+    if !running {
+        return (false, "false (this computer's link is not running)".into());
+    }
+    let Some(h) = health else {
+        return (false, format!("this computer's side runs; {box_name}'s side unknown (the link did not answer its status: an older build, or busy)"));
+    };
+    if h.get("connected").and_then(|v| v.as_bool()) == Some(true) {
+        let beat = h.get("heartbeat_ms").and_then(|v| v.as_u64()).map(|ms| format!(" (heartbeat {} s ago)", ms / 1000)).unwrap_or_default();
+        return (true, format!("true · {box_name}'s side connected{beat}"));
+    }
+    let why = h.get("why").and_then(|v| v.as_str()).unwrap_or("not connected");
+    let since = h.get("down_s").and_then(|v| v.as_u64()).map(|s| format!(", for {}", ptxp_ui::fmt_duration(Duration::from_secs(s)))).unwrap_or_default();
+    (false, format!("this computer's side only: {box_name}'s side is not connected ({why}{since})"))
 }
 
 /// The running daemon for `box_name` forwards the box's ports (its
@@ -850,7 +919,48 @@ impl Session {
             agent_build: Mutex::default(),
             standby: Default::default(),
             wakes: ptxp_api::wake::Wakes::manual(),
+            link_up: Default::default(),
+            down: Mutex::default(),
         })
+    }
+
+    /// The box's side is not connected, and why (the first reason of a
+    /// stretch keeps its time; a newer reason replaces its text).
+    pub(crate) fn set_down(&self, why: impl Into<String>) {
+        let mut d = self.down.lock().unwrap();
+        let since = d.as_ref().map(|x| x.1).unwrap_or_else(std::time::SystemTime::now);
+        *d = Some((why.into(), since));
+    }
+
+    /// The link end to end, as `ptxp link --status` shows it: this daemon
+    /// runs (it answers), and the box's side is connected only while its
+    /// `/link` is up and the box's agent beat within its limit (each beat
+    /// crossed box → edge → here). [`status_line`] says it in words.
+    pub fn health(&self) -> serde_json::Value {
+        use std::sync::atomic::Ordering::Relaxed;
+        let link = self.link_up.load(Relaxed);
+        let quiet = self.terms.quiet_for();
+        let fresh = quiet.is_some_and(|q| q <= self.terms.quiet_limit());
+        let connected = link && fresh;
+        let mut v = serde_json::json!({
+            "connected": connected,
+            "link": link,
+            "ports": self.ports_live.load(Relaxed),
+            "transport": self.has_transport(),
+            "heartbeat_ms": quiet.map(|q| q.as_millis() as u64),
+        });
+        if !connected {
+            let why = match self.down.lock().unwrap().clone() {
+                Some((w, since)) => (w, since.elapsed().map(|d| d.as_secs()).ok()),
+                None if link => (format!("no heartbeat from the box's agent for {} s", quiet.map_or(0, |q| q.as_secs())), None),
+                None => ("the link to the box is being prepared".to_string(), None),
+            };
+            v["why"] = serde_json::json!(why.0);
+            if let Some(s) = why.1 {
+                v["down_s"] = serde_json::json!(s);
+            }
+        }
+        v
     }
 
     #[cfg(test)]
@@ -1101,6 +1211,10 @@ impl Session {
             match self.dial(&t, at).await {
                 Ok(ws) => {
                     log(&format!("{path} connected"));
+                    if path == "/link" {
+                        self.link_up.store(true, Relaxed);
+                        *self.down.lock().unwrap() = None;
+                    }
                     let t0 = Instant::now();
                     // A `/link` that holds a minute is this computer's again.
                     let settle = (path == "/link").then(|| {
@@ -1115,6 +1229,10 @@ impl Session {
                     let (why, answered) = self.drive(path, ws).await;
                     if let Some(h) = settle {
                         h.abort();
+                    }
+                    if path == "/link" {
+                        self.link_up.store(false, Relaxed);
+                        self.set_down(format!("/link disconnected: {why}"));
                     }
                     if path == "/ports" {
                         self.ports_live.store(false, Relaxed);
@@ -1188,6 +1306,9 @@ impl Session {
                 }
                 Err(DialError::Refused(code)) => {
                     log(&format!("{path}: {code}, preparing the link again"));
+                    if path == "/link" {
+                        self.set_down(format!("/link refused ({code}): preparing the link again"));
+                    }
                     suspect = false;
                     self.invalidate(&t);
                     fails += 1;
@@ -1196,6 +1317,9 @@ impl Session {
                 Err(DialError::Other(e)) => {
                     fails += 1;
                     log(&format!("link: {e}"));
+                    if path == "/link" {
+                        self.set_down(format!("/link: {e}"));
+                    }
                     // An agent that died answers 502 through the preview: after
                     // a few misses (one, after a quiet heartbeat), prepare again
                     // (which restarts it).
@@ -1207,6 +1331,9 @@ impl Session {
                 Err(DialError::Unreachable(e)) => {
                     // The network, not the link: redial over it until it is back.
                     fails += 1;
+                    if path == "/link" {
+                        self.set_down(format!("the box is unreachable from here: {e}"));
+                    }
                     if fails <= 3 || fails.is_multiple_of(30) {
                         log(&format!("link: {e}"));
                     }
@@ -2209,6 +2336,10 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
         log(&format!("the link to {} is already running", b.name));
         return Ok(());
     };
+    let (before, after, _) = raise_fd_limit();
+    if after > before {
+        log(&format!("descriptors: {before} → {after}"));
+    }
     // Before the build is written: `ptxp rename` signals only a daemon of
     // this build, and a SIGUSR1 with no handler would end it.
     let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
@@ -2337,6 +2468,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                     Ok(b) if b.state != BoxState::Running => {
                         if waiting_for.as_ref() != Some(&b.state) {
                             log(&format!("{} is {}: the link resumes when it runs", b.name, b.state.as_str()));
+                            s.set_down(format!("{} is {}: the link resumes when it runs", b.name, b.state.as_str()));
                             waiting_for = Some(b.state.clone());
                             waiting_since.get_or_insert_with(Instant::now);
                         }
@@ -2371,6 +2503,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                     }
                     Err(e) => {
                         log(&format!("link: {e:#}"));
+                        s.set_down(format!("{e:#}"));
                         s.record(span, false, Some(&ptxp_api::metrics::error_code_of(&e)));
                         tries += 1;
                         s.pause(backoff(tries, 1000, Duration::from_secs(30))).await;

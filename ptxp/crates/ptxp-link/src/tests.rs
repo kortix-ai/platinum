@@ -559,6 +559,8 @@ async fn agent_rig_with(heartbeat: Duration, macfs: Option<super::macfs::Opts>) 
         macfs,
         clean: Some(dir.path().join("clean.json")),
         procfs: None,
+        takeover: None,
+        pidfile_check: Duration::from_secs(3600),
     };
     let a = Agent::bind(opts).await.unwrap();
     let addr = a.local_addr();
@@ -1304,6 +1306,129 @@ fn the_prepare_script_is_valid_sh_and_carries_no_secret() {
     assert!(!s.contains("printf"), "the secret's bytes never pass through the script");
 }
 
+/// A process standing for one on the box: its binary is named `ptxp`
+/// (perl, copied), its command line `argv`, TERM ignored and recorded.
+#[cfg(target_os = "linux")]
+fn fake_ptxp(dir: &Path, argv: &str) -> std::process::Child {
+    let bin = dir.join("ptxp");
+    if !bin.exists() {
+        std::fs::copy("/usr/bin/perl", &bin).unwrap();
+    }
+    let code = format!("$SIG{{TERM}} = sub {{ open(my $f, '>', '{}/got-term'); close($f) }}; $0 = '{argv}'; sleep 60 while 1;", dir.display());
+    let c = std::process::Command::new(&bin).args(["-e", &code]).spawn().unwrap();
+    // $0 is set once perl runs the script.
+    let want = argv.replace(' ', "\0");
+    for _ in 0..100 {
+        if std::fs::read(format!("/proc/{}/cmdline", c.id())).is_ok_and(|b| String::from_utf8_lossy(&b).replace(' ', "\0").starts_with(&want)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c
+}
+
+/// The stale agent of 2026-12-23: prepare stopped it (an older build), it
+/// never handled TERM, and it held :47000 for a week. Now it is killed.
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_kills_an_agent_that_ignores_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = fake_ptxp(dir.path(), "/usr/local/bin/ptxp agent");
+    let s = format!("{}\nB=/nonexistent/ptxp\nptxp_keep {pid} && exit 9\nptxp_gone {pid}", AGENT_KEEP_SH, pid = c.id());
+    let o = std::process::Command::new("/bin/sh").arg("-c").arg(&s).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(dir.path().join("got-term").exists(), "TERM first");
+    let st = (0..50).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        c.try_wait().unwrap()
+    });
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(st.and_then(|s| s.signal()), Some(libc::SIGKILL), "an agent that ignores TERM is killed");
+}
+
+/// After a restart the pidfile's pid can be a terminal's `ptxp hold`: never
+/// kept as the agent, never signalled as an old one.
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_never_takes_a_ptxp_hold_for_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = fake_ptxp(dir.path(), "/usr/local/bin/ptxp hold tab-1 --cols 80 --rows 24");
+    let bin = dir.path().join("ptxp");
+    // $B is this very binary: the old check kept it as a current agent.
+    let s = format!("{}\nB={}\nif ptxp_keep {pid}; then echo kept; fi\nptxp_gone {pid}", AGENT_KEEP_SH, bin.display(), pid = c.id());
+    let o = std::process::Command::new("/bin/sh").arg("-c").arg(&s).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "", "a ptxp hold is not the agent");
+    assert!(!dir.path().join("got-term").exists(), "never signalled");
+    assert!(c.try_wait().unwrap().is_none(), "still running");
+    let other = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{}\nB=/nonexistent/ptxp\nptxp_keep {pid}; ptxp_gone {pid}", AGENT_KEEP_SH, pid = c.id())).output().unwrap();
+    assert!(other.status.success());
+    assert!(!dir.path().join("got-term").exists() && c.try_wait().unwrap().is_none(), "nor stopped as an older build");
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+/// `ptxp local exec` on a box whose login is root's: the box's problem and
+/// its fix, not "your computer is not connected" (2026-12-29: the user was
+/// sent to the Mac while main's credentials were root's).
+#[test]
+fn ptxp_local_says_the_box_is_signed_out_before_blaming_the_computer() {
+    let why = "credentials unreadable: /home/dev/.config/platinum/credentials owned by root".to_string();
+    let fix = "sudo chown $(id -u):$(id -g) /home/dev/.config/platinum/credentials /home/dev/.config/platinum/config.toml";
+    let not_connected = || anyhow::Error::new(ptxp_api::CliError::new(agent::NOT_CONNECTED));
+    let e = local::explain_with(not_connected(), Some(why.clone()), fix);
+    let c = e.downcast_ref::<ptxp_api::CliError>().unwrap();
+    assert_eq!(c.message, format!("this box is not signed in ({why})"));
+    let hint = c.hint.clone().unwrap_or_default();
+    assert!(hint.starts_with(fix) && hint.contains("your computer is not connected"), "{hint}");
+    // A readable login, or an error that is not about the computer: as it was.
+    assert_eq!(local::explain_with(not_connected(), None, fix).downcast_ref::<ptxp_api::CliError>().unwrap().message, agent::NOT_CONNECTED);
+    let other = anyhow::Error::new(ptxp_api::CliError::new("EACCES: /Users/x is not shared"));
+    assert_eq!(local::explain_with(other, Some(why), fix).downcast_ref::<ptxp_api::CliError>().unwrap().message, "EACCES: /Users/x is not shared");
+}
+
+/// The link raises its own descriptor limit: a daemon started with
+/// macOS's soft 256 ran out forwarding ~70 box ports, and every accept
+/// failed "Too many open files" (2026-12-29 23:58Z). In a child started
+/// with 256, so this process's limit is never touched.
+#[test]
+fn the_link_raises_its_descriptor_limit() {
+    let exe = std::env::current_exe().unwrap();
+    let o = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("ulimit -Sn 256 && exec '{}' --exact tests::fd_limit_child --ignored --nocapture --test-threads 1", exe.display()))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    let line = out.split("fd-limit ").nth(1).and_then(|r| r.lines().next()).unwrap_or_else(|| panic!("the child ran: {o:?}"));
+    let got: Vec<u64> = line.split(' ').filter_map(|n| n.trim().parse().ok()).collect();
+    let (before, after, hard) = (got[0], got[1], got[2]);
+    assert_eq!(before, 256, "started with 256");
+    if hard > 256 {
+        assert!(after > 256 && after <= hard, "raised within the hard limit: {got:?}");
+    }
+}
+
+#[test]
+#[ignore = "run by the_link_raises_its_descriptor_limit in a child with a low limit"]
+fn fd_limit_child() {
+    let (b, a, h) = daemon::raise_fd_limit();
+    println!("fd-limit {b} {a} {h}");
+}
+
+/// A failed prepare's message is the output's end, never the secret line
+/// (an empty stderr put the secret in the 0644 log, 2026-12-30).
+#[test]
+fn a_failed_prepare_never_logs_the_secret() {
+    let secret = "a".repeat(48);
+    let r = ptxp_api::exec::ExecResult { code: 1, stdout: format!("ptxp-link-secret {secret}\n"), stderr: String::new() };
+    let m = daemon::failure_tail(&r);
+    assert!(!m.contains(&secret), "{m}");
+    assert!(m.contains("exited 1"), "{m}");
+    let r = ptxp_api::exec::ExecResult { code: 1, stdout: format!("ptxp-link-secret {secret}\n"), stderr: "  x  listen on 0.0.0.0:47000: Address in use (os error 98)\n".into() };
+    assert_eq!(daemon::failure_tail(&r), "x  listen on 0.0.0.0:47000: Address in use (os error 98)");
+}
+
 #[test]
 fn the_box_makes_the_link_secret_and_hands_it_over_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -1472,6 +1597,51 @@ async fn a_dropped_terminal_hangs_up_its_shell() {
     }
     assert!(gone, "the shell outlived its connection");
     h.abort();
+}
+
+/// `ptxp link --status` said `running true` for a week while main never
+/// reached this computer (2026-12-29): the daemon's `/status` says the
+/// box's side, and why it is down.
+#[tokio::test]
+async fn link_status_says_the_box_side_is_down_while_the_agent_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path(), LinkPolicy::default());
+    let (l, token, _ep) = super::term::bind(&dir.path().join("link-main.term")).await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = tokio::spawn(super::term::serve(s.clone(), l, token.clone()));
+    s.set_down("the link agent did not start on main: x  listen on 0.0.0.0:47000: Address in use (os error 98)");
+    assert!(raw_http(addr, "GET /status HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 401"), "the bearer guards it");
+    let got = raw_http(addr, &format!("GET /status HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n")).await;
+    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    let body: Value = serde_json::from_str(got.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["connected"], false, "{body}");
+    let (ok, line) = daemon::status_line("main", true, Some(&body));
+    assert!(!ok, "{line}");
+    assert!(line.starts_with("this computer's side only: main's side is not connected") && line.contains("Address in use"), "{line}");
+    assert!(!daemon::status_line("main", false, None).0);
+    h.abort();
+}
+
+/// Connected is end to end: the box's `/link` up and its agent beating.
+#[tokio::test]
+async fn link_status_is_connected_with_the_link_up_and_the_agent_beating() {
+    let rig = agent_rig_beating(Duration::from_millis(100)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path(), LinkPolicy::default());
+    assert_eq!(s.health()["connected"], false, "nothing yet");
+    // A computer's link (these tests may run on a machine, whose own is refused).
+    s.set_client("0123456789abcdef", "laptop", 1);
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let ch = tokio::spawn(s.clone().channel_for_tests("/link"));
+    let t0 = std::time::Instant::now();
+    while s.health()["connected"] != true && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let h = s.health();
+    let (ok, line) = daemon::status_line("main", true, Some(&h));
+    assert!(ok, "{h}");
+    assert!(line.starts_with("true · main's side connected"), "{line}");
+    ch.abort();
 }
 
 /// Output until the close frame: (output, code, reason).

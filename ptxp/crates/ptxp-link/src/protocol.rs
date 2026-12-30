@@ -137,10 +137,25 @@ pub fn heartbeat_build(text: &str) -> Option<String> {
 /// stopped; one running another build than `$B` points at is kept only when
 /// it is newer (an older computer's setup put its build at `$B`; the agent
 /// puts its own back), else stopped so `$B`'s build takes over. Needs `B`.
-pub const AGENT_KEEP_SH: &str = r#"ptxp_ver() { "$1" --version 2>/dev/null </dev/null | sed -n '1s/^ptxp \([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p'; }
+/// Only a `ptxp agent` process counts: after a restart the pid file's pid
+/// can be any process, a terminal's `ptxp hold` included, which must never
+/// be kept as the agent nor stopped as an old one (`ptxp_is_agent`).
+pub const AGENT_KEEP_SH: &str = r#"ptxp_is_agent() {
+  case "$(readlink "/proc/$1/exe" 2>/dev/null)" in */ptxp|*"/ptxp (deleted)") ;; *) return 1 ;; esac
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -Eq '^[^ ]*ptxp agent( |$)'
+}
+# A stopped agent gone within 3 s; still there (a stuck runtime never handles
+# TERM: it kept :47000 and every new agent failed "Address in use"), killed.
+ptxp_gone() {
+  [ -n "$1" ] || return 0
+  for i in $(seq 1 30); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done
+  if ptxp_is_agent "$1"; then kill -9 "$1" 2>/dev/null; sleep 0.3; fi
+  return 0
+}
+ptxp_ver() { "$1" --version 2>/dev/null </dev/null | sed -n '1s/^ptxp \([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p'; }
 ptxp_newer() { a=$(ptxp_ver "$1"); c=$(ptxp_ver "$2"); [ -n "$a" ] && [ -n "$c" ] && awk -v a="$a" -v c="$c" 'BEGIN { split(a, x, " "); split(c, y, " "); for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 } exit 1 }'; }
 ptxp_keep() {
-  [ -n "$1" ] && kill -0 "$1" 2>/dev/null || return 1
+  [ -n "$1" ] && kill -0 "$1" 2>/dev/null && ptxp_is_agent "$1" || return 1
   e=$(readlink "/proc/$1/exe" 2>/dev/null || true)
   case "$e" in
     *" (deleted)") kill "$1" 2>/dev/null; sleep 0.2; return 1 ;;

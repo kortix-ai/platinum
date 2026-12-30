@@ -230,15 +230,34 @@ fn probe_port() -> u16 {
     41000 + (u16::from_str_radix(&r, 16).unwrap_or(0) % 4000)
 }
 
+/// How long one check on the box may take: past it, the row says it
+/// stalled (a provider's CLI waiting on its network, the link's agent).
+pub const CHECK_LIMIT_S: u64 = 20;
+
+/// How long the whole doctor may wait on the box: every check runs at once,
+/// so this is one check's limit and the exec's own overhead.
+pub const BOX_BUDGET: Duration = Duration::from_secs(CHECK_LIMIT_S + 25);
+
 /// The one script: each check, one `@@<i>\t<exit>\t<first line>` line per check.
 pub fn script(cs: &[&Check]) -> String {
-    let mut s = String::new();
+    script_with(cs, CHECK_LIMIT_S)
+}
+
+/// [`script`] with each check's limit. The checks run at once, each into
+/// its own files (a check's stray child never holds up the answer), so the
+/// script takes one check's limit at most, not their sum: one after
+/// another, 25 s each, a broken link held `ptxp doctor` until it was
+/// interrupted (2026-12-29). A check past its limit is `stalled`, by name.
+pub fn script_with(cs: &[&Check], limit_s: u64) -> String {
+    let mut s = String::from("D=$(mktemp -d \"${TMPDIR:-/tmp}/ptxp-doctor.XXXXXX\")\n");
     for (i, c) in cs.iter().enumerate() {
-        s.push_str(&format!(
-            "out=$(timeout 25 sh -c {} 2>&1 </dev/null); c=$?; printf '@@{i}\\t%s\\t' \"$c\"; printf '%s\\n' \"$out\" | grep -v '^$' | head -n1 | cut -c1-160; echo\n",
-            exec::sh_quote(&c.script)
-        ));
+        s.push_str(&format!("(timeout -k 2 {limit_s} sh -c {} >\"$D/{i}.out\" 2>&1 </dev/null; echo $? >\"$D/{i}.c\") &\n", exec::sh_quote(&c.script)));
     }
+    s.push_str("wait\n");
+    s.push_str(&format!(
+        "for i in {}; do c=$(cat \"$D/$i.c\" 2>/dev/null); o=$(grep -v '^$' \"$D/$i.out\" 2>/dev/null | head -n1 | cut -c1-160); case \"$c\" in 124|137|'') c=124; o=\"stalled: no answer in {limit_s} s${{o:+ (last: $o)}}\" ;; esac; printf '@@%s\\t%s\\t%s\\n' \"$i\" \"$c\" \"$o\"; done\nrm -rf \"$D\"\n",
+        (0..cs.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(" ")
+    ));
     s
 }
 
@@ -260,11 +279,18 @@ pub fn parse(stdout: &str) -> Vec<(usize, bool, String)> {
         .collect()
 }
 
+/// How long the home's manifest (which kinds moved) may take to read.
+const MANIFEST_WAIT: Duration = Duration::from_secs(10);
+
 pub async fn run(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<CheckResult>> {
-    let moved: Vec<KindId> = match ptxp_api::volumes::Volume::get(&ctx.client, &b.home_volume()).await {
-        Ok(v) => ptxp_move::manifest::read(&v).await.ok().flatten().map(|m| m.imported_kinds()).unwrap_or_default(),
-        Err(_) => Vec::new(),
+    // Unread in time: the checks every box has (the kinds' are left out).
+    let manifest = async {
+        match ptxp_api::volumes::Volume::get(&ctx.client, &b.home_volume()).await {
+            Ok(v) => ptxp_move::manifest::read(&v).await.ok().flatten().map(|m| m.imported_kinds()).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
     };
+    let moved: Vec<KindId> = tokio::time::timeout(MANIFEST_WAIT, manifest).await.unwrap_or_default();
     let all = checks();
     let cs: Vec<&Check> = all.iter().filter(|c| c.kind.is_none_or(|k| moved.contains(&k))).collect();
     let linked = ptxp_link::daemon::running(&b.name);
@@ -278,7 +304,7 @@ pub async fn run(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<CheckResult>> {
         }
     };
     let sc = script(&cs);
-    let (srv, r) = tokio::join!(server, exec::exec(ctx, b, &sc, Duration::from_secs(80)));
+    let (srv, r) = tokio::join!(server, exec::exec(ctx, b, &sc, BOX_BUDGET));
     let r = r?;
     let port = port.filter(|_| srv.is_ok());
     let got = parse(&r.stdout);
@@ -330,6 +356,29 @@ pub async fn run(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<CheckResult>> {
         },
     });
     Ok(out)
+}
+
+/// A stage of `ptxp doctor` past its budget: one row that names it and
+/// its fix, never a spinner until Ctrl-C (2026-12-29: interrupted after 28 s
+/// with the link broken, nothing said which probe hung).
+pub fn stalled(stage: &str, budget: Duration, fix: &str) -> CheckResult {
+    CheckResult { check: stage.into(), ok: false, detail: format!("stalled: no answer in {} s", budget.as_secs()), fix: fix.into() }
+}
+
+/// `f` within `budget`, else [`stalled`] for `stage`.
+pub async fn within<T>(stage: &str, budget: Duration, fix: &str, f: impl std::future::Future<Output = T>) -> Result<T, CheckResult> {
+    tokio::time::timeout(budget, f).await.map_err(|_| stalled(stage, budget, fix))
+}
+
+/// `f` on a thread of its own, within `budget` (None past it). For the
+/// blocking probes of this computer: a stuck one is left behind, never
+/// waited for, and never holds up the process's exit.
+pub fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static, budget: Duration) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(budget).ok()
 }
 
 /// The shell hook's block on this computer is not this build's.
@@ -439,12 +488,53 @@ mod tests {
         assert_eq!(parse("@@0\t0\tok then\n@@1\t1\tmissing: pi\nnoise\n"), [(0, true, "ok then".into()), (1, false, "missing: pi".into())]);
     }
 
+    /// The checks run at once and a stuck one is a row that says so: the
+    /// whole script takes one check's limit, not the sum (one after another
+    /// at 25 s each, `ptxp doctor` sat until Ctrl-C, 2026-12-29).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stuck_check_is_named_stalled_and_never_holds_the_others() {
+        let fake = [
+            Check { name: "stuck", script: "echo started; sleep 30".into(), fix: "", kind: None },
+            Check { name: "also stuck", script: "sleep 30".into(), fix: "", kind: None },
+            Check { name: "fine", script: "echo fine".into(), fix: "", kind: None },
+        ];
+        let cs: Vec<&Check> = fake.iter().collect();
+        let t0 = Instant::now();
+        let o = std::process::Command::new("sh").arg("-c").arg(script_with(&cs, 1)).output().unwrap();
+        let took = t0.elapsed();
+        assert_eq!(
+            parse(&String::from_utf8_lossy(&o.stdout)),
+            [(0, false, "stalled: no answer in 1 s (last: started)".into()), (1, false, "stalled: no answer in 1 s".into()), (2, true, "fine".into())]
+        );
+        assert!(took < Duration::from_secs(6), "one limit, not the sum: {took:?}");
+    }
+
+    /// A local stage past its budget is a row naming it, at the budget.
+    #[tokio::test]
+    async fn a_stage_past_its_budget_is_a_stalled_row() {
+        let t0 = Instant::now();
+        let r = within("Checks on main", Duration::from_secs(1), "ptxp restart main", std::future::pending::<()>()).await;
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        let row = r.expect_err("stalled");
+        assert_eq!((row.check.as_str(), row.ok, row.detail.as_str(), row.fix.as_str()), ("Checks on main", false, "stalled: no answer in 1 s", "ptxp restart main"));
+        assert_eq!(within("x", Duration::from_secs(1), "", async { 7 }).await.ok(), Some(7));
+    }
+
+    #[test]
+    fn a_stuck_local_probe_is_left_behind() {
+        let t0 = Instant::now();
+        assert_eq!(off_thread(|| std::thread::sleep(Duration::from_secs(30)), Duration::from_millis(100)), None);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(off_thread(|| 5, Duration::from_secs(5)), Some(5));
+    }
+
     #[test]
     fn each_check_line_reports_exit_and_first_line() {
         let fake = [Check { name: "a", script: "echo one; echo two".into(), fix: "", kind: None }, Check { name: "b", script: "echo nope; exit 3".into(), fix: "", kind: None }];
         let cs: Vec<&Check> = fake.iter().collect();
-        // timeout(1) is GNU; run the script with a stand-in.
-        let s = format!("timeout() {{ shift; \"$@\"; }}\n{}", script(&cs));
+        // timeout(1) is GNU; run the script with a stand-in (`-k 2 <limit>`).
+        let s = format!("timeout() {{ shift 3; \"$@\"; }}\n{}", script(&cs));
         let o = std::process::Command::new("sh").arg("-c").arg(&s).output().unwrap();
         assert_eq!(parse(&String::from_utf8_lossy(&o.stdout)), [(0, true, "one".into()), (1, false, "nope".into())]);
     }
