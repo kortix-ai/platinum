@@ -69,8 +69,8 @@
  "eval": [
   {
    "kind": "live-dev",
-   "commit": "d19f649dea7949ed5d29f4087eec9c9ca080cdc8",
-   "detail": "volume.quiet_save's function run twice against Development, which ran main 0dd14b012 without this change: 16 of 16 saves landed on the head in 237-541 ms beside 60 writes of two other volumes. It shows that the check works, not that the change does.",
+   "commit": "1ed2bdac2bea182ed6b97725db67f60abca916b9",
+   "detail": "volume.quiet_save's function run three times against Development, which ran main without this change: 24 of 24 saves landed on the head in 216-541 ms beside 87 writes of two other volumes; the last run is this commit's, the first two its parent's check. It shows that the check works, not that the change does.",
    "source": "python3 driver calling checks_volume_quiet_save.quiet_save(core.Ctx(core.Target.load('dev'), run)) with Vols naming the volumes pdev-krtx6351-* and without its sweep of older giga volumes, 2026-12-30",
    "result": "pass"
   },
