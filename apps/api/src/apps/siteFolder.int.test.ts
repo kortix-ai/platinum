@@ -36,7 +36,7 @@ beforeAll(async () => {
 afterEach(() => { mem.reset(); });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); __setSiteStorageForTests(null); for (const k of Object.keys(S3)) delete process.env[k]; });
 
-const can = (host: string, has: Record<string, number>) => pg`UPDATE hosts SET metadata = (metadata - 'siteFolderV' - 'railpackV' - 'ownStoreV') || ${pg.json({ buildSlots: 50, ...has })} WHERE id = ${host}`;
+const can = (host: string, has: Record<string, number>) => pg`UPDATE hosts SET metadata = (metadata - 'siteFolderV' - 'railpackV' - 'ownStoreV' - 'vmBuildV') || ${pg.json({ buildSlots: 50, ...has })} WHERE id = ${host}`;
 const asHost = (host: string) => ({ role: 'host', hostId: host, orgId: 'org_admin', apiKeyId: 'key_rig' });
 const post = async (path: string, body: unknown, as: object) => {
   const r = await hostsApi.request(path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-as': JSON.stringify(as) }, body: JSON.stringify(body) });
@@ -140,8 +140,7 @@ dbTest('no address for a release that was cancelled, has failed, was replaced or
 dbTest('only a host that can keep a folder gets such a build, or takes it over', async () => {
   const { buildMoveTarget } = await import('../buildScheduler');
   await can(rig.host, {});
-  const none = await send('app_x');
-  expect([none.status, none.body.error]).toEqual([503, 'no healthy host available for a static site built from a repository']);
+  expect((await send('app_x')).status).toBe(409);
   expect((await send('app_x', {})).status, 'any other build goes on').toBe(202);
 
   await can(rig.host, { siteFolderV: 1, railpackV: 1, ownStoreV: 1 });
@@ -170,6 +169,51 @@ dbTest('only a host that can keep a folder gets such a build, or takes it over',
   rig.full.add(other);
   await pg`UPDATE hosts SET state = 'draining' WHERE id = ${other}`;
   await can(rig.host, { siteFolderV: 1 });
+});
+
+dbTest('a region that cannot build one says so at once; while a host that can is only away, it is asked again', async () => {
+  const { refusalOf, NotYet, Refused } = await import('./platform');
+  const NEVER = [409, 'region_unsupported', 'this region cannot build static sites from a repository yet'], LATER = [503, 'unavailable', 'no healthy host available for a static site built from a repository'];
+  const said = async () => { const r = await send('app_x'), { status, body } = r; return { r, is: [status, body.code, body.error] }; };
+  const away = (state: string, silentMin: number, has: Record<string, number>) => can(other, has).then(() => pg`UPDATE hosts SET state = ${state}, last_heartbeat = now() - ${`${silentMin} minutes`}::interval WHERE id = ${other}`);
+  await rig.loseHost(other); // from here on it says nothing by itself
+  try {
+    await can(rig.host, {});
+    await away('ready', 0, {});
+    const never = await said(), why = refusalOf(never.r, 'build_failed');
+    expect([never.is, why instanceof Refused, why.message]).toEqual([NEVER, true, String(NEVER[2])]); // the release fails with it
+    for (const [state, min] of [['lost', 60], ['draining', 0], ['ready', 6]] as const) {
+      await away(state, min, { siteFolderV: 1 });
+      const later = await said();
+      expect([later.is, refusalOf(later.r, 'build_failed') instanceof NotYet], state).toEqual([LATER, true]);
+    }
+    await away('gone', 60, { siteFolderV: 1 });
+    expect((await said()).is, 'it is gone for good').toEqual(NEVER);
+
+    // The region builds in VMs: the host that can keep a folder, but not build in one, is no host of it.
+    await can(rig.host, { vmBuildV: 1 });
+    await away('ready', 0, { siteFolderV: 1 });
+    expect((await said()).is, 'in VMs').toEqual(NEVER);
+    // One that can do both and is away: the build waits there.
+    await away('lost', 60, { siteFolderV: 1, vmBuildV: 1 });
+    const waits = await said();
+    expect([waits.r.status, (await commandOf(waits.r.body.id)).host_id]).toEqual([202, other]);
+
+    // No build host is there at all: that can pass.
+    await away('gone', 60, {});
+    await can(rig.host, {});
+    await rig.loseHost(rig.host);
+    for (const [state, min] of [['lost', 60], ['draining', 0], ['ready', 6]] as const) {
+      await pg`UPDATE hosts SET state = ${state}, last_heartbeat = now() - ${`${min} minutes`}::interval WHERE id = ${rig.host}`;
+      expect((await said()).is, `none is there: ${state}`).toEqual(LATER);
+    }
+  } finally {
+    rig.dark.delete(rig.host); rig.dark.delete(other);
+    await pg`UPDATE hosts SET state = 'draining', last_heartbeat = now() WHERE id = ${other}`;
+    await can(other, {});
+    await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${rig.host}`;
+    await can(rig.host, { siteFolderV: 1 });
+  }
 });
 
 dbTest('a finished one is ready with no rootfs and pinned to no host; any other build without a manifest is pinned, as before', async () => {

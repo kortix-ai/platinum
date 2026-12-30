@@ -161,6 +161,25 @@ const HOST_ASKS_TOKEN_SQL = hostHas('repoTokenV');
 const HOST_KEEPS_FOLDER_SQL = hostHas('siteFolderV');
 /** Its builds run in VMs, and it can do them (host-agent build_vm_room.go). */
 const HOST_BUILDS_IN_VMS_SQL = hostHas('vmBuildV');
+const inDatacenters = (h: 'hosts' | 'v', dcs: string[] | null) => (dcs
+  ? sqlExpr`${sqlExpr.raw(h)}.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`);
+/** The host takes builds of its region: any host, or one that builds in VMs when the region does (buildVmHosts.ts). */
+const takesBuilds = (dcs: string[] | null) => sqlExpr`hosts.pool = ${GENERAL_POOL} AND ${inDatacenters('hosts', dcs)}
+         AND (${HOST_BUILDS_IN_VMS_SQL} OR NOT EXISTS (SELECT 1 FROM hosts v WHERE ${switchesItsRegion('v')} AND ${inDatacenters('v', dcs)}))`;
+
+/**
+ * Whether a region cannot build a static site from a repository yet, however long one waits: it has a build host that
+ * is there, and none that can keep a folder, not even one that is away.
+ */
+async function buildsNoSites(region: string | undefined): Promise<boolean> {
+  const dcs = region ? resolveRegionToDatacenters(region) : null;
+  if (region && !dcs?.length) return false;
+  const [has] = await db.execute(sqlExpr`
+    SELECT bool_or(hosts.state = 'ready' AND hosts.last_heartbeat > NOW() - (${BUILD_HOST_TOLERANCE_S} || ' seconds')::INTERVAL) AS live,
+           bool_or(${HOST_KEEPS_FOLDER_SQL}) AS able
+      FROM hosts WHERE hosts.state <> 'gone' AND ${takesBuilds(dcs)}`) as unknown as { live: boolean | null; able: boolean | null }[];
+  return has?.live === true && has.able !== true;
+}
 
 export async function pickHealthyBuildHost(
   region?: string | null,
@@ -245,8 +264,6 @@ export async function pickHealthyBuildHost(
   // Concurrent picks read the same loads, so a parallel burst can land on one
   // host (Development 2026-10-24: 9 parallel builds → 6, 3, 0); the same pass
   // spreads it within one reconciler cycle of BUILD_REBALANCE_AFTER_S.
-  const inRegion = (h: 'hosts' | 'v') => dcs
-    ? sqlExpr`${sqlExpr.raw(h)}.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`;
   const pick = async (withinSeconds: number | null) => {
     const rows = await db.execute(sqlExpr`
       SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
@@ -262,15 +279,13 @@ export async function pickHealthyBuildHost(
        WHERE ${withinSeconds === null
           ? switchesItsRegion('hosts')
           : sqlExpr`hosts.state='ready' AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL`}
-         AND hosts.pool = ${GENERAL_POOL}
-         AND (${HOST_BUILDS_IN_VMS_SQL} OR NOT EXISTS (SELECT 1 FROM hosts v WHERE ${switchesItsRegion('v')} AND ${inRegion('v')}))
+         AND ${takesBuilds(dcs)}
          ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
          ${opts.railpack === 'require' ? sqlExpr`AND ${HOST_HAS_RAILPACK_SQL}` : sqlExpr``}
          ${opts.ownStore ? sqlExpr`AND ${HOST_HAS_OWN_STORE_SQL}` : sqlExpr``}
          ${opts.login ? sqlExpr`AND ${HOST_HAS_LOGIN_SQL}` : sqlExpr``}
          ${opts.asksToken ? sqlExpr`AND ${HOST_ASKS_TOKEN_SQL}` : sqlExpr``}
          ${opts.siteFolder ? sqlExpr`AND ${HOST_KEEPS_FOLDER_SQL}` : sqlExpr``}
-         AND ${inRegion('hosts')}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${opts.railpack ? sqlExpr`${HOST_HAS_RAILPACK_SQL} DESC,` : sqlExpr``}
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
@@ -439,6 +454,9 @@ async function pickBuildHost(
     orWait: true,
   });
   if (!host) {
+    if (args.siteFolder && await buildsNoSites(args.region)) {
+      return Response.json({ error: 'this region cannot build static sites from a repository yet', region: args.region ?? null, code: 'region_unsupported' }, { status: 409 });
+    }
     // Retry-After: this is a liveness condition, not a permanent rejection —
     // tell the caller to come back rather than surfacing a dead end.
     return Response.json(
