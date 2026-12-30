@@ -257,53 +257,92 @@ describe('a release command', () => {
     await remove(a.id);
   });
 
-  // The guest agent stood in for at its own socket; the call, its framing and its limits are the real ones (invmAgent.ts).
-  dbTest('its answer, as the guest call really gives it: too much output, a cut connection and a program that is not there', async () => {
-    const { platform } = await import('./platform');
+  // The guest agent stood in for at its own socket; the calls, their framing and their limits are the real ones (invmAgent.ts).
+  dbTest('as the guest really runs it: sent once, asked for until it ends, and how it ended is known through a cut connection and any output', async () => {
+    const { platform, CMD } = await import('./platform'), { arrivesMs } = CMD;
+    CMD.arrivesMs = 0;
     const { createServer } = await import('node:net');
     const root = mkdtempSync(join(tmpdir(), 'rcg-')), was = process.env.PT_VM_DATA_ROOT;
     process.env.PT_VM_DATA_ROOT = root;
     const frame = (reply: object) => { const body = Buffer.from(JSON.stringify(reply)), n = Buffer.alloc(4); n.writeUInt32BE(body.length); return Buffer.concat([n, body]); };
-    const guest = async (id: string, reply: Buffer | null) => {
+    /** Answers each call as `says` does; null cuts the connection. */
+    const guest = async (id: string, says: (req: any) => object | null) => {
       mkdirSync(join(root, id));
       const srv = createServer((s) => {
-        let shook = false;
+        let shook = false, got = Buffer.alloc(0);
         s.on('error', () => {});
-        s.on('data', () => { if (!shook) { shook = true; s.write('OK 1024\n'); } else if (reply) s.end(reply); else s.destroy(); });
+        s.on('data', (more) => {
+          if (!shook) { shook = true; s.write('OK 1024\n'); return; }
+          got = Buffer.concat([got, more as Buffer]);
+          if (got.length < 4 || got.length < 4 + got.readUInt32BE(0)) return;
+          const reply = says(JSON.parse(got.subarray(4).toString()));
+          if (reply) s.end(frame(reply)); else s.destroy();
+        });
       });
       await new Promise<void>((r) => srv.listen(join(root, id, 'vsock.sock'), r));
       return srv;
     };
-    const MiB = 1024 ** 2;
+    const started = { ok: true, handle: 'p_1', pid: 7 }, running = { ok: true, running: true, drained: false };
+    const over = (exit_code: number, out: string, o: object = {}) => ({ ok: true, running: false, drained: true, exit_code, stdout: Buffer.from(out).toString('base64'), ...o });
     const a = await rig.create('web:rc-real', 'rc-real');
     try {
       await rig.ended(a.d);
       await pg`UPDATE apps SET release_cmd = ${pg.json(MIGRATE)} WHERE id = ${a.id}`;
-      for (const [reply, message, said] of [
-        [frame({ ok: true, exit_code: 0, stdout: 'x'.repeat(15 * MiB) }), null, '[release] exited 0'],
-        [frame({ ok: true, exit_code: 0, stdout: 'x'.repeat(17 * MiB) }), 'not known: it printed more than 16 MiB', '[release] outcome unknown: it printed more than 16 MiB'],
-        // A guest that knows the limit keeps no more than that, and says so.
-        [frame({ ok: false, exit_code: 0, error: 'output_too_large', output_too_large: true, output_bytes: 900 * MiB }), 'not known: it printed more than 16 MiB', '[release] outcome unknown: it printed more than 16 MiB'],
-        [frame({ ok: false, exit_code: -1, error: 'timeout', stdout: 'half way\n' }), 'not known: it was still running after 300 s', 'half way\n[release] outcome unknown'],
-        [null, 'whether the release command finished is not known: ', '[release] outcome unknown: '],
-        [frame({ ok: false, exit_code: 127, error: 'fork/exec /bin/sh: no such file or directory' }), 'the release command could not be started: fork/exec /bin/sh', '[release] could not be started'],
-      ] as const) {
-        const servers: import('node:net').Server[] = [];
-        let sent = 0;
-        worker.__setAppsPlatformForTests({ runReleaseCmd: async (id, cmd, ms) => { sent++; servers.push(await guest(id, reply)); return platform.runReleaseCmd(id, cmd, ms); } });
+      for (const [start, looks, message, said, has] of [
+        [started, [running, running, over(0, 'applied 3\n')], null, 'applied 3\n[release] exited 0'],
+        [started, [running, over(4, 'no\n')], 'the release command exited 4', 'no\n[release] exited 4'],
+        // It printed more than the guest keeps.
+        [started, [over(0, `half a line\n${'x'.repeat(200_000)}\nlast\n`, { stdout_dropped: 900 })], null, 'last\n[release] exited 0'],
+        [started, [null, null, running, null, over(0, 'after all\n')], null, 'after all\n[release] exited 0'],
+        [started, [over(-1, 'half way\n', { timed_out: true })], 'not known: it was still running after 300 s', 'half way\n[release] outcome unknown'],
+        [started, [{ ok: false, error: 'unknown handle' }], 'not known: its VM started again while it ran', '[release] outcome unknown'],
+        [null, [], 'whether the release command finished is not known: ', '[release] outcome unknown: '],
+        // It was started, and the answer that says so was lost: its VM has it under its name, beside another.
+        [null, [running, over(0, 'applied 4\n')], null, 'applied 4\n[release] exited 0', true],
+        [{ ok: false, exit_code: 127, error: 'fork/exec /bin/sh: no such file or directory' }, [], 'the release command could not be started: fork/exec /bin/sh', '[release] could not be started'],
+        [{ ok: false, error: 'unknown op: proc_start' }, [], 'the release command could not be started: the app\'s image is from before', '[release] could not be started'],
+      ] as [object | null, (object | null)[], string | null, string, boolean?][]) {
+        const servers: import('node:net').Server[] = [], sent: any[] = [], named: (string | null)[] = [];
+        worker.__setAppsPlatformForTests({ runReleaseCmd: async (id, cmd, ms, run) => {
+          let n = 0;
+          servers.push(await guest(id, (req) => {
+            if (req.op === 'proc_start') { sent.push(req); return start; }
+            if (req.op === 'proc_list') return { ok: true, procs: [{ handle: 'p_0', cmd: ['/bin/sh', '-c', 'x'] }, ...(has ? [{ handle: 'p_1', cmd: sent[0].cmd }] : [])] };
+            return looks[Math.min(n++, looks.length - 1)]!;
+          }));
+          return platform.runReleaseCmd(id, cmd, ms, { ...run, started: async (p) => { await run.started(p); named.push((await pg`SELECT release_process FROM app_deployments WHERE release_sandbox_id = ${id}`)[0]!.release_process); } });
+        } });
         const d = await rig.ended(await rig.deploy(a.id, 'web:rc-real'));
         servers.forEach((s) => s.close());
-        expect([message, sent, d.status, message === null ? d.error : d.error.message.includes(message) || d.error.message]).toEqual([message, 1, message === null ? 'live' : 'failed', message === null ? null : true]);
+        expect([message, sent.length, d.status, message === null ? d.error : d.error.message.includes(message) || d.error.message]).toEqual([message, 1, message === null ? 'live' : 'failed', message === null ? null : true]);
+        expect([sent[0].timeout_ms, sent[0].cmd.slice(-3), ...sent[0].cmd.slice(2, 4)]).toEqual([300_000, MIGRATE, 'exec "$@" 2>&1 < /dev/null', `pt-release-${d.id}`]);
+        expect(named).toEqual((start && 'handle' in start) || has ? ['p_1'] : []);
         const log = await logOf(a.id, d.id);
         expect([said, log.slice(-300).includes(said) || log.slice(-300)]).toEqual([said, true]);
         expect(Buffer.byteLength(log.slice(log.indexOf('\n[release] $')))).toBeLessThanOrEqual(64 * 1024);
-        if (message?.includes('MiB')) expect(d.error.hint).toContain('Have it print less, or write to a file. It may have run.');
       }
     } finally {
+      CMD.arrivesMs = arrivesMs;
       if (was === undefined) delete process.env.PT_VM_DATA_ROOT; else process.env.PT_VM_DATA_ROOT = was;
       rmSync(root, { recursive: true, force: true });
     }
     await remove(a.id);
+  });
+
+  dbTest('holds up no other deploy, however many of them run', async () => {
+    TUNING.perProcess = 1;
+    let finish!: () => void;
+    rig.releaseCmds.set('*', { until: new Promise<void>((r) => { finish = r; }) });
+    try {
+      const long = [await rig.createWithCmd('web:rc-long', 'rc-long1', MIGRATE), await rig.createWithCmd('web:rc-long', 'rc-long2', MIGRATE)];
+      await rig.until('both commands to run', async () => rig.ran.length === 2);
+      const other = await rig.create('web:rc-other', 'rc-other');
+      expect((await rig.ended(other.d)).status).toBe('live');
+      expect((await Promise.all(long.map((a) => rig.release(a.d)))).map((d) => step(d, 'release'))).toEqual(['running', 'running']);
+      finish();
+      for (const a of long) expect((await rig.ended(a.d)).status).toBe('live');
+      for (const a of [...long, other]) await remove(a.id);
+    } finally { finish(); }
   });
 
   for (const [how, exit] of [['fails', 1], ['works', 0]] as const) {
@@ -844,22 +883,32 @@ describe('a control plane of its own', () => {
     killedAt('release:created', async (_a, d) => { expect([d.status, runs()]).toEqual(['cancelled', 0]); },
       async (a) => { await ownedAlready(a); expect((await rig.call('POST', `/${a.id}/deployments/${a.d}/cancel`)).status).toBe(202); }));
 
-  // Whether it died just before the command was sent or after it ran cannot be told apart, so neither runs it (again).
-  for (const [point, when, ran] of [['release:taken', 'after the run was taken', 0], ['release:ran', 'after the command ran, before its answer', 1]] as const) {
-    dbTest(`${when}: it is not run again, and the release fails`, () =>
-      killedAt(point, async (a, d) => {
-        expect(d.error).toMatchObject({ code: 'release_failed', step: 'release' });
-        expect(d.error.message).toBe('whether the release command finished is not known: the deploy stopped while it ran');
-        expect(d.error.hint).toContain('It may have run.');
-        expect((await rig.call('GET', `/${a.id}/deployments/${a.d}`)).body.release_cmd_may_have_run).toBe(true);
-        expect(await logOf(a.id, a.d)).toContain('[release] outcome unknown');
-        expect(runs()).toBe(ran);
-      }));
-  }
+  // Its VM does not have the command. That it never came there is likely, and not certain: it is not run (again).
+  dbTest('after the run was taken, before the command was sent: it is not run, and the release fails and says to look at the database', () =>
+    killedAt('release:taken', async (a, d) => {
+      expect(d.error).toMatchObject({ code: 'release_failed', step: 'release' });
+      expect(d.error.message).toBe('whether the release command finished is not known: its VM does not say that it has it');
+      expect(d.error.hint).toBe('It may have run. Look at what it changes, such as your database, before you deploy again: that runs it again.');
+      expect((await rig.call('GET', `/${a.id}/deployments/${a.d}`)).body.release_cmd_may_have_run).toBe(true);
+      expect(await logOf(a.id, a.d)).toContain('[release] outcome unknown');
+      expect(runs()).toBe(0);
+    }));
+
+  dbTest('after the command was started, before its name was written down: another finds it in its VM, waits for it and goes live', () =>
+    killedAt('release:ran', async (a, d) => {
+      expect([d.error, d.status, runs()]).toEqual([null, 'live', 1]);
+      expect(await logOf(a.id, a.d)).toContain('found by its name, ended meanwhile\n[release] exited 0');
+    }));
+
+  dbTest('while its command runs: another waits for the same run, and the release goes live', () =>
+    killedAt('release:named', async (a, d) => {
+      expect([d.error, d.status, runs()]).toEqual([null, 'live', 1]);
+      expect(await logOf(a.id, a.d)).toContain('p_fixture ended meanwhile\n[release] exited 0');
+    }));
 
   dbTest('after the run was taken, and the VM is gone before another looks: how it ended is still not known, not that it never started', () =>
     killedAt('release:ran', async (_a, d) => {
-      expect([d.error.code, d.error.message, runs()]).toEqual(['release_failed', 'whether the release command finished is not known: the deploy stopped while it ran', 1]);
+      expect([d.error.code, d.error.message, runs()]).toEqual(['release_failed', 'whether the release command finished is not known: its VM does not say that it has it', 1]);
     }, (a) => pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = (SELECT release_sandbox_id FROM app_deployments WHERE id = ${a.d})`));
 
   dbTest('with a region\'s own grants, where the global tables are copies it may only read, a deploy runs its command and goes live', async () => {

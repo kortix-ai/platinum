@@ -299,6 +299,8 @@ export const appDeployments = pgTable('app_deployments', {
   // Set in the statement that takes the one run of the release command, before
   // it is sent: from here it may have run, whatever becomes of the release.
   releaseSentAt: timestamp('release_sent_at', { withTimezone: true }),
+  // The command's name in its VM, once the VM has said that it runs: whoever has the release next goes on waiting for it.
+  releaseProcess: text('release_process'),
   envSnapshot: jsonb('env_snapshot').$type<Record<string, AppEnvValue>>(),
   buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue | string>>(),
   config: jsonb('config').$type<ReleaseConfig>(), // null on releases from before the column
