@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "operation-stage-metrics",
   "pr": 999998,
-  "commit": "4a0709bfdb10a72caf4d490250e2876d1e5951c2",
+  "commit": "5111a444a168c467f66352fc01ffb106958a8568",
   "claim": "Opt-in expose and volume-attach diagnostics measure actual API, DB, gateway and command waits; API queue remains unavailable.",
   "metrics": [
     {
@@ -11,7 +11,7 @@
       "after": 3,
       "n": 1,
       "where": "local",
-      "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_operation_stages --parallel 1 --out output/pr/giga-stage-final.jsonl (run 20261230T185946-c52e18)"
+      "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_operation_stages --parallel 1 --out output/pr/giga-stage-reviewed.jsonl (run 20261230T190837-5e6830)"
     },
     {
       "name": "observed API total count from one synthetic Hono expose",
@@ -42,7 +42,7 @@
     {
       "id": "verify/giga/checks_meta.py::meta.reliability_operation_stages",
       "kind": "giga",
-      "command": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_operation_stages --parallel 1 --out output/pr/giga-stage-final.jsonl",
+      "command": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_operation_stages --parallel 1 --out output/pr/giga-stage-reviewed.jsonl",
       "result": "pass",
       "fails_without_change": false
     }
@@ -50,10 +50,10 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "4a0709bfdb10a72caf4d490250e2876d1e5951c2",
+      "commit": "5111a444a168c467f66352fc01ffb106958a8568",
       "result": "pass",
-      "detail": "Actual local CP and owned PostgreSQL: dynamic Giga 1 pass, 0 fail/error/skip, operation_series=3, 0 sandboxes. Header SHA git:4a0709bfdb10. Nonexistent synthetic expose refused 404, operator scrape 200.",
-      "source": "output/pr/giga-stage-final.jsonl, run 20261230T185946-c52e18"
+      "detail": "Actual local CP and owned PostgreSQL: dynamic Giga 1 pass, 0 fail/error/skip, operation_series=3, 0 sandboxes. Before/after counts increased; receipt SHA git:5111a444a168. Nonexistent synthetic expose refused 404, operator scrape 200.",
+      "source": "output/pr/giga-stage-reviewed.jsonl, run 20261230T190837-5e6830"
     }
   ],
   "not_measured": [
