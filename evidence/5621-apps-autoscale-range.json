@@ -1,0 +1,199 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-autoscale-range",
+  "pr": 5621,
+  "commit": "90465cc86641ac4e4b5200ad59c3beffd6ab8fa4",
+  "claim": "An app takes a range of VMs and a CPU target, from the API, the TypeScript SDK, the command line, MCP and the dashboard, and the platform keeps as many VMs as its CPU load needs.",
+  "metrics": [
+    {
+      "name": "steps of an app's range of VMs: set, a number refused, changed, two refused ranges, off, on again, off with a number",
+      "unit": "steps",
+      "before": 0,
+      "after": 8,
+      "n": 8,
+      "where": "local",
+      "source": "Measured in #5264 on the head it had then: apps_autoscale_range_steps of apps.autoscale_range on a control plane of this commit on a build machine, with Postgres and no VM host; before: the same check with main's apps/api/src (9b7b341c0), which failed at the first step"
+    },
+    {
+      "name": "median answer time under the same load, on 1 VM and on the 3 it was given",
+      "unit": "ms",
+      "before": 334,
+      "after": 116,
+      "n": 4673,
+      "where": "local",
+      "source": "Measured in #5264 on the head it had then: own run on a build machine with one real VM host, the control plane being this PR and #5254: an app of 1 vCPU whose every request costs 50 ms of CPU, range 1 to 3 at 70 %, 6 visitors asking without a pause for 229 s, then one; before: the 1322 answers while 1 VM served; after: the 4673 answers while 3 served"
+    },
+    {
+      "name": "requests not answered with 200 while the number of VMs went 1, 2, 3, 2, 1",
+      "unit": "requests",
+      "before": 0,
+      "after": 0,
+      "n": 10039,
+      "where": "local",
+      "source": "Measured in #5264 on the head it had then: own run on a build machine with one real VM host, the control plane being this PR and #5254: an app of 1 vCPU whose every request costs 50 ms of CPU, range 1 to 3 at 70 %, 6 visitors asking without a pause for 229 s, then one; before: the 1322 requests before the first step"
+    },
+    {
+      "name": "steps of an app's range of VMs with the SDK: create, change, a number that is refused, off",
+      "unit": "steps",
+      "before": 1,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "Measured in #5265 on the head it had then: apps_sdk_ts_autoscale_steps of apps.sdk_ts_autoscale on a control plane of this commit on a build machine, with Postgres and no VM host, #5262 and #5264; before: the same check with the packages/sdk-ts of #5262, whose create passes the field on and whose update refuses it"
+    },
+    {
+      "name": "steps of an app's VMs with pt app set: a range, another that keeps its percent, one refused, a number",
+      "unit": "steps",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "Measured in #5266 on the head it had then: apps_cli_set_replicas_range_steps of apps.cli_set_replicas_range on a control plane of this commit on a build machine, with Postgres and no VM host, #5269 and #5264; before: the same check with the packages/cli/src of #5269, which failed at the first step"
+    },
+    {
+      "name": "steps of an app's VMs over MCP: made with a range, a number refused while it is on, a number that ends it",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "Measured in #5267 on the head it had then: apps_mcp_autoscale_steps of apps.mcp_autoscale on a control plane of this commit on a build machine, with Postgres and no VM host, #5262, #5264 and #5265; before: the same check with the packages/mcp/src and packages/sdk-ts/src of #5262, which failed at the first step"
+    },
+    {
+      "name": "of the three fields of an app's range, those that the dashboard can set",
+      "unit": "fields",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "Measured in #5332 on the head it had then: the new test in apps/web/test/apps-pages.test.tsx: min, max and cpu in what a save sends. Before: the pages of #5261, 1dfd885e3"
+    },
+    {
+      "name": "of the two things the API says about an app's range, those that its Overview shows",
+      "unit": "things",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Measured in #5333 on the head it had then: the new test in apps/web/test/apps-pages.test.tsx: autoscale_last and autoscale_waits. Before: the pages of #5332, 7df70ebf5"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_autoscale.py::apps.autoscale_range",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.autoscale_range",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: PATCH autoscale answered 400, and the app has 1 VM and no range; want 2 VMs and the range"
+    },
+    {
+      "id": "apps/api/src/apps/autoscale.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/autoscale.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: 14 pass, 3 fail; a range is a 400"
+    },
+    {
+      "id": "verify/giga/checks_apps_autoscale_sdk.py::apps.sdk_ts_autoscale",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_autoscale",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: the script exits 1, for update() refuses the field"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-autoscale.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test ./test/apps-autoscale.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: 0 pass, 2 fail"
+    },
+    {
+      "id": "verify/giga/checks_apps_autoscale_cli.py::apps.cli_set_replicas_range",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_replicas_range",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: fails at the first step, for --replicas takes no range"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: 78 pass, 2 fail"
+    },
+    {
+      "id": "packages/cli/test/app-config.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app-config.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: 13 pass, 3 fail"
+    },
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_autoscale",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_autoscale",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: app_get shows 1 VM and no range after app_deploy was given one"
+    },
+    {
+      "id": "packages/mcp/test/appAutoscale.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test ./test/appAutoscale.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: 0 pass, 3 fail"
+    },
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: the dashboard lacks 'Automatic number of VMs' and 'The number of VMs stays as it is'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main b70d1cb6a2: 63 pass, 2 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "90465cc86641ac4e4b5200ad59c3beffd6ab8fa4",
+      "result": "pass",
+      "detail": "5 of 5 passed, 40 to 46 s each, of which most is switching Apps on and off. A stand-in answered for the VM host.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.autoscale_range,apps.sdk_ts_autoscale,apps.cli_set_replicas_range,apps.mcp_autoscale,web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "more and fewer VMs on real VMs, on this head",
+      "why": "the build machine has no VM host. It was run on real VMs on the head of #5264, whose code this is, moved onto main"
+    },
+    {
+      "what": "the same load for a program with one thread on 2 vCPUs",
+      "why": "it never passes 50 % CPU, so at a target of 70 % it is given no VM; that is the limit of a CPU-only rule, and is said in the PR"
+    },
+    {
+      "what": "the dashboard against a real API",
+      "why": "the browser had sample data; the unit tests cover what a save sends and what is shown for each answer"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "autoscale: null turns it off for one app. Or revert a commit: a range that is saved keeps working, and the API refuses new ones. No migration."
+}
