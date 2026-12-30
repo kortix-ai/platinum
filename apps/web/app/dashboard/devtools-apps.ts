@@ -34,7 +34,7 @@ type MockApp = {
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   vms?: number; watch?: string[]; leftOut?: { sha: string; message: string; author: string; files: number; at: string } | null; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
-  access?: 'public' | 'password' | 'token' | 'none'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null; hookMade?: number; ports?: Record<string, number>;
+  access?: 'public' | 'password' | 'token' | 'none'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null; startLimit?: number | null; releaseLimit?: number | null; hookMade?: number; ports?: Record<string, number>;
   alerts?: Record<string, Partial<Alert>>;   // by kind: only what differs from the default
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
   /** The pull request that it is a preview of, and of which app. It is in no list of apps. */
@@ -149,7 +149,7 @@ function build(now: number): MockApp[] {
     // Too large for previews. The one before the last has some that wait for a limit.
     add({ slug: 'trial', source: git('trial', 'main'), cpu: 16, ramMb: 32768, age: 2 * DAY, health: 'unknown' }, [{ at: 2 * DAY, end: 'failed', outcome: 'boot', quota: true }]),
     // A release command: it failed on the newest deploy, so the one before it still serves.
-    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'], startCmd: ['node', 'dist/server.js', '--port', '3000'], ports: { admin: 9000 } },
+    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'], startCmd: ['node', 'dist/server.js', '--port', '3000'], releaseLimit: 15, ports: { admin: 9000 } },
       [{ at: 25 * MIN, end: 'failed', outcome: 'release' }, { at: DAY, end: 'live' }, { at: 9 * DAY, end: 'replaced' }]),
     add({ slug: 'landing', name: 'Landing page', source: { kind: 'static', bundle_s3_key: 'mock' }, age: 6 * DAY }, [{ at: 20 * HOUR, end: 'live' }, { at: 6 * DAY, end: 'replaced' }]),
     add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown', pulls: pulls() }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
@@ -272,6 +272,7 @@ function appView(a: MockApp, now: number) {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, replicas: a.vms ?? 1, watch_paths: a.watch ?? [], state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
     build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null, deploy_hook: a.hookMade ? { created_at: iso(a.hookMade) } : null, ports: a.ports ?? {}, port_urls: Object.fromEntries(Object.keys(a.ports ?? {}).map((name) => [name, `https://${a.slug}--${name}.${DOMAIN}/`])),
+    start_timeout_minutes: a.startLimit ?? null, release_timeout_minutes: a.releaseLimit ?? null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: a.access === 'none' ? '' : `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -688,6 +689,8 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.volumes !== undefined) a.volumes = body.volumes || {};
     if (body.release_cmd !== undefined) a.releaseCmd = body.release_cmd;
     if (body.start_cmd !== undefined) a.startCmd = body.start_cmd;
+    if (body.start_timeout_minutes !== undefined) a.startLimit = body.start_timeout_minutes;   // the next release has it
+    if (body.release_timeout_minutes !== undefined) a.releaseLimit = body.release_timeout_minutes;
     if (body.ports !== undefined) a.ports = body.ports ?? {};
     if (body.previews) setPreviews(a, body.previews);
     const d = before !== shape() && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;

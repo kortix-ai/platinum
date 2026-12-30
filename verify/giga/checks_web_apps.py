@@ -27,6 +27,7 @@ MARKERS = (
     "Create deploy hook",
     "Release command",
     "Start command",
+    "A new time limit counts from the next deploy.",
     '"Use port "',
     "Whoever can open the app can open this address too.",
     "Search everything kept",

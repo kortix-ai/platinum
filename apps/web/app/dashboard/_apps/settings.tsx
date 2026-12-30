@@ -11,7 +11,7 @@ import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, pathLines, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, extraPortProblem, portForm, portNameProblem, portsValue, portUrl, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type PortForm, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, pathLines, cmdWords, cmdLine, cmdProblem, limitProblem, RELEASE_MAY_HAVE_RUN, extraPortProblem, portForm, portNameProblem, portsValue, portUrl, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, TIME_LIMITS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type PortForm, type TimeLimit, type VolumeRow,
 } from '@/lib/apps';
 import { API_ORIGIN } from '@/lib/site';
 import { Ago, Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
@@ -21,15 +21,17 @@ import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string;
   /** How many VMs run it. None from an API that does not say. */
   vms?: string };
-export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; watch: string; extra: PortForm; start: string; release: string };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; watch: string; extra: PortForm; start: string; release: string; limits: Record<TimeLimit['field'], string> };
 
 export const draftOf = (a: App): SettingsDraft => ({
   from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), watch: (a.watch_paths ?? []).join('\n'), extra: portForm(a.ports), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd),
+  limits: { start_timeout_minutes: String(a.start_timeout_minutes ?? ''), release_timeout_minutes: String(a.release_timeout_minutes ?? '') },
   run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas) },
 });
 
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
- *  The rest does not: the API applies the name, the paths a push has to touch, the number of VMs, sleeping and who can open it to the running app as it is. */
+ *  The rest does not: the API applies the name, the paths a push has to touch, the number of VMs, sleeping and who can open it to the running app as it is, and the next
+ *  release has a new time limit. */
 export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
   const was = draftOf(a), body: Record<string, unknown> = {};
   if (!fromFolder(a.source) && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
@@ -42,6 +44,7 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
   if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = cmdWords(d.release);
   const deploys = Object.keys(body).length > 0;
+  for (const { field } of TIME_LIMITS) if (a[field] !== undefined && d.limits[field] !== was.limits[field]) body[field] = d.limits[field] === '' ? null : Number(d.limits[field]);
   num('vms', 'replicas');
   if (a.watch_paths !== undefined && pathLines(d.watch).join('\n') !== was.watch) body.watch_paths = pathLines(d.watch);
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
@@ -69,7 +72,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || (hasVm && app.ports !== undefined ? extraPortProblem(d.extra, d.run.port, app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || (hasVm && app.ports !== undefined ? extraPortProblem(d.extra, d.run.port, app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || TIME_LIMITS.map((l) => limitProblem(d.limits[l.field], l)).find(Boolean) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
@@ -115,6 +118,9 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <PortFields app={app} value={d.extra} onChange={(extra) => change({ extra })} /></section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
       {hasVm && app.release_cmd !== undefined && <CommandField label="Release command" value={d.release} placeholder="npm run migrate" onChange={(release) => change({ release })} />}
+      {hasVm && app.start_timeout_minutes !== undefined && <section><h2 className="ap-h">Time limits</h2>
+        <div className="ap-two ap-two-even">{TIME_LIMITS.map((l) => <Field key={l.field} label={l.label} error={limitProblem(d.limits[l.field], l) ?? undefined}>
+          <Input value={d.limits[l.field]} placeholder={String(l.usual)} inputMode="numeric" onChange={(e) => change({ limits: { ...d.limits, [l.field]: e.target.value } })} /></Field>)}</div></section>}
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
         {isGit && body.volumes !== undefined && !app.git_webhook?.via_github_app && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
@@ -124,7 +130,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
-      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
+      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} say={!deploys && TIME_LIMITS.some((l) => l.field in body) ? 'A new time limit counts from the next deploy.' : undefined} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
       <section className="ap-delete"><h2 className="ap-h">Delete app</h2><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );
