@@ -528,11 +528,13 @@ func sharedfsStartSlot(volumeID, slot string) error {
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// Its own session: an agent restart (KillMode=process) leaves it serving.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	_ = os.Remove(sharedfsServedFile(volumeID, slot)) // from here on it is no proof for the client before
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start the shared-volume client of %s: %w", volumeID, err)
 	}
 	pid := cmd.Process.Pid
 	_ = writeFileAtomic(sharedfsSlotPidFile(volumeID, slot), []byte(strconv.Itoa(pid)), 0o600)
+	_ = writeFileAtomic(sharedfsServedFile(volumeID, slot), []byte(sharedfsProcessLine(pid)), 0o600)
 	go func() { _ = cmd.Wait() }() // reap it; the supervisor restarts it if it was still needed
 	log.Printf("[host-agent] sharedfs: started the client of %s in slot %s (pid %d)", volumeID, slot, pid)
 	return nil

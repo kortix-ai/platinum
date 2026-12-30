@@ -59,17 +59,33 @@ func sharedfsDying(volumeID, slot string) int {
 		return 0
 	}
 	name := filepath.Base(sharedfsBin) // it has no exe link any more, only its name, cut to 15 bytes
-	if !sharedfsStatusDying(string(st), name[:min(len(name), 15)]) {
+	if !sharedfsStatusDying(string(st), sharedfsStat(pid), name[:min(len(name), 15)]) {
 		return 0
 	}
 	return pid
 }
 
-// sharedfsStatusDying reads /proc/<pid>/status: the process is called name,
-// and its main thread has exited (Z, X) or every thread has a SIGKILL to die
-// of (one that waits in the kernel cannot yet).
-func sharedfsStatusDying(status, name string) bool {
+// sharedfsStat is /proc/<pid>/stat from the third field on, nil if there is no
+// such process.
+func sharedfsStat(pid int) []string {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return nil
+	}
+	return strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:]))
+}
+
+// sharedfsStatusDying reads /proc/<pid>/status and sharedfsStat: the process is
+// called name, and its main thread has exited (Z, X), is exiting (it may close
+// a file in its own mount for that) or every thread has a SIGKILL to die of (one
+// that waits in the kernel cannot yet).
+func sharedfsStatusDying(status string, stat []string, name string) bool {
+	const exiting = 4 // PF_EXITING
 	named, dying := false, false
+	if len(stat) > 6 {
+		flags, _ := strconv.ParseUint(stat[6], 10, 64)
+		dying = flags&exiting != 0
+	}
 	for _, l := range strings.Split(status, "\n") {
 		k, v, _ := strings.Cut(l, ":")
 		v = strings.TrimSpace(v)
@@ -147,26 +163,33 @@ func sharedfsDetach(root string) error {
 // process serves which mount (sharedfsServedFile): the process by its pid and
 // start, the mount by its number. The kernel gives neither twice, so what is
 // written there proves later, when the client is dead and another may have
-// mounted at the same path, that a mount is the dead one's.
+// mounted at the same path, that a mount is the dead one's. Until the first
+// look only the process is there: it was started with no mount at the path, and
+// nobody else after it, so the one mount that is there since is its.
 
 func sharedfsServedFile(volumeID, slot string) string {
 	return filepath.Join(sharedfsSlotDir(volumeID, slot), "client.mount")
 }
 
+// sharedfsProcessLine names the process pid, "" if there is none.
+func sharedfsProcessLine(pid int) string {
+	f := sharedfsStat(pid)
+	if len(f) < 20 {
+		return ""
+	}
+	return fmt.Sprintf("pid %d started %s\n", pid, f[19])
+}
+
 // sharedfsServedLine names the process pid and the mount that fd is open in, ""
 // if one cannot be named for sure. It asks the mount's client nothing.
 func sharedfsServedLine(pid, fd int) string {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return ""
-	}
-	f := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:])) // from the third field on
+	p := sharedfsProcessLine(pid)
 	var st unix.Statx_t
-	if len(f) < 20 || unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID_UNIQUE, &st) != nil ||
+	if p == "" || unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID_UNIQUE, &st) != nil ||
 		st.Mask&unix.STATX_MNT_ID_UNIQUE == 0 {
 		return ""
 	}
-	return fmt.Sprintf("pid %d started %s mount %d\n", pid, f[19], st.Mnt_id)
+	return fmt.Sprintf("%s mount %d\n", strings.TrimSpace(p), st.Mnt_id)
 }
 
 // sharedfsNoteServed writes it down for the client that runs in the slot, once
@@ -200,16 +223,17 @@ func sharedfsAbort(volumeID, slot string, pid int) error {
 		return err
 	}
 	defer unix.Close(fd)
-	served, _ := os.ReadFile(sharedfsServedFile(volumeID, slot))
-	if line := sharedfsServedLine(pid, fd); line == "" || line != string(served) {
-		return fmt.Errorf("nothing shows that it served the mount there now (%q, noted %q)", line, served)
-	}
 	info, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
 	if err != nil {
 		return err
 	}
 	_, id, _ := strings.Cut(string(info), "mnt_id:")
 	m := sharedfsMountAt(root)
+	served, _ := os.ReadFile(sharedfsServedFile(volumeID, slot))
+	line := sharedfsServedLine(pid, fd)
+	if young := m.n == 1 && string(served) == sharedfsProcessLine(pid); line == "" || line != string(served) && !young {
+		return fmt.Errorf("nothing shows that it served the mount there now (%q, noted %q)", line, served)
+	}
 	if f := strings.Fields(id); len(f) == 0 || f[0] != m.id || m.conn == "" {
 		return fmt.Errorf("mount %q on it is no FUSE mount, or a newer one", m.id)
 	}
@@ -220,8 +244,11 @@ func sharedfsAbort(volumeID, slot string, pid int) error {
 }
 
 // sharedfsMount is a mount as mountinfo has it; conn is its FUSE connection's
-// number, "" if it is no FUSE mount.
-type sharedfsMount struct{ id, conn string }
+// number, "" if it is no FUSE mount. n mounts lie one over the other there.
+type sharedfsMount struct {
+	id, conn string
+	n        int
+}
 
 // sharedfsMountAt is the uppermost mount at path (no id: none).
 func sharedfsMountAt(path string) (m sharedfsMount) {
@@ -238,7 +265,7 @@ func sharedfsMountAt(path string) (m sharedfsMount) {
 		if len(fields) < 5 || unescapeMountinfo(fields[4]) != path {
 			continue
 		}
-		m = sharedfsMount{id: fields[0]}
+		m = sharedfsMount{id: fields[0], n: m.n + 1}
 		for i, f := range fields {
 			if f == "-" && i+1 < len(fields) && strings.HasPrefix(fields[i+1], "fuse") {
 				_, m.conn, _ = strings.Cut(fields[2], ":")

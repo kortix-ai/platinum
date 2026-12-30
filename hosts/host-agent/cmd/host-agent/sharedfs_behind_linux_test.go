@@ -78,19 +78,22 @@ func TestSharedfsGuestLeftBehind(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	look := func(*testing.T) { sharedfsReconcile() }
+	failed := func(*testing.T) {
+		install([]byte("#!/bin/sh\nexit 1\n"))
+		sharedfsReconcile()
+		sharedfsReattaching.Wait()
+		install(orig)
+		sharedfsMu.Lock()
+		sharedfsBackoffs[vol].next = time.Time{} // some time later
+		sharedfsMu.Unlock()
+	}
 	for _, x := range []struct {
 		name string
 		fail func(t *testing.T) // what the first look comes to
+		look func(t *testing.T) // what moves the guest
 	}{
-		{"its first client ends before it mounts", func(t *testing.T) {
-			install([]byte("#!/bin/sh\nexit 1\n"))
-			sharedfsReconcile()
-			sharedfsReattaching.Wait()
-			install(orig)
-			sharedfsMu.Lock()
-			sharedfsBackoffs[vol].next = time.Time{} // some time later
-			sharedfsMu.Unlock()
-		}},
+		{"its first client ends before it mounts", failed, look},
 		{"the agent ends when it has started the client", func(t *testing.T) {
 			if err := unix.Unmount(sharedfsRoot(vol), unix.MNT_DETACH); err != nil {
 				t.Fatal(err)
@@ -104,6 +107,11 @@ func TestSharedfsGuestLeftBehind(t *testing.T) {
 			for i := 0; !sharedfsMounted(sharedfsRoot(vol)) && i < 200; i++ {
 				time.Sleep(25 * time.Millisecond)
 			}
+		}, look},
+		{"a sandbox gets the volume before the next look", failed, func(t *testing.T) {
+			if err := sharedfsReady(t.Context(), vol); err != nil {
+				t.Fatal(err)
+			}
 		}},
 	} {
 		t.Run(x.name, func(t *testing.T) {
@@ -114,7 +122,7 @@ func TestSharedfsGuestLeftBehind(t *testing.T) {
 				t.Fatalf("the guest reads %q: it was not left behind, the test shows nothing", b)
 			}
 
-			sharedfsReconcile() // the next look
+			x.look(t)
 			sharedfsReattaching.Wait()
 			if b, err := volShareRawRead(kept); err != nil || b != "synced" {
 				t.Errorf("the guest reads %q, %v", b, err)

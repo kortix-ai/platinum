@@ -53,9 +53,13 @@ func TestSharedfsStatusDying(t *testing.T) {
 		{"killed just now", "Name:\tpt-sharedfs\nState:\tS (sleeping)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000100\n", true},
 		{"its pid is another program's now", "Name:\tbash\nState:\tZ (zombie)\n", false},
 	} {
-		if got := sharedfsStatusDying(c.status, "pt-sharedfs"); got != c.want {
+		if got := sharedfsStatusDying(c.status, sharedfsStat(os.Getpid()), "pt-sharedfs"); got != c.want {
 			t.Errorf("%s: dying = %v", c.name, got)
 		}
+	}
+	const status = "Name:\tpt-sharedfs\nState:\tD (disk sleep)\nSigPnd:\t0000000000004000\nShdPnd:\t0000000000000000\n"
+	if stat := strings.Fields("D 1 77 77 0 -1 4194564 0"); !sharedfsStatusDying(status, stat, "pt-sharedfs") {
+		t.Error("a client that closes its files as it exits is not taken for a dying one")
 	}
 }
 
@@ -87,8 +91,10 @@ func silentMount(t *testing.T, dir string) *atomic.Int32 {
 	if err != nil {
 		t.Skip("needs /dev/fuse: ", err)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
+	if !sharedfsMounted(dir) { // else it would wait in that one
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := unix.Mount("silent", dir, "fuse.silent", 0, fmt.Sprintf("fd=%d,rootmode=40000,user_id=0,group_id=0", fd)); err != nil {
 		unix.Close(fd)
@@ -330,6 +336,76 @@ func TestSharedfsLeavesANewerMountAlone(t *testing.T) {
 	}
 	if !waits(root) || sharedfsMountAt(root).id == "" {
 		t.Error("ended a mount that the dead client did not serve")
+	}
+}
+
+// A client is killed just after its start: it has mounted, waits in its own
+// mount, and no look has noted that yet. The mount is ended all the same, but
+// not while another one lies over it.
+func TestSharedfsClientKilledBeforeAnyLook(t *testing.T) {
+	const vol = "vol_young"
+	sharedfsLoopRig(t, false, "asks")
+	sharedfsMu.Lock()
+	err := sharedfsStartSlot(vol, sharedfsSlotA)
+	sharedfsMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, pid := sharedfsSlotRoot(vol, sharedfsSlotA), sharedfsSlotPid(vol, sharedfsSlotA)
+	asked := silentMount(t, root)
+	soon := func(what string, ok func() bool) {
+		t.Helper()
+		for i := 0; !ok(); i++ {
+			if i > 1000 {
+				t.Fatal("not yet: ", what)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	soon("the client waits in its mount", func() bool { return asked.Load() > 0 })
+	syscall.Kill(pid, syscall.SIGKILL)
+	soon("it dies and stays", func() bool { return sharedfsDying(vol, sharedfsSlotA) == pid })
+	silentMount(t, root)
+	if err := sharedfsTakeDown(vol, sharedfsSlotA, 100*time.Millisecond); !errors.Is(err, errSharedfsGoing) || !waits(root) {
+		t.Fatalf("took down what lies over it: %v", err)
+	}
+	if err := unix.Unmount(root, unix.MNT_DETACH); err != nil {
+		t.Fatal(err)
+	}
+	if err := sharedfsTakeDown(vol, sharedfsSlotA, sharedfsGoneWait); err != nil {
+		t.Fatal(err)
+	}
+	if sharedfsMountAt(root).id != "" {
+		t.Error("its mount is still there")
+	}
+}
+
+// A volume is given back just after it was taken, again and again: the stop
+// hits the client as it mounts. Each time its process goes.
+func TestSharedfsStoppedJustAfterItsStart(t *testing.T) {
+	const vol = "vol_brief"
+	orig := sharedfsTestRig(t, vol)
+	os.MkdirAll(filepath.Dir(sharedfsBin), 0o755)
+	if err := os.WriteFile(sharedfsBin, orig, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conns, stay := map[int]string{}, 0
+	for range 60 {
+		if err := sharedfsReady(t.Context(), vol); err != nil {
+			t.Fatal(err)
+		}
+		conns[sharedfsAlive(vol)] = sharedfsMountAt(sharedfsRoot(vol)).conn
+		sharedfsStop(vol)
+	}
+	time.Sleep(time.Second)
+	for pid, conn := range conns {
+		if pid > 0 && syscall.Kill(pid, 0) == nil {
+			stay++
+			os.WriteFile("/sys/fs/fuse/connections/"+conn+"/abort", []byte("1"), 0) // its number is no other's yet
+		}
+	}
+	if stay > 0 {
+		t.Errorf("%d of %d clients never went", stay, len(conns))
 	}
 }
 
