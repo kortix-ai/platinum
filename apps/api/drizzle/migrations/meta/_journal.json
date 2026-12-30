@@ -1996,6 +1996,62 @@
       "when": 1798470985403,
       "tag": "0296_host_capacity_givebacks",
       "breakpoints": true
+    },
+    {
+      "idx": 297,
+      "version": "7",
+      "when": 1798471045403,
+      "tag": "0297_app_projects",
+      "breakpoints": true
+    },
+    {
+      "idx": 298,
+      "version": "7",
+      "when": 1798471105403,
+      "tag": "0298_app_health_cmd",
+      "breakpoints": true
+    },
+    {
+      "idx": 299,
+      "version": "7",
+      "when": 1798471165403,
+      "tag": "0299_app_port_taken",
+      "breakpoints": true
+    },
+    {
+      "idx": 300,
+      "version": "7",
+      "when": 1798471225403,
+      "tag": "0300_app_watch_paths",
+      "breakpoints": true
+    },
+    {
+      "idx": 301,
+      "version": "7",
+      "when": 1798471285403,
+      "tag": "0301_app_deploy_hook",
+      "breakpoints": true
+    },
+    {
+      "idx": 302,
+      "version": "7",
+      "when": 1798471345403,
+      "tag": "0302_app_deployments_org_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 303,
+      "version": "7",
+      "when": 1798471405403,
+      "tag": "0303_app_domain_redirect",
+      "breakpoints": true
+    },
+    {
+      "idx": 304,
+      "version": "7",
+      "when": 1798471465403,
+      "tag": "0304_app_log_targets",
+      "breakpoints": true
     }
   ]
 }

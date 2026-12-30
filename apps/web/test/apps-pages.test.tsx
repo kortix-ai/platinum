@@ -7,6 +7,8 @@ import { AppPage } from '../app/dashboard/_apps/app-page';
 import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
+import { API_ORIGIN } from '../lib/site';
+import { previewsBlocked } from '../lib/appPreviews';
 import { held, mount } from './apps-rig';
 
 const APP: App = { id: 'app_1', slug: 'shop', state: 'running', port: 80, healthPath: '/', url: 'https://shop.apps.test/', source: { kind: 'image', image: 'nginx:1.27' }, sleep_after_minutes: null, runtime_env: { MODE: { value: 'a' } }, deployments: [] };
@@ -14,6 +16,45 @@ const page = (tab: AppTab) => <AppPage key="app_1" route={{ page: 'app', id: 'ap
 const picked = (node: any) => [...node.querySelectorAll('.ap-presets button')].filter((b: any) => b.getAttribute('aria-pressed') === 'true').map((b: any) => b.textContent);
 /** The app's reads, answered by `app`; everything else reads empty. */
 const reads = (app: () => Promise<any> | any, more: (p: string) => any = () => undefined) => async (p: string) => more(p) ?? (p === '/v1/apps/app_1' ? app() : p.includes('/v1/volumes') ? { volumes: [], next_cursor: null } : p.includes('/metrics') ? { points: [] } : []);
+
+test('the number of VMs is saved without a deploy, sent for a new app only when it is more than one, and not shown when the API has none', async () => {
+  const sent: any[] = [], app = { ...APP, cpu: 2, ramMb: 2048, diskGb: 4, replicas: 1 };
+  await mount({ get: reads(() => app), patch: async (_: string, body: any) => { sent.push(body); return { ...app, ...body, redeploy_queued: false }; } }, page('settings'), async ({ press, type, text, field }) => {
+    await type('VMs', '');
+    assert.equal(field('VMs').value, '', 'the field stays while it is typed in');
+    assert.doesNotMatch(text(), /Discard/);
+    await type('VMs', '3');
+    assert.match(text(), /applies at once, without a redeploy/);
+    await press(/^Save$/);
+    assert.deepEqual(sent, [{ replicas: 3 }]);
+  });
+  await mount({ get: reads(() => APP) }, page('settings'), async ({ text }) => assert.doesNotMatch(text(), /VMs/));
+  for (const n of ['1', '4']) await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); return { id: 'app_1' }; } }, <NewApp />, async ({ node, press, type }) => {
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await type('VMs', n);
+    await act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+  });
+  assert.deepEqual(sent.slice(1).map((b) => b.replicas), [undefined, 4]);
+});
+
+test('an app on several VMs says how many of them are healthy, when that is not all of them', async () => {
+  const vm = (health: string, state = 'running') => ({ id: `sbx_${health}`, state, health });
+  const vms = async (app: Partial<App>) => {
+    let said: string | undefined;
+    await mount({ get: reads(() => ({ ...APP, deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1', ...app })) }, page('overview'), async ({ node, settle }) => {
+      await settle(); said = [...node.querySelectorAll('.ap-facts > div')].find((d: any) => d.querySelector('dt').textContent === 'VMs')?.querySelector('dd').textContent;
+    });
+    return said;
+  };
+  const ok = vm('healthy');
+  assert.equal(await vms({ replicas: 3, vms: [ok, ok, ok] }), '3');
+  assert.equal(await vms({ replicas: 5, vms: [ok, ok, ok, vm('unhealthy'), vm('healthy', 'gone')] }), '3 of 5 healthy');
+  assert.equal(await vms({ replicas: 4, vms: [ok, ok] }), '2 of 4 healthy', 'two are not there yet');
+  assert.equal(await vms({ replicas: 3, vms: [ok, ok, ok, ok] }), '3', 'one is on its way out');
+  assert.equal(await vms({ replicas: 2, vms: [vm('unhealthy'), vm('unhealthy')] }), '0 of 2 healthy');
+  // Asleep, not looked at yet, and an API that gives no health.
+  for (const list of [[vm('sleeping', 'stopped')], [vm('unknown'), vm('unknown')], [{ id: 'sbx_1', state: 'running' }], undefined]) assert.equal(await vms({ replicas: 2, vms: list }), '2');
+  assert.equal(await vms({ replicas: 1, vms: [vm('unhealthy')] }), undefined);
+});
 
 test('a new app takes no edits while it is being created, and takes them again when that failed', async () => {
   const create = held(), sent: any[] = [];
@@ -163,6 +204,21 @@ test('a deployment that failed on the wrong port offers the one the app listens 
     [{}, { ...failed, error: { ...failed.error, listens_on: undefined } }]] as any[]) await show(app, d, (offered) => assert.equal(offered, false, JSON.stringify(app)));
 });
 
+test('an app that is asleep has a button that wakes it, on its overview and in its logs; a preview has none', async () => {
+  for (const tab of ['overview', 'logs'] as const) {
+    let now: any = { ...APP, state: 'sleeping', health: 'sleeping', currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live' }] };
+    const sent: string[] = [], started = held();
+    await mount({ get: reads(() => now, (p) => (p.endsWith('/logs?lines=2000') ? { logs: 'hello' } : undefined)), post: (p: string) => { sent.push(p); return started.promise; } }, page(tab), async ({ press, button, text }) => {
+      await press(/^Wake$/); await press(/^Wake$/);
+      assert.deepEqual(sent, ['/v1/apps/app_1/start'], 'once, while it is on its way');
+      now = { ...now, state: 'degraded', health: 'unknown' };   // up, and not asked for its health yet
+      await started.answer({ id: 'app_1', op: 'start', state: 'degraded' });
+      assert.match(text(), /Starting/); assert.doesNotMatch(text(), /asleep|health check is failing/); assert.throws(() => button(/^Wake$/));
+    });
+    const preview = { ...now, state: 'sleeping', health: 'sleeping', preview_of: { app_id: 'app_0', app_slug: 'shop', pull_request: 7 } };
+    if (tab === 'overview') await mount({ get: reads(() => preview) }, page(tab), async ({ text, button }) => { assert.match(text(), /asleep/); assert.throws(() => button(/^Wake$/)); });
+  }
+});
 test('a password is typed once, applies without a redeploy, and only its dots come back', async () => {
   const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false };
   const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, access_mode: body.access_mode ?? now.access_mode, has_access_secret: true }; return { ...now, redeploy_queued: false }; };
@@ -180,6 +236,28 @@ test('a password is typed once, applies without a redeploy, and only its dots co
     assert.deepEqual(sent.pop(), { access_secret: 'open says me' });
     assert.doesNotMatch(text(), /x-pt-app-token/);
     await press(/^Token$/); assert.match(text(), /x-pt-app-token: YOUR_TOKEN/); button(/^Copy header$/);
+  });
+});
+
+test('an app with no address says so: nothing to open, no sleep to set, no domain to add, and no preview', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false, sleep_after_minutes: 5 };
+  const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, ...body, url: '' }; return { ...now, redeploy_queued: false }; };
+  await mount({ get: reads(() => now), patch }, page('settings'), async ({ press, text }) => {
+    assert.match(text(), /Sleep when idle/);
+    await press(/^No address$/);
+    assert.match(text(), /Nobody can open it\. For workers, bots and databases\./); assert.doesNotMatch(text(), /Sleep when idle/);
+    await press(/^Save$/);
+    assert.deepEqual(sent, [{ access_mode: 'none' }]);
+    assert.doesNotMatch(text(), /Needs a|shop\.apps\.test/);
+  });
+  await mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? { ...now, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live' }] } : p.includes('/metrics') ? { points: [] } : []) }, <AppPage route={{ page: 'app', id: 'app_1', tab: 'overview' }} />, async ({ text }) => {
+    assert.match(text(), /No address/); assert.match(text(), /Always on/);
+  });
+  assert.equal(previewsBlocked(now, {} as any)?.title, 'This app has no address');
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type }) => {
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await press(/^5 min$/); await press(/^No address$/);
+    await act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    assert.deepEqual([sent[1].access_mode, 'sleep_after_minutes' in sent[1]], ['none', false]);
   });
 });
 
@@ -407,11 +485,11 @@ test('an app deployed from a folder says so, and its Settings ask for no reposit
 /** The memory chart over `samples` of [used, limit, VMs], a minute apart: its axis, its line, and its caption at each sample, the latest first. */
 async function memoryChart(samples: number[][], now: number) {
   const live = { id: 'dpl_1', seq: 1, status: 'live' }, t0 = Math.floor(Date.now() / 1000) - 60 * samples.length;
-  const points = samples.map(([mem_mb, mem_limit_mb, vms], i) => ({ t: t0 + 60 * i, cpu_pct: 5, mem_mb, ...(vms ? { mem_limit_mb, vms } : {}) }));
-  const seen = { axis: '', line: '', captions: [] as string[] };
+  const points = samples.map(([mem_mb, mem_limit_mb, vms, mem_own_mb], i) => ({ t: t0 + 60 * i, cpu_pct: 5, mem_mb, ...(vms ? { mem_limit_mb, vms } : {}), ...(mem_own_mb ? { mem_own_mb, mem_own_limit_mb: 1000 } : {}) }));
+  const seen = { label: '', axis: '', line: '', captions: [] as string[] };
   await mount({ get: reads(() => ({ ...APP, ramMb: 1024, health: 'healthy', currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: now } : undefined)) }, page('overview'), async ({ node }) => {
     const chart = node.querySelectorAll('.ap-chart')[1], plot = chart.querySelector('.ap-plot');
-    seen.axis = chart.querySelector('.ap-max').textContent; seen.line = chart.querySelector('path').getAttribute('d');
+    seen.label = chart.querySelector('figcaption span').textContent; seen.axis = chart.querySelector('.ap-max').textContent; seen.line = chart.querySelector('path').getAttribute('d');
     for (const _ of samples) {
       seen.captions.push(chart.querySelector('.ap-chart-v').textContent);
       await act(async () => plot.dispatchEvent(new (globalThis as any).window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
@@ -423,15 +501,21 @@ async function memoryChart(samples: number[][], now: number) {
 test('memory is read against what the app had then: one VM, three, and one again', async () => {
   const c = await memoryChart([[512, 1024, 1], [2048, 3072, 3], [512, 1024, 1]], 1024);
   assert.equal(c.axis, '3 GiB');
-  assert.deepEqual(c.captions, ['512 MiB of 1 GiB', '2 GiB of 3 GiB', '512 MiB of 1 GiB']);
+  assert.deepEqual(c.captions, ['512 MiB', '2 GiB', '512 MiB'].map((m, i) => `${m} of ${i === 1 ? 3 : 1} GiB, with file cache`));
   assert.deepEqual(c.heights, [82.7, 33.7, 82.7]);
 });
 
 test('with one VM throughout, and with an API that gives no limit with a sample, memory reads as it did', async () => {
   const one = await memoryChart([[512, 1024, 1], [768, 1024, 1]], 1024), older = await memoryChart([[512], [768]], 1024);
-  for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB', '512 MiB of 1 GiB']); assert.deepEqual(c.heights, [50, 25.5]); }
+  for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB, with file cache', '512 MiB of 1 GiB, with file cache']); assert.deepEqual(c.heights, [50, 25.5]); }
   // Kept from before the API gave limits, next to newer ones: against today's limit.
-  assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
+  assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB, with file cache', '512 MiB of 3 GiB, with file cache']);
+});
+
+test('memory is what the app\'s programs hold where the VMs say it, and only that; else it is called the VM\'s, file cache included', async () => {
+  const c = await memoryChart([[900, 1024, 1], [950, 1024, 1, 250], [980, 1024, 1, 500]], 1024);
+  assert.deepEqual([c.label, c.axis, c.captions, c.heights], ['Memory', '1000 MiB', ['500 MiB of 1000 MiB', '250 MiB of 1000 MiB', 'No sample'], [74.5, 50]]);
+  assert.equal((await memoryChart([[900, 1024, 1], [950, 1024, 1]], 1024)).label, 'VM memory');
 });
 
 test('CPU and memory are read at the same moment, by keyboard, and a finger lifted keeps it', async () => {
@@ -440,16 +524,16 @@ test('CPU and memory are read at the same moment, by keyboard, and a finger lift
   await mount({ get: reads(() => ({ ...APP, ramMb: 1024, currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: 1024 } : undefined)) }, page('overview'), async ({ node }) => {
     const plots = [...node.querySelectorAll('.ap-plot')], shown = () => [...node.querySelectorAll('.ap-chart-v')].map((x: any) => x.textContent);
     const send = (plot: any, type: string, init: any) => act(async () => { plot.dispatchEvent(new (globalThis as any).window[type.startsWith('key') ? 'KeyboardEvent' : 'PointerEvent'](type, { bubbles: true, ...init })); });
-    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB, with file cache']);
     await send(plots[0], 'keydown', { key: 'Home' });
-    assert.deepEqual(shown(), ['10%', '100 MiB of 1 GiB']);
-    assert.match(plots[1].getAttribute('aria-valuetext'), /^100 MiB of 1 GiB at /);
+    assert.deepEqual(shown(), ['10%', '100 MiB of 1 GiB, with file cache']);
+    assert.match(plots[1].getAttribute('aria-valuetext'), /^100 MiB of 1 GiB, with file cache at /);
     await send(plots[1], 'keydown', { key: 'ArrowRight' });
-    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB, with file cache']);
     await send(plots[1], 'pointerout', { pointerType: 'touch' });
-    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB, with file cache']);
     await send(plots[1], 'pointerout', { pointerType: 'mouse' });
-    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB, with file cache']);
   });
 });
 
@@ -528,6 +612,27 @@ test('a static site\'s pages show nothing that needs a VM, and offer to roll it 
   assert.deepEqual((await seen(image)).tabs, ['Overview', 'Deployments', 'Logs', 'Alerts', 'Variables', 'Settings']);
 });
 
+test('watch paths are saved without a deploy, and the last push that touched none of them is in the list with the reason', async () => {
+  const sent: any[] = [], git = { ...APP, source: { kind: 'git', repo: 'https://github.com/acme/web' }, auto_deploy: true, watch_paths: ['apps/web'] } as App, sha = 'b'.repeat(40);
+  const label = 'Only when these files change';
+  await mount({ get: reads(() => git), patch: async (_: string, body: any) => { sent.push(body); return { ...git, ...body, redeploy_queued: false }; } }, page('settings'), async ({ press, type, text, field }) => {
+    assert.equal(field(label).value, 'apps/web');
+    await type(label, 'apps/web\n');
+    assert.doesNotMatch(text(), /Discard/);
+    await type(label, 'apps/web\n packages/ui \n');
+    assert.match(text(), /applies at once, without a redeploy/);
+    await press(/^Save$/);
+    assert.deepEqual(sent, [{ watch_paths: ['apps/web', 'packages/ui'] }]);
+  });
+  for (const app of [{ ...git, watch_paths: undefined }, { ...git, auto_deploy: false }]) await mount({ get: reads(() => app) }, page('settings'), async ({ text }) => assert.doesNotMatch(text(), new RegExp(label)));
+  const deployments = [{ id: 'dpl_1', seq: 1, status: 'live' }], skipped_push = { sha, message: 'Fix a typo', author: 'ada', files: 2, at: '2026-12-28T00:00:00Z' };
+  await mount({ get: reads(() => ({ ...git, deployments, skipped_push })) }, page('deployments'), async ({ node }) => {
+    const row = node.querySelector('.ap-row');
+    assert.match(row.textContent, /Fix a typo.*No watched file changed.*bbbbbbb.*Skipped/);
+    assert.equal(row.querySelector('a').getAttribute('href'), `https://github.com/acme/web/commit/${sha}`);
+  });
+});
+
 test('an app the GitHub App is set up for is not asked for a webhook, and can still add one; any other is asked', async () => {
   const git = { ...APP, source: { kind: 'git', repo: 'https://github.com/acme/web' }, auto_deploy: true } as App, hook = { path: '/v1/apps/app_1/git-push', secret: 's3cret' };
   for (const via_github_app of [true, false, undefined]) {
@@ -539,6 +644,30 @@ test('an app the GitHub App is set up for is not asked for a webhook, and can st
       assert.match(node.textContent, /Payload URL/);
     });
   }
+});
+
+test('a deploy hook is made, shown once with its address, replaced and removed; an API without them shows none', async () => {
+  const sent: string[] = [];
+  let hook: { created_at: string } | null | undefined = null, n = 0;
+  const api = {
+    get: reads(() => ({ ...APP, deploy_hook: hook })),
+    post: async (p: string) => { sent.push(`POST ${p}`); hook = { created_at: '2026-12-28T00:00:00.000Z' }; return { path: `${p}/run?key=k${++n}`, ...hook }; },
+    del: async (p: string) => { sent.push(`DELETE ${p}`); hook = null; return { deploy_hook: null }; },
+  };
+  const shown = (node: any) => [...node.querySelectorAll('code')].map((x: any) => x.textContent).filter((x) => x.includes('deploy-hook'));
+  // On the API's own host, not the dashboard's (platinum.dev here).
+  const at = `${API_ORIGIN}/v1/apps/app_1/deploy-hook/run`, shows = (key: string) => [`curl -X POST -H "Authorization: Bearer ${key}" ${at}`, `${at}?key=${key}`];
+  await mount(api, page('settings'), async ({ node, press }) => {
+    await press(/^Create deploy hook$/); assert.deepEqual(shown(node), shows('k1'));
+    await press(/^Replace$/); assert.deepEqual(shown(node), shows('k2'));
+  });
+  await mount(api, page('settings'), async ({ node, press, button }) => {
+    assert.deepEqual(shown(node), []); button(/^Replace$/);
+    await press(/^Remove$/); button(/^Create deploy hook$/);
+  });
+  assert.deepEqual(sent, ['POST /v1/apps/app_1/deploy-hook', 'POST /v1/apps/app_1/deploy-hook', 'DELETE /v1/apps/app_1/deploy-hook']);
+  hook = undefined;
+  await mount(api, page('settings'), async ({ text }) => { assert.doesNotMatch(text(), /deploy hook/i); });
 });
 
 // As the API sends them: `value` is null unless it fires.

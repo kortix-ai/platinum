@@ -1,8 +1,10 @@
 """An app's alerts (/v1/apps/:id/alerts), as an organization that has Apps uses them: Apps is turned on for
 this org alone while a check runs (checks_apps.apps_on), and the target keeps its own settings.
 """
+import ast
 import secrets
 import time
+from pathlib import Path
 
 from checks_apps import IMAGE, _name, _until, apps_on
 from checks_deep_account import Receiver, Undo, envelope, hide, new_webhook, sig_ok
@@ -18,6 +20,36 @@ def _empty_app(apps, ctx):
 
 def _alerts(apps, app):
     return {a["kind"]: a for a in apps.call("GET", f"/{app}/alerts")["alerts"]}
+
+
+# The kinds of alert of this revision, as the SDKs have them: their models are generated from the API's spec
+# (apps/api/src/openapi/registry.ts, beside apps/alertRules.ts), and openapi-codegen.yml fails a pull request that leaves
+# them stale. The Python models are read, not imported: they need pydantic, which the bench has not, and the bench's tree
+# has the SDKs but not the spec. /openapi.json leaves Apps out.
+MODELS = Path(__file__).resolve().parents[2] / "packages/sdk-py/platinum/_generated/models.py"
+# Kinds that are there for good: one of them gone is a change an SDK user sees.
+KINDS_KEPT = {"app_down", "cpu", "deploy_failed", "disk", "memory"}
+
+
+def alert_kinds():
+    """The kinds an alert of an app may have in this revision (AppAlert.kind), sorted: an app that is neither a static site nor
+    a preview has one alert of each. A check that lists them reads them here, so a kind the API adds with its SDKs does not
+    fail it (memory, #5492, failed apps.sdk_ts_alerts on every gate after it), and one they name but the API does not answer
+    with, or one the API answers with that they do not name, still does."""
+    try:
+        tree = ast.parse(MODELS.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError) as e:
+        raise Fail(f"the kinds of alert of this revision are not readable in {MODELS}: {type(e).__name__}")
+    classes = {c.name: c for c in tree.body if isinstance(c, ast.ClassDef)}
+    kind = next((s.annotation for s in getattr(classes.get("AppAlert"), "body", ())
+                 if isinstance(s, ast.AnnAssign) and getattr(s.target, "id", None) == "kind"), None)
+    kinds = [s.value.value for s in getattr(classes.get(getattr(kind, "id", None)), "body", ())
+             if isinstance(s, ast.Assign) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)]
+    if not kinds:
+        raise Fail(f"{MODELS} has no AppAlert whose kind is an enum")
+    if gone := sorted(KINDS_KEPT - set(kinds)):
+        raise Fail(f"this revision has no more alerts {gone}: its SDKs name {sorted(kinds)}")
+    return sorted(kinds)
 
 
 @check("apps.alert_settings", "lifecycle", kind="correctness", cost="light", serial=True)

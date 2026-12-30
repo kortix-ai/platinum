@@ -33,6 +33,7 @@ import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
 import { LOGIN_HINT, loginGone, loginOf } from './imageLogin';
+import { askInside, type Health, type Inside } from './health';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
@@ -470,6 +471,25 @@ export const platform = {
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     return !!s && snapRefsFreshForCurrentStop(s) && hasCompleteImmutableResumeRefs(s);
   },
+  /**
+   * A VM that is deleted from `at` on, given up or one too many: the ms `left` until then, by the database's clock, and
+   * whether it still `holds` a place among the app's, so that no other is made in it. It does until its host has said
+   * that it deleted it (a delete that failed is no such word), or is given up, or has had as long as a silent host has
+   * before it is given up. As for the host, that time starts again if nobody was there to hear it (reconciler.ts
+   * heardSilenceFor). After it, or on a host given up, the VM may still run beside the other.
+   */
+  async endOf(sandboxId: string, at: Date): Promise<{ left: number; holds: boolean }> {
+    const { HOST_LOST_GRACE_MS, heardSilenceFor, onLostHostSql } = await import('../reconciler');
+    const [s] = await db.select({
+      left: sql<number>`extract(epoch FROM ${at.toISOString()}::timestamptz - now()) * 1000`.mapWith(Number),
+      hostLost: onLostHostSql(sql`${sandboxId}`), state: sandboxes.state,
+      told: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    if (!s) return { left: 0, holds: false };
+    const over = s.left <= -HOST_LOST_GRACE_MS && heardSilenceFor(HOST_LOST_GRACE_MS);
+    // Its host is told as it is deleted. One written off without that, as an admin's sweep does, has no answer to come.
+    return { left: s.left, holds: !over && !s.hostLost && (s.told ? s.told !== 'done' : s.state !== 'deleted') };
+  },
 
   /** Whether a deleted VM has ended: its host said so, or it has none (reconciler.ts reconcileDriftedTombstones settles a lost answer). */
   async vmEnded(sandboxId: string): Promise<boolean> {
@@ -557,6 +577,9 @@ export const platform = {
   probe(sandboxId: string, o: { port: number; path: string; host: string }): Promise<AppProbe> {
     return probeAppVm(sandboxId, o);
   },
+
+  /** Whether the app in a VM is well, where nothing asks it over HTTP. */
+  inside: (sandboxId: string, health: Exclude<Health, { by: 'http' }>): Promise<Inside> => askInside(sandboxId, health),
 
   /** Whether the VM itself says something, by a way that is not the app's: its agent, through the host's own agent. */
   vmAnswers: async (sandboxId: string): Promise<boolean> => await pingInvm(sandboxId, 3000) === 'alive',

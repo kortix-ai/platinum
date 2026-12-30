@@ -16,7 +16,7 @@ import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
-import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms, isSite } from './schema';
+import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
@@ -68,9 +68,9 @@ export const sameBuild = (a: Build, b: Build): boolean => sameAs(builtFrom(a.sou
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
- * volumes, of the start command or of ports boots the template already built, and
- * a release command runs on it. None of one is no field, so a release from before
- * apps had them still equals the app it ran.
+ * volumes, of the start or health command or of ports boots the template already
+ * built, and a release command runs on it. None of one is no field, so a release
+ * from before apps had them still equals the app it ran.
  */
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
@@ -79,6 +79,7 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
   ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
   ...(a.releaseCmd?.length ? { release_cmd: a.releaseCmd } : {}),
   ...(a.startCmd?.length ? { start_cmd: a.startCmd } : {}),
+  ...(a.healthCmd?.length ? { health_cmd: a.healthCmd } : {}),
   ...(a.ports && Object.keys(a.ports).length ? { ports: a.ports } : {}),
 });
 
@@ -97,10 +98,10 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
 
 /**
  * A release's own shape; one from before it was recorded ran as the app is now,
- * except that it never slept and had no volumes, no command of its own and no second
- * port: it is older than all of them.
+ * except that it never slept, had no volumes, no command of its own and no second
+ * port, and was asked over HTTP: it is older than all of them.
  */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null, ports: null }));
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null, healthPath: a.healthPath ?? '/', healthCmd: null, ports: null }));
 /**
  * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
  * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.
@@ -193,6 +194,8 @@ export type Acting = {
   unmake(): Promise<void>;
   /** Take the app's custom domains from it, and return them: they are written where its row is. */
   dropDomains(): Promise<string[]>;
+  /** Take away the places where the logs of this app alone are sent. Those of all apps of its organization stay. */
+  dropLogTargets(): Promise<void>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;
   /**
@@ -246,6 +249,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
             },
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
             dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
+            dropLogTargets: async () => { await g.delete(appLogTargets).where(eq(appLogTargets.appId, appId)); },
             commitOf: async (source) => {
               if (source.kind !== 'git') return null;
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
@@ -346,6 +350,7 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<
 
 /** Where the app answers: at the first of its custom domains that serves, else at its own address. */
 async function addressOf(g: Pick<Tx, 'select'>, app: AppRow): Promise<string | undefined> {
+  if (app.accessMode === 'none') return undefined;   // nobody reaches it, at its own hostname either
   const [own] = await g.select({ hostname: appCustomDomains.hostname }).from(appCustomDomains)
     .where(and(eq(appCustomDomains.appId, app.id), inArray(appCustomDomains.status, SERVING))).orderBy(appCustomDomains.createdAt, appCustomDomains.id).limit(1);
   return own ? `https://${own.hostname}` : appsDomain() ? `${appScheme()}://${appAuthority(app.slug)}` : undefined;

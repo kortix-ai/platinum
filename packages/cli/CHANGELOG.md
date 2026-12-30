@@ -11,17 +11,32 @@
   opens ports behind private links and prints them, and `--auto-stop 10m` stops it after that long idle.
 - `pt app traces ID [--since 1h] [--slow 1s] [--errors] [--route R] [--cursor C]` lists the requests an app sent traces of, and
   `pt app trace ID TRACE` shows one step by step.
+- `pt app domain redirect ID DOMAIN www.example.com` sends visitors of one of an app's domains to another; `--off` ends it.
 - `pt app alert ls ID` lists an app's alerts, `pt app alert set ID KIND [--on] [--off] [--above N] [--for 5m] [--email on|off]
   [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
 - `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
   `pt app preview deploy ID NUMBER` deploys one.
+- `--access none` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `access = "none"` in `platinum.toml`, give an app no
+  address, for a worker, a bot or a database. `pt app open` says so instead of asking for a deploy.
+- `pt app log-target add --url URL [--format otlp|jsonl] [--app ID] [--header NAME]` sends the log lines of your apps, or of one, to a
+  service of yours. `ls` shows how that goes, `test ID` sends one line now, `set ID` changes the address or the headers, `--resume`
+  turns one on again that was switched off, and `rm ID` ends it. The values of headers are asked for or read from a pipe, never taken
+  from the command line, and so is the address with `--url -`.
 - `--start-cmd "node worker.js"` on `pt app create`, `pt app deploy <folder>` and `pt app set` is what an app starts with, in place
   of its image's own command; `pt app set --clear-start-cmd` goes back to the image's. A server that cannot set it yet is
   told apart, and nothing is deployed there.
 - `start_cmd` and `release_cmd` in `platinum.toml` set the two commands of an app, as `--start-cmd` and `--release-cmd` do.
+- `pt app template ls` lists programs that are ready to run as an app, and `pt app template deploy ID SLUG [--secret K=V] [--wait]`
+  makes one. What the template needs and was not given is asked for without showing it; passwords made for the app are told once.
+- `--watch-path apps/web --watch-path go.mod` on `pt app create` and `pt app set`: only a push that changes one of them deploys
+  the app. `pt app set --clear-watch-paths` deploys on every push again. `pt app get` shows the last push that was left out.
+- `pt app hook create ID` makes an app's deploy hook, a secret address that deploys it, and prints it once as a `curl` line;
+  `--replace` ends the one it has, and `pt app hook rm ID` removes it.
+- `pt app create NAME --repo URL` needs no `--port`: the app takes the one its Dockerfile exposes, else 3000.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed
+- `--debug` shows no value of `headers` in a request and only the host of a `url`, as either can be a secret.
 - `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
 
 ## 0.12.0

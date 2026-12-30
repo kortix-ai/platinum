@@ -5,14 +5,14 @@
 // and any unsaved edits.
 
 import { useState } from 'react';
-import { ArrowClockwise, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stop, Terminal } from '@phosphor-icons/react';
+import { ArrowClockwise, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stop, Sun, Terminal } from '@phosphor-icons/react';
 import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import { GithubMark } from '@/components/github-mark';
 import { pullUrl } from '@/lib/appPreviews';
 import {
-  appsHref, appTabs, errorOf, ERROR_TITLE, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sizeText, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
+  appsHref, appTabs, errorOf, ERROR_TITLE, fmtSleep, isActive, isAsleep, isStarting, releaseTitle, runsInVm, sizeText, sourceLabel, STEP_LABEL, stepsOf, vmsText, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, NewTab, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
@@ -131,7 +131,7 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
   const running = !!live && app.state !== 'stopped';
   return (
     <div className="ap-stack">
-      <Notice app={app} change={change} />
+      <Notice app={app} change={change} actions={actions} />
       {live ? (
         <section className="ap-live">
           <h2 className="ap-h">{app.state === 'stopped' ? 'Release' : 'Live release'}</h2>
@@ -142,7 +142,7 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
         <Blank icon={<Rocket size={28} />} title="Nothing deployed yet" action={sourceLabel(app.source)
           ? <Button variant="accent" loading={actions.busy === 'deploy'} onClick={actions.deploy}><Rocket aria-hidden />Deploy</Button>
           : <LinkButton variant="accent" href={appsHref({ page: 'app', id: app.id, tab: 'settings' })}>Choose a source</LinkButton>}>
-          {sourceLabel(app.source) ? 'The first deployment puts the app on its URL.' : 'Pick a repository or an image in Settings first.'}
+          {sourceLabel(app.source) ? app.access_mode === 'none' ? 'The first deployment starts the app.' : 'The first deployment puts the app on its URL.' : 'Pick a repository or an image in Settings first.'}
         </Blank>
       )}
       {(live || last) && <Facts app={app} />}
@@ -165,20 +165,21 @@ function Facts({ app }: { app: App }) {
     ...(vm ? [
       ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
       ['Size', sizeText(app)],
+      ...(vmsText(app) ? [['VMs', vmsText(app)]] : []),
     ] as Array<[string, React.ReactNode]> : []),
     ['Region', app.region || 'Any'],
-    ...(vm && app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.sleep_after_minutes)] as [string, string]] : []),
+    ...(vm && app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.access_mode === 'none' ? null : app.sleep_after_minutes)] as [string, string]] : []),
   ];
   return <dl className="ap-facts">{facts.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
 }
 
 /** The one thing worth knowing first: stopped, unhealthy, a failed deploy, pushes that no longer deploy, or asleep. */
-function Notice({ app, change }: { app: App; change: Change<App> }) {
+function Notice({ app, change, actions }: { app: App; change: Change<App>; actions: AppActions }) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState(false);
   const all = app.deployments ?? [], last = all[0];
-  if (app.state === 'stopped') return <Alert title="This app is stopped">Its URL does not answer until you start it.</Alert>;
-  if (app.state === 'degraded' || app.health === 'unhealthy') {
+  if (app.state === 'stopped') return <Alert title="This app is stopped">{app.access_mode === 'none' ? 'It does not run until you start it.' : 'Its URL does not answer until you start it.'}</Alert>;
+  if ((app.state === 'degraded' && !isStarting(app)) || app.health === 'unhealthy') {
     return <Alert variant="warning" title="The health check is failing" actions={<LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'logs' })}>View logs</LinkButton>}>
       <span><code>{app.healthPath || '/'}</code> on port {app.port} does not answer 2xx or 3xx.</span></Alert>;
   }
@@ -198,9 +199,13 @@ function Notice({ app, change }: { app: App; change: Change<App> }) {
     return <Alert title={rolled ? 'Rolled back, and auto-deploy is off' : 'Auto-deploy is off'} media={<GitBranch size={16} aria-hidden />}
       actions={<Button size="sm" loading={busy} onClick={on}>Turn on</Button>}>A push does not change what is live.</Alert>;
   }
-  if (isAsleep(app)) return <Alert title="This app is asleep" media={<MoonStars size={16} aria-hidden />}>The next request wakes it.</Alert>;
+  if (isAsleep(app)) return <Alert title="This app is asleep" media={<MoonStars size={16} aria-hidden />} actions={<Wake app={app} actions={actions} />}>The next request wakes it.</Alert>;
   return null;
 }
+
+/** Up again without a visit: the same as Start. A preview has no actions of its own. */
+const Wake = ({ app, actions }: { app: App; actions: AppActions }) => (app.preview_of ? null
+  : <Button size="sm" loading={actions.busy === 'start'} disabled={!!actions.busy} onClick={actions.start}><Sun aria-hidden />Wake</Button>);
 
 /* ── deployments ──────────────────────────────────────────────────────────── */
 
@@ -218,7 +223,7 @@ function RuntimeLogs({ app, actions }: { app: App; actions: AppActions }) {
   const up = !!app.currentDeploymentId && app.state !== 'stopped' && !asleep;
   const { data, error, reload } = useLive<string>(`logs:${app.id}:${up}`, async () => (up ? (await api.get(`/v1/apps/${app.id}/logs?lines=2000`, { quiet: true }))?.logs || '' : ''), () => (up ? 3000 : null));
   if (app.state === 'stopped') return <Blank icon={<MoonStars size={28} />} title="The app is stopped" action={<Button variant="accent" loading={actions.busy === 'start'} onClick={actions.start}><Play aria-hidden />Start</Button>}>Start it to see its output.</Blank>;
-  if (asleep) return <Blank icon={<MoonStars size={28} />} title="The app is asleep">Its output shows up here once a request wakes it.</Blank>;
+  if (asleep) return <Blank icon={<MoonStars size={28} />} title="The app is asleep" action={<Wake app={app} actions={actions} />}>Its output shows up here once a request wakes it.</Blank>;
   if (!up) return <Blank icon={<Terminal size={28} />} title="Nothing is running yet">The app’s output shows up here once a deployment is live. Build output is on each deployment.</Blank>;
   if (data === undefined && error) return error.status === 409
     ? <Blank icon={<HeartBreak size={28} />} title="The app is not running right now" action={<Button onClick={reload}>Try again</Button>}>Its output comes back when it is up.</Blank>

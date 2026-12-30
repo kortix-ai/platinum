@@ -18,6 +18,7 @@ export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
+export type SkippedPush = { sha: string; message?: string | null; author?: string | null; files: number; at: string };
 export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null;
   /** The port the app listens on in place of its own, when that failed the health check. */
   listens_on?: number };
@@ -36,13 +37,21 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
   port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  /** How many VMs it is to run on, each of that size. */
+  replicas?: number;
   /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
   size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
+  /** The folders and files a push has to touch to be deployed; none: every push is. An older API leaves it out. */
+  watch_paths?: string[];
+  /** The last push since the newest release that touched none of them. */
+  skipped_push?: SkippedPush | null;
   /** via_github_app: the GitHub App is set up to send the pushes; whether they arrive is not known. An older API leaves it out. */
   git_webhook?: { path: string; secret: string | null; via_github_app?: boolean } | null;
+  /** Whether it has a secret address that deploys it; the address is only in the answer to making it. An API without them leaves it out. */
+  deploy_hook?: { created_at: string } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
   volumes?: Record<string, AppVolumeMount> | null;
@@ -53,7 +62,7 @@ export type App = {
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
   /** The VMs that serve it now. An older API leaves it out. */
-  vms?: Array<{ id: string; state: string }>;
+  vms?: Array<{ id: string; state: string; health?: string }>;
   /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
   github_access?: { pull_requests: 'yes' | 'no' | 'unknown'; approve_url: string | null };
   /** The app and the pull request that it is a preview of; absent when it is none. It follows both, and takes no change by itself. */
@@ -143,9 +152,20 @@ export function withAnswer(app: App | undefined, answer: any): App | undefined {
   return { ...app, ...now };
 }
 
+/** On how many VMs an app runs, for one that is to run on several, and how many of them are well when not all are. While
+ *  nothing is known of any, as when it is asleep, the number alone. */
+export function vmsText(a: Pick<App, 'replicas' | 'vms'>): string | null {
+  const n = a.replicas ?? 1, vms = a.vms ?? [], well = vms.filter((v) => v.state === 'running' && v.health === 'healthy').length;
+  return n < 2 ? null : well < n && vms.some((v) => v.health === 'healthy' || v.health === 'unhealthy') ? `${well} of ${n} healthy` : String(n);
+}
+
+/** Its VM is on its way up, and has not been asked for its health yet: just started, woken, or replaced. */
+export const isStarting = (a: Pick<App, 'state' | 'health'>) => a.state === 'degraded' && a.health === 'unknown';
+
 /** An app's one state word. Unhealthy wins over running: the API may report either first. */
 export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
   if (isAsleep(a)) return { label: 'Sleeping', tone: 'neutral' };
+  if (isStarting(a)) return { label: 'Starting', tone: 'info' };
   if (a.state === 'degraded' || (a.state === 'running' && a.health === 'unhealthy')) return { label: 'Unhealthy', tone: 'warn' };
   const known: Record<string, { label: string; tone: Tone }> = {
     running: { label: 'Running', tone: 'ok' }, deploying: { label: 'Deploying', tone: 'info' },
@@ -190,7 +210,7 @@ export function canCancel(d: Deployment): boolean {
 }
 
 export const TRIGGER_LABEL: Record<string, string> = {
-  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback',
+  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback', hook: 'Deploy hook',
 };
 
 /* ── steps ────────────────────────────────────────────────────────────────── */
@@ -280,20 +300,22 @@ export const fmtSleep = (min?: number | null): string => (!min ? 'Always on' : m
 
 /* ── who can open it ───────────────────────────────────────────────────────── */
 
-export type AccessMode = 'public' | 'password' | 'token';
+/** `none`: the app has no address. */
+export type AccessMode = 'public' | 'password' | 'token' | 'none';
+export const hasSecret = (mode: AccessMode) => mode === 'password' || mode === 'token';
 /** The form. `secret` is the new one as typed, or null while the stored one is kept. */
 export type AccessForm = { mode: AccessMode; secret: string | null };
 export const accessForm = (a: Pick<App, 'access_mode' | 'has_access_secret'>): AccessForm => ({ mode: a.access_mode ?? 'public', secret: a.has_access_secret ? null : '' });
 /** `stored`: the app has a secret, so a blank one keeps it. */
 export function accessProblem({ mode, secret }: AccessForm, stored: boolean): string | null {
-  if (mode === 'public') return null;
+  if (!hasSecret(mode)) return null;
   if (!secret) return stored ? null : `Enter a ${mode}.`;
   if (secret.length < 8 || secret.length > 512) return `Use 8 to 512 characters for the ${mode}.`;
   return mode === 'token' && !/^[!-~]([ -~]*[!-~])?$/.test(secret) ? 'Use plain letters, digits and symbols for the token, with no space at either end.' : null;
 }
 /** What the API is sent: the mode when it changed, a secret only when one was typed for it. */
 export const accessPatch = (f: AccessForm, was: AccessMode): { access_mode?: AccessMode; access_secret?: string } =>
-  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(f.mode !== 'public' && f.secret ? { access_secret: f.secret } : {}) });
+  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(hasSecret(f.mode) && f.secret ? { access_secret: f.secret } : {}) });
 
 /* ── custom domains ───────────────────────────────────────────────────────── */
 
@@ -442,6 +464,8 @@ export function commitUrl(s: AppSource | null | undefined, sha?: string | null):
   if (s?.kind !== 'git' || !sha || !/^https?:\/\/(www\.)?github\.com\//i.test(s.repo)) return null;
   return `https://github.com/${repoName(s.repo)}/commit/${encodeURIComponent(sha)}`;
 }
+/** Paths as they are typed, one on a line. */
+export const pathLines = (v: string): string[] => v.split('\n').map((l) => l.trim()).filter(Boolean);
 export const shortSha = (sha?: string | null) => (sha || '').slice(0, 7);
 
 /** What a release is, in one line: its commit message, else the image it runs, else the repo. */
@@ -566,14 +590,15 @@ export function lineTone(line: string): LineTone {
 
 /* ── metrics ──────────────────────────────────────────────────────────────── */
 
-/** `limit` is the memory (MiB) that `vms` VMs had together when the sample was taken; an older API gives neither. `disk` (MiB) is of the fullest VM. */
-export type Point = { t: number; cpu: number | null; mem: number | null; limit?: number; vms?: number; disk?: number; diskLimit?: number };
+/** `limit` is the memory (MiB) that `vms` VMs had together when the sample was taken; an older API gives neither.
+ *  `mem` is what the VMs' hosts see in use, file cache included; `own` of `ownLimit` is what their programs hold, where each VM says so. `disk` (MiB) is of the fullest VM. */
+export type Point = { t: number; cpu: number | null; mem: number | null; limit?: number; vms?: number; own?: number; ownLimit?: number; disk?: number; diskLimit?: number };
 /** Samples in time order. `t` may be ISO text, seconds or milliseconds. */
 export function metricPoints(raw: any): Point[] {
   const at = (t: any) => typeof t === 'string' && !/^\d+$/.test(t) ? Date.parse(t) : Number(t) < 1e11 ? Number(t) * 1000 : Number(t);
   const n = (v: any) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   return (Array.isArray(raw?.points) ? raw.points : [])
-    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb), ...(n(p?.mem_limit_mb) ? { limit: n(p.mem_limit_mb) } : {}), ...(n(p?.vms) ? { vms: n(p.vms) } : {}), ...(n(p?.disk_limit_mb) && n(p?.disk_used_mb) != null ? { disk: n(p.disk_used_mb), diskLimit: n(p.disk_limit_mb) } : {}) }))
+    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb), ...(n(p?.mem_limit_mb) ? { limit: n(p.mem_limit_mb) } : {}), ...(n(p?.vms) ? { vms: n(p.vms) } : {}), ...(n(p?.mem_own_limit_mb) && n(p?.mem_own_mb) != null ? { own: n(p.mem_own_mb), ownLimit: n(p.mem_own_limit_mb) } : {}), ...(n(p?.disk_limit_mb) && n(p?.disk_used_mb) != null ? { disk: n(p.disk_used_mb), diskLimit: n(p.disk_limit_mb) } : {}) }))
     .filter((p: Point) => Number.isFinite(p.t)).sort((a: Point, b: Point) => a.t - b.t);
 }
 export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GiB` : `${Math.round(mb)} MiB`;

@@ -4,7 +4,7 @@
 // release line, deployment rows, empty and error states).
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type AnchorHTMLAttributes, type ReactNode } from 'react';
-import { ArrowSquareOut, CaretRight, CircleNotch, CheckCircle, Circle, ClockCounterClockwise, Cloud, CopySimple, DotsThree, FileArchive, GitBranch, GitCommit, Lightning, Lock, MinusCircle, Rocket, SlidersHorizontal, User, WarningCircle, XCircle } from '@phosphor-icons/react';
+import { ArrowSquareOut, CaretRight, CircleNotch, CheckCircle, Circle, ClockCounterClockwise, Cloud, CopySimple, DotsThree, FileArchive, GitBranch, GitCommit, Lightning, LinkSimple, Lock, MinusCircle, Rocket, SlidersHorizontal, User, WarningCircle, XCircle } from '@phosphor-icons/react';
 import { Button as BaseButton } from '@/components/base/button';
 import { GithubMark } from '@/components/github-mark';
 import { Badge } from '@/components/ui/feedback';
@@ -12,7 +12,7 @@ import { Button, type ButtonVariant } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
   afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, fromFolder, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
-  shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type StepStatus, type Tone,
+  shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type SkippedPush, type StepStatus, type Tone,
 } from '@/lib/apps';
 
 /* ── context, address, polling ────────────────────────────────────────────── */
@@ -150,7 +150,7 @@ export async function cancelDeploy({ api, ui }: Pick<Ctx, 'api' | 'ui'>, id: str
 
 /** Deploy, roll back, cancel, start, stop, restart. Each says what it will do first when that is not obvious, and a
  *  deploy opens the page that shows it happening. `busy` names the one in flight. */
-export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_deploy' | 'preview_of'> | undefined, change: Change<App>) {
+export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_deploy' | 'preview_of' | 'access_mode'> | undefined, change: Change<App>) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState('');
   const base = `/v1/apps/${app?.id}`;
@@ -192,7 +192,7 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
       return r;
     }),
     stop: async () => {
-      if (!await ui.confirm({ title: `Stop ${app?.slug}?`, body: 'The URL stops answering until you start the app again.', confirmLabel: 'Stop' })) return;
+      if (!await ui.confirm({ title: `Stop ${app?.slug}?`, body: app?.access_mode === 'none' ? 'It does not run until you start it again.' : 'The URL stops answering until you start the app again.', confirmLabel: 'Stop' })) return;
       await run('stop', () => api.post(`${base}/stop`, {}, { quiet: true }));
     },
     restart: async () => {
@@ -268,6 +268,7 @@ export function Copy({ value, what }: { value: string; what: string }) {
 }
 /** The app's address: a link while it answers, plain text when nothing is behind it. A lock says it is not public. */
 export function AppUrl({ app, className }: { app: App; className: string }) {
+  if (app.access_mode === 'none') return <span className={className}>No address</span>;
   if (!app.url) return null;
   const lock = app.access_mode && app.access_mode !== 'public' && <><Lock size={14} aria-hidden /><span className="sr-only">Needs a {app.access_mode}: </span></>;
   if (!app.currentDeploymentId || app.state === 'stopped') return <span className={className}>{lock}<span className="truncate">{hostOf(app.url)}</span></span>;
@@ -304,7 +305,7 @@ export function SourceMark({ source, size = 16 }: { source?: AppSource | null; s
   if (source?.kind === 'git') return /github\.com/i.test(source.repo) ? <GithubMark size={size} /> : <GitBranch size={size} aria-hidden />;
   return fromFolder(source) ? <FileArchive size={size} aria-hidden /> : <DockerMark size={size} />;
 }
-const TRIGGER_ICON: Record<string, typeof User> = { create: Rocket, manual: User, push: GitCommit, env: SlidersHorizontal, rollback: ClockCounterClockwise };
+const TRIGGER_ICON: Record<string, typeof User> = { create: Rocket, manual: User, push: GitCommit, env: SlidersHorizontal, rollback: ClockCounterClockwise, hook: LinkSimple };
 export function Trigger({ name }: { name?: string | null }) {
   if (!name) return null;
   const Icon = TRIGGER_ICON[name] ?? Lightning;
@@ -340,6 +341,7 @@ export function DeployRows({ app, rows, actions }: { app: App; rows: Deployment[
   const serving = app.state !== 'stopped';
   return (
     <ul className="ap-rows">
+      {app.skipped_push && <LeftOut push={app.skipped_push} source={app.source} />}
       {rows.map((d) => (
         <li key={d.id} className="ap-row ap-row-dpl">
           <StatusIcon d={d} serving={serving} />
@@ -362,6 +364,25 @@ export function DeployRows({ app, rows, actions }: { app: App; rows: Deployment[
         </li>
       ))}
     </ul>
+  );
+}
+
+/** The last push, when it touched none of the app's watch paths: why nothing was deployed. */
+function LeftOut({ push, source }: { push: SkippedPush; source?: AppSource | null }) {
+  const href = commitUrl(source, push.sha), title = push.message || shortSha(push.sha);
+  return (
+    <li className="ap-row ap-row-dpl">
+      <StepIcon status="skipped" />
+      <span className="ap-row-main">
+        {href ? <a className="ap-row-link" href={href} target="_blank" rel="noopener noreferrer">{title}<NewTab /></a> : <span className="ap-row-link">{title}</span>}
+        <span className="ap-meta"><span>No watched file changed</span><span className="ap-author font-mono">{shortSha(push.sha)}</span></span>
+      </span>
+      <span className="ap-row-state">Skipped</span>
+      <span className="ap-row-trigger ap-meta"><Trigger name="push" /></span>
+      <span className="ap-row-time" />
+      <span className="ap-row-age"><Ago at={push.at} /></span>
+      <span className="ap-row-act" />
+    </li>
   );
 }
 

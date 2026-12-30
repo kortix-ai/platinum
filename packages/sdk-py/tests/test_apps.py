@@ -52,6 +52,7 @@ EVERY = {"source": GIT, "name": "API", "health_path": "/up", "health_allow_auth"
 ENV_IN = {"A": "1", "B": {"value": "2", "secret": True}, "C": None, "D": "", "E": {"keep": True}}
 ENV_SENT = {"A": {"value": "1"}, "B": {"value": "2", "secret": True}, "C": None, "D": {"value": ""}, "E": {"keep": True}}
 
+LOGS, TOKEN = "https://logs.example/v1/logs", {"authorization": "Bearer dummy_credential"}
 SINCE = "2026-12-28T10:00:00+05:30"
 SAVED: Dict[str, Any] = {"q": "a b&c", "vm": "sbx_1", "release": 3, "trace": "a" * 32, "since": SINCE, "until": SINCE}
 
@@ -125,6 +126,15 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.alerts.set("app_1", "cpu", on=True, threshold=80, for_minutes=5, email=False, webhook=True), "PUT", "/v1/apps/app_1/alerts/cpu", {},
      {"on": True, "threshold": 80, "for_minutes": 5, "email": False, "webhook": True}),
     (lambda a: a.alerts.reset("app_1", "cpu"), "DELETE", "/v1/apps/app_1/alerts/cpu", {}, None),
+    (lambda a: a.log_targets.list(), "GET", "/v1/apps/log-targets", {}, None),
+    (lambda a: a.log_targets.create(format="otlp", url=LOGS), "POST", "/v1/apps/log-targets", {}, {"format": "otlp", "url": LOGS}),
+    (lambda a: a.log_targets.create(format="jsonl", url=LOGS, headers=TOKEN, app_id="app_1"), "POST", "/v1/apps/log-targets", {},
+     {"format": "jsonl", "url": LOGS, "headers": TOKEN, "app_id": "app_1"}),
+    (lambda a: a.log_targets.update("alt_1", url=LOGS, headers={}), "PATCH", "/v1/apps/log-targets/alt_1", {}, {"url": LOGS, "headers": {}}),
+    (lambda a: a.log_targets.update("alt_1", headers=TOKEN), "PATCH", "/v1/apps/log-targets/alt_1", {}, {"headers": TOKEN}),
+    (lambda a: a.log_targets.update("alt_1", resume=True), "PATCH", "/v1/apps/log-targets/alt_1", {}, {"resume": True}),
+    (lambda a: a.log_targets.delete("alt_1"), "DELETE", "/v1/apps/log-targets/alt_1", {}, None),
+    (lambda a: a.log_targets.test("alt_1"), "POST", "/v1/apps/log-targets/alt_1/test", {}, {}),
 ]
 
 
@@ -174,6 +184,12 @@ def test_a_redirect_is_refused_and_nothing_is_sent_on(call: Call, status: int, l
     assert len(sent) == 2 and not any("elsewhere" in u or "other" in u for u in sent)
 
 
+HEADERS_REFUSED: List[Call] = [
+    lambda a: a.log_targets.create(format="otlp", url=LOGS, headers=list(TOKEN.items())),
+    lambda a: a.log_targets.create(format="otlp", url=LOGS, headers=httpx.Headers(TOKEN)),
+    lambda a: a.log_targets.update("alt_1", headers={"authorization": b"Bearer dummy_credential"}),
+    lambda a: a.log_targets.update("alt_1", headers={"authorization": None}),
+]
 REFUSED: List[Call] = [
     lambda a: a.get("../x"),
     lambda a: a.get(""),
@@ -217,6 +233,11 @@ REFUSED: List[Call] = [
     lambda a: a.alerts.set("app_1", "cpu"),
     lambda a: a.alerts.set("app_1", "../cpu", on=True),
     lambda a: a.alerts.reset("app_1", ""),
+    lambda a: a.log_targets.update("alt_1"),
+    lambda a: a.log_targets.update("../alt_1", resume=True),
+    lambda a: a.log_targets.delete(""),
+    lambda a: a.log_targets.test("a/b"),
+    *HEADERS_REFUSED,
 ]
 
 
@@ -225,6 +246,12 @@ def test_what_cannot_be_meant_is_refused_before_any_request(call: Call) -> None:
     seen: Seen = []
     assert all(isinstance(r, ValidationError) for r in _both(call, _recorder(seen)))
     assert seen == []
+
+
+@pytest.mark.parametrize("call", HEADERS_REFUSED)
+def test_a_refused_header_is_not_repeated(call: Call) -> None:
+    for r in _both(call, _recorder([])):
+        assert r.body == {"field": "headers"} and "dummy_credential" not in f"{r}{r!r}"
 
 
 WAITED: List[Call] = [

@@ -72,12 +72,13 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   const plain = Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }]));
   if (args.env || args.secret || Object.keys(env).length) body.runtime_env = { ...plain, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
+  if (args['watch-path']) body.watch_paths = args['watch-path'];
   if (args.volume) body.volumes = appVolumes(args.volume);
   for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
   if (args.region !== undefined) body.region = args.region;
   if (args.access !== undefined) body.access_mode = args.access;
-  // The variable is for a rule that needs it: `--access public` leaves it alone, no --access at all is refused below.
-  const secret = args['access-secret'] ?? (args.access === 'public' ? undefined : process.env.PT_APP_ACCESS_SECRET || undefined);
+  // The variable is for a rule that needs it: `--access public` and `none` leave it alone, no --access at all is refused below.
+  const secret = args['access-secret'] ?? (args.access === 'public' || args.access === 'none' ? undefined : process.env.PT_APP_ACCESS_SECRET || undefined);
   if (secret !== undefined) body.access_secret = secret;
   return body;
 }
@@ -125,6 +126,8 @@ function mounts(v: Mounts): string | null {
   }
   return paths.length > 64 ? 'an app can mount at most 64 volumes' : null;
 }
+/** `none`: the app has no address. */
+export const isAccess = (mode: unknown) => mode === 'public' || mode === 'none' || isProtected(mode);
 export const isProtected = (mode: unknown) => mode === 'password' || mode === 'token';
 /** The API's limits (apps/api/src/api/apps.ts CreateBody, PatchBody and accessEdit, apps/env.ts, apps/access.ts), each given its value and the whole body. */
 const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string | null> = {
@@ -135,13 +138,14 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   cpu: whole('cpu', 1, 16),
   ram_mb: whole('ram', 384, 32768),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
+  watch_paths: (v: string[]) => (v.length > 20 ? `--watch-path: at most 20, and these are ${v.length}` : v.map(upTo('a --watch-path', 200)).find(Boolean) ?? null),
   region: upTo('the region', 64),
   release_cmd: shellLine('--release-cmd'), start_cmd: shellLine('--start-cmd'),
   runtime_env: variables('runtime variables'), build_env: variables('build variables'), volumes: mounts,
-  access_mode: (v, body) => (v !== 'public' && !isProtected(v) ? '--access is public, password or token'
+  access_mode: (v, body) => (!isAccess(v) ? '--access is public, password, token or none'
     : isProtected(v) && body.access_secret === undefined ? `--access ${v} needs the ${v}: give --access-secret, or set PT_APP_ACCESS_SECRET` : null),
   // Refused, never dropped: without a rule that uses it, the app would be created open to anyone.
-  access_secret: (v, body) => (!isProtected(body.access_mode) ? '--access-secret, or PT_APP_ACCESS_SECRET, needs --access password or --access token; to leave the app open to anyone, give --access public alone'
+  access_secret: (v, body) => (!isProtected(body.access_mode) ? '--access-secret, or PT_APP_ACCESS_SECRET, needs --access password or --access token; to leave the app open to anyone, give --access public alone, and to nobody, --access none'
     : v.length < 8 || v.length > 512 ? `the ${body.access_mode} must be 8 to 512 characters`
     : body.access_mode === 'token' && !/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(v) ? 'a token is sent in a request header: use printable ASCII, with no space at either end' : null),
   source: (v) => upTo('the Dockerfile\'s path', 256)(v.dockerfile),

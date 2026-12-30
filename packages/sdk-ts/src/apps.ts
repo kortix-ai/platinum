@@ -49,8 +49,8 @@ export type AppEnvEdit = AppEnvValue | { keep: true } | null;
 /** One environment value as the API shows it: a secret's value never comes back. */
 export interface AppEnvView { secret: boolean; value?: string }
 
-/** Who may open the app's URL: anyone, or whoever sends the app's password or token (`access_secret`). */
-export const APP_ACCESS_MODES = ['public', 'password', 'token'] as const;
+/** Who may open the app's URL: anyone, whoever sends the app's password or token (`access_secret`), or nobody (`none`): the app has no address then, and `url` is empty. */
+export const APP_ACCESS_MODES = ['public', 'password', 'token', 'none'] as const;
 export type AppAccessMode = typeof APP_ACCESS_MODES[number];
 
 /** A volume to mount in the app at the key's path: its name or id, or one with options. */
@@ -106,7 +106,7 @@ export interface AppDeployment {
   createdBy: string | null;
   env_snapshot: Record<string, AppEnvView>;
   /** What queued it: a create, a deploy by hand, a push, an edit, or a rollback. */
-  trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback';
+  trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback' | 'hook';
   commit: DeployCommit | null;
   rollback_of: string | null;
   steps: AppDeploymentStep[];
@@ -137,9 +137,13 @@ export interface AppInfo {
   start_cmd?: string[] | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
+  /** The size its owner set; null: not set. What it then gets is in `size`. */
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** What each VM of its next release gets, with the platform's usual size for what is not set. null: a static site, which
+   *  has no VM. Absent: this API does not say it yet. */
+  size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   region: string | null;
   /** How many VMs it is to run on, each of its whole size. */
   replicas: number;
@@ -158,6 +162,9 @@ export interface AppInfo {
   auto_deploy: boolean;
   /** `'rollback'` while a rollback holds deploy-on-push off, until the next `deploy`; null otherwise. */
   auto_deploy_paused_by: string | null;
+  /** The folders and files of its repository that a push has to change to be deployed; empty: every push is. Absent: this
+   *  API cannot leave a push out yet. */
+  watch_paths?: string[];
   stopped_at: string | null;
   /** Minutes without traffic before the app sleeps; null: always on. */
   sleep_after_minutes: number | null;
@@ -181,10 +188,26 @@ export interface AppDetail extends AppInfo {
    *  GitHub App is set up to send the pushes, so this one should not be needed. GitHub does not
    *  say whether they arrive: the App's webhook can be off. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
+  /** The last push since its newest release that was not deployed, as it changed none of `watch_paths`. `files`: how many it did change. */
+  skipped_push?: { sha: string; message: string | null; author: string | null; files: number; at: string } | null;
+  /** When its deploy hook was made; null: it has none. The hook's address is never shown again. Absent: this API has no deploy hooks. */
+  deploy_hook?: { created_at: string } | null;
   /** For an app built from a repository on GitHub: what its connection allows there. */
   github_access?: components['schemas']['AppGithubAccess'];
+  /** The VMs that serve it now, the oldest first. `detail`: why it is unhealthy, at most 500 bytes, and null for one that is
+   *  not. It can be the app's own words: show it as text and do not act on it. Absent from an API that does not say it. */
+  vms?: { id: string; state: string; health: AppHealth; detail?: string | null }[];
   /** For a preview: the pull request, and the app it is of. It follows both, so a change of its own is a 409 `app_is_preview`. */
   preview_of?: { app_id: string; app_slug: string | null; pull_request: number };
+}
+
+/** `apps.deployHook.create()`'s answer, the only one that has the `key`: a secret, for whoever has it can deploy the app. */
+export interface AppDeployHook {
+  /** A POST here with the header `Authorization: Bearer <key>` deploys the app. A tool that can only call an address
+   *  uses `<url>?key=<key>`, which a proxy on the way can log. */
+  url: string;
+  key: string;
+  created_at: string;
 }
 
 /** `apps.create()` / `apps.update()`'s answer: the app, and the release it queued if any. */
@@ -200,14 +223,18 @@ export interface AppCreateOptions {
   name?: string;
   /** Without a source the app is created but nothing is deployed. */
   source?: AppSource;
-  /** The port the app serves HTTP on. */
-  port: number;
+  /** The port the app serves HTTP on. Only an app from a git repository can leave it out: it takes the one its Dockerfile
+   *  exposes, else 3000. */
+  port?: number;
   /** Default `/`. */
   health_path?: string;
   /** Let the health path answer 401 or 403 and still pass. */
   health_allow_auth?: boolean;
   /** Deploy on every push to a git app's branch. Default true. */
   auto_deploy?: boolean;
+  /** Of a git app: the folders and files, from the top of the repository, that a push has to change to be deployed
+   *  (`['apps/web', 'go.mod']`). At most 20, no patterns. Empty or left out: every push is. */
+  watch_paths?: string[];
   build_env?: Record<string, AppEnvValue>;
   runtime_env?: Record<string, AppEnvValue>;
   cpu?: number;
@@ -241,6 +268,8 @@ export interface AppUpdateOptions {
   health_path?: string;
   health_allow_auth?: boolean;
   auto_deploy?: boolean;
+  /** Of a git app: the folders and files that a push has to change to be deployed. Replaces the list; `[]`: every push is. */
+  watch_paths?: string[];
   cpu?: number | null;
   ram_mb?: number | null;
   disk_gb?: number | null;
@@ -450,6 +479,8 @@ export interface AppCustomDomain {
   status: AppCustomDomainStatus;
   verified_at: string | null;
   created_at: string;
+  /** The app's other hostname that visitors of this one are sent to, while that one serves; null: this one serves the app. An older API leaves it out. */
+  redirect_to?: string | null;
   checked_at: string | null;
   /** Since when its DNS checks fail; null while they pass. */
   failing_since: string | null;
@@ -503,6 +534,29 @@ export type AppAlertEvent = components['schemas']['AppAlertEvent'];
 export interface AppAlerts { alerts: AppAlert[]; events: AppAlertEvent[]; channels: { email: boolean; webhook: boolean } }
 /** What to change of an alert; what is left out stays as it is. */
 export type AppAlertOptions = NonNullable<operations['putV1AppsIdAlertsKind']['requestBody']>['content']['application/json'];
+
+/** A place the log lines of apps are sent to, and how that goes. Its address and the values of its headers never come back. */
+export type AppLogTarget = components['schemas']['AppLogTarget'];
+export interface AppLogTargetCreateOptions {
+  /** `otlp`: OTLP over HTTP, as protobuf. `jsonl`: one JSON object a line. */
+  format: AppLogTarget['format'];
+  /** https, on port 443, and a service outside the platform: an app or a sandbox here cannot receive logs yet. */
+  url: string;
+  /** Sent with every request, `{ authorization: 'Bearer …' }` say; at most 5. Write-only. */
+  headers?: Record<string, string>;
+  /** Only the lines of this app. Without it: of every app of the organization, those to come too. */
+  app_id?: string | null;
+}
+export interface AppLogTargetUpdateOptions {
+  /** With a new address the headers have to be sent again, or `{}` for none (400 `headers_required`). */
+  url?: string;
+  /** All of them: they take the place of those it has. `{}`: none. */
+  headers?: Record<string, string>;
+  /** Try again now, also one that is `off` because it failed for days. Any other change does that too. */
+  resume?: true;
+}
+/** What a log target answered to a test line. `error` says why there was no answer. */
+export type AppLogTargetTest = { ok: boolean; http_status: number | null; error: AppLogTarget['error'] };
 
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
@@ -584,6 +638,17 @@ export function appBody(opts: AppCreateOptions | AppUpdateOptions, what: string)
   return body;
 }
 
+/** The create or edit body of a log target. What is refused is not repeated: it can be a token. */
+function logTargetBody(opts: AppLogTargetCreateOptions | AppLogTargetUpdateOptions, what: string): Record<string, unknown> {
+  if (!isPlainObject(opts)) throw refuse('options', `${what} needs a plain options object`);
+  const { headers } = opts;
+  // A Map or a Headers would arrive as {}, which removes every header.
+  if (headers !== undefined && (!isPlainObject(headers) || Object.values(headers).some((v) => typeof v !== 'string'))) {
+    throw refuse('headers', 'headers must be a plain object of name: string');
+  }
+  return { ...opts };
+}
+
 /**
  * A waited answer, refused unless its release went live. Only an answer that
  * names no release and queued none (an edit that changed nothing, a create
@@ -600,10 +665,13 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 
 /** The fields an edit can change; `env_mode` only says how the env maps apply. */
 const UPDATE_FIELDS = new Set([
-  'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
+  'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
   'volumes', 'release_cmd', 'start_cmd',
 ]);
+
+const LOG_TARGETS = '/v1/apps/log-targets';
+const logTargetPath = (id: string) => `${LOG_TARGETS}/${resourceIdSegment(id, 'log target id')}`;
 
 export class AppsClient {
   constructor(private readonly client: Platinum) {}
@@ -659,7 +727,7 @@ export class AppsClient {
   }
 
   /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
-   *  access and deploy-on-push settings do not); with
+   *  access, deploy-on-push and watch path settings do not); with
    *  `waitForLive`, one that does not go live throws `AppDeploymentNotLiveError`. An edit naming
    *  nothing is refused before any request. */
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
@@ -811,9 +879,28 @@ export class AppsClient {
      *  422 `txt_missing` or `dns_not_pointed`, with what was found in the error's body. */
     verify: async (id: string, domainId: string): Promise<AppCustomDomain> =>
       this.change('POST', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}/verify`, {}),
+    /** PATCH /v1/apps/:id/domains/:did — send its visitors to another verified hostname of the app (a 308 to the same
+     *  path and query), or with `redirect_to: null` serve the app on it again. */
+    update: async (id: string, domainId: string, change: { redirect_to: string | null }): Promise<AppCustomDomain> => {
+      const path = `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`, to = change?.redirect_to;
+      if (to !== null && (typeof to !== 'string' || !to.trim())) throw refuse('redirect_to', 'domains.update needs redirect_to: a hostname of the app, or null');
+      return this.change('PATCH', path, { redirect_to: to === null ? null : to.trim() });
+    },
     /** DELETE /v1/apps/:id/domains/:did */
     remove: async (id: string, domainId: string): Promise<{ id: string; deleted: true }> =>
       this.change('DELETE', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`),
+  };
+
+  /** The secret address that deploys the app as it is set up, for a tool that has no API key. It grants that deploy and nothing else. */
+  readonly deployHook = {
+    /** POST /v1/apps/:id/deploy-hook — make it. An app has one: this ends the one it had. The answer is the only one with its key. */
+    create: async (id: string): Promise<AppDeployHook> => {
+      const { path, created_at } = await this.change('POST', `${this.base(id)}/deploy-hook`, {});
+      const at = new URL(this.client.apiUrl.replace(/\/+$/, '') + path);
+      return { url: at.origin + at.pathname, key: at.searchParams.get('key') ?? '', created_at };
+    },
+    /** DELETE /v1/apps/:id/deploy-hook — its address stops working at once. */
+    remove: async (id: string): Promise<{ deploy_hook: null }> => this.change('DELETE', `${this.base(id)}/deploy-hook`),
   };
 
   /** The previews an app has of its pull requests. */
@@ -847,6 +934,24 @@ export class AppsClient {
     },
     /** DELETE /v1/apps/:id/alerts/:kind — put one alert back to its default; answers it as it is now. */
     reset: async (id: string, kind: AppAlertKind): Promise<AppAlert> => this.change('DELETE', this.alert(id, kind)),
+  };
+
+  /** Where the log lines of the organization's apps are sent, outside the platform. Changes are for owners and admins. */
+  readonly logTargets = {
+    /** GET /v1/apps/log-targets — each with how it does: `ok`, `failing`, `off` or `no_data`. `limit`: how many there can be. */
+    list: async (): Promise<{ log_targets: AppLogTarget[]; limit: number }> => this.read(LOG_TARGETS),
+    /** POST /v1/apps/log-targets — lines go there from now on. An address that nothing can be sent to is a 400 `bad_url`. */
+    create: async (opts: AppLogTargetCreateOptions): Promise<AppLogTarget> => this.change('POST', LOG_TARGETS, logTargetBody(opts, 'logTargets.create')),
+    /** PATCH /v1/apps/log-targets/:id — what waits goes to where it is then. */
+    update: async (id: string, opts: AppLogTargetUpdateOptions): Promise<AppLogTarget> => {
+      const path = logTargetPath(id), body = logTargetBody(opts, 'logTargets.update');
+      if (body.url === undefined && body.headers === undefined && !body.resume) throw refuse('options', 'logTargets.update needs url, headers or resume: true');
+      return this.change('PATCH', path, body);
+    },
+    /** DELETE /v1/apps/log-targets/:id — lines that still wait for it are not sent. */
+    delete: async (id: string): Promise<{ ok: true }> => this.change('DELETE', logTargetPath(id)),
+    /** POST /v1/apps/log-targets/:id/test — send it one line now. A target that does not take it is an answer with `ok: false`, not an error. */
+    test: async (id: string): Promise<AppLogTargetTest> => this.change('POST', `${logTargetPath(id)}/test`, {}),
   };
 
   /** Saved git credentials a git source names by `connection_id`. */

@@ -56,6 +56,7 @@ export const SEALED: Record<string, string | null> = {
   'browser_signing_keys.private_key_enc': null, 'browser_recordings.key_enc': null, 'browsers.proxy_enc': null,
   'cloud_providers.secrets_enc': null,
   'webhooks.secret_enc': 'run scripts/backfill-webhook-enc.ts',
+  'app_log_targets.secret_enc': 'run scripts/rekey-log-targets.ts',
   'browser_captcha_solves.solution_enc': null, 'host_commands.payload': null,
 };
 
