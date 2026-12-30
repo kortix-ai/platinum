@@ -81,6 +81,7 @@ type lateReq struct {
 type lockTruth struct {
 	r    *Client // looks at the service
 	w    [2]*Client
+	tap  [2]*callTap
 	dir  uint64
 	runs int
 
@@ -100,9 +101,10 @@ func newLockTruth(t *testing.T, leases bool) *lockTruth {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+		tr.tap[i] = newCallTap(c)
+		tr.tap[i].onCallL(func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
 			return tr.call(c, q, send)
-		}
+		})
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -506,13 +508,13 @@ func TestLockRequestWithoutAnAnswerTakesNothing(t *testing.T) {
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			r, _, _ := realPair(t, nil)
-			a := mkLeases(t, r, "w", false)
+			a, tap := tapped(t, r, "w")
 			ino, errno := r.LibCreateFile(1, "f", []byte("x"))
 			if errno != 0 {
 				t.Fatal(errno)
 			}
 			var mute atomic.Bool
-			a.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+			tap.onCallL(func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
 				if q.Op == wire2.OLockEnd && mute.Load() {
 					return nil, syscall.ETIMEDOUT
 				}
@@ -521,7 +523,7 @@ func TestLockRequestWithoutAnAnswerTakesNothing(t *testing.T) {
 					return nil, syscall.ETIMEDOUT
 				}
 				return r, errno
-			}
+			})
 			h := openH(t, a, ino)
 			if errno := h.Setlk(bg, 1, x.had, 0); errno != 0 {
 				t.Fatal(errno)
@@ -579,7 +581,7 @@ func TestGrantThatFailsLeavesWhatWasHeld(t *testing.T) {
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			r, _, _ := realPair(t, nil)
-			a := mkLeases(t, r, "w", false)
+			a, tap := tapped(t, r, "w")
 			ino, errno := r.LibCreateFile(1, "f", []byte("x"))
 			if errno != 0 {
 				t.Fatal(errno)
@@ -591,12 +593,12 @@ func TestGrantThatFailsLeavesWhatWasHeld(t *testing.T) {
 				}
 			}
 			var refuse atomic.Bool
-			a.testCall = func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
 				if q.Op == wire2.OPublish && refuse.Load() {
 					return nil, syscall.EIO
 				}
 				return send()
-			}
+			})
 			if errno := hwrite(plain, "abc"); errno != 0 {
 				t.Fatal(errno)
 			}
@@ -646,7 +648,7 @@ func TestUnlockWithoutAnAnswer(t *testing.T) {
 				t.Fatal(errno)
 			}
 			var mute atomic.Bool
-			a.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+			tr.tap[0].onCallL(func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
 				if !mute.Load() {
 					return send(q)
 				}
@@ -654,7 +656,7 @@ func TestUnlockWithoutAnAnswer(t *testing.T) {
 					send(q)
 				}
 				return nil, syscall.ETIMEDOUT
-			}
+			})
 			h := openH(t, a, ino)
 			for _, step := range []struct {
 				typ   uint32
@@ -693,20 +695,20 @@ func TestUnlockWithoutAnAnswer(t *testing.T) {
 // has taken the lock anew: it is still noted as held.
 func TestUnlockBesideANewLock(t *testing.T) {
 	r, _, _ := realPair(t, nil)
-	a := mkLeases(t, r, "w", false)
+	a, tap := tapped(t, r, "w")
 	ino, errno := r.LibCreateFile(1, "f", []byte("x"))
 	if errno != 0 {
 		t.Fatal(errno)
 	}
 	seen, hear := make(chan struct{}), make(chan struct{})
-	a.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+	tap.onCallL(func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
 		r, errno := send(q)
 		if q.Op == wire2.OUnlock && q.LockOwner == 1 {
 			close(seen)
 			<-hear
 		}
 		return r, errno
-	}
+	})
 	h := openH(t, a, ino)
 	if errno := h.Setlk(bg, 1, cellLock(3, fWrlck), 0); errno != 0 {
 		t.Fatal(errno)
@@ -736,14 +738,14 @@ func TestManyOwnersOweSomething(t *testing.T) {
 	defer func(n int) { maxOwed = n }(maxOwed)
 	maxOwed = 300
 	r, _, _ := realPair(t, nil)
-	a := mkLeases(t, r, "w", false)
+	a, tap := tapped(t, r, "w")
 	ino, errno := r.LibCreateFile(1, "f", []byte("x"))
 	if errno != 0 {
 		t.Fatal(errno)
 	}
 	var mute atomic.Bool
 	var sent atomic.Int64
-	a.testCallL = func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
+	tap.onCallL(func(q wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno) {
 		if q.Op == wire2.OLock {
 			sent.Add(1)
 		}
@@ -751,7 +753,7 @@ func TestManyOwnersOweSomething(t *testing.T) {
 			return nil, syscall.ETIMEDOUT
 		}
 		return send(q)
-	}
+	})
 	at := func(owner int, typ uint32) *fuse.FileLock {
 		return &fuse.FileLock{Typ: typ, Start: uint64(owner * 10), End: uint64(owner*10 + 9)}
 	}
