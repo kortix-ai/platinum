@@ -66,7 +66,7 @@ const EDGE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const STILL_THERE_MS = 1_000;
 
 /** `gone`: the player's connection has closed. `early`: what it said before the edge answered. */
-type Conn = { clientIp: string; binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket; leg?: PreparedGuestWebSocket; gone: AbortController; early?: Uint8Array };
+type Conn = { clientIp: string; binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket; leg?: PreparedGuestWebSocket; gone: AbortController; early: Uint8Array[] };
 /** `closed`: this connection holds nothing here any more. `ending`: the guest has closed, and the player has not taken all of the
  *  queue yet. `stalled`: has the player stopped taking it? See letGoIfStalled(). `end`: its socket still waits for the player to
  *  close (endSocket.ts). */
@@ -98,7 +98,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     conns.delete(c);
     clearInterval(c.socket.data.stalled);
     c.gone.abort();
-    if (takeEarly(c)) lost = true;
+    if (takeEarly(c).length) lost = true;
     const code = lost ? 1011 : 1000;
     try { c.leg ? c.leg.close(code, why.slice(0, 120)) : c.ws?.close(code, why.slice(0, 120)); } catch {}
     try { if (lost) c.socket.terminate(); else if (!c.socket.data.end) c.socket.end(); } catch {}
@@ -110,8 +110,11 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     const st = c.socket.data;
     if (st.closed) return;
     if (st.queue.length) { st.ending = true; letGoIfStalled(c); return; }
+    const early = takeEarly(c);   // nobody takes that any more
+    if (early.length && !st.talk.said) return close(c, why, true);   // not even a word to it
     // The kernel still has up to 4 MB of it: a plain end() loses them if the player says something now.
     st.end = endAfterDelivery(c.socket, c.binding.sbxId, `player on :${c.binding.publicPort}`, { talk: st.talk, behind: st.ending });
+    for (const bytes of early) st.end.drop(bytes);
     close(c, why);
   };
   // A player can stop reading for good. Nobody else ends its connection if its guest has closed, or if so much is queued that the
@@ -160,17 +163,17 @@ export function createTcpIngress(deps: TcpIngressDeps) {
 
   // Client → guest. What came before the edge answered is charged to the sandbox while it waits here.
   const takeEarly = (c: Conn) => {
-    const bytes = c.early;
-    c.early = undefined;
-    if (bytes) budget.give(c.binding.sbxId, bytes.byteLength);
-    return bytes;
+    const { early } = c;
+    c.early = [];
+    for (const { byteLength } of early) budget.give(c.binding.sbxId, byteLength);
+    return early;
   };
   const keepEarly = (c: Conn, bytes: Uint8Array) => {
     if (!budget.take(c.binding.sbxId, bytes.byteLength)) {
       log(`[tcp-ingress] :${c.binding.publicPort} sandbox ${c.binding.sbxId} is over its memory budget — closing`);
       return close(c, 'memory budget', true);
     }
-    c.early = bytes.slice();
+    c.early.push(bytes.slice());   // more than once if it is reset: Bun reads the rest although it is paused
     c.socket.pause();
   };
   const toEdge = (c: Conn, bytes: Uint8Array) => {
@@ -272,8 +275,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     leg.attach(sink);
     c.leg = leg;
     c.ws = sink.data.upstream;
-    const early = takeEarly(c);
-    if (early) toEdge(c, early);
+    for (const bytes of takeEarly(c)) toEdge(c, bytes);
     if (!c.socket.data.closed) c.socket.resume();
   }
 
@@ -304,7 +306,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
           if (connsOn(live.publicPort) >= maxConns || connsOn(live.publicPort, clientIp) >= maxPerIp) {
             socket.data.closed = true; socket.end(); return;
           }
-          const c: Conn = { binding: live, socket, clientIp, gone: new AbortController() };
+          const c: Conn = { binding: live, socket, clientIp, gone: new AbortController(), early: [] };
           socket.data.conn = c;
           conns.add(c);
           void connect(c, `${clientIp} ${remotePort}`, `${plainIp(localAddress)} ${localPort}`);
