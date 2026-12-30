@@ -42,6 +42,9 @@ const VOLUME_FILE_PUT = /^\/v1\/volumes\/[^/]+\/files\/content\/?$/;
  * partNumber) stays held to the cap, a part's own limit.
  */
 export function bodyCapExempt(method: string, pathname: string, host = '', search = ''): boolean {
+  // Host-authenticated fixed relay counts its opaque stream at 1 GiB in the
+  // handler. Do not truncate it at the generic JSON cap before authentication.
+  if (method === 'POST' && /^\/internal\/hosts\/[A-Za-z0-9._-]+\/kortix-relay\/[A-Za-z0-9_-]+\/(broker|relay|probe)$/.test(pathname)) return true;
   if (method !== 'PUT') return false;
   const s3 = isS3Host(host) ? pathname : pathname.startsWith(`${VOLUME_S3_PATH}/`) ? pathname.slice(VOLUME_S3_PATH.length) : null;
   if (s3 === null) return VOLUME_FILE_PUT.test(pathname);

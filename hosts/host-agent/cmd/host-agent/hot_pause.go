@@ -436,6 +436,7 @@ func hotQuiesceGuest(sandboxID string) error {
 // hotPauseVM pauses the sandbox's vCPUs in place for window, under the stop
 // command token. An error means nothing changed and the caller stops as before.
 func hotPauseVM(sandboxID, token string, window time.Duration, keepFork bool, refusal func(string, *vmEntry) string) error {
+	kortixRelaySupersede(sandboxID)
 	if window <= 0 {
 		return fmt.Errorf("%w: no window", errHotPauseRefused)
 	}
@@ -608,6 +609,12 @@ func hotSpill(sandboxID, why string) error { return hotSpillOf(sandboxID, "", wh
 // shutdown) a stop that rolls back leaves the VM paused in place and returns
 // errHotSpillRolledBack; disk-only only when the VM cannot be paused again.
 func hotSpillOf(sandboxID, token, why string, retry bool) error {
+	return hotSpillForCommand(sandboxID, token, why, retry, false)
+}
+
+// A dispatched lifecycle command owns its prerequisite spill. Timer, pressure
+// and shutdown spills are independent pauses and must cancel pending starts.
+func hotSpillForCommand(sandboxID, token, why string, retry, command bool) error {
 	unlock := hotLock(sandboxID)
 	defer unlock()
 	t := hotPauseToken(sandboxID)
@@ -615,6 +622,9 @@ func hotSpillOf(sandboxID, token, why string, retry bool) error {
 		return nil
 	}
 	if e := takeHotEntry(sandboxID); e != nil {
+		if !command {
+			kortixRelaySupersede(sandboxID)
+		}
 		defer endHotEntry(sandboxID)
 		if retry {
 			defer hotTrackSpill(t)()
@@ -798,7 +808,9 @@ func hotBeforeCommand(op, sandboxID, commandID string) error {
 		// sandbox.delete_dir included: it skips a running sandbox, so an
 		// unpaused guest would be left running as a second copy; stopped, its
 		// directory goes.
-		return hotSpill(sandboxID, op+" arrived")
+		// Only lifecycle/teardown dispatch has already claimed ownership. An
+		// unrelated command that needs the pause stopped supersedes that owner.
+		return hotSpillForCommand(sandboxID, "", op+" arrived", false, vmLifecycleOps[op] || vmTeardownOps[op])
 	}
 	return nil
 }

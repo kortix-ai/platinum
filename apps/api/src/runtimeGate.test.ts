@@ -258,6 +258,8 @@ const CONTROL_PLANE_ROUTES: Record<string, string> = {
   '/:id/expose/revoke': 'edge exposure',
   '/:id/keys': 'API keys confined to this sandbox: api_keys rows, nothing reaches the guest (sandboxKeys.ts)',
   '/:id/keys/:keyId': 'revokes one of those keys',
+  '/:id/kortix-relay/binding': 'read-only host-owned binding; the service refuses every non-microvm runtime',
+  '/:id/kortix-relay/verify': 'read-only comparison of that binding; never guest execution or activation',
   '/:id/logs': 'a platform-chosen file, read through the agent (sandboxLogs.ts)',
   '/:id/metrics': 'host counters',
   '/:id/runner/finish': 'rows and a delete; its clean stop in the guest is an in-process POST /:id/exec (runners/apiRunner.ts runnerFinish) through this router, which gates it',

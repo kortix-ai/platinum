@@ -325,6 +325,9 @@ type vmEntry struct {
 	// read by entryFromDisk. Only recovery reads it, to tell a VM to adopt from
 	// the leftover of a stop whose kill never landed (recovery.IsGhost).
 	chState string
+	// Set only by trackVM recovery; periodic relay reconciliation cannot adopt
+	// a freshly booted VM before its lifecycle completion. Guarded by vmsMu.
+	kortixRelayAdopted bool
 	// epoch uniquely identifies THIS boot of the sandbox. The vms map is keyed
 	// by sandboxID, which a stop→start / resize reuses for a brand-new VM — so
 	// the boot-watchdog carries the epoch it was spawned with and only acts while
@@ -1159,6 +1162,7 @@ func main() {
 	netMeterReconcile()
 	// The runner cache relay for each recovered VM (runner_cache_relay.go).
 	rcRelayReconcile()
+	kortixRelayReconcile()
 	// 1.526. Flood guard: per-sandbox packet-rate limits, off unless a
 	// PT_VM_FLOOD_* flag is set (floodguard.go).
 	floodGuardStart()
@@ -1345,6 +1349,7 @@ func main() {
 			// Egress meter self-heal: table, rules, and a counter per VM.
 			netMeterReconcile()
 			rcRelayReconcile()
+			kortixRelayReconcile()
 			// Flood guard self-heal and over-limit log (a no-op while off).
 			floodGuardReconcile()
 		}
@@ -3055,11 +3060,14 @@ func handle(ctx context.Context, c hostCommand) {
 			"host-command-misaddressed", map[string]string{"op": c.Op, "cmd": c.ID})
 		return
 	}
+	// Binding verification must never settle (and spill) a hot-paused VM.
+	relayBindingCommand := c.Op == "sandbox.kortix_relay_binding"
+	relaySandbox, relayFence := kortixRelayDispatch(c.Op, sbxLabel, c.Payload)
 	// Hold this sandbox against the disk reaper for as long as we are acting on
 	// it. Marked HERE, at the single dispatch choke point, rather than inside
 	// each spawn path: a registry that guards some entry points and not others
 	// looks correct and silently fails on the one that was missed.
-	if sbxLabel != "" {
+	if sbxLabel != "" && !relayBindingCommand {
 		markSandboxBusy(sbxLabel)
 		defer clearSandboxBusy(sbxLabel)
 		// And against the heartbeat's stale reap while this command builds
@@ -3112,6 +3120,8 @@ func handle(ctx context.Context, c hostCommand) {
 		volCarryTake func() volCarriedSet
 	)
 	switch hotDispatchOp(c.Op, hotSettleErr) {
+	case "sandbox.kortix_relay_binding":
+		result, errMsg = kortixRelayBindingCommand(c)
 	case hotSettleFailedOp:
 		errMsg = hotSettleErr.Error()
 		// A boot of the box (a resize, an in-place restore) leaves it stopped
@@ -6072,6 +6082,12 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		errMsg = "unknown op: " + c.Op
 	}
+	if vmLifecycleOps[c.Op] && errMsg == "" && stateUpdate["state"] == "running" {
+		vmsMu.Lock()
+		relayVM := vms[relaySandbox]
+		vmsMu.Unlock()
+		kortixRelayRunning(relaySandbox, relayFence, relayVM)
+	}
 	// A boot's mounted volume reports, carried by this completion (vol_carry.go).
 	var volCarriedOut *volCarriedSet
 	if volCarryTake != nil {
@@ -7368,6 +7384,7 @@ func trackVM(sandboxID string, v *vmEntry) {
 		v.gpuClaim = gpuClaimOf(sandboxID) // adopted by initGPUs
 	}
 	vmsMu.Lock()
+	v.kortixRelayAdopted = true
 	vms[sandboxID] = v
 	vmsMu.Unlock()
 	var hi, lo int
@@ -8129,6 +8146,7 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 // Requires vmsMu.
 func untrackVM(sandboxID string) {
 	if v := vms[sandboxID]; v != nil {
+		kortixRelayRevoke(sandboxID)
 		releaseGPUs(v.gpuClaim)
 	}
 	delete(vms, sandboxID)
@@ -8148,6 +8166,7 @@ func untrackVM(sandboxID string) {
 // deferred queue once the hypervisor is reaped and moves the jail out of vms/
 // by a rename into vms-trash.
 func teardownVM(sandboxID string, keepDisk bool) {
+	kortixRelayRevoke(sandboxID)
 	t := takeDeleteTeardownPlan(sandboxID, keepDisk)
 	deferNet := t.deferNet
 	// Credentials go first, unconditionally and before the early return: a

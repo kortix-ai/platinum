@@ -127,6 +127,7 @@ const EXEMPT: Record<string, string> = {
   'sandboxes.ts:POST:/:id/files/replace': 'data-plane file I/O — see NET_SKIP',
   // Retired: answers 410 gone and changes nothing.
   'sandboxes.ts:POST:/:id/move': 'retired route — always 410 gone, mutates nothing',
+  'sandboxes.ts:POST:/:id/kortix-relay/verify': 'read-only live provider comparison; POST carries the tuple, never changes a VM or binding',
   
   // ── Unauthenticated public form: no AuthCtx to attribute, and org_id-NULL
   // rows from anonymous spam are worse than no rows (audit.ts agrees).

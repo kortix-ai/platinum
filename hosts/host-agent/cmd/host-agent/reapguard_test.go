@@ -137,7 +137,9 @@ func TestSourceGuardDispatchMarksBusy(t *testing.T) {
 	if i < 0 {
 		t.Fatal("handle() not found")
 	}
-	body := src[i : i+1600]
+	// The dispatch prefix also fences relay authority. Inspect the complete
+	// handler, not a byte window which moved before the unchanged hold.
+	body := src[i : strings.Index(src[i:], "\nfunc ")+i]
 	if !strings.Contains(body, "markSandboxBusy(sbxLabel)") ||
 		!strings.Contains(body, "defer clearSandboxBusy(sbxLabel)") {
 		t.Fatal("handle() no longer holds the sandbox for the life of the command")

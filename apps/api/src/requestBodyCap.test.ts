@@ -6,13 +6,20 @@ const chunked = (n: number, method = 'POST') => new Request('http://cp/x', {
   method, body: new ReadableStream({ start(c) { c.enqueue(new Uint8Array(n)); c.close(); } }), duplex: 'half',
 } as RequestInit);
 
-test('only a volume file PUT is exempt', () => {
+test('ordinary JSON paths remain capped', () => {
   expect(bodyCapExempt('PUT', '/v1/volumes/vol_1/files/content')).toBe(true);
   expect(bodyCapExempt('PUT', '/v1/volumes/my-drive/files/content/')).toBe(true);
   expect(bodyCapExempt('GET', '/v1/volumes/vol_1/files/content')).toBe(false);
   expect(bodyCapExempt('POST', '/v1/volumes/vol_1/files/content')).toBe(false);
   expect(bodyCapExempt('PUT', '/v1/volumes/vol_1/files/upload/u/blocks/s')).toBe(false);
   expect(bodyCapExempt('PUT', '/v1/sandboxes/s/files/content')).toBe(false);
+});
+
+test('only fixed host relay operations use the counted opaque streaming cap', () => {
+  const base='/internal/hosts/host_synthetic/kortix-relay/sbx_synthetic/';
+  for(const op of ['broker','relay','probe']) expect(bodyCapExempt('POST',base+op)).toBe(true);
+  for(const op of ['arbitrary','relay/extra','relay/','%72elay']) expect(bodyCapExempt('POST',base+op)).toBe(false);
+  expect(bodyCapExempt('GET',base+'relay')).toBe(false);
 });
 
 test('a declared length over the cap is a 413 naming the limit; an exempt route passes', async () => {

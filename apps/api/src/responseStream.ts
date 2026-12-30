@@ -189,6 +189,15 @@ export function setServerRequestTimeout(server: unknown, request: Request, secon
   try { timeout.call(server, originals.get(request) ?? request, s); } catch {}
 }
 
+/** Fixed provider relay owns a 600s idle timer which cancels both legs. Bun's
+ * per-request timer caps at 255s, so only that explicitly bounded relay may
+ * suspend the native timer. Ingress's original request mapping still applies. */
+export function disableRelayServerTimeout(server: unknown, request: Request): void {
+  const timeout = (server as Partial<TimeoutServer> | null | undefined)?.timeout;
+  if (typeof timeout !== 'function') return;
+  try { timeout.call(server, originals.get(request) ?? request, 0); } catch {}
+}
+
 /**
  * Put `request`'s response under an idle timeout of `restoreSeconds` instead of
  * the server's; the returned function re-arms it on normal completion, or arms
