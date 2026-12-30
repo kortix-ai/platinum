@@ -11,6 +11,7 @@ import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
 import { appLogTarget } from './appLogTarget';
+import { orNoProjects, project } from './appProject';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
 import { envFileOf, setFrom } from './appEnvFile';
 
@@ -174,6 +175,7 @@ const create = defineCommand({
     ...SOURCE_ARGS,
     port: { type: 'string', description: 'Port the app listens on (0.0.0.0). With --repo it can be left out: the EXPOSE of its Dockerfile, else 3000' },
     ...WATCH_ARG, ...RUNTIME_ARGS, region: { type: 'string' },
+    project: { type: 'string', description: 'Id of the project to put it in (`pt app project ls`)' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
@@ -182,6 +184,8 @@ const create = defineCommand({
     if (args.port === undefined && source.kind !== 'git') throw new CliError('which port does the app listen on?', 'give --port 80; only an app from a repository can leave it out');
     if (args['watch-path'] && !args.repo) throw new CliError('--watch-path goes with --repo: only an app from a repository is deployed by a push');
     const fromFile = envFileOf(args), { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args, {}, fromFile) });
+    // Asked first: a server from before projects would make the app, and in none.
+    if (args.project !== undefined) await ctx.client.get(`/v1/apps/projects/${resourceIdSegment(args.project, 'project id')}`).catch(orNoProjects);
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     saySet(ctx, args, fromFile, settings);
@@ -379,11 +383,13 @@ const SET_ARGS = {
   'clear-start-cmd': { type: 'boolean', description: 'Start with the image\'s own command again' },
   'extra-port': RUNTIME_ARGS['extra-port'],
   'clear-extra-port': { type: 'boolean', description: 'Answer on the main port only' },
+  project: { type: 'string', description: 'Put it in this project, by id (`pt app project ls`)' },
+  'clear-project': { type: 'boolean', description: 'Take it out of its project' },
   access: { type: 'string', description: 'Who may open the URL: public, password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path, --project or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
@@ -391,14 +397,16 @@ const set = defineCommand({
     if (args['release-cmd'] !== undefined && args['clear-release-cmd']) throw new CliError('--release-cmd and --clear-release-cmd: give one');
     if (args['start-cmd'] !== undefined && args['clear-start-cmd']) throw new CliError('--start-cmd and --clear-start-cmd: give one');
     if (args['extra-port'] !== undefined && args['clear-extra-port']) throw new CliError('--extra-port and --clear-extra-port: give one');
+    if (args.project !== undefined && args['clear-project']) throw new CliError('--project and --clear-project: give one');
     const body: Record<string, unknown> = checkSettings({
-      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}),
+      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}), ...(args['clear-project'] ? { project_id: null } : {}),
     });
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     // Asked first: one from before one of these would save the rest of the edit, and deploy it without.
     const later = LATER.filter(([k]) => k in body), app = later.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
     for (const [k, what] of later) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
+    if ('project_id' in body && r?.project_id !== body.project_id) throw new CliError('this server does not support projects: the app is in none', 'update the server');
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
     if (args['watch-path'] && r?.watch_paths === undefined) throw new CliError('this server does not support --watch-path: every push still deploys the app', 'update the server');
@@ -407,7 +415,7 @@ const set = defineCommand({
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
     if (body.ports) sayPorts(ctx, r);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
-    const now = Object.keys(body).every((k) => ['name', 'replicas', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
+    const now = Object.keys(body).every((k) => ['name', 'project_id', 'replicas', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.
     if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
@@ -987,7 +995,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, template, hook, 'log-target': appLogTarget, rm, delete: rm,
+    domain, traces, trace, alert, preview, project, template, hook, 'log-target': appLogTarget, rm, delete: rm,
   },
 });
 

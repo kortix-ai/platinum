@@ -86,6 +86,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
   if (args['extra-port'] !== undefined) body.ports = extraPort(args['extra-port']);
   if (args.region !== undefined) body.region = args.region;
+  if (args.project !== undefined) body.project_id = args.project;
   if (args.access !== undefined) body.access_mode = args.access;
   // The variable is for a rule that needs it: `--access public` and `none` leave it alone, no --access at all is refused below.
   const secret = args['access-secret'] ?? (args.access === 'public' || args.access === 'none' ? undefined : process.env.PT_APP_ACCESS_SECRET || undefined);

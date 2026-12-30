@@ -41,6 +41,8 @@
 - `--env-file .env` on `pt app create`, `pt app deploy <folder>` and `pt app env` sets every variable of the file, each as a
   secret; `--plain LOG_LEVEL,NODE_ENV` names the ones that are none. It says which names it set, never a value. A line it cannot
   read, a name that is there twice and one the platform uses itself are refused with the number of the line, and nothing is set.
+- `pt app project` groups apps that belong together: `ls`, `get ID`, `create NAME`, `rename ID NAME`, `rm ID`. `pt app set ID --project
+  PROJECT_ID` puts an app in one, `--clear-project` takes it out, and `pt app create` takes `--project`. None of it deploys anything.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed
