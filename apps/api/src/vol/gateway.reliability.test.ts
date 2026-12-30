@@ -15,13 +15,13 @@ const label = (outcome: string) => ({ operation: 'volume_attach', stage: 'storag
 test('gateway measures each actual attempt to headers; success/error/deadline/retry and raw bodies keep semantics', async () => {
   syncReliabilityMetrics(true);
   let scenario = 'ok', calls = 0;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = Object.assign(async () => {
     calls++;
     await Bun.sleep(5);
     if (scenario === 'deadline') throw new DOMException('synthetic private detail', 'AbortError');
     if (scenario === 'retry' && calls === 1) throw Object.assign(new Error('synthetic'), { code: 'ECONNREFUSED' });
     return scenario === 'error' ? Response.json({ code: 'synthetic_refusal', error: 'private-content' }, { status: 409 }) : Response.json({ ok: true });
-  }) as typeof fetch;
+  }, { preconnect: original.preconnect });
   const app = new Hono(); app.use('*', operationMetrics);
   app.post('/v1/sandboxes/:id/volumes/:mount', async (c) => {
     try { return c.json(await gatewayCall(vol, 'GET', 'stat')); }
