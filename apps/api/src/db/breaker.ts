@@ -20,6 +20,8 @@
 // caller that already maps a dead database to a 503, a warn line or a skip
 // keeps working unchanged, and the settlement/audit outboxes keep their rows.
 
+import { isPureRead } from './readOnlyRetry';
+
 // A call that is already queued when the link dies is not saved by the gate:
 // postgres.js hands it a pool slot that is itself stuck connecting, so it waits
 // behind connect_timeout after connect_timeout. Measured in the same drill: a
@@ -27,6 +29,20 @@
 // answer 500. So every call also carries a deadline; hitting it is a
 // connection failure like any other, and it is what trips the breaker for the
 // calls behind it.
+//
+// THE DEADLINE STOPS WHAT WAS NOT SENT, AND SAYS WHAT IS KNOWN. It used to reject
+// the caller and leave the call running: withReadOnlyRetry (inside this wrapper)
+// went on retrying a CONNECT_TIMEOUT, and a later attempt ran the write after the
+// caller had been answered "retry". Reproduced against a real Postgres behind a
+// proxy that blackholed new connections for 2.3 s, with a 1.5 s deadline: the
+// caller got CONNECT_TIMEOUT at 1,504 ms and the row was in the table afterwards.
+// Since #5590 every drizzle `... RETURNING` write meets the deadline too. So on
+// the deadline no other attempt starts and an attempt no connection has taken is
+// dropped (readOnlyRetry.ts ptCancelUnsent), and the caller is told what is known:
+// a statement that was not sent, or a read, is the retryable CONNECT_TIMEOUT it
+// always was; a write or transaction a connection had taken may be applied, and
+// says so (DB_OUTCOME_UNKNOWN, apiOnError.ts: 500 outcome_unknown, never
+// "retry"). That one is left to finish.
 const CALL_TIMEOUT_MS = Math.max(1_000, parseInt(process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS ?? '10000') || 10_000);
 const OPEN_MS = 5_000;        // first cooldown
 const MAX_OPEN_MS = 30_000;   // cap after repeated failures
@@ -47,6 +63,8 @@ export type BreakerState = {
 };
 
 export function isConnectionError(e: any): boolean {
+  // This wrapper's own deadline, whatever the caller was told about the statement.
+  if (e?.ptCallTimeout === true) return true;
   const code = String(e?.code ?? '');
   if (/^08/.test(code)) return true;
   return /CONNECT_TIMEOUT|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECTION_ENDED/i.test(code)
@@ -140,6 +158,20 @@ class Breaker {
   }
 }
 
+export type BreakerHealth =
+  | { separate: false }
+  | { separate: true; circuit: 'closed' | 'open'; open_s: number };
+/**
+ * A breaker's state as GET /health shows it (db/global.ts globalDbHealth); null =
+ * no separate database behind a breaker. `open_s`: seconds since it tripped with no
+ * call answered since (0 when closed).
+ */
+export function breakerHealth(s: BreakerState | null, now: number): BreakerHealth {
+  if (!s) return { separate: false };
+  if (!s.open || s.openedAt === null) return { separate: true, circuit: 'closed', open_s: 0 };
+  return { separate: true, circuit: 'open', open_s: Math.max(0, Math.round((now - s.openedAt) / 1000)) };
+}
+
 // Query methods that change how the answer is shaped and return the query itself.
 const CHAINABLE = ['values', 'raw', 'simple', 'describe', 'execute'] as const;
 
@@ -164,6 +196,50 @@ function refusedQuery(refusal: Error): any {
 /** A tagged template (sql`...`) is a statement. sql('name') and sql(rows) build a fragment that is never sent alone. */
 const isStatement = (args: any[]): boolean => Array.isArray(args[0]?.raw);
 
+/** Whether a statement's text is a pure read (readOnlyRetry.ts isPureRead): re-running it changes nothing. */
+const readText = (args: any[]): boolean => {
+  try {
+    const text = Array.isArray(args[0]?.raw) ? args[0].raw.join(' ') : args[0];
+    return typeof text === 'string' && isPureRead(text);
+  } catch { return false; }
+};
+
+/**
+ * Whether a connection had taken the call when its deadline came: readOnlyRetry's
+ * ptSent(), else a postgres.js Query's `state` (set when a connection executes
+ * it). Anything else may have been sent.
+ */
+function maybeSent(q: any): boolean {
+  try {
+    if (typeof q?.ptSent === 'function') return !!q.ptSent();
+    if (q && typeof q === 'object' && 'state' in q) return q.state != null;
+  } catch { /* unknown: assume sent */ }
+  return true;
+}
+
+/**
+ * Stop what the deadline gave up on, unless it was sent: readOnlyRetry's
+ * ptCancelUnsent() (no other attempt; an attempt no connection has taken is
+ * dropped), else a bare postgres.js query no connection has taken. A statement
+ * that was sent is left to finish: cancelling it would turn a slow success into
+ * a rollback, after its caller was told the outcome is unknown.
+ */
+function cancelUnsent(q: any, sent: boolean): void {
+  if (typeof q?.ptCancelUnsent === 'function') return q.ptCancelUnsent();
+  if (!sent && typeof q?.cancel === 'function') q.cancel()?.catch?.(() => {});
+}
+
+/** The deadline's error: retryable CONNECT_TIMEOUT, or DB_OUTCOME_UNKNOWN for a write that may have been applied. */
+function deadlineError(label: string, unknown: boolean): Error {
+  if (!unknown) {
+    return Object.assign(new Error(`${label} did not answer within ${CALL_TIMEOUT_MS}ms`), { code: 'CONNECT_TIMEOUT', ptCallTimeout: true });
+  }
+  return Object.assign(
+    new Error(`${label} did not answer within ${CALL_TIMEOUT_MS}ms after the statement was sent; it was cancelled, but it may have been applied`),
+    { code: 'DB_OUTCOME_UNKNOWN', ptCallTimeout: true, ptOutcomeUnknown: true },
+  );
+}
+
 /**
  * Wrap a postgres.js client so connection failures trip a breaker.
  *
@@ -183,8 +259,9 @@ export function withCircuitBreaker<T extends object>(
 ): { client: T; state: () => BreakerState } {
   const b = new Breaker(label, onRecover);
 
-  /** `claimed`: the call is already on its way (begin), so the gate was passed before it was made. */
-  const observe = (q: any, claimed = false): any => {
+  /** `claimed`: the call is already on its way (begin), so the gate was passed before it was made.
+   *  `read`: a pure read, retryable whether or not it was sent. */
+  const observe = (q: any, claimed = false, read = false): any => {
     if (!q || typeof q.then !== 'function') return q;
     // Record the outcome exactly once, whichever way the caller consumes the
     // query. `catch`/`finally` are re-implemented on top of the instrumented
@@ -200,17 +277,17 @@ export function withCircuitBreaker<T extends object>(
       if (!sent) { sent = true; refusal = b.claim(); }
       return refusal;
     };
-    const withDeadline = (p: Promise<any>) => new Promise<any>((resolve, reject) => {
+    const withDeadline = (p: any) => new Promise<any>((resolve, reject) => {
       const t = setTimeout(() => {
-        const e: any = new Error(`${label} did not answer within ${CALL_TIMEOUT_MS}ms`);
-        e.code = 'CONNECT_TIMEOUT';
-        e.ptCallTimeout = true;
-        reject(e);
+        // Read before cancelling: a cancel can move the query on.
+        const sent = maybeSent(p);
+        try { cancelUnsent(p, sent); } catch { /* the deadline answers either way */ }
+        reject(deadlineError(label, !read && sent));
       }, CALL_TIMEOUT_MS);
       (t as any).unref?.();
       p.then(
-        (v) => { clearTimeout(t); resolve(v); },
-        (e) => { clearTimeout(t); reject(e); },
+        (v: any) => { clearTimeout(t); resolve(v); },
+        (e: any) => { clearTimeout(t); reject(e); },
       );
     });
     const then = (onOk?: any, onErr?: any): Promise<any> => {
@@ -240,9 +317,9 @@ export function withCircuitBreaker<T extends object>(
   };
 
   /** A lazy statement: refused now, or handed out to take the gate when it is sent. */
-  const statement = (build: () => any) => {
+  const statement = (build: () => any, read: boolean) => {
     const refusal = b.check();
-    return refusal ? refusedQuery(refusal) : observe(build());
+    return refusal ? refusedQuery(refusal) : observe(build(), false, read);
   };
 
   /** A transaction: it starts when it is called. */
@@ -260,11 +337,11 @@ export function withCircuitBreaker<T extends object>(
   const handler: ProxyHandler<any> = {
     apply(target, thisArg, args) {
       const call = () => Reflect.apply(target, thisArg, args);
-      return isStatement(args) ? statement(call) : call();
+      return isStatement(args) ? statement(call, readText(args)) : call();
     },
     get(target, prop, recv) {
       if (prop === 'unsafe') {
-        return (...args: any[]) => statement(() => target.unsafe(...args));
+        return (...args: any[]) => statement(() => target.unsafe(...args), readText(args));
       }
       if (prop === 'begin' || prop === 'savepoint') {
         return (...args: any[]) => transaction(() => target[prop](...args));

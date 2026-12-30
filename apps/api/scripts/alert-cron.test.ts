@@ -1080,6 +1080,26 @@ describe('run', () => {
     expect(broken).toHaveLength(0);
   });
 
+  // 2026-12-29: one us-east process refused every global-database call for 2 h 46 min,
+  // ~1,650 settlement rows waited up to 3.2 h, and nothing paged.
+  test('the global database breaker and outbox alerts page through run(); never on a tick the database is down', async () => {
+    const page = { key: 'global_db_unreachable', severity: 'critical' as const, count: 1,
+      message: 'the control plane on cp has refused every global-database call for 165+ min (circuit open)' };
+    let calls = 0;
+    const globalDb = async () => { calls += 1; return [page]; };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, globalDb });
+    expect(alerts.map((a) => a.key)).toEqual(['global_db_unreachable']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(calls).toBe(1);
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, globalDb });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, globalDb: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
   test('volume S3 API and shared volume file API alerts page through run() with the configured limits', async () => {
     const page = { key: 'vol_s3_5xx_rate', severity: 'critical' as const, count: 30, message: 'volume S3 API: 30 of 100 answers in the last 10 min were 5xx.' };
     let seen: unknown = null;

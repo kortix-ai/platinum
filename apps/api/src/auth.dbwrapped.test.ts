@@ -210,6 +210,19 @@ test('an application fault through the adapter is passed through untouched', asy
   expect(isInfrastructureDbError(e)).toBe(false);
 });
 
+test('a global write whose outcome is unknown is not made a retryable 503', async () => {
+  // db/breaker.ts: a write the global database did not answer in time after it
+  // was sent may have been applied. As a 503 the caller would send it again.
+  const unknown = Object.assign(new Error('global database did not answer within 10000ms after the statement was sent; it may have been applied'),
+    { code: 'DB_OUTCOME_UNKNOWN', ptCallTimeout: true, ptOutcomeUnknown: true });
+  const { auth, state } = rig({ wrapped: true, fail: () => unknown });
+  const headers = await signedInHeaders(auth, 'unknown@wsh.test');
+  state.broken = true;
+  const e = await auth.api.getSession({ headers }).then(() => null, (x) => x);
+  expect(isDbUnavailableApiError(e)).toBe(false);
+  expect(e?.statusCode).not.toBe(503);
+});
+
 // ── the cause walk itself ───────────────────────────────────────────────────
 
 test('classification follows .cause, bounded and cycle-safe', () => {
