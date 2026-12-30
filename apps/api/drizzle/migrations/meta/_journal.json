@@ -2052,6 +2052,20 @@
       "when": 1798471465403,
       "tag": "0304_app_log_targets",
       "breakpoints": true
+    },
+    {
+      "idx": 305,
+      "version": "7",
+      "when": 1798545263398,
+      "tag": "0305_app_release_process",
+      "breakpoints": true
+    },
+    {
+      "idx": 306,
+      "version": "7",
+      "when": 1798545323398,
+      "tag": "0306_app_time_limits",
+      "breakpoints": true
     }
   ]
 }

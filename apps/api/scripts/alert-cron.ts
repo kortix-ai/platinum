@@ -4073,6 +4073,8 @@ async function main() {
 // 15 s, so they never go idle and never close. Every run finished its work in about
 // 3 s, then sat until the 110 s timeout and ended in 'timeout': about 26 failed runs
 // an hour, each one an "entered failed state" page. vol-sweep.ts exits the same way.
+// (The floor is the API server's only since 2026-12-30, db/client.ts startPoolFloor;
+// the explicit exit stays, since any other handle an import leaves open would do the same.)
 if (import.meta.main) {
   main().then(async () => {
     // Events captured outside raiseAlerts (which flushes its own) must not be lost to the exit.

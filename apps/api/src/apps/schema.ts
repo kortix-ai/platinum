@@ -50,7 +50,11 @@ export type DeployStep = {
   finished_at: string | null;
 };
 export type DeployErrorCode = 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
-export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
+export type DeployError = {
+  code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null;
+  /** The port the app listens on in place of the one it is set to, when that is why its health check failed. */
+  listens_on?: number;
+};
 export type DeployCommit = {
   sha: string; branch: string | null; message: string | null; author: string | null;
   /** The repository it is in, which its address does not say for good: another can be given that. Absent: not known. */
@@ -96,6 +100,9 @@ export type ReleaseConfig = {
    * whom it lets in on the main one. No health check asks them. Absent: none.
    */
   ports?: Record<string, number>;
+  /** How many minutes its VMs may take to start, and its release command to run (apps/limits.ts, which has the usual ones). Absent: those. */
+  start_timeout_minutes?: number;
+  release_timeout_minutes?: number;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
@@ -221,6 +228,9 @@ export const apps = pgTable('apps', {
   healthCmd: jsonb('health_cmd').$type<string[] | null>(),
   // Its ports beside `port`, by name (ReleaseConfig.ports). Null = none. Changing them never rebuilds.
   ports: jsonb('ports').$type<Record<string, number> | null>(),
+  // How long a release may take to start, and its command to run (ReleaseConfig). Null = the usual time.
+  startTimeoutMinutes: integer('start_timeout_minutes'),
+  releaseTimeoutMinutes: integer('release_timeout_minutes'),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
   replicas: integer('replicas').notNull().default(1),
   // The live release + its VM. app_vms says what serves; this names one of them
@@ -295,6 +305,8 @@ export const appDeployments = pgTable('app_deployments', {
   // Set in the statement that takes the one run of the release command, before
   // it is sent: from here it may have run, whatever becomes of the release.
   releaseSentAt: timestamp('release_sent_at', { withTimezone: true }),
+  // The command's name in its VM, once the VM has said that it runs: whoever has the release next goes on waiting for it.
+  releaseProcess: text('release_process'),
   envSnapshot: jsonb('env_snapshot').$type<Record<string, AppEnvValue>>(),
   buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue | string>>(),
   config: jsonb('config').$type<ReleaseConfig>(), // null on releases from before the column

@@ -59,12 +59,14 @@ describe('apps: saved logs, visits and traces', () => {
     for (const p of [
       apps.logsSearch('app_1', { vm: '' }), apps.logsSearch('app_1', { level: [] }), apps.logsSearch('app_1', { tail: null as any }), apps.logsSearch('app_1', { tail: '' }),
       apps.logsSummary('app_1', { trace: '' }), apps.requests('app_1', { vm: '' }), apps.requests('app_1', { release: null as any }), apps.traces('app_1', { route: '' }),
+      apps.metrics('app_1', { vm: '' }), apps.metrics('app_1', { vm: null as any }),
       apps.trace('app_1', TRACE, { span: '' }), apps.traces('app_1', new Map([['vm', 'sbx_1']]) as any), apps.logsSearch('app_1', 'error' as any),
       apps.logsSearch('../a'), apps.logsSummary('../a'), apps.requests('../a'), apps.traces('../a'), apps.trace('../a', TRACE), apps.trace('app_1', '../x'), apps.trace('app_1', ''), apps.telemetry('../a'),
     ]) await expect(p).rejects.toBeInstanceOf(ValidationError);
     expect(calls).toHaveLength(0);
     await apps.logsSearch('app_1', { q: '', vm: undefined });
-    expect(calls[0]!.query).toEqual({});
+    await apps.metrics('app_1', { range: '6h', vm: 'sbx_1' });
+    expect(calls.map((c) => c.query)).toEqual([{}, { range: '6h', vm: 'sbx_1' }]);
   });
 });
 

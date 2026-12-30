@@ -195,7 +195,8 @@ function gateReport(from: number, to: number): string[] {
   out.push(`     statements ${qs.length} on ${byConn.size} connections, ${opened} of them opened during the burst; described first ${qs.filter((x) => x.df).length}, already prepared on their connection ${qs.filter((x) => x.prep).length}`);
   return out;
 }
-await import('../src/db/client');
+// The serving process starts its floor (server.ts startPoolFloor); this harness stands in for it.
+(await import('../src/db/client')).startPoolFloor();
 const { loadConfig } = await import('../src/config');
 const { authenticateRequest } = await import('../src/auth');
 const { auditSafetyNet } = await import('../src/audit');
