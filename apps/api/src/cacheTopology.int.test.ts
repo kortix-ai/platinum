@@ -117,6 +117,13 @@ describe('a cache node whose metadata is not an object', () => {
     expect(urls[0]).toContain(healthy.replace(/_/g, '-'));
   });
 
+  dbTest('a pin listed twice ships once', async () => {
+    const region = uniq('region');
+    await node(region, { spkiPin: [PIN, PIN] }, false);
+    resetCacheTopologyForTest();
+    expect((await regionalCacheConfigForHost('host-int', region)).endpoints.map((e) => e.pin)).toEqual([[PIN]]);
+  });
+
   dbTest('is an object again after one beat, with its pin, and stays one', async () => {
     const region = uniq('region');
     const id = await node(region, [first, JSON.stringify({ object_count: 2 }), { object_count: 3 }], false);

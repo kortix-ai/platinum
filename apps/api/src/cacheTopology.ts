@@ -154,7 +154,8 @@ export function cacheNodeMetadataMerge(patch: Record<string, unknown>): SQL {
  */
 function normalizeSpkiPins(raw: unknown): string[] {
   const candidates = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
-  return candidates.filter((p): p is string => typeof p === 'string' && SPKI_PIN_RE.test(p));
+  // The host refuses a repeated pin as it does a malformed one.
+  return [...new Set(candidates.filter((p): p is string => typeof p === 'string' && SPKI_PIN_RE.test(p)))];
 }
 
 /** node id -> when it was last reported as having no usable pin. */

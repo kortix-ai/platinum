@@ -509,6 +509,17 @@ describe('cache-node capacity raise', () => {
     });
   });
 
+  dbTest('a beat turns metadata that became an array back into an object, pin included', async () => {
+    const { nodeId, nodeAuth, region, endpoint } = await enrollNode();
+    await pg!`UPDATE cache_nodes SET metadata = metadata || '"a beat stored as a string"'::jsonb WHERE id = ${nodeId}`;
+    const [broken] = await pg!`SELECT jsonb_typeof(metadata) AS type FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(broken.type).toBe('array');
+    expect((await reportTelemetry(nodeId, nodeAuth, {})).status).toBe(200);
+    const [row] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(row.metadata).toMatchObject({ spkiPin: 'cd'.repeat(32), storage_kind: 'nvme', consecutive_good_beats: 1 });
+    expect(await topologyEndpoints(region)).toContain(endpoint);
+  });
+
   dbTest('three missing device guards depool a node and three armed beats repool it', async () => {
     const { nodeId, nodeAuth, region, endpoint } = await enrollNode('device');
 
