@@ -25,6 +25,7 @@ import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } fro
 import { AppLogUnreadable, readAppLog } from './appLog';
 import { LAST_START_KEY } from '../startRestore';
 import { ASK, programEnded } from './askToEnd';
+import { readListening } from './listening';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
@@ -594,5 +595,8 @@ export const platform = {
       return (await readAppLog(sandboxId, lines, 8000))?.text ?? '';
     } catch (e) { return e instanceof AppLogUnreadable ? `${e.message}\n` : ''; }
   },
+
+  /** The ports the programs in this VM listen on; null when it does not say. */
+  listening: readListening,
 };
 export type Platform = typeof platform;

@@ -49,6 +49,8 @@ class Vm {
     const none = Buffer.alloc(0);
     if (q.op === 'read_file' && q.path.endsWith('boot_id')) return [{ ok: true }, Buffer.from(`${this.boot}\n`)];
     if (q.op === 'read_file' && q.path === LOG) { const b = Buffer.from(await Bun.file(this.log).slice(q.offset ?? 0, (q.offset ?? 0) + q.limit).arrayBuffer()); return [{ ok: true, size: statSync(this.log).size, returned: b.length, eof: true }, b]; }
+    // As in a VM with nginx alone in it, and not what listens here.
+    if (q.op === 'exec' && q.cmd.includes('/proc/net/tcp')) return [{ ok: true, exit_code: 0, stdout: '   0: 00000000:0050 00000000:0000 0A 00000000:00000000\n', stderr: '' }, none];
     if (q.op === 'exec') {
       const p = Bun.spawn(q.cmd.map((x: string) => x.replaceAll(LOG, this.log)), { stdout: 'pipe', stderr: 'pipe' });
       const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
@@ -61,6 +63,7 @@ class Vm {
 const vms = new Map<string, Vm>();
 const stamp = () => new Date().toISOString().slice(0, 19).replace('T', ' ').replaceAll('-', '/');
 let asked = 0;
+rig.answers.set('*', { on: 80 });
 // As nginx: a line for each request, and one more for a file it has not got.
 // It answers 503 once a command has made the file /var/log/pt-app.log.down (checks_apps_vm_detail.py).
 rig.answer = (id, req) => {

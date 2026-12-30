@@ -50,7 +50,11 @@ export type DeployStep = {
   finished_at: string | null;
 };
 export type DeployErrorCode = 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
-export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
+export type DeployError = {
+  code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null;
+  /** The port the app listens on in place of the one it is set to, when that is why its health check failed. */
+  listens_on?: number;
+};
 export type DeployCommit = {
   sha: string; branch: string | null; message: string | null; author: string | null;
   /** The repository it is in, which its address does not say for good: another can be given that. Absent: not known. */

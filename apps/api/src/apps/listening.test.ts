@@ -1,0 +1,19 @@
+// The tables have the rows Linux prints for a program that listens there. Run: bun test src/apps/listening.test.ts
+import { expect, test } from 'bun:test';
+import { listeningIn, listensInstead } from './listening';
+
+const HEAD = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n';
+const row = (local: string, state = '0A') => `   0: ${local} 00000000:0000 ${state} 00000000:00000000 00:00000000 00000000     0        0 24681 1 0000000000000000 100 0 0 10 0\n`;
+
+test('what listens, and whether a visitor can come by it', () => {
+  // 0.0.0.0:80, 127.0.0.1:9229, 127.0.0.53:53, 10.42.0.7:8080, a connection; then [::]:80, [::1]:6379, [::ffff:127.0.0.1]:5000.
+  const table = HEAD + row('00000000:0050') + row('0100007F:240D') + row('3500007F:0035') + row('07002A0A:1F90') + row('07002A0A:0050', '01')
+    + HEAD + row('00000000000000000000000000000000:0050') + row('00000000000000000000000001000000:18EB') + row('0000000000000000FFFF00000100007F:1388');
+  expect(listeningIn(table)).toEqual({ open: [80, 8080], local: [9229, 53, 6379, 5000] });
+  expect(listeningIn('')).toEqual({ open: [], local: [] });
+});
+
+test('one other port is named, and nothing is guessed', () => {
+  expect(listensInstead({ open: [80], local: [9229] }, 3000)).toBe(80);
+  for (const on of [null, { open: [], local: [] }, { open: [80, 443], local: [] }, { open: [80], local: [3000] }, { open: [3000], local: [] }]) expect([on, listensInstead(on, 3000)]).toEqual([on, null]);
+});
