@@ -304,6 +304,8 @@ func (tr *lockTruth) run(steps []lockStep) (reqs []int, err error) {
 			if s.fault == noFault {
 				return reqs, fmt.Errorf("step %d, %v: %v although nothing failed", i+1, s, errno)
 			}
+		}
+		if errno != 0 { // interrupted or without an answer: the same to the service
 			each(func(x int) { me.down[x] = me.down[x] || mine == 'r' && me.told[x] == 'w' })
 		}
 		for x := range lockCells {
@@ -455,6 +457,29 @@ func TestLocksOfTwoMountsAgainstTheTruth(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A program that holds a write lock waits for a read lock on the same range and
+// is interrupted, and that request arrives later all the same. Once its mount
+// has settled it, the program has its write lock again, and nothing else.
+func TestReadLockGivenUpLeavesTheWriteLock(t *testing.T) {
+	tr := newLockTruth(t, false)
+	for _, s := range []lockStep{
+		{who: 0, do: "settle"},
+		{who: 0, do: "read", cells: 2}, // the next request of the program settles it too
+	} {
+		tr.dir = 1
+		if _, err := tr.run([]lockStep{
+			{who: 0, do: "write", cells: 1},
+			{who: 0, do: "read", cells: 3, wait: true, at: 1, on: true, fault: givenUp, arrives: 1},
+			{who: 3, do: "write", cells: 2},
+			s,
+			{who: 2, do: "read", cells: 1},
+			{who: 3, do: "read", cells: 2},
+		}); err != nil {
+			t.Errorf("%v: %v", s, err)
+		}
 	}
 }
 
