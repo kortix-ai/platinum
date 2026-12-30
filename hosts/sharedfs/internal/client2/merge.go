@@ -635,9 +635,8 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 	c.stats.publishes.Add(1)
 	c.stats.merges.Add(1)
 	c.stats.publishLat.add(time.Since(fl.t0))
-	if in.Ver <= fd.ver {
-		// our later publish answered first: the file is past this version
-		return 0
+	if in.Ver < fd.ver { // our later publish was answered first: the file is past this version
+		in = fd.last
 	}
 	// the version is ours plus whatever others published: its list is
 	// fetched when something needs it (ensureShas keeps the chunks whose

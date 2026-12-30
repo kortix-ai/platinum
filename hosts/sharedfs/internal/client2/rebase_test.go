@@ -237,6 +237,119 @@ func TestCutByAnotherWhileASaveHasNoAnswer(t *testing.T) {
 	}
 }
 
+// A mount hears late that its save is in the file, has written more meanwhile, and
+// saves that too. In between another mount put back what the first save changed: by
+// writing it, or by cutting the file there. The first one's cache has the piece it
+// saved, the file has the one of before.
+func TestAnotherPutsBackWhatASaveChanged(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for _, back := range []step{
+			{who: 1, do: "write", off: cs, n: cs, old: true},
+			{who: 1, do: "truncate", n: cs / 2},
+		} {
+			t.Run(fmt.Sprintf("whole chunks %v, %v", whole, back), func(t *testing.T) {
+				tr := newTruth(t, false)
+				for _, w := range tr.w {
+					w.c.noMerge.Store(whole)
+				}
+				for k := range 5 { // the first save: goes through, or has no answer from its k-th request on
+					if _, err := tr.run([]step{
+						{do: "write", off: 3*cs + 50, n: 1}, // zeros before it
+						{do: "save"},
+						{who: 1, do: "read", n: 1 << 30},
+						{do: "write", off: cs / 2, n: 2 * cs},
+						{do: "save", failAt: k},
+						{do: "write", off: 3*cs + 50, n: 60},
+						{do: "ask"},
+						back,
+						{who: 1, do: "save"},
+						{do: "save"},
+						{do: "read", n: 1 << 30},
+					}); err != nil {
+						t.Error(k, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Two saves of a mount are out at once, and the answer to the later one is here
+// first. Another mount's change came between them: it is in that version, and the
+// late answer to the earlier save does not undo it.
+func TestEarlierOfTwoSavesIsAnsweredLast(t *testing.T) {
+	for _, cut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cut %v", cut), func(t *testing.T) {
+			b, _, _ := realPair(t, nil)
+			var tap *callTap
+			a := mkLeases(t, b, "w", false, func(c *Client) { tap = newCallTap(c) })
+			ino := create(t, b, "f")
+			want := rnd(3*int(cs) + 5000)
+			writeAll(t, b, ino, 0, want)
+			waitFor(t, func() bool { return bytes.Equal(readAll(t, a, "f"), want) })
+			fa, _ := a.file(ino)
+			first, last := rnd(int(cs)), rnd(100)
+
+			done, answer := make(chan struct{}), make(chan struct{})
+			held := false
+			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				r, errno := send()
+				if q.Op == wire2.OPublish && !held {
+					held = true
+					close(done)
+					<-answer
+				}
+				return r, errno
+			})
+			if _, err := fa.write(first, cs); err != nil {
+				t.Fatal(err)
+			}
+			save := func(i int) syscall.Errno {
+				fa.mu.Lock()
+				defer fa.mu.Unlock()
+				return fa.mergeOnce([]int{i}, false)
+			}
+			ended := make(chan syscall.Errno)
+			go func() { ended <- save(1) }()
+			<-done
+			copy(want[cs:], first)
+			if cut {
+				fb, _ := b.file(ino)
+				if err := fb.truncate(cs / 2); err != nil {
+					t.Fatal(err)
+				}
+				if errno := fb.publish(); errno != 0 {
+					t.Fatal(errno)
+				}
+				want = want[:cs/2]
+			} else {
+				theirs := rnd(300)
+				writeAll(t, b, ino, cs+40, theirs)
+				copy(want[cs+40:], theirs)
+			}
+			if _, err := fa.write(last, 70); err != nil {
+				t.Fatal(err)
+			}
+			copy(want[70:], last)
+			if errno := save(0); errno != 0 {
+				t.Fatal(errno)
+			}
+			got := make([]byte, len(want)+100)
+			if _, err := fa.read(got[:50], 0); err != nil {
+				t.Fatal(err)
+			}
+			close(answer)
+			if errno := <-ended; errno != 0 {
+				t.Fatal(errno)
+			}
+			if n, err := fa.read(got, 0); err != nil || !bytes.Equal(got[:n], want) {
+				t.Errorf("the mount that saved reads: %v, %s", err, diff(got[:n], want))
+			}
+			waitFor(t, func() bool { return bytes.Equal(readAll(t, b, "f"), want) })
+		})
+	}
+}
+
 // A write that reaches the end of the file is uploaded ahead, with the rest of its
 // piece as the cache has it. If an earlier save is settled only then, the other
 // sandbox's bytes in that piece are in the version, not in the upload: a save under
