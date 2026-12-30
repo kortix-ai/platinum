@@ -38,6 +38,9 @@
   `extra_port = "admin=9000"` in `platinum.toml` does the same.
 - `--replicas 3` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `replicas = 3` in `platinum.toml`: how many
   VMs run an app. `pt app set` changes it without a redeploy.
+- `--env-file .env` on `pt app create`, `pt app deploy <folder>` and `pt app env` sets every variable of the file, each as a
+  secret; `--plain LOG_LEVEL,NODE_ENV` names the ones that are none. It says which names it set, never a value. A line it cannot
+  read, a name that is there twice and one the platform uses itself are refused with the number of the line, and nothing is set.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

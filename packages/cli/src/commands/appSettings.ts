@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { CliError } from '../context';
 import { VOLUME_NAME } from './volume';
 
-type EnvIn = Record<string, { value: string; secret?: boolean }>;
+export type EnvIn = Record<string, { value: string; secret?: boolean }>;
 
 /** The entries of "A,B", or of a list of those. One that has none is refused: something was meant by it. */
 export function entriesOf(raw: unknown, flag: string): string[] {
@@ -62,13 +62,14 @@ function extraPort(given: string): Record<string, number> {
 }
 
 /** For an app that exists: it has its rule, so a secret nobody asked to set (the variable's) is not for it. */
-export function settingsOfExisting(args: Record<string, any>, env: Record<string, string> = {}): Record<string, unknown> {
-  const body = settingsOf(args, env);
+export function settingsOfExisting(args: Record<string, any>, env: Record<string, string> = {}, fromFile: EnvIn = {}): Record<string, unknown> {
+  const body = settingsOf(args, env, fromFile);
   if (args.access === undefined && args['access-secret'] === undefined) delete body.access_secret;
   return body;
 }
-/** The settings the flags name, and nothing else. Which flags there are is the command's to say. `env`: a file's variables; a flag wins. */
-export function settingsOf(args: Record<string, any>, env: Record<string, string> = {}): Record<string, unknown> {
+/** The settings the flags name, and nothing else. Which flags there are is the command's to say. `env`: the variables of a
+ *  platinum.toml, `fromFile`: those of --env-file, which win over them. A flag wins over both. */
+export function settingsOf(args: Record<string, any>, env: Record<string, string> = {}, fromFile: EnvIn = {}): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   if (args.name !== undefined) body.name = args.name.trim() || null;
   if (args.port !== undefined) body.port = digits(args.port);
@@ -77,8 +78,8 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   if (args.ram !== undefined) body.ram_mb = digits(args.ram);
   if (args.replicas !== undefined) body.replicas = digits(args.replicas);
   if (args['sleep-after'] !== undefined) body.sleep_after_minutes = digits(args['sleep-after']) || (/^0+$/.test(args['sleep-after']) ? null : NaN);   // null: always on
-  const plain = Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }]));
-  if (args.env || args.secret || Object.keys(env).length) body.runtime_env = { ...plain, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
+  const files: EnvIn = { ...Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }])), ...fromFile };
+  if (args.env || args.secret || Object.keys(files).length) body.runtime_env = { ...files, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
   if (args['watch-path']) body.watch_paths = args['watch-path'];
   if (args.volume) body.volumes = appVolumes(args.volume);

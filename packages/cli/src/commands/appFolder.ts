@@ -78,9 +78,10 @@ async function run(cmd: string, args: string[], cwd: string, input?: string): Pr
 
 /**
  * What to send, relative to `dir`: in a git checkout the files git would commit (so .gitignore holds), committed or
- * not; elsewhere everything but node_modules and .git. Never an env file: those are set with --secret.
+ * not; elsewhere everything but node_modules and .git. Never an env file, by its name or because it is `envFile`, the one the
+ * deploy reads its variables from: those are set on the app.
  */
-export async function filesOf(dir: string): Promise<{ files: string[]; left: string[] }> {
+export async function filesOf(dir: string, envFile?: string): Promise<{ files: string[]; left: string[] }> {
   const git = await run('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], dir).catch(() => null);
   let all: string[];
   if (git?.code === 0) {
@@ -93,12 +94,16 @@ export async function filesOf(dir: string): Promise<{ files: string[]; left: str
   }
   // git still lists a tracked file that was deleted.
   const there = all.filter((f) => lstatSync(join(dir, f), { throwIfNoEntry: false })).sort();
-  return { files: there.filter((f) => !isEnvFile(f)), left: there.filter(isEnvFile) };
+  // The file itself, under whatever name: a link to it, or a hard link, which is as much the file as the other.
+  const idOf = (f: string) => { try { const s = statSync(f, { bigint: true }); return `${s.dev} ${s.ino}`; } catch { return null; } };
+  const secret = envFile === undefined ? null : idOf(envFile), same = (f: string) => secret !== null && idOf(join(dir, f)) === secret;
+  const left = there.filter((f) => isEnvFile(f) || same(f));
+  return { files: there.filter((f) => !left.includes(f)), left };
 }
 
 /** The folder as the .tar.gz a build reads. */
-export async function pack(dir: string, check: (files: string[]) => void = () => {}): Promise<{ bytes: Buffer; files: number; left: string[] }> {
-  const { files, left } = await filesOf(dir);
+export async function pack(dir: string, check: (files: string[]) => void = () => {}, envFile?: string): Promise<{ bytes: Buffer; files: number; left: string[] }> {
+  const { files, left } = await filesOf(dir, envFile);
   if (!files.length) throw new CliError(`there is nothing to deploy in ${resolve(dir)}`);
   check(files);
   const tmp = await mkdtemp(join(tmpdir(), 'pt-app-'));
