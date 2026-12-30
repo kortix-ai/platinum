@@ -155,7 +155,15 @@ type dirc struct {
 	// Kept by set and del, so a dir's link count costs nothing to answer
 	// however many entries it has: every create's reply carries it.
 	subdirs int
+	// asOf: a listing read under a lease (loadDir1) has every change up to this
+	// position of the volume's log, and maybe later ones that this mount made
+	// under the lease. Empty: not known.
+	asOf string
 }
+
+// has: the listing is newer than the change with this stamp, whose event comes
+// late: it must not go into the listing, nor into the record of what is in it.
+func (d *dirc) has(stamp string) bool { return d != nil && stamp != "" && stamp <= d.asOf }
 
 func subdirEnt(name string, e wire2.Dirent) bool { return e.Type == "d" && !isTrashName(name) }
 

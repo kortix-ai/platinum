@@ -94,7 +94,7 @@ func (c *Client) leasedNew(kind string, parent uint64, name string, mode, uid, g
 		c.mu.Lock()
 		c.addLocal(parent, name, n)
 		if kind == wire2.OMkdir {
-			c.putDirL(ino, &dirc{ents: map[string]wire2.Dirent{}, complete: true})
+			c.putDirL(ino, &dirc{ents: map[string]wire2.Dirent{}, complete: true, asOf: l.asOf})
 			l.loaded[ino] = true
 		}
 		c.mu.Unlock()

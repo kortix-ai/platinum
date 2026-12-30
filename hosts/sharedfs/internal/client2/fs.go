@@ -122,6 +122,16 @@ func (c *Client) knode(ino uint64) *node {
 	return n
 }
 
+// names: the kernel knows ino by this name in n.
+func (n *node) names(name string, ino uint64) bool {
+	ch := n.GetChild(name)
+	if ch == nil {
+		return false
+	}
+	k, ok := ch.Operations().(*node)
+	return ok && k.ino == ino
+}
+
 // OnForget: the kernel dropped its last reference: forget the node here
 // too, so c.knodes does not keep every node the kernel ever saw alive
 // (knode() treated a forgotten node as gone already, but only on lookup).
@@ -783,10 +793,16 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 // says other is the server's record after this rename (the caller's own
 // reply). Cost: a stat of a hard-linked file after a rename over one of its
 // names asks metad once.
-func (c *Client) applyRename(p1 uint64, n1 string, p2 uint64, n2 string, flags uint32, movedIno uint64, moved, other *wire2.Inode, otherFresh bool) {
+func (c *Client) applyRename(p1 uint64, n1 string, p2 uint64, n2 string, flags uint32, movedIno uint64, moved, other *wire2.Inode, otherFresh bool, stamp string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	d1, d2 := c.dirs[p1], c.dirs[p2]
+	if d1.has(stamp) { // (of a late event: dirc.asOf)
+		d1 = nil
+	}
+	if d2.has(stamp) {
+		d2, other = nil, nil
+	}
 	var e1, e2 wire2.Dirent
 	var ok1, ok2 bool
 	if d1 != nil {
@@ -800,8 +816,10 @@ func (c *Client) applyRename(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 	}
 	if moved != nil {
 		e1, ok1 = wire2.Dirent{Name: n1, Ino: moved.Ino, Type: moved.Type}, true
-		cp := *moved
-		c.putInodeL(moved.Ino, &cp)
+		if !c.listedL(moved.Ino, stamp) {
+			cp := *moved
+			c.putInodeL(moved.Ino, &cp)
+		}
 	}
 	if flags&2 != 0 { // RENAME_EXCHANGE
 		if other != nil {
