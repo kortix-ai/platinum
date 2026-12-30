@@ -20,13 +20,21 @@ import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 
 export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string;
   /** How many VMs run it. None from an API that does not say. */
-  vms?: string };
+  vms?: string;
+  /** The platform sets that number, in this range. None from an API that cannot. */
+  auto?: AutoForm };
+export type AutoForm = { on: boolean; min: string; max: string; cpu: string };
 export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; watch: string; extra: PortForm; start: string; release: string };
 
 export const draftOf = (a: App): SettingsDraft => ({
   from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), watch: (a.watch_paths ?? []).join('\n'), extra: portForm(a.ports), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd),
-  run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas) },
+  run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas), auto: autoForm(a) },
 });
+/** Turned on, it begins with the VMs that there are, and may add two. */
+function autoForm({ autoscale: r, replicas: n = 1 }: App): AutoForm | undefined {
+  if (r === undefined) return undefined;
+  return { on: !!r, min: String(r?.min ?? n), max: String(r?.max ?? Math.min(MAX_VMS, n + 2)), cpu: String(r?.cpu ?? 70) };
+}
 
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
  *  The rest does not: the API applies the name, the paths a push has to touch, the number of VMs, sleeping and who can open it to the running app as it is. */
@@ -42,7 +50,9 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
   if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = cmdWords(d.release);
   const deploys = Object.keys(body).length > 0;
-  num('vms', 'replicas');
+  const auto = d.run.auto;
+  if (!auto?.on) { if (was.run.auto?.on) Object.assign(body, { autoscale: null, replicas: Number(d.run.vms) }); else num('vms', 'replicas'); }
+  else if (JSON.stringify(auto) !== JSON.stringify(was.run.auto)) body.autoscale = { min: Number(auto.min), max: Number(auto.max), cpu: Number(auto.cpu) };
   if (a.watch_paths !== undefined && pathLines(d.watch).join('\n') !== was.watch) body.watch_paths = pathLines(d.watch);
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
   if (a.sleep_after_minutes !== undefined && d.sleep !== was.sleep) body.sleep_after_minutes = sleepValue(d.sleep);
@@ -50,6 +60,8 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   return { body, deploys };
 }
 export const healthPath = (v: string) => `/${v.trim().replace(/^\/+/, '')}`;
+export const vmsProblem = ({ auto, vms }: RuntimeForm): string | null => (!auto ? null : !auto.on ? (vms ? null : 'Enter the number of VMs.')
+  : !auto.min || !auto.max || !auto.cpu ? 'Enter from how many to how many VMs, and the CPU to stay under.' : Number(auto.min) > Number(auto.max) ? 'An app cannot run from more VMs than to.' : null);
 export const portProblem = (v: string) => (/^\d+$/.test(v) && +v >= 1 && +v <= 65535 ? null : 'Enter a port from 1 to 65535.');
 
 export function Settings({ app, form, change: send }: { app: App; form: Draft<SettingsDraft>; change: Change<App> }) {
@@ -69,7 +81,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || (hasVm && app.ports !== undefined ? extraPortProblem(d.extra, d.run.port, app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || vmsProblem(d.run) || (hasVm && app.ports !== undefined ? extraPortProblem(d.extra, d.run.port, app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
@@ -124,7 +136,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
-      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
+      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'autoscale', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
       <section className="ap-delete"><h2 className="ap-h">Delete app</h2><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );
@@ -229,6 +241,21 @@ const MAX_VMS = 10;
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
+/** How many VMs: a number, or a range in which the platform sets it. In the columns of the size above it. */
+function VmsFields({ vms, auto, onChange }: { vms: string; auto: AutoForm; onChange: (p: Partial<RuntimeForm>) => void }) {
+  const change = (p: Partial<AutoForm>) => onChange({ auto: { ...auto, ...p } });
+  return (
+    <div className="ap-three">
+      <div className={auto.on ? 'ui-field col-span-full' : 'ui-field'}><span className="ui-label" aria-hidden>VMs</span>
+        <Switch className="ap-auto" label="Automatic" aria-label="Automatic number of VMs" checked={auto.on} onChange={(e) => change({ on: e.target.checked })} /></div>
+      {auto.on ? <>
+        <SizeField id="ap-vms-min" label="From" min={1} max={MAX_VMS} value={auto.min} onChange={(min) => change({ min })} />
+        <SizeField id="ap-vms-max" label="To" min={1} max={MAX_VMS} value={auto.max} onChange={(max) => change({ max })} />
+        <SizeField id="ap-vms-cpu" label="CPU under (%)" min={10} max={90} value={auto.cpu} onChange={(cpu) => change({ cpu })} />
+      </> : <SizeField id="ap-vms" label="Number" min={1} max={MAX_VMS} value={vms} onChange={(n) => onChange({ vms: n })} />}
+    </div>
+  );
+}
 /** `anyPort`: it may be left to the Dockerfile. `usual`: what a field that is not set stands for, shown in it. */
 export function RuntimeFields({ form, onChange, anyPort = false, usual = {} }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; usual?: { cpu?: string; ram?: string; disk?: string } }) {
   return (
@@ -237,14 +264,15 @@ export function RuntimeFields({ form, onChange, anyPort = false, usual = {} }: {
         <Field label="Port" error={(anyPort && !form.port ? null : portProblem(form.port)) ?? undefined}><Input value={form.port} placeholder={anyPort ? 'From the Dockerfile' : undefined} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
         <Field label="Health path"><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
       </div>
-      <div className={form.vms !== undefined ? 'ap-three ap-four' : 'ap-three'}>
+      <div className={form.vms !== undefined && !form.auto ? 'ap-three ap-four' : 'ap-three'}>
         <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
           {!form.cpu && <option value="">{usual.cpu ?? 'Default'}</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
         <Field label="Memory"><PlatinumSelect className="input w-full" value={form.ram} onChange={(e) => onChange({ ram: e.target.value })}>
           {!form.ram && <option value="">{usual.ram ?? 'Default'}</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
         <SizeField id="ap-disk" label="Disk (GiB)" min={2} max={100} value={form.disk} usual={usual.disk} onChange={(disk) => onChange({ disk })} />
-        {form.vms !== undefined && <SizeField id="ap-vms" label="VMs" min={1} max={MAX_VMS} value={form.vms} onChange={(vms) => onChange({ vms })} />}
+        {form.vms !== undefined && !form.auto && <SizeField id="ap-vms" label="VMs" min={1} max={MAX_VMS} value={form.vms} onChange={(vms) => onChange({ vms })} />}
       </div>
+      {form.vms !== undefined && form.auto && <VmsFields vms={form.vms} auto={form.auto} onChange={onChange} />}
     </>
   );
 }
