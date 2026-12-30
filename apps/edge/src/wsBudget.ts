@@ -125,40 +125,37 @@ export function createWsBudget(limits: WsBudgetLimits, onRefused?: (r: WsBudgetR
 export type Queue = { queue: Uint8Array[]; queued: number };
 
 const PIECE_BYTES = 64 * 1024;
+/** In memory of its own. The slice() of a `Buffer` would be a view. */
+const copy = (bytes: Uint8Array, from = 0, to = bytes.byteLength): Uint8Array => Uint8Array.prototype.slice.call(bytes, from, to);
 /**
  * What waits is charged, so no more than twice that may be held for it. It is
- * kept in buffers of up to 64 KiB, each filled up before the next, and none is
- * larger than twice what is in it. Queued as it came, an 8 MiB frame would be
+ * kept in buffers of up to 64 KiB: a large message is cut up, small ones share
+ * one that has room for as much again. Queued as it came, an 8 MiB frame would be
  * held whole until its last byte is written, with only that byte still charged,
  * and a message of one byte costs a few hundred.
  */
 export function enqueue(to: Queue, bytes: Uint8Array): void {
-  const { queue } = to;
+  const { queue } = to, last = queue.at(-1), has = last?.byteLength ?? 0, all = has + bytes.byteLength;
   to.queued += bytes.byteLength;
-  while (bytes.byteLength) {
-    const last = queue.at(-1) ?? new Uint8Array(0), has = last.byteLength, end = last.byteOffset + has;
-    const n = Math.min(bytes.byteLength, last.buffer.byteLength - end);
-    if (!n) {   // full: a small one gets a larger buffer, else the next one begins
-      const keeps = has < PIECE_BYTES / 2 ? has : 0, next = new Uint8Array(Math.min(PIECE_BYTES, keeps + Math.max(keeps, bytes.byteLength)));
-      next.set(last.subarray(0, keeps));
-      if (keeps) queue.pop();
-      queue.push(next.subarray(0, keeps));
-      continue;
-    }
-    new Uint8Array(last.buffer, end, n).set(bytes.subarray(0, n));
-    queue[queue.length - 1] = new Uint8Array(last.buffer, last.byteOffset, has + n);
-    bytes = bytes.subarray(n);
+  if (!last || all > PIECE_BYTES) {
+    for (let at = 0; at < bytes.byteLength; at += PIECE_BYTES) queue.push(copy(bytes, at, at + PIECE_BYTES));
+    return;
   }
+  let { buffer, byteOffset: at } = last;
+  if (at + all > buffer.byteLength) { buffer = new ArrayBuffer(Math.min(PIECE_BYTES, 2 * all)); at = 0; new Uint8Array(buffer).set(last); }
+  new Uint8Array(buffer, at + has).set(bytes);
+  queue[queue.length - 1] = new Uint8Array(buffer, at, all);
 }
 
 /** Writes what waits until the socket takes no more. Returns how much it took. */
 export function dequeue(from: Queue, write: (bytes: Uint8Array) => number): number {
   const before = from.queued;
   while (from.queue.length) {
-    const head = from.queue[0]!, rest = head.subarray(Math.max(write(head), 0));
-    from.queued -= head.byteLength - rest.byteLength;
-    if (!rest.byteLength) { from.queue.shift(); continue; }
-    from.queue[0] = rest.byteLength < rest.buffer.byteLength / 2 ? rest.slice() : rest;
+    const head = from.queue[0]!, took = Math.max(write(head), 0);
+    from.queued -= took;
+    if (took === head.byteLength) { from.queue.shift(); continue; }
+    const rest = head.subarray(took);   // only now: a view of each buffer that was taken whole made a slow download cost a fifth more CPU
+    from.queue[0] = rest.byteLength < rest.buffer.byteLength / 2 ? copy(rest) : rest;
     break;
   }
   return before - from.queued;

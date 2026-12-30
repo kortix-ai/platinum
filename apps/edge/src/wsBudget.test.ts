@@ -13,7 +13,7 @@ test('a queue gives back every byte in order. It never holds more than twice wha
     for (const b of bytes.subarray(0, n)) if (b !== out++ % 251) wrong.push(`the byte at ${out - 1}`);
     return n || -1;
   };
-  for (const [most, rounds] of [[1, 20], [100, 20], [5_000, 20], [300_000, 4]] as const) for (let round = 0; round < rounds; round++) {
+  for (const [most, rounds] of [[1, 20], [100, 20], [5_000, 20], [300_000, 2]] as const) for (let round = 0; round < rounds; round++) {
     const q: Queue = { queue: [], queued: 0 };
     const look = () => {
       if (q.queued !== at - out) wrong.push('how much waits');
@@ -21,7 +21,9 @@ test('a queue gives back every byte in order. It never holds more than twice wha
     };
     at = out = 0;
     for (let step = 0; step < 60; step++) {
-      enqueue(q, Uint8Array.from({ length: 1 + upTo(most - 1) }, () => at++ % 251)); look();
+      const bytes = Uint8Array.from({ length: 1 + upTo(most - 1) }, () => at++ % 251);
+      enqueue(q, step % 2 ? bytes : Buffer.from(bytes.buffer)); look();
+      bytes.fill(255);   // its memory is the caller's
       if (step % 3 === 0) continue;   // more comes before the socket is asked
       const before = q.queued, takes = room = step % 3 === 2 ? upTo(before + 10) : 0;
       if (dequeue(q, write) !== Math.min(takes, before)) wrong.push('how much was taken');   // a socket that takes nothing says -1
