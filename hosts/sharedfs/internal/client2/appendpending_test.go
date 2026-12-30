@@ -134,11 +134,14 @@ func TestBytesAppendedMeanwhileStayPending(t *testing.T) {
 }
 
 // mkLeases is another client of r's service, with leases or without.
-func mkLeases(t *testing.T, r *Client, id string, leases bool) *Client {
+func mkLeases(t *testing.T, r *Client, id string, leases bool, before ...func(*Client)) *Client {
 	t.Helper()
 	c, err := New(Config{Metad: r.cfg.Metad, HTTP: r.cfg.HTTP, Vol: r.cfg.Vol, Cache: t.TempDir(), ID: id, Mountpoint: "/x", NoLeases: !leases})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, set := range before { // hooks, before it runs
+		set(c)
 	}
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
