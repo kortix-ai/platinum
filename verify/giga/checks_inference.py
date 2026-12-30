@@ -19,6 +19,9 @@ runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
                                    completion answers 200 under the public id with a positive
                                    usage.cost, served by Morph (morph-ergo). One completion of at most
                                    256 output tokens: under $0.01 a run.
+  inference.ergo_fallback          with the run's org granted Ergo's second vendor (limits.org_overrides[org].inferenceErgoFallback,
+                                   put back after): a plain and a streamed completion answer under ergo-1.0. Where
+                                   Morph refuses this target's key, as Development's does, only the second vendor can answer.
 """
 import base64
 import contextlib
@@ -54,6 +57,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                 "auth": bool(self.headers.get("authorization"))}) + "\n")
         if not self.path.endswith("/chat/completions"):
             return self._json(404, {"error": {"message": "not found"}})
+        if "giga-424" in json.dumps(body.get("messages")):
+            return self._json(424, {"error": {"message": "a dependency of the box failed", "code": 424}})
         usage = {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}
         if body.get("stream"):
             self.send_response(200)
@@ -242,6 +247,11 @@ def _lifecycle(ctx, admin, org, before, mark, pid, base, box_log):
             c, b = _chat(ctx, pid)
             if c != 404:
                 raise Fail(f"ungranted org call {i + 1}/3 -> {c}: {str(b)[:160]} (a private model answers 404)")
+        # The box's own dependency failing (424) is an outage, never the caller's error: 503, retryable (KRTX-6358).
+        c, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {"model": pid, "messages": [{"role": "user", "content": "giga-424"}]},
+                          timeout=60, retry_503=False, headers=_as(admin))
+        if c != 503:
+            raise Fail(f"the box answered 424 and the caller got {c}: {str(b)[:160]} (wanted 503)")
         if _listed(ctx, pid):
             raise Fail(f"{pid} is listed in /v1/inference/models for an org that was never granted it")
         row = _listed(ctx, pid, _as(admin))
@@ -365,6 +375,43 @@ def ergo_served(ctx):
     if b.get("model") != ERGO or not isinstance(cost, (int, float)) or cost <= 0:
         raise Fail(f"{ERGO} completion answered model={b.get('model')!r} usage={b.get('usage')!r}")
     ctx.metric("ergo_cost_usd", cost)
+
+
+@check("inference.ergo_fallback", "inference", kind="correctness", cost="light")
+def ergo_fallback(ctx):
+    """With the org granted Ergo's second vendor, a plain and a streamed completion answer under ergo-1.0; the grant is put back.
+    A target with no vendor key refuses it by name instead."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target (meta.admin_key_file)")
+    code, me, _ = ctx.req("GET", "/v1/me")
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}: no orgId")
+    field = "inferenceErgoFallback"
+    old = (_config_value(ctx, admin, "limits.org_overrides") or {}).get(org, {}).get(field)
+    try:
+        _grant(ctx, admin, org, {"set": {field: True}})
+        time.sleep(SETTLE_S)
+        for stream in (False, True):
+            c, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+                "model": ERGO, "max_tokens": 256, "reasoning_effort": "low", "stream": stream,
+                "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False, raw=True)
+            text = (b or b"").decode("utf-8", "replace") if isinstance(b, bytes) else str(b)
+            if c == 402:
+                raise Skip(f"this target's org cannot pay for inference: {text[:200]}")
+            if c == 503 and "model_unavailable" in text:
+                if _listed(ctx, ERGO):
+                    raise Fail(f"{ERGO} is listed, and its completion -> 503 model_unavailable")
+                ctx.metric("ergo_known_without_vendor_key", 1)
+                return
+            if c != 200 or f'"model":"{ERGO}"' not in text:
+                raise Fail(f"{ERGO} with {field}, stream={stream} -> {c} {text[:300]}")
+            if stream and "[DONE]" not in text:
+                raise Fail(f"{ERGO} with {field}: the stream did not end with [DONE]: {text[-200:]}")
+    finally:
+        with ctx.cleanup_phase():
+            _grant(ctx, admin, org, {"set": {field: old}} if isinstance(old, bool) else {"unset": [field]})
 
 
 ABLITERATED = {

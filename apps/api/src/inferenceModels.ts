@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { cfgJson, cfgString } from './config';
+import { cfgJson, cfgString, inferenceErgoFallbackEnabled } from './config';
 
 // The models /v1/inference serves by name, and the upstream chain behind each.
 //
@@ -61,8 +61,14 @@ type ChainStep =
    * OpenCode Zen. Serves the public id unchanged, or `model` when set (a
    * private id Zen does not know, served by a model Zen does). Reports no cost.
    * `reasoningEffort` pins the effort sent upstream, as on Morph.
+   * `bedrockFields`: the model gets only the fields Bedrock takes (toBedrockChat).
+   * `limits`: a request over them is not sent to this step (api/inference.ts overLimit).
+   * `optIn`: used only for an org with inferenceErgoFallbackEnabled (config.ts).
    */
-  | { upstream: 'zen'; cost: TokenPrice; model?: string; reasoningEffort?: string }
+  | {
+    upstream: 'zen'; cost: TokenPrice; model?: string; reasoningEffort?: string;
+    bedrockFields?: true; limits?: { context: number; output: number }; optIn?: true;
+  }
   /** OpenRouter, confined to `pool`. Reports its own `usage.cost`. */
   | {
     upstream: 'openrouter';
@@ -168,8 +174,15 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   // replaced Kimi K3.1 Pro on 2026-12-02 (owner's call). Listed after DeepSeek:
   // Kortix up to v0.16.10 takes Platinum's first-listed model as its platform
   // default, and the default stays the cheap model.
-  // Morph alone serves it, as morph-ergo at $1 / $0.03 / $3 (Morph,
-  // 2026-12-02), sold above that. Amazon Bedrock (`bedrock` upstream, keys in
+  // Morph serves it, as morph-ergo at $1 / $0.03 / $3 (Morph, 2026-12-02), sold
+  // above that. Zen takes over when Morph fails, for the orgs granted it
+  // (flags.inference_ergo_fallback, off by default). Zen lists it at $1.10 /
+  // $0.033 / $3.30, cache writes $1.375, zero retention (opencode.ai/docs/zen,
+  // 2026-12-30), with a 1,048,576 context and 131,072 output (models.dev). Those
+  // are Bedrock US's prices to the cent, so Zen is taken to serve it from Bedrock
+  // and gets Bedrock's fields. Not yet called with a key: grant one org first
+  // (giga check inference.ergo_fallback).
+  // Amazon Bedrock direct (`bedrock` upstream, keys in
   // every lane) is wired but out of the chain until AWS raises the account's
   // Ergo token limit: Bedrock counts each request's max_tokens against it, and
   // 120 concurrent ~48k-token requests at max_tokens 131,072 got 36 429s
@@ -182,8 +195,14 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     vision: false,
     reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     price: price(1.5, 0.04, 3.75),
-    chain: [{ upstream: 'morph', model: 'morph-ergo', cost: price(1, 0.03, 3) }],
-    singleVendor: "Morph alone until Bedrock's Ergo token limit is raised (owner's call, 2026-12-03)",
+    chain: [
+      { upstream: 'morph', model: 'morph-ergo', cost: price(1, 0.03, 3) },
+      {
+        upstream: 'zen', model: 'amazon-ergo-1.0', cost: price(1.1, 0.033, 3.3, 1.375),
+        bedrockFields: true, limits: { context: 1_048_576, output: 131_072 }, optIn: true,
+      },
+    ],
+    singleVendor: 'Morph alone wherever flags.inference_ergo_fallback is off, the default (KRTX-6358)',
   },
   {
     id: 'glm-5.3-flash',
@@ -480,6 +499,21 @@ function toStrictChat(body: Record<string, any>): Record<string, unknown> {
 }
 
 /**
+ * A request body Bedrock accepts: OpenAI fields only, prior reasoning as
+ * `reasoning_content`, no `cache_control`. Bedrock answers 400 (and the router
+ * does not fail over on 400) to fields other vendors accept: an effort it lacks,
+ * top_k and the other non-OpenAI samplers, any nonzero frequency or presence
+ * penalty, and parallel_tool_calls without tools (2026-12-02).
+ */
+function toBedrockChat(body: Record<string, any>): Record<string, unknown> {
+  const out = toStrictChat(body);
+  if (out.reasoning_effort === 'none' || out.reasoning_effort === 'minimal') delete out.reasoning_effort;
+  for (const field of BEDROCK_REFUSED_FIELDS) delete out[field];
+  if (!Array.isArray(out.tools) || !out.tools.length) delete out.parallel_tool_calls;
+  return out;
+}
+
+/**
  * `upstream` is the label metrics and logs use: 'morph' | 'zen' | 'openrouter'
  * | 'self:<name>'. Internal only: no caller ever sees it.
  */
@@ -602,6 +636,10 @@ function affinity(session: string, name: string): number {
   return h >>> 0;
 }
 
+/** The model's vendor steps this org may use: an `optIn` step only with the grant ('' = no org: the flag alone). */
+export const vendorSteps = (model: InferenceModel, orgId: string): ChainStep[] =>
+  model.chain.filter((s) => s.upstream !== 'zen' || !s.optIn || inferenceErgoFallbackEnabled(orgId));
+
 /**
  * The order a request tries its upstreams in. "Fill first": our own GPUs with
  * a free slot on this node come first — so they run full whenever there is
@@ -609,13 +647,13 @@ function affinity(session: string, name: string): number {
  * landing on the same box, which keeps its prompt cache warm). A full box is
  * skipped and the request starts at the vendor chain. Every request keeps the
  * whole vendor chain behind it as fallback. With no own GPU configured the
- * order is exactly the model's chain.
+ * order is exactly the model's chain, less the steps `orgId` is not granted.
  */
-export function routeOrder(model: InferenceModel, session: string): ChainStep[] {
+export function routeOrder(model: InferenceModel, session: string, orgId = ''): ChainStep[] {
   const free = selfSteps(model.id)
     .filter((s) => load(stepLabel(s)).inFlight < s.capacity)
     .sort((a, b) => affinity(session, b.name) - affinity(session, a.name));
-  return [...free, ...model.chain];
+  return [...free, ...vendorSteps(model, orgId)];
 }
 
 /**
@@ -655,20 +693,10 @@ export function upstreamRequest(
       for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
       return { upstream: 'google', step, url, headers, body: out };
     }
-    case 'bedrock': {
-      // OpenAI fields only, prior reasoning as `reasoning_content`, no
-      // `cache_control`. Bedrock answers 400 (and the router does not fail
-      // over on 400) to fields other vendors accept: an effort it lacks,
-      // top_k and the other non-OpenAI samplers, any nonzero frequency or
-      // presence penalty, and parallel_tool_calls without tools (2026-12-02).
-      const out = toStrictChat({ ...body, model: step.model });
-      if (out.reasoning_effort === 'none' || out.reasoning_effort === 'minimal') delete out.reasoning_effort;
-      for (const field of BEDROCK_REFUSED_FIELDS) delete out[field];
-      if (!Array.isArray(out.tools) || !out.tools.length) delete out.parallel_tool_calls;
-      return { upstream: 'bedrock', step, url, headers, body: out };
-    }
+    case 'bedrock':
+      return { upstream: 'bedrock', step, url, headers, body: toBedrockChat({ ...body, model: step.model }) };
     case 'zen': {
-      const out = toStrictChat(step.model ? { ...body, model: step.model } : body);
+      const out = (step.bedrockFields ? toBedrockChat : toStrictChat)(step.model ? { ...body, model: step.model } : body);
       if (step.reasoningEffort) out.reasoning_effort = step.reasoningEffort;
       return {
         upstream: 'zen', step, url,
