@@ -2,7 +2,7 @@
 //
 // A host's agent registers metadata.vmBuildV when the host is set to build in VMs
 // (host-agent build_vm_room.go): 1 once a VM did a build's work there, 0 when it is set to
-// but cannot now. Each heartbeat says it again (api/hosts.ts).
+// but cannot now. A heartbeat says it again, and changes only a key that is there (api/hosts.ts).
 // From the first such host on, a region is switched: every build of it goes to a host
 // that can, and waits while there is none. It never goes back by itself, however long
 // those hosts are silent. Two steps of a person take a host out of the count:

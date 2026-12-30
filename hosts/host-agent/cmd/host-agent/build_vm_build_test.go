@@ -348,7 +348,7 @@ func (c *endsAfter) Err() error {
 	return nil
 }
 
-func TestACancelEndsACopy(t *testing.T) {
+func TestACancelEndsACopyAndAHash(t *testing.T) {
 	from, to := filepath.Join(t.TempDir(), "from"), filepath.Join(t.TempDir(), "to")
 	if err := newDisk(from, 100<<20); err != nil {
 		t.Fatal(err)
@@ -358,6 +358,9 @@ func TestACancelEndsACopy(t *testing.T) {
 	}
 	if st, err := os.Stat(to); err != nil || st.Size() >= 100<<20 {
 		t.Errorf("%v, %v", st, err)
+	}
+	if sum, err := fileSHA256(&endsAfter{context.Background(), 1}, from); err == nil {
+		t.Errorf("the hash went on to its end: %s", sum)
 	}
 	to += "-whole"
 	if err := copyFileTo(context.Background(), from, to, 0o600); err != nil {

@@ -3094,9 +3094,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // that has it (seedBaker.ts pageCacheRebakeStep).
       if (body.templatePageCacheV !== undefined) md.templatePageCacheV = body.templatePageCacheV;
       else if (body.volV !== undefined) delete md.templatePageCacheV;
-      // Falls to 0 when a VM fails there, and is never deleted here: without the key the
-      // region's builds would go to any host again.
-      if (body.vmBuildV !== undefined) md.vmBuildV = body.vmBuildV;
       if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
       // Absent (an older agent) leaves the last value alone; null clears it.
       if (body.guestInput !== undefined) {
@@ -3296,6 +3293,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           expr = sql`${expr} || ${JSON.stringify(changed)}::jsonb`;
         }
         upd.metadata = expr;
+      }
+      // Falls to 0 when a VM fails there. Only a register makes the key or takes it away
+      // (buildVmHosts.ts), and the row says which it was last: this beat may be of an agent
+      // whose successor has registered since the read above.
+      if (body.vmBuildV !== undefined && body.vmBuildV !== before.vmBuildV) {
+        upd.metadata = sql`${upd.metadata ?? sql`metadata`} || CASE WHEN jsonb_exists(metadata, 'vmBuildV')
+          THEN jsonb_build_object('vmBuildV', ${body.vmBuildV}::int) ELSE '{}'::jsonb END`;
       }
     } else {
       upd.metadata = sql`metadata - 'gpus'`; // a beat that lists no device (the block above drops it on every other)

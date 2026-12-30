@@ -89,6 +89,7 @@ func (r buildVMResult) good() bool { return r.OK && r.Error == "" }
 type buildVMSays struct {
 	Log   string `json:"log,omitempty"`
 	Moves bool   `json:"moves,omitempty"`
+	Ready bool   `json:"ready,omitempty"` // the guest has all it takes, and the build begins
 }
 
 // buildVMMaxTemplateMb is the largest template of a build with no cap of its own.
@@ -109,6 +110,7 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 	}
 	defer releaseBuildSlot()
 	if err := ensureGuestModulesForBuild(); err != nil {
+		buildVMChecked.ok.Store(false)
 		return err.Error(), err
 	}
 	if err := ensureBuildVMWorks(ctx); err != nil {
@@ -125,7 +127,9 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 	follow := followBuildVM(req.TemplateID)
 	defer follow.stop()
 	var said []byte
-	hostsOwn := true // nothing of the customer's had a part in it yet
+	// A failure now is the host's: until the guest says it is ready, but for the steps that
+	// wait for something else.
+	hostsOwn := true
 	err = runBuildVM(ctx, buildVMJob{
 		RootDiskGb: rootGb,
 		Disks: func(ctx context.Context, jail string) error {
@@ -150,7 +154,9 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 			hostsOwn = false
 			follow.step(nil)
 			buildSlotAt.Store(req.TemplateID, time.Now()) // its VM's start is not the build's work (acquireBuildSlot)
-			return req.forGuest(ctx)
+			b, err := req.forGuest(ctx)
+			hostsOwn = err == nil
+			return b, err
 		},
 		Log: follow.write,
 		Collect: func(ctx context.Context, jail string, result []byte) error {
@@ -159,7 +165,7 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 			return takeBuild(ctx, result, filepath.Join(jail, buildVMOut), rootfsPath)
 		},
 	})
-	if err != nil && hostsOwn && ctx.Err() == nil && !errors.Is(err, errBuildVMDiskFull) {
+	if err != nil && hostsOwn && !follow.isReady() && ctx.Err() == nil && !errors.Is(err, errBuildVMDiskFull) {
 		buildVMChecked.ok.Store(false) // keepBuildVMChecked, or the next build, looks again
 	}
 	switch {
@@ -308,6 +314,7 @@ type buildVMLog struct {
 	text  []byte // not sent yet
 	tail  []byte // the end of all of it
 	moves bool
+	ready bool // the guest was
 	// Of a step the host does itself: what it has done so far, and the most it had at an
 	// earlier look.
 	did  func() int64
@@ -375,6 +382,8 @@ func (l *buildVMLog) step(did func() int64) {
 	l.moves, l.did, l.most = true, did, 0
 }
 
+func (l *buildVMLog) isReady() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.ready }
+
 func (l *buildVMLog) stop() { close(l.done); <-l.sent }
 
 func (l *buildVMLog) logs() string {
@@ -404,6 +413,7 @@ func (l *buildVMLog) write(b []byte) {
 			continue // cut off, where output was dropped
 		}
 		l.moves = l.moves || said.Moves
+		l.ready = l.ready || said.Ready
 		l.text = lastBytes(append(l.text, said.Log...), buildVMMaxLine)
 		l.tail = lastBytes(append(l.tail, said.Log...), buildVMTail)
 	}

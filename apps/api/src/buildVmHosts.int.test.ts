@@ -142,5 +142,21 @@ dbTest('a heartbeat moves what the host can do, and one without it leaves the re
   expect(await beat({ volV: 1 })).toBe(vm);
   expect(await beat({ vmBuildV: 0 })).toBeNull();
   expect(await beat({ volV: 1 })).toBeNull();
+
+  // The last beat of an agent whose successor builds the usual way: it read the row before
+  // the register, and writes after it.
+  await pg!`UPDATE hosts SET metadata = metadata || '{"vmBuildV": 0}' WHERE id = ${vm}`;
+  let late!: Promise<string | null>;
+  await pg!.begin(async (tx) => {
+    await tx`UPDATE hosts SET metadata = metadata - 'vmBuildV' WHERE id = ${vm}`;
+    late = beat({ vmBuildV: 1 });
+    for (let waits = 0; !waits;) {
+      await Bun.sleep(10);
+      waits = Number((await pg!`SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%update "hosts"%' AND datname = current_database()`)[0]!.n);
+    }
+  });
+  await late;
+  const [row] = await pg!`SELECT jsonb_exists(metadata, 'vmBuildV') AS has FROM hosts WHERE id = ${vm}`;
+  expect(row!.has).toBe(false);
   expect(plain).not.toBe(vm);
 });

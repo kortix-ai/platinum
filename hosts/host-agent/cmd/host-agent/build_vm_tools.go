@@ -117,10 +117,7 @@ func ensureBuildTools(ctx context.Context) (string, error) {
 func buildToolsPath(ctx context.Context, dir string, files map[string]string) (string, error) {
 	all := sha256.New()
 	for _, name := range slices.Sorted(maps.Keys(files)) {
-		if ctx.Err() != nil {
-			return "", context.Cause(ctx)
-		}
-		sum, err := fileSHA256(files[name])
+		sum, err := fileSHA256(ctx, files[name])
 		if err != nil {
 			return "", fmt.Errorf("build tools: %w", err)
 		}
@@ -129,8 +126,8 @@ func buildToolsPath(ctx context.Context, dir string, files map[string]string) (s
 	return filepath.Join(dir, "build-tools-"+hex.EncodeToString(all.Sum(nil))[:16]+".sqfs"), nil
 }
 
-// copyFileTo copies a file until ctx ends. In parts, each of which the kernel copies, or
-// shares where the file system can.
+// copyFileTo copies a file until ctx ends. The kernel copies each part, or shares it where
+// the file system can.
 func copyFileTo(ctx context.Context, from, to string, mode os.FileMode) (err error) {
 	src, err := os.Open(from)
 	if err != nil {
@@ -142,6 +139,11 @@ func copyFileTo(ctx context.Context, from, to string, mode os.FileMode) (err err
 		return err
 	}
 	defer func() { err = errors.Join(err, dst.Close()) }()
+	return copyUntil(ctx, dst, src)
+}
+
+// copyUntil is io.Copy until ctx ends.
+func copyUntil(ctx context.Context, dst io.Writer, src io.Reader) error {
 	const part = 32 << 20
 	for {
 		if ctx.Err() != nil {
