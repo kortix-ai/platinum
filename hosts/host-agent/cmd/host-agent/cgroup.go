@@ -340,7 +340,7 @@ func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 	args := []string{
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
-		"--slice=pt-vms.slice",
+		"--slice=" + vmSliceOfUnit(unitName), // build_vm.go: a build VM's is the builds'
 		// Stopped only after the agent when the host goes down (stop order is
 		// the reverse of Before=): a hot-paused VM's memory is in it alone, and
 		// the agent spills it on its way out (hot_pause.go

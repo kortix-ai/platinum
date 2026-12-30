@@ -400,7 +400,7 @@ async function queryCustomDomainRoute(hostname: string, key: string): Promise<Ro
 async function readCustomDomainRoute(hostname: string): Promise<RouteRow | null> {
   // At most one verified or active row per hostname (app_custom_domains_verified_hostname_uniq), so one app.
   const rows = await readDomains((tx) => tx(ROUTES_BY_HOSTNAME, hostname));
-  return overVms(rows.map((r) => ({ ...appVisitOf(r), publicHost: hostname, customHost: hostname })));
+  return overVms(rows.map((r) => ({ ...appVisitOf(r), publicHost: hostname, customHost: hostname, ...(r.redirect_to ? { redirectTo: r.redirect_to as string } : {}) })));
 }
 
 /**
@@ -584,6 +584,8 @@ type RouteRow = {
   among?: number;
   /** Custom-domain routes: the hostname. Its sockets are held to it as well as to the app's rule. */
   customHost?: string;
+  /** Custom-domain routes: the app's other hostname its visitors are sent to. */
+  redirectTo?: string;
   /** App routes: the live release is a static site, served by this process (no VM, no edge). */
   staticSite?: StaticSiteRoute;
   // The host edge's published certificate for this CP's TLS leg (edgeTls.ts), if any.
@@ -642,14 +644,15 @@ export function forgetRoute(sbxId: string): void {
 /**
  * Apply a change to who may open an app, once it has committed: the next request
  * reads the app again (never a cached route, nor the answer of a lookup that
- * began before the change), and every open WebSocket to it is closed, since it
- * was let in under the old rule. How many were open.
+ * began before the change), and every open WebSocket to it is closed but those
+ * that `rule`, the app's from now on, let in: a visitor can come between the
+ * commit and this. How many were closed.
  *
  * This process only. A write goes through apps/accessChange.ts, which tells the others.
  */
-export function evictAppRoute(app: { id: string; slug: string }, reason: string): number {
+export function evictAppRoute(app: { id: string; slug: string }, reason: string, rule?: string): number {
   forgetAppRoute(app);
-  const sockets = [...liveAppSockets.get(app.id) ?? []];
+  const sockets = [...liveAppSockets.get(app.id) ?? []].filter((ws) => rule === undefined || ws.data.appRule !== rule);
   for (const ws of sockets) closeForGrant(ws, reason);
   return sockets.length;
 }
@@ -976,6 +979,14 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
   return { payload, sig: toB64u(sig) };
 }
 
+/**
+ * To the same address on another domain of the app. A browser may keep a 308 for ever, and the domain it names can be
+ * removed: this one is not to be kept, so that whoever comes next is told what is true then. A WebSocket is not sent on,
+ * as no client follows: it reaches the app by either domain (resolveUpgrade).
+ */
+const sendOn = (hostname: string, at: URL): Response =>
+  new Response(null, { status: 308, headers: { location: `https://${hostname}${at.pathname}${at.search}`, 'cache-control': 'no-store' } });
+
 function notFound(reason: string, status = 404, message = 'This sandbox URL is not active.'): Response {
   return new Response(`<!doctype html><meta charset=utf-8><title>${status}</title>
 <body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
@@ -1076,6 +1087,8 @@ export type SandboxProxyWSData = {
   appRule?: string;
   /** The custom domain it came in by, if it did. Closed too once that no longer serves this app (evictCustomDomainRoute, rejudgeAppSockets). */
   customHost?: string;
+  /** App hosts: the address it came in by, which is asked again when the app changes before it is open (judgeAgain). */
+  appHost?: AppTarget;
   /**
    * The upgrade said it is plumbing (isPlumbing: the ptxp link's /link, /ports
    * and /mux), so neither it nor any frame on it resets the idle clock
@@ -1361,8 +1374,8 @@ async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Vis
 
   // What the socket was let in on, so a later unexpose, rotate or revoke can end
   // it (rejudgeProxySockets). A private port's token passed privatePortVerdict above.
-  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq' | 'appId' | 'appRule' | 'customHost'> = {};
-  if (route.appAccess) grant = { appId: route.appAccess.appId, appRule: accessRule(route.appAccess), customHost: route.customHost, judgedSeq };
+  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq' | 'appId' | 'appRule' | 'customHost' | 'appHost'> = {};
+  if (route.appAccess) grant = { appId: route.appAccess.appId, appRule: accessRule(route.appAccess), customHost: route.customHost, appHost: appHost!, judgedSeq };
   else if (!appHost) {
     const isPublic = route.exposures[String(parsed!.port)]?.public === true;
     const token = isPublic ? null : extractPreviewToken(req.headers, url);
@@ -1415,11 +1428,13 @@ const liveProxySockets = new Map<string, Set<ProxySocket>>();
 /** Every open socket to an app host, by app: closed when the app's access changes (evictAppRoute, rejudgeAppSockets). */
 const liveAppSockets = new Map<string, Set<ProxySocket>>();
 const DOMAIN_GONE = 'this domain no longer serves this app';
+/** Its VM was given up. On a host that is cut off from here it can run on, with nobody but this visitor. */
+const VM_GONE = 'the app runs elsewhere now';
 const socketsOn = (hostname: string): ProxySocket[] => [...liveAppSockets.values()].flatMap((set) => [...set].filter((ws) => ws.data.customHost === hostname));
 
 /**
  * How often this process judges its open app sockets again, so a change made by
- * another control plane closes them even when nothing told this one. One query
+ * another control plane closes them even when nothing told this one. Two queries
  * by primary key for all of them, and none while no app socket is open.
  */
 export const APP_ACCESS_SWEEP = { everyMs: 5_000 };
@@ -1441,26 +1456,29 @@ function scheduleAppSweep(): void {
   appSweep.unref?.();
 }
 
-/** Close this process's open sockets to these apps whose rule is no longer the app's, or whose custom domain is not. How many were closed. */
+/** Close this process's open sockets to these apps whose rule is no longer the app's, whose custom domain is not, or whose VM was deleted. How many were closed. */
 async function rejudgeAppSockets(appIds: string[]): Promise<number> {
   // Those open now: one that opens while the apps are read may know a newer rule than the read.
   const sockets = appIds.flatMap((id) => [...liveAppSockets.get(id) ?? []]);
   if (sockets.length === 0) return 0;
   // The control pool, which a request flood cannot starve. Some suites stub db/client without it.
   const q = (dbClient as { sqlControl?: typeof sql }).sqlControl ?? sql;
-  const rows = await q`
+  const [rows, vms] = await Promise.all([q`
     SELECT a.id AS app_id, a.access_mode, a.access_secret_enc,
            ARRAY(SELECT cd.hostname FROM app_custom_domains cd WHERE cd.app_id = a.id AND cd.status IN ('verified', 'active')) AS domains
-      FROM apps a WHERE a.id = ANY(${appIds}::text[]) AND a.deleted_at IS NULL` as any[];
+      FROM apps a WHERE a.id = ANY(${appIds}::text[]) AND a.deleted_at IS NULL`,
+  q`SELECT id FROM sandboxes WHERE id = ANY(${[...new Set(sockets.map((ws) => ws.data.sbxId))]}::text[]) AND deleted_at IS NULL`]) as [any[], any[]];
+  const there = new Set(vms.map((r) => r.id as string));
   const now = new Map(rows.map((r) => [r.app_id as string, { rule: accessRule(appAccessOf(r)), domains: r.domains as string[] }]));
   let n = 0;
   for (const ws of sockets) {
     const { appId, appRule, customHost } = ws.data;
     if (!liveAppSockets.get(appId!)?.has(ws)) continue;
     const app = now.get(appId!);
-    const gone = !app ? APP_DELETED : app.rule !== appRule ? APP_ACCESS_CHANGED : customHost !== undefined && (!app.domains.includes(customHost) || !customDomainOf(customHost)) ? DOMAIN_GONE : null; // or it became a name of ours
+    const gone = !app ? APP_DELETED : app.rule !== appRule ? APP_ACCESS_CHANGED : customHost !== undefined && (!app.domains.includes(customHost) || !customDomainOf(customHost)) ? DOMAIN_GONE // or it became a name of ours
+      : !there.has(ws.data.sbxId) ? VM_GONE : null;
     if (gone === null) continue;
-    closeForGrant(ws, gone);
+    closeForGrant(ws, gone, gone === VM_GONE ? 1001 : undefined);
     n++;
   }
   return n;
@@ -1480,6 +1498,22 @@ function closeForGrant(ws: ProxySocket, reason: string, code = 1008): void {
   try { ws.close(code, reason); } catch {}
 }
 
+/**
+ * The app changed while the edge was dialled for this socket. That alone ends none: it may have been renamed, or another
+ * VM serves it now, and the news of a new rule can come after a visitor whom that rule let in. So its address is asked
+ * again, as for a new visitor: the same app under the same rule, and it counts as judged now. Whatever else comes of it,
+ * an app that cannot be read included, it is closed as it opens (trackProxySocket).
+ */
+async function judgeAgain(d: SandboxProxyWSData): Promise<void> {
+  if (d.appId === undefined || d.appHost === undefined || d.judgedSeq === undefined) return;
+  for (let again = 3; again && forgottenSince(d.appId, d.judgedSeq); again--) {
+    const seq = routeReadSeq();
+    const now = (await lookupAppTarget(d.appHost).catch(() => null))?.appAccess;
+    if (now?.appId !== d.appId || accessRule(now) !== d.appRule) return;
+    d.judgedSeq = seq;
+  }
+}
+
 function trackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
   if (d.appId !== undefined) {
@@ -1487,8 +1521,8 @@ function trackProxySocket(ws: ProxySocket): void {
     if (!open) liveAppSockets.set(d.appId, open = new Set());
     open.add(ws);
     scheduleAppSweep();
-    // The access changed after this socket was judged and before it opened: close
-    // it as the open ones were, once this open has attached its edge leg.
+    // The app changed after this socket was judged, and it may be the access (judgeAgain):
+    // close it as the open ones were, once this open has attached its edge leg.
     if (d.judgedSeq !== undefined && forgottenSince(d.appId, d.judgedSeq)) {
       queueMicrotask(() => { if (liveAppSockets.get(d.appId!)?.has(ws)) closeForGrant(ws, APP_ACCESS_CHANGED); });
     } else if (d.judgedSeq !== undefined && d.customHost !== undefined && forgottenSince(customKey(d.customHost), d.judgedSeq)) {
@@ -1717,6 +1751,7 @@ export async function prepareSandboxProxyUpstream(data: SandboxProxyWSData, sign
     const prepared = await prepareGuestWebSocket(edgeTarget(data), edgeLegLimits(), edgeLegOpts(data), signal);
     data.prepared = prepared;
     data.meterFinish = finish;
+    await judgeAgain(data);
     return { ok: true, protocol: prepared.protocol };
   } catch (e: any) {
     finish(false);
@@ -2037,6 +2072,8 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
     return tried.answer();
   }
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
+  // Before the app's gate, which the visitor meets where they are sent. No VM is woken for it, and it is no visit.
+  if (route.redirectTo)   return sendOn(route.redirectTo, url);
   // An app's own gate (apps/access.ts), before the route is signed or the host
   // dialled: a visitor turned away here never reaches, wakes or bills the app.
   const access = await checkAppAccess(req, route.appAccess, url);

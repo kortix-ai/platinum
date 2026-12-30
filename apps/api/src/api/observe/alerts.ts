@@ -23,7 +23,7 @@ const Level = z.strictObject({ ...Lasting, threshold: z.number().min(1).max(100)
 const CHANGE = {
   app_down: z.strictObject(Lasting).partial(),
   deploy_failed: z.strictObject(Common).partial(),
-  cpu: Level, disk: Level,
+  cpu: Level, memory: Level, disk: Level,
 } satisfies Record<AppAlertKind, z.ZodType>;
 
 const eventView = (e: typeof appAlertEvents.$inferSelect) => ({

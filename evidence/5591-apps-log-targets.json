@@ -1,0 +1,175 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-log-targets",
+  "pr": 5591,
+  "commit": "591d4cd74bd11d8eab026a9283fb9d69c6246c9a",
+  "claim": "The log lines of apps are sent to an HTTPS address of the organization, with the API, the command line and both SDKs.",
+  "metrics": [
+    {
+      "name": "log targets an organization can have",
+      "unit": "targets",
+      "before": 0,
+      "after": 3,
+      "n": 6,
+      "where": "local",
+      "source": "Measured in #5374 on the head it had then: 6 creates at the same moment in apps/api/src/api/appLogTargets.int.test.ts: 3 answered 201 and 3 answered 409"
+    },
+    {
+      "name": "CPU of the sender at the most lines one box reads (4 MiB a second) and 12 targets",
+      "unit": "% of a core",
+      "before": 1.3,
+      "after": 22.4,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5374 on the head it had then: 15 s of made-up lines of 4 organizations into apps/api/src/telemetry/logExport.ts, with receivers that answer after 100 ms; before: the same with no target. 406404 lines sent, 0 dropped"
+    },
+    {
+      "name": "pt app log-target commands that did what they say",
+      "unit": "commands",
+      "before": 0,
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "Measured in #5411 on the head it had then: cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_log_target, run 20261228T195251-d96b35: an add with a token on the command line that is refused, an add from a pipe, ls, a set without the headers that is refused, a set, rm, and rm of what is gone; before: the parent branch's CLI has no pt app log-target"
+    },
+    {
+      "name": "calls on log targets that did what they say",
+      "unit": "calls",
+      "before": 0,
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "Measured in #5412 on the head it had then: cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_log_targets, run 20261228T200437-0bd396: a create with an app's own address that is refused, a create, an update to a new address without the headers that is refused, an update, a list, a delete, a list after it; before: the parent branch's SDK has no apps.logTargets"
+    },
+    {
+      "name": "live steps with the Python SDK: a log target made, changed, listed, deleted and refused, sync and async together",
+      "unit": "steps",
+      "before": 0,
+      "after": 14,
+      "n": 14,
+      "where": "local",
+      "source": "Measured in #5415 on the head it had then: cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py_log_targets, run 20261228T202652-698a1e: apps_sdk_py_log_targets_sync_steps and apps_sdk_py_log_targets_async_steps; before: the parent commit has no log_targets, run 20261228T202744-64eeb8"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_log_targets.py::apps.log_targets",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.log_targets",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a control plane of the parent branch: GET /v1/apps/log-targets -> HTTP 404: app not found"
+    },
+    {
+      "id": "apps/api/src/api/appLogTargets.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/appLogTargets.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the line in apps/remove.ts that takes the targets of an app away with it: 11 pass, 2 fail, and the deleted app's target is still listed"
+    },
+    {
+      "id": "apps/api/src/telemetry/logs.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/telemetry/logs.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_apps_log_targets_cli.py::apps.cli_log_target",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_log_target",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of the parent branch at 24416213e: unknown command \"log-target\", run 20261228T195159-b14da2"
+    },
+    {
+      "id": "packages/cli/test/app-log-target.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-log-target.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of the parent branch at 24416213e: 0 of 7 pass, there is no such command"
+    },
+    {
+      "id": "verify/giga/checks_apps_log_targets_sdk.py::apps.sdk_ts_log_targets",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_log_targets",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/sdk-ts/src of the parent branch at 24416213e the check fails, there is no apps.logTargets, run 20261228T200529-e58a57"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-log-targets.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-log-targets.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/sdk-ts/src of the parent branch at 24416213e: 0 of 3 pass, undefined is not an object (evaluating 'list.pt.apps.logTargets.list')"
+    },
+    {
+      "id": "verify/giga/checks_apps_sdk_py.py::apps.sdk_py_log_targets",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py_log_targets",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/sdk-py/platinum of the parent at 992cdb1d9 it stops after the app is made: 0 of 7 steps, run 20261228T202744-64eeb8"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_apps.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest tests/test_apps.py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/sdk-py/platinum of the parent at 992cdb1d9: 41 fail and 247 pass; with this 288 pass"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "591d4cd74bd11d8eab026a9283fb9d69c6246c9a",
+      "result": "pass",
+      "detail": "4 of 4 live checks passed on a control plane of this commit with Postgres and a stand-in for the VM host: apps.log_targets, apps.cli_log_target, apps.sdk_ts_log_targets, apps.sdk_py_log_targets.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.log_targets,apps.cli_log_target,apps.sdk_ts_log_targets,apps.sdk_py_log_targets"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a request to a receiver on the public internet, and a log service with a real account",
+      "why": "every receiver of the tests is on the same machine, where a target may not be; the check of addresses is tested by itself in telemetry/logExport.test.ts and net/publicEgress.test.ts"
+    },
+    {
+      "what": "dynamic test of a line that arrives, on the lane",
+      "why": "apps and sandboxes here cannot receive logs yet, so the lane would need a receiver outside the platform; the live check covers setting, refusing, changing and deleting"
+    },
+    {
+      "what": "pt app log-target test against a receiver",
+      "why": "the live check sends nothing to the internet, and an app or a sandbox here cannot receive logs yet; packages/cli/test/app-log-target.test.ts has it with a stand-in for the API, and the API's own test sends a real line"
+    },
+    {
+      "what": "the packed npm release of the CLI",
+      "why": "the check runs the CLI from its source; the release workflow builds and publishes it"
+    },
+    {
+      "what": "logTargets.test against a receiver",
+      "why": "the live check sends nothing to the internet, and an app or a sandbox here cannot receive logs yet; packages/sdk-ts/test/apps-log-targets.test.ts has it with a stand-in for the API, and the API's own test sends a real line"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "log_targets.test against a receiver",
+      "why": "the live check sends nothing to the internet, and an app or a sandbox here cannot receive logs yet; packages/sdk-py/tests/test_apps.py has it with a stand-in for the API, and the API's own test sends a real line"
+    },
+    {
+      "what": "the published Python package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert the commits from the last one on. The tables can stay."
+}

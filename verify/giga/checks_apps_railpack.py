@@ -27,17 +27,22 @@ NODE = {"package.json": '{"name":"f","version":"1.0.0","engines":{"node":"22.x"}
         "index.js": 'require("http").createServer((_, r) => r.end(`railpack-fixture folder ${process.version}\\n`)).listen(process.env.PORT)'}
 
 
-def _need_railpack(ctx):
+def need_hosts(ctx, key, name, does):
+    """Skip unless a ready general host's agent says of itself, with metadata.`key`, what `does` names."""
     code, rows, _ = ctx.req("GET", "/v1/admin/hosts", timeout=30, headers={"Authorization": f"Bearer {_operator_key(ctx)}"})
     if code != 200 or not isinstance(rows, list):
         raise Fail(f"GET /v1/admin/hosts -> {code}: {str(rows)[:160]}")
     ready = [h for h in rows if h.get("state") == "ready" and h.get("pool") in (None, "", "general")
              and str((h.get("metadata") or {}).get("cordoned", "")) != "true"]
-    able = [h for h in ready if (h.get("metadata") or {}).get("railpackV")]
+    able = [h for h in ready if (h.get("metadata") or {}).get(key)]
     ctx.metric("hosts_ready", len(ready))
-    ctx.metric("hosts_with_railpack", len(able))
+    ctx.metric(f"hosts_with_{name}", len(able))
     if not able:
-        raise Skip(f"none of the {len(ready)} ready hosts builds with Railpack (metadata.railpackV): not rolled, or not set up for it")
+        raise Skip(f"none of the {len(ready)} ready hosts {does} (metadata.{key}): not rolled, or not set up for it")
+
+
+def _need_railpack(ctx):
+    need_hosts(ctx, "railpackV", "railpack", "builds with Railpack")
 
 
 def _repo(name):

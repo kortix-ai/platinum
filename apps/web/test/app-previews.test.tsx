@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import type { ReactNode } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
-import { previewsBlocked, previewsMove, previewState, pullCost, pullNumber, pullUrl, type Previews, type PullRequest } from '../lib/appPreviews';
+import { previewsBlocked, previewsMove, previewState, previewUrls, pullCost, pullNumber, pullUrl, type Previews, type PullRequest } from '../lib/appPreviews';
 import { appTabs, type App, type AppTab } from '../lib/apps';
 import { mount, type Page } from './apps-rig';
 
@@ -105,6 +105,12 @@ test('a pull request is deployed by its number or from its row, and stands in li
     await press(/^Deploy #7$/);
     assert.deepEqual([sent, toasts], [['POST /v1/apps/app_1/previews/7/deploy'], ['error: the pull request is closed']]);
   }, { answer: async () => { throw { body: { error: 'the pull request is closed' } }; } });
+});
+
+test('a preview answers on the extra port it was deployed with, whatever that of its app is called now', () => {
+  const port_urls = { admin: 'https://shop-pr-5--admin.apps.test/' }, urls = (status: string, preview: object) => previewUrls(pull(5, status, {}, preview));
+  assert.deepEqual([urls('live', { port_urls }), urls('building', { port_urls }), urls('live', { port_urls: {} }), urls('live', {})], [[['admin', port_urls.admin]], [], [], []]);
+  assert.deepEqual(previewUrls(pull(5, null)), []);
 });
 
 test('while GitHub does not let the App in, the list says so and deploys nothing', async () => {
