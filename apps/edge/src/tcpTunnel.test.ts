@@ -2,7 +2,9 @@
 // tunnel, the exact PROXY v1 bytes a guest receives, and that a client's last
 // bytes reach a slow guest before the guest socket ends.
 import { test, expect, afterEach, describe } from 'bun:test';
+import { ENDING_MAX_EACH, endsWaiting } from './endSocket';
 import { isTcpExposure, isTcpTunnelRequest, makeTcpClaimVerifier, prepareTcpTunnel, proxyV1Line, signProxyClaim, signTcpClaim, trustedProxyV1Line, PROXY_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
+import { ciReceiveBuffer } from './receiveBuffer.fixture';
 import type { ClientSocket } from './wsProxy';
 
 const cleanups: Array<() => void> = [];
@@ -32,11 +34,12 @@ test('a guest that is not listening rejects before the edge would answer 101', a
   await expect(prepareTcpTunnel({ hostname: '127.0.0.1', port })).rejects.toThrow(/guest refused/);
 });
 
-test('the PROXY line comes first, then client bytes, and a client close still delivers its tail to a slow guest', async () => {
+// Local connections have the CI machines' receive buffer here, so that the 4 MiB are not simply with the guest's kernel already.
+test('the PROXY line comes first, then client bytes, and a client close still delivers its tail to a slow guest that answers', async () => {
   const chunks: Uint8Array[] = []; let ended = false;
   const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: {
-    open(s) { s.pause(); setTimeout(() => s.resume(), 500); },
-    data(_s, b) { chunks.push(b.slice()); },
+    open(s) { ciReceiveBuffer(s); s.pause(); setTimeout(() => s.resume(), 500); },
+    data(s, b) { chunks.push(b.slice()); s.write('ok'); },
     close() { ended = true; },
   } });
   cleanups.push(() => guest.stop(true));
@@ -52,6 +55,15 @@ test('the PROXY line comes first, then client bytes, and a client close still de
   expect(got.byteLength).toBe(38 + body.byteLength);
   expect(Bun.hash(got.subarray(38))).toBe(Bun.hash(body));
   expect(ended).toBe(true);
+  for (let i = 0; i < 40 && endsWaiting(); i++) await Bun.sleep(25);
+  expect(endsWaiting()).toBe(0);   // the guest has closed, so nothing waits for it any more
+});
+
+test.skipIf(process.platform !== 'linux')('tunnels to two ports of a sandbox share its places among those that wait for their end', async () => {
+  const quiet = [0, 1].map(() => Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { data() {}, end() {} } }));
+  cleanups.push(...quiet.map((l) => () => l.stop(true)));
+  await Promise.all(Array.from({ length: ENDING_MAX_EACH + 20 }, async (_, i) => (await prepareTcpTunnel({ hostname: '127.0.0.1', port: quiet[i % 2]!.port }, { sandboxKey: 'two-ports' })).close(1000, 'client closed')));
+  expect(endsWaiting()).toBe(ENDING_MAX_EACH);
 });
 
 // ── LM2: only the CP may name the client ─────────────────────────────────────
@@ -264,14 +276,12 @@ test('a client that leaves a guest that never reads: the guest leg is cut after 
     const ws: any = { data: {}, send() { return 1; }, close() {} };
     prepared.attach(ws);
     const chunk = new Uint8Array(1 << 20);
-    for (let i = 0; i < 48 && budget.diagnostics().heldBytes === 0; i++) { ws.data.upstream.send(chunk); await Bun.sleep(1); }
-    expect(budget.diagnostics().heldBytes).toBeGreaterThan(0);   // the guest's kernel buffers are full; the rest is queued
+    for (let i = 0; i < 48 && budget.diagnostics().heldBytes < 12 << 20; i++) { ws.data.upstream.send(chunk); await Bun.sleep(1); }
+    expect(budget.diagnostics().heldBytes).toBeGreaterThanOrEqual(12 << 20);   // the kernels are full, and this is more than they can still take
     const leftAt = Date.now();
     prepared.close();   // the client left (wsProxy close)
-    // Whether the guest leg is still open inside the window depends on the
-    // platform (an empty edge queue ends it at once; Linux then closes sooner
-    // than macOS); the tail a reading guest still takes is the slow-guest test
-    // above. What this pins: it is gone by the linger, and its charge with it.
+    // The tail a reading guest still takes is the slow-guest test above. What
+    // this pins: the leg is gone by the linger, and its charge with it.
     for (let i = 0; i < 100 && !(edgeGuestClosedAt && budget.diagnostics().heldBytes === 0); i++) await Bun.sleep(20);
     expect(budget.diagnostics().heldBytes).toBe(0);
     expect(edgeGuestClosedAt).toBeGreaterThan(0);

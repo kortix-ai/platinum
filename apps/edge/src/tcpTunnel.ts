@@ -6,6 +6,8 @@
 // It plugs into the WebSocket proxy as a PreparedWsProxy (wsProxy.ts): the guest
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
+import type { Socket } from 'bun';
+import { endAfterDelivery, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import type { WsBudget } from './wsBudget';
 
@@ -16,7 +18,8 @@ import type { WsBudget } from './wsBudget';
 const MAX_QUEUED = 16 * 1024 * 1024;
 
 /** After the client leaves, how long the guest gets to read what is still
- *  queued for it and close; then its socket is cut and the charge released.
+ *  queued for it here; then its socket is cut and the charge released. What
+ *  the kernel has taken is no longer ours: endSocket.ts waits for that.
  *  The same window as guestWebSocket.ts GUEST_WS_CLOSE_LINGER_MS. */
 export const TCP_TUNNEL_CLOSE_LINGER_MS = 5_000;
 
@@ -244,7 +247,10 @@ export function prepareTcpTunnel(
   const early: Uint8Array[] = [];
   let earlyBytes = 0;
   let guestPaused = false;
+  // Set once the client has left, `guestEnd` once the guest was given everything as well.
   let linger: ReturnType<typeof setTimeout> | undefined;
+  let guestEnd: Ending | undefined;
+  const finish = (guest: Socket<GuestState>) => { clearTimeout(linger); guestEnd ??= endAfterDelivery(guest, sandboxKey, `guest ${target.hostname}:${target.port}`, { stallMs: opts.closeLingerMs }); };
 
   const endClient = (code: number, reason: string) => {
     if (client) { try { client.close(code, reason); } catch {} }
@@ -274,7 +280,7 @@ export function prepareTcpTunnel(
                 try { guest.terminate(); } catch {}
               }, opts.closeLingerMs ?? TCP_TUNNEL_CLOSE_LINGER_MS);
             }
-            if (guest.data.queue.length === 0) guest.end(); else guest.data.ending = true;
+            if (guest.data.queue.length === 0) finish(guest); else guest.data.ending = true;
           };
           const writeToGuest = (bytes: Uint8Array) => {
             const st = guest.data;
@@ -312,6 +318,7 @@ export function prepareTcpTunnel(
           });
         },
         data(guest, bytes) {
+          if (linger) { guestEnd?.drop(bytes); return; }
           if (!client) {
             if (earlyBytes + bytes.byteLength > MAX_QUEUED) { guest.end(); return; }
             early.push(bytes.slice()); earlyBytes += bytes.byteLength;
@@ -328,9 +335,10 @@ export function prepareTcpTunnel(
             if (n < head.byteLength) { const w = Math.max(n, 0); st.queue[0] = head.subarray(w); st.queued -= w; uncharge(w); return; }
             st.queue.shift(); st.queued -= head.byteLength; uncharge(head.byteLength);
           }
-          if (st.ending) guest.end();
+          if (st.ending) finish(guest);
         },
         close(guest) {
+          guestEnd?.closed();
           if (linger) clearTimeout(linger);
           guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed');
         },
