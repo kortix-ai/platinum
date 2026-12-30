@@ -377,32 +377,36 @@ func (s *sameTime) since() (out [places]int) {
 // one, but for what may go with a lock that is gone. told: the open file
 // whose program was told that all is saved.
 func (s *sameTime) check(who string, b []byte, least [places]int, told *handle) {
+	if bad := s.wrong(b, least, told); bad != "" {
+		s.fail("%s: %s", who, bad)
+	}
+}
+
+// wrong is what check finds, "" for nothing.
+func (s *sameTime) wrong(b []byte, least [places]int, told *handle) string {
 	if int64(len(b)) != marks[places] {
-		s.fail("%s: %d bytes, want %d", who, len(b), marks[places])
-		return
+		return fmt.Sprintf("%d bytes, want %d", len(b), marks[places])
 	}
 	s.mu.Lock()
-	wrote, known := s.wrote, s.known
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 	for p := range places {
-		part := b[marks[p]:marks[p+1]]
+		part, wrote := b[marks[p]:marks[p+1]], s.wrote[p]
 		if bytes.Count(part, part[:1]) != len(part) {
-			s.fail("%s: place %d has parts of two writes", who, p)
-			return
+			return fmt.Sprintf("place %d has parts of two writes", p)
 		}
-		at := 1 + slices.IndexFunc(wrote[p], func(w wroteOne) bool { return w.v == part[0] })
+		at := 1 + slices.IndexFunc(wrote, func(w wroteOne) bool { return w.v == part[0] })
 		if at >= least[p] && (part[0] == 0 || at > 0) {
 			continue
 		}
-		goes := at >= known[p] && (at > 0 || part[0] == 0) && least[p] > 0
-		if last := wrote[p][max(least[p]-1, 0)]; !last.mayGo() || last.by == told {
-			goes = goes && slices.ContainsFunc(wrote[p][least[p]:], wroteOne.mayGo)
+		goes := at >= s.known[p] && (at > 0 || part[0] == 0) && least[p] > 0
+		if last := wrote[max(least[p]-1, 0)]; !last.mayGo() || last.by == told {
+			goes = goes && slices.ContainsFunc(wrote[least[p]:], wroteOne.mayGo)
 		}
 		if !goes {
-			s.fail("%s: place %d has %d; written there were %v, and %d of them before", who, p, part[0], values(wrote[p]), least[p])
-			return
+			return fmt.Sprintf("place %d has %d; written there were %v, and %d of them before", p, part[0], values(wrote), least[p])
 		}
 	}
+	return ""
 }
 
 func values(ws []wroteOne) (vs []byte) {
