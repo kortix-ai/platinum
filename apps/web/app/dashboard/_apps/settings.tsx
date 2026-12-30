@@ -1,6 +1,6 @@
 'use client';
 
-// An app's settings: source, runtime, start and release commands, volumes, sleep when idle, who can open it, auto-deploy, the push webhook,
+// An app's settings: source, runtime, extra port, start and release commands, volumes, sleep when idle, who can open it, auto-deploy, the push webhook,
 // delete. Edits wait for Save, and the bar says whether saving redeploys.
 
 import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
@@ -11,7 +11,7 @@ import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, pathLines, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, pathLines, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, extraPortProblem, portForm, portNameProblem, portsValue, portUrl, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type PortForm, type VolumeRow,
 } from '@/lib/apps';
 import { API_ORIGIN } from '@/lib/site';
 import { Ago, Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
@@ -21,10 +21,10 @@ import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string;
   /** How many VMs run it. None from an API that does not say. */
   vms?: string };
-export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; watch: string; start: string; release: string };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; watch: string; extra: PortForm; start: string; release: string };
 
 export const draftOf = (a: App): SettingsDraft => ({
-  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), watch: (a.watch_paths ?? []).join('\n'), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd),
+  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), watch: (a.watch_paths ?? []).join('\n'), extra: portForm(a.ports), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd),
   run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas) },
 });
 
@@ -37,6 +37,7 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   num('port', 'port'); num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
   if (d.run.health.trim() !== was.run.health) body.health_path = healthPath(d.run.health);
   if (d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
+  if (a.ports !== undefined && JSON.stringify(d.extra) !== JSON.stringify(was.extra)) body.ports = portsValue(d.extra);
   if (a.volumes !== undefined && volumesChanged(d.volumes, was.volumes)) body.volumes = volumesValue(d.volumes);
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
   if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = cmdWords(d.release);
@@ -68,7 +69,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || (hasVm && app.ports !== undefined ? extraPortProblem(d.extra, d.run.port, app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
@@ -110,6 +111,8 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       {app.deploy_hook !== undefined && <DeployHook app={app} change={send} />}
       {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} usual={usualSize(app)} onChange={(p) => change({ run: { ...d.run, ...p } })} />
         {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
+      {hasVm && app.ports !== undefined && <section><h2 className="ap-h">Extra port</h2>
+        <PortFields app={app} value={d.extra} onChange={(extra) => change({ extra })} /></section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
       {hasVm && app.release_cmd !== undefined && <CommandField label="Release command" value={d.release} placeholder="npm run migrate" onChange={(release) => change({ release })} />}
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
@@ -132,6 +135,21 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
 export function Fields({ busy, children }: { busy: boolean; children: ReactNode }) {
   const stop = busy ? (e: SyntheticEvent) => { e.preventDefault(); e.stopPropagation(); } : undefined;
   return <div className="ap-fields" inert={busy} onClickCapture={stop} onChangeCapture={stop} onKeyDownCapture={stop}>{children}</div>;
+}
+
+/** Another port the app answers on, at an address of its own. */
+export function PortFields({ app, value, onChange }: { app: App; value: PortForm; onChange: (v: PortForm) => void }) {
+  const bad = portNameProblem(value.name, app.slug), url = bad ? '' : portUrl(app, value.name);
+  return (
+    <>
+      <div className="ap-two ap-two-even">
+        <Field label="Name" error={bad ?? undefined}><Input value={value.name} placeholder="admin" spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ ...value, name: e.target.value.trim().toLowerCase() })} /></Field>
+        <Field label="Port"><Input value={value.port} placeholder="9000" inputMode="numeric" onChange={(e) => onChange({ ...value, port: e.target.value.replace(/\D/g, '') })} /></Field>
+      </div>
+      {url && <div className="ap-header"><code>{url}</code><Copy value={url} what="Address" /></div>}
+      {url && <p className="ap-sub" role="status">Whoever can open the app can open this address too.</p>}
+    </>
+  );
 }
 
 const CommandField = ({ label, value, placeholder, onChange }: { label: string; value: string; placeholder: string; onChange: (v: string) => void }) => (

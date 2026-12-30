@@ -582,8 +582,26 @@ test('an app without a size shows the one it gets, marked as the default, and on
   assert.deepEqual(await seen({}), ['Default', 'Default', '', 'Default']);
 });
 
+test('the extra port is saved from Settings with its address in sight, and is not there with an API that has none', async () => {
+  let app: App = { ...APP }; const sent: any[] = [], heads = (node: any) => [...node.querySelectorAll('.ap-form h2')].map((h: any) => h.textContent);
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node }) => assert.ok(!heads(node).includes('Extra port')));
+  app = { ...APP, ports: {}, port_urls: {} };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text }) => {
+    assert.ok(heads(node).includes('Extra port')); assert.ok(!text().includes('shop--'));
+    const [name, port] = node.querySelectorAll('input[placeholder="admin"], input[placeholder="9000"]');
+    const fill = (box: any, value: string) => act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), 'value')!.set!.call(box, value); box.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await fill(name, 'admin'); await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /Enter the extra port, from 1 to 65535/);
+    await fill(port, '9000');
+    assert.match(text(), /https:\/\/shop--admin\.apps\.test\//); assert.match(text(), /Whoever can open the app can open this address too/);
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ ports: { admin: 9000 } }]);
+});
+
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
-  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, ports: {}, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text, type }) => {
     assert.match(text(), /Deployed from a folder with pt app deploy/);

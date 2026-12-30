@@ -26,6 +26,7 @@ MARKERS = (
     "Release command",
     "Start command",
     '"Use port "',
+    "Whoever can open the app can open this address too.",
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",
