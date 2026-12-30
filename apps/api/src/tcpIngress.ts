@@ -20,7 +20,7 @@ import { publicRegionForDatacenter } from './regions';
 import { PROXY_RESPONSE_HEAD_TIMEOUT_S, resolveSandboxTcpUpstream, sandboxProxyWsBudget } from './sandboxProxy';
 import { EdgeTlsUnverified, prepareGuestWebSocket, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
 import { noteEdgeTlsFailure } from './edgeTls';
-import type { WsBudget } from '../../edge/src/wsBudget';
+import { dequeue, enqueue, type Queue, type WsBudget } from '../../edge/src/wsBudget';
 import { reserveRequest } from './requestMeter';
 import { previewTokenSecret } from './hmac';
 import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
@@ -72,7 +72,7 @@ type Conn = { clientIp: string; binding: TcpBinding; socket: Socket<ConnState>; 
 /** `closed`: this connection holds nothing here any more. `ending`: the guest has closed, and the player has not taken all of the
  *  queue yet. `lost`: that is not all the guest had to say. `stalled`: has the player stopped taking it? See letGoIfStalled().
  *  `end`: its socket still waits for the player to close (endSocket.ts). `reset`: see its write(). */
-type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; talk: Talk; ending?: boolean; lost?: boolean; stalled?: Timer; end?: Ending; reset?: boolean };
+type ConnState = Queue & { conn?: Conn; closed: boolean; paused?: boolean; talk: Talk; ending?: boolean; lost?: boolean; stalled?: Timer; end?: Ending; reset?: boolean };
 
 /** `::ffff:1.2.3.4` → `1.2.3.4`: the address the guest's PROXY line names. */
 const plainIp = (a: string) => a.replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/, '$1');
@@ -150,18 +150,13 @@ export function createTcpIngress(deps: TcpIngressDeps) {
       if (n >= bytes.byteLength) return;
       bytes = bytes.subarray(n);
     }
-    st.queue.push(bytes.slice());
-    st.queued += bytes.byteLength;
+    enqueue(st, bytes);
     if (st.queued > MAX_QUEUED) close(c, 'client not reading', true);
   };
   const flushToClient = (c: Conn) => {
     const st = c.socket.data;
-    while (st.queue.length) {
-      const head = st.queue[0]!;
-      const n = write(c.socket, head);
-      if (n < head.byteLength) { st.queue[0] = head.subarray(n); st.queued -= n; return; }
-      st.queue.shift(); st.queued -= head.byteLength;
-    }
+    dequeue(st, (bytes) => write(c.socket, bytes));
+    if (st.queued) return;
     clearInterval(st.stalled); st.stalled = undefined;
     if (st.ending) return endAfterFlush(c, 'guest closed', st.lost);
     // The player caught up: let the edge leg read again.
