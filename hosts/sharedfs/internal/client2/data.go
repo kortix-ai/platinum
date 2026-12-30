@@ -506,6 +506,7 @@ func (fd *fileData) nothingUnsaved() {
 // adopt makes the file version in, with nothing unsaved. fd.mu held.
 func (fd *fileData) adopt(in *wire2.Inode) error {
 	fd.nothingUnsaved()
+	fd.known = nil
 	if fd.f == nil && !fd.onDisk && in.Size > 0 && in.Size <= wire2.InlineMax {
 		fd.smallRead = true // its bytes never touch the local disk (memfile.go)
 	}
@@ -606,17 +607,25 @@ func (fd *fileData) ensureShas() error {
 	fd.shasKnown = true
 	fd.growPresent()
 	for i := range fd.present {
-		if fd.dirty[i] {
-			continue
-		}
-		if i >= len(fd.shas) || i >= len(fd.oldShas) || fd.oldShas[i] != fd.shas[i] {
-			if s, ok := fd.known[i]; !ok || i >= len(fd.shas) || s != fd.shas[i] {
-				fd.present[i] = false
-			}
+		if !fd.dirty[i] && !fd.holds(i, fd.shas, fd.oldShas) {
+			fd.present[i] = false
 		}
 	}
 	fd.oldShas, fd.oldLeaves, fd.known = nil, nil, nil
 	return nil
+}
+
+// holds: piece i in the cache, if it is there at all, is the one of the list shas.
+// A piece that a save sent has the name it was sent as (known), whatever the list of
+// the version before, old, says of it: another mount may have put that one back.
+func (fd *fileData) holds(i int, shas, old []string) bool {
+	if i >= len(shas) {
+		return false
+	}
+	if sha, ok := fd.known[i]; ok {
+		return shas[i] == sha
+	}
+	return i < len(old) && shas[i] == old[i]
 }
 
 // fetchList reads the chunk list of version in. Holding an older version's
@@ -1650,12 +1659,6 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 	if err := fd.fhFor(size).Truncate(size); err != nil {
 		return fd.rebaseLost(err)
 	}
-	same := func(i int) bool { // the version our cache is of has the same chunk i
-		if sha, ok := fd.known[i]; ok && !fd.shasKnown {
-			return i < len(shas) && shas[i] == sha
-		}
-		return i < len(shas) && i < len(old) && shas[i] == old[i]
-	}
 	theirs := nchunks(in.Size, cs) // the chunks to take as they are
 	if size > in.Size && in.Size%cs != 0 {
 		theirs-- // their last one goes on with zeros
@@ -1668,12 +1671,12 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 	for i := range fd.present {
 		switch {
 		case int64(i)*cs < size && fd.dirty[i] && !fd.holes[i]:
-			if !fd.spanFull(i) && !(fd.shasKnown && same(i)) {
+			if !fd.spanFull(i) && !(fd.shasKnown && fd.holds(i, shas, old)) {
 				fd.unfill(i)
 			}
 			continue
 		case i < theirs || int64(i)*cs >= size:
-			fd.present[i] = fd.present[i] && same(i)
+			fd.present[i] = fd.present[i] && fd.holds(i, shas, old)
 			delete(fd.dirty, i)
 			delete(fd.holes, i)
 			delete(fd.unfilled, i)

@@ -76,7 +76,7 @@ func play(b []byte, cs []change) []byte {
 // step is one step of a run.
 type step struct {
 	who     int    // which mount
-	do      string // write, append, truncate, save, read, lease
+	do      string // write, append, truncate, save, ask (only for what has no answer), read, lease
 	off, n  int64
 	old     bool // write what an earlier version had there
 	more    bool // save: 90 bytes are appended while the append is on its way
@@ -359,13 +359,17 @@ func (tr *truth) view(w *writer) ([]byte, error) {
 	return play(base, w.pending), nil
 }
 
+// errUnlike: in the end a mount reads something else than the service has, for the
+// same version. Nothing excuses that.
+var errUnlike = errors.New("not what the service has")
+
 // order is run, made again if it fails after more than openPubAfter: the mounts may
 // have saved by themselves then (openPublisher), at a time that no step says.
 func (tr *truth) order(steps []step) (reqs []int, err error) {
 	for try := 0; ; try++ {
 		t0 := time.Now()
 		reqs, err = tr.run(steps)
-		if err == nil || time.Since(t0) < openPubAfter || try == 4 {
+		if err == nil || time.Since(t0) < openPubAfter || try == 4 || errors.Is(err, errUnlike) {
 			return reqs, err
 		}
 		tr.t.Logf("made again, it took %v: %v", time.Since(t0).Round(time.Millisecond), err)
@@ -433,6 +437,10 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 				break
 			}
 			if try == 400 {
+				delete(tr.vers, tr.ver) // it may be what the steps should have made of it
+				if ver, has, e := tr.saved(); e == nil && err == nil && ver == w.ver() && !bytes.Equal(got, has) {
+					return reqs, fmt.Errorf("in the end %c reads version %d: %s: %w", 'A'+i, ver, diff(got, has), errUnlike)
+				}
 				return reqs, fmt.Errorf("in the end %c reads %v, %s", 'A'+i, err, diff(got, tr.vers[tr.ver]))
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -552,6 +560,10 @@ func (tr *truth) step(i int, s step) (int, error) {
 		}
 		more = s.more && w.l.during == nil && data != nil
 		w.l.during = nil
+	case "ask":
+		if errno := w.fd.askAgain(); errno != 0 {
+			err = errno
+		}
 	case "read":
 		got, err = w.read(s.off, s.n)
 	case "lease":
@@ -697,8 +709,11 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 			}
 			out = append(out, change, step{who: a, do: "save", failAt: 1 + r.Intn(3), refused: r.Intn(3) == 0},
 				step{who: 1 - a, do: "read", n: 1 << 30})
+			if r.Intn(3) == 0 { // the first one goes on, and hears of its save before the other changes anything
+				out = append(out, step{who: a, do: "write", off: at(), n: 60}, step{who: a, do: "ask"})
+			}
 			if cut := at(); r.Intn(3) > 0 {
-				out = append(out, step{who: 1 - a, do: "write", off: off, n: n})
+				out = append(out, step{who: 1 - a, do: "write", off: off, n: n, old: r.Intn(3) == 0})
 			} else if inside {
 				out = append(out, step{who: 1 - a, do: "truncate", n: max(cut, cs+100)})
 			} else {
