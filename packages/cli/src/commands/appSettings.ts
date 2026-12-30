@@ -67,6 +67,19 @@ export function settingsOfExisting(args: Record<string, any>, env: Record<string
   if (args.access === undefined && args['access-secret'] === undefined) delete body.access_secret;
   return body;
 }
+/** "3": so many VMs. "1-5": the platform keeps within those by the app's CPU load, which it is to hold under `cpu` percent. */
+function replicasOf(replicas: string | undefined, cpu: string | undefined): Record<string, unknown> {
+  const range = /^\s*(\d+)\s*-\s*(\d+)\s*$/.exec(replicas ?? '');
+  if (cpu !== undefined && !range) throw new CliError('--replicas-cpu needs a range of --replicas', 'e.g. --replicas 1-5 --replicas-cpu 70');
+  if (replicas === undefined) return {};
+  return range ? { autoscale: { min: Number(range[1]), max: Number(range[2]), ...(cpu === undefined ? {} : { cpu: digits(cpu) }) } } : { replicas: digits(replicas) };
+}
+/** `replicas` as it is to be sent to this app; null: to a new one. A range without a percent keeps the one the app has, and
+ *  a number given for an app whose number the platform chooses ends that: the API refuses the number alone. */
+export function settleReplicas(settings: Record<string, any>, app: any): void {
+  if (settings.autoscale) settings.autoscale = { cpu: app?.autoscale?.cpu ?? DEFAULT_CPU, ...settings.autoscale };
+  else if (settings.replicas !== undefined && app?.autoscale) settings.autoscale = null;
+}
 /** The settings the flags name, and nothing else. Which flags there are is the command's to say. `env`: the variables of a
  *  platinum.toml, `fromFile`: those of --env-file, which win over them. A flag wins over both. */
 export function settingsOf(args: Record<string, any>, env: Record<string, string> = {}, fromFile: EnvIn = {}): Record<string, unknown> {
@@ -76,7 +89,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   if (args['health-path'] !== undefined) body.health_path = `/${args['health-path'].trim().replace(/^\/+/, '')}`;
   if (args.cpu !== undefined) body.cpu = digits(args.cpu);
   if (args.ram !== undefined) body.ram_mb = digits(args.ram);
-  if (args.replicas !== undefined) body.replicas = digits(args.replicas);
+  Object.assign(body, replicasOf(args.replicas, args['replicas-cpu']));
   if (args['sleep-after'] !== undefined) body.sleep_after_minutes = digits(args['sleep-after']) || (/^0+$/.test(args['sleep-after']) ? null : NaN);   // null: always on
   const files: EnvIn = { ...Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }])), ...fromFile };
   if (args.env || args.secret || Object.keys(files).length) body.runtime_env = { ...files, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
@@ -113,6 +126,8 @@ const extraPorts = (v: Record<string, number> | null, body: Record<string, unkno
 };
 /** A command for `sh -c`. null: none of its own. */
 const shellLine = (what: string) => (v: string[] | null) => (v === null ? null : v[2]!.trim() ? upTo(what, 4096)(v[2]) : `${what} needs a value`);
+/** Of one app, and the CPU load a range keeps it under when nobody says. */
+const MAX_REPLICAS = 10, DEFAULT_CPU = 70;
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
 const SYSTEM = ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/root', '/run', '/sbin', '/sys', '/usr', '/var'];
 const under = (p: string, dir: string) => p === dir || p.startsWith(`${dir}/`);
@@ -155,7 +170,8 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   health_path: upTo('the health path', 512),
   cpu: whole('cpu', 1, 16),
   ram_mb: whole('ram', 384, 32768),
-  replicas: whole('--replicas', 1, 10),
+  replicas: whole('--replicas', 1, MAX_REPLICAS),
+  autoscale: (v) => (v === null ? null : v.min < 1 || v.max > MAX_REPLICAS || v.min > v.max ? `--replicas takes a range from 1 to ${MAX_REPLICAS}, the smaller number first` : whole('--replicas-cpu', 10, 90)(v.cpu ?? DEFAULT_CPU)),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   watch_paths: (v: string[]) => (v.length > 20 ? `--watch-path: at most 20, and these are ${v.length}` : v.map(upTo('a --watch-path', 200)).find(Boolean) ?? null),
   region: upTo('the region', 64),
@@ -197,9 +213,9 @@ export function changesTo(app: Record<string, any>, settings: Record<string, unk
       names.push(...changed.map(([n]) => (k === 'build_env' ? `${n} (build)` : n)));
     } else if (!isDeepStrictEqual(app[k] ?? app[camel(k)] ?? null, v)) {
       edit[k] = v;
-      if (k !== 'access_secret') names.push(k === 'ram_mb' ? 'ram' : k === 'access_mode' ? 'access' : k);
+      if (k !== 'access_secret') names.push(k === 'ram_mb' ? 'ram' : k === 'access_mode' ? 'access' : k === 'autoscale' ? 'replicas' : k);
       else if (!names.includes('access')) names.push('access secret');
     }
   }
-  return { edit, names };
+  return { edit, names: [...new Set(names)] };
 }

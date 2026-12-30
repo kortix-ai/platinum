@@ -7,7 +7,8 @@
 //   health_path = "/healthz"
 //   cpu = 2
 //   ram = 1024                 MB
-//   replicas = 2               how many VMs run it, each of that size
+//   replicas = 2               how many VMs run it, each of that size; "1-5": as many as its CPU load needs
+//   replicas_cpu = 70          with a range: percent of CPU it is kept under
 //   region = "eu"
 //   dockerfile = "Dockerfile"
 //   start_cmd = "node worker.js"     in place of the image's own command; both are run with sh -c
@@ -28,13 +29,13 @@ import { appVolumes, isAccess } from './appSettings';
 
 export const APP_FILE = 'platinum.toml';
 /** A key of the file: the flag of `pt app deploy` it stands for, and the type its value has. */
-const KEYS: Record<string, { flag: string; type: 'string' | 'number' | 'list' }> = {
+const KEYS: Record<string, { flag: string; type: 'string' | 'number' | 'list' | 'count' }> = {
   name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, extra_port: { flag: 'extra-port', type: 'string' }, health_path: { flag: 'health-path', type: 'string' },
-  cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, replicas: { flag: 'replicas', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
+  cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, replicas: { flag: 'replicas', type: 'count' }, replicas_cpu: { flag: 'replicas-cpu', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
   start_cmd: { flag: 'start-cmd', type: 'string' }, release_cmd: { flag: 'release-cmd', type: 'string' },
   volumes: { flag: 'volume', type: 'list' }, sleep: { flag: 'sleep-after', type: 'number' }, access: { flag: 'access', type: 'string' },
 };
-const TYPES = { string: 'must be text, in quotes', number: 'must be a whole number, without quotes', list: 'must be a list of texts, like ["uploads:/data"]' };
+const TYPES = { string: 'must be text, in quotes', number: 'must be a whole number, without quotes', list: 'must be a list of texts, like ["uploads:/data"]', count: 'must be a number like 2, or a range in quotes like "1-5"' };
 const typeOf = (v: unknown) => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? 'list' : typeof v);
 
 export type AppFile = {
@@ -104,7 +105,7 @@ export function readAppFile(dir: string): AppFile {
       if (/^secrets?$/i.test(key) || looksSecret(key)) throw secret([key], `${JSON.stringify(key)}: secrets do not go in this file`);
       throw new CliError(`${where([key])}unknown key ${JSON.stringify(key)}`, `it takes ${Object.keys(KEYS).join(', ')}, and variables under [env]`);
     }
-    if (typeOf(value) !== known.type) throw new CliError(`${where([key])}${key} ${TYPES[known.type]}`);
+    if (typeOf(value) !== known.type && !(known.type === 'count' && ['number', 'string'].includes(typeOf(value)))) throw new CliError(`${where([key])}${key} ${TYPES[known.type]}`);
     if (value === '') throw new CliError(`${where([key])}${key} is empty`, 'leave the key out instead');
     // `postgres://user:$DB_PASSWORD@host` names one, and holds none.
     if (key.endsWith('_cmd') && (value as string).split(/[\s"'=]+/).some((w) => hasPassword(w) && !w.includes('$'))) throw secret([key], `${key} has a password in a URL`);

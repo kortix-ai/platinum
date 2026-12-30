@@ -41,6 +41,9 @@
 - `--env-file .env` on `pt app create`, `pt app deploy <folder>` and `pt app env` sets every variable of the file, each as a
   secret; `--plain LOG_LEVEL,NODE_ENV` names the ones that are none. It says which names it set, never a value. A line it cannot
   read, a name that is there twice and one the platform uses itself are refused with the number of the line, and nothing is set.
+- `--replicas 1-5 --replicas-cpu 70`, and `replicas = "1-5"` with `replicas_cpu = 70` in `platinum.toml`: the platform chooses the
+  number within the range, to keep the app's CPU under that percent. A server that cannot do it yet is told apart, and
+  nothing is deployed there.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed
