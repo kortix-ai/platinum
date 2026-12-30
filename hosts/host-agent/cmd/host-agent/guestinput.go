@@ -88,6 +88,8 @@ func guestInputConfig() (l2iso.GuestInput, []string) {
 		CellS3Port: cellS3Port,
 		EdgeTCP:    edge,
 		ExtraTCP:   extra,
+
+		BuildVMMirrorPort: buildVMMirrorPort(extra),
 	}, skipped
 }
 

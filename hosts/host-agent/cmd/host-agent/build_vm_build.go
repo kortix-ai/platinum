@@ -54,6 +54,8 @@ type buildVMRequest struct {
 	Login   *registryLogin
 	// An uploaded source: how much of the disk it is.
 	ContextBytes int64
+	// Where the guest asks for the images of Docker Hub first, or "" (mirrorOf).
+	Mirror string
 }
 
 // forGuest is what goes to the guest. The token of a repository and the login of an image
@@ -125,6 +127,7 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 	follow := followBuildVM(req.TemplateID)
 	defer follow.stop()
 	var said []byte
+	req.Mirror = mirrorOf(req)
 	hostsOwn := true // nothing of the customer's had a part in it yet
 	err = runBuildVM(ctx, buildVMJob{
 		RootDiskGb: rootGb,

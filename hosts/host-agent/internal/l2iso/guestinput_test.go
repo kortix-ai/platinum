@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,6 +36,22 @@ func TestGuestInputDocumentMatchesFixture(t *testing.T) {
 	}
 	if got != string(want) {
 		t.Fatalf("testdata/guestinput.nft is stale; regenerate with -update\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+// With a mirror a build's VM reaches that one port at the gateway, and the rest of its
+// host still not.
+func TestGuestInputLetsBuildVMsToTheMirrorOnly(t *testing.T) {
+	g := prodGuestInput(ModeEnforce, "5000", "7470")
+	without := GuestInputRules(g)
+	g.BuildVMMirrorPort = 5000
+	with := GuestInputRules(g)
+	want := []string{
+		`ip saddr 10.42.0.128/25 ip daddr 10.42.0.1 tcp dport 5000 accept`,
+		`ip saddr 10.42.0.128/25 counter name c_guest_in drop`,
+	}
+	if !reflect.DeepEqual(with[3:5], want) || !reflect.DeepEqual(slices.Delete(slices.Clone(with), 3, 4), without) {
+		t.Errorf("with a mirror:\n%q\nwithout:\n%q", with, without)
 	}
 }
 

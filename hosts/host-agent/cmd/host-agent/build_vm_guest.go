@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -98,7 +99,8 @@ func buildInGuest(stdin io.Reader, stdout io.Writer) (logs string, err error) {
 		return "", fmt.Errorf("build VM: read the request: %w", err)
 	}
 	out := json.NewEncoder(stdout)
-	inBuildVM = &buildVMGuest{say: func(s buildVMSays) { _ = out.Encode(s) }, memory: "/run/pt-build", notBuild: map[int]bool{}, init: 1}
+	var one sync.Mutex // line at a time
+	inBuildVM = &buildVMGuest{say: func(s buildVMSays) { one.Lock(); defer one.Unlock(); _ = out.Encode(s) }, memory: "/run/pt-build", notBuild: map[int]bool{}, init: 1}
 	for _, pid := range descendantPIDs(inBuildVM.init) {
 		inBuildVM.notBuild[pid] = true
 	}
@@ -108,6 +110,11 @@ func buildInGuest(stdin io.Reader, stdout io.Writer) (logs string, err error) {
 	rootfs, err := guestDisk("pt-build-out")
 	if err != nil {
 		return "", err
+	}
+	if req.Mirror != "" {
+		if err := useMirror(req.Mirror, func(s string) { inBuildVM.say(buildVMSays{Log: s}) }); err != nil {
+			return "", fmt.Errorf("build VM: %w", err)
+		}
 	}
 	ctx := context.Background() // the host ends the VM
 	var railpack *railpackBuild

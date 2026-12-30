@@ -130,6 +130,9 @@ type GuestInput struct {
 	// deliberate host-local services offered to guests, e.g. a colocated CI
 	// cache or registry mirror on 10.42.0.1. Empty by default.
 	ExtraTCP []string
+	// BuildVMMirrorPort is the host's Docker Hub mirror (infra/registry-mirror), when the
+	// VMs of builds may pull from it: the one thing they reach on their host. 0 is none.
+	BuildVMMirrorPort int
 }
 
 // ParseGuestInputMode maps PT_GUEST_INPUT onto a Mode.
@@ -243,7 +246,9 @@ func parsePort(s string) (int, bool) {
 //     startGuestNetKeepalive, snapshot.go) ping the gateway ~50/s after every
 //     memory restore to work around CH's missed virtio-net RX interrupt;
 //     dropping them would bring back the post-restore RX stall.
-//     Then the rest from a build's VM, dropped unless audit: a build has no
+//     Then the host's Docker Hub mirror for a build's VM, where it has one, only at
+//     the gateway's address: it answers pulls of public images and nothing else.
+//     Then the rest from a build's VM, dropped unless audit: a build has no other
 //     business with its host, the public edge included, as one that runs on the
 //     host has not (pt_build_out). IPv4 is all a build VM may send.
 //  4. ICMPv6 neighbour solicitation / advertisement and echo request: a guest
@@ -283,6 +288,9 @@ func GuestInputRules(g GuestInput) []string {
 	refuse := "counter name " + CounterGuestInput
 	if g.Mode != ModeAudit {
 		refuse += " drop"
+	}
+	if g.BuildVMMirrorPort > 0 {
+		add("ip saddr %s ip daddr %s tcp dport %d accept", BuildVMNet4, GatewayIP4, g.BuildVMMirrorPort)
 	}
 	add("ip saddr %s %s", BuildVMNet4, refuse)
 	add("icmpv6 type { echo-request, nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report } accept")
