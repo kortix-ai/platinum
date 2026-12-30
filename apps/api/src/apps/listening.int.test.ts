@@ -9,14 +9,14 @@ import { Rig } from './testRig';
 setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
-let on: Listening | null = null;
+let on: Listening | null = null, looks = 0;
 
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
   const worker = await import('./worker');
-  Object.assign(worker.TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 600, leaseMs: 3000 });
-  worker.__setAppsPlatformForTests({ listening: async () => on, appLog: async () => 'nginx: ready\n' });
+  Object.assign(worker.TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 600, leaseMs: 3000, portsLookMs: 400 });
+  worker.__setAppsPlatformForTests({ listening: async () => { looks++; return on; }, appLog: async () => 'nginx: ready\n' });
 });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
 
@@ -47,4 +47,24 @@ dbTest('guesses nothing: when several ports could be it, when the VM does not sa
     const { error } = await deployed(a.id);
     expect([error.code, error.message.startsWith(message), 'listens_on' in error]).toEqual(['health_failed', true, false]);
   }
+});
+
+dbTest('says in the log of a live release, once, that nothing listens on its other port, and never fails it', async () => {
+  const live = async (ports: Record<string, number> | null, table: Listening | null) => {
+    on = table; looks = 0;
+    const slug = rig.slug(), { id } = (await rig.call('POST', '/', { slug, port: 8080, ports })).body;
+    const d = await rig.deploy(id, `web:${slug}`);
+    expect((await rig.ended(d)).status).toBe('live');
+    // Looked at once and not again: nothing is due.
+    await rig.until('the look at its ports', async () => (await rig.release(d)).run_at === null);
+    const said = ((await rig.call('GET', `/${id}/deployments/${d}/logs`)).body.text as string).match(/\[ports\].*/g);
+    const { status, error } = await deployed(id);
+    return { said, looks, status, error };
+  };
+  const still = { status: 'live', error: null };
+  const closed = '[ports] Nothing listened on port 9000 (admin) when the release had gone live. Have the app listen on it, or change the port.';
+  expect(await live({ admin: 9000 }, { open: [8080], local: [] })).toEqual({ said: [closed], looks: 1, ...still });
+  expect(await live({ admin: 9000 }, { open: [8080, 9000], local: [] })).toEqual({ said: null, looks: 1, ...still });
+  expect(await live({ admin: 9000 }, null)).toEqual({ said: null, looks: 1, ...still });
+  expect(await live(null, { open: [8080], local: [] })).toEqual({ said: null, looks: 0, ...still });
 });

@@ -1,6 +1,7 @@
 // Which ports the programs in an app's VM listen on, for a health check that nothing answers: an app set to 3000 whose
-// program listens on 80 is told so, rather than that something is wrong.
+// program listens on 80 is told so, rather than that something is wrong. And for the ports that no health check asks.
 import { execInvm } from '../invmAgent';
+import type { ReleaseConfig } from './schema';
 
 /** `open`: a visitor can be sent there. `local`: only from inside the VM (127.0.0.1). */
 export type Listening = { open: number[]; local: number[] };
@@ -29,3 +30,11 @@ export async function readListening(vm: string): Promise<Listening | null> {
 /** The one other port the app can be reached on, when nothing answers on `port`. Null when something is on that, or when there are several: which is the app's is not to be guessed. */
 export const listensInstead = (on: Listening | null, port: number): number | null =>
   (on && on.open.length === 1 && ![...on.open, ...on.local].includes(port) ? on.open[0]! : null);
+
+/** What a release's log says of the app's other ports that no visitor can reach; null when there are none. Nothing is said when the main port is closed too: then the app is not up, and that is another matter. */
+export function notListening(on: Listening | null, cfg: Pick<ReleaseConfig, 'port' | 'ports'>): string | null {
+  if (!on?.open.includes(cfg.port)) return null;
+  return Object.entries(cfg.ports ?? {}).filter(([, port]) => !on.open.includes(port)).map(([name, port]) => (on.local.includes(port)
+    ? `\n[ports] The app listens on port ${port} (${name}) only for its own VM (127.0.0.1), so nobody can reach it there. Have it listen on 0.0.0.0.\n`
+    : `\n[ports] Nothing listened on port ${port} (${name}) when the release had gone live. Have the app listen on it, or change the port.\n`)).join('') || null;
+}
