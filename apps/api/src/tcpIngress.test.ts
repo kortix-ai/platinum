@@ -472,6 +472,28 @@ test('an upload that is cut off reaches the guest as a reset; only one the playe
   });
 }, 20_000);
 
+// The kernel tells a reset once, to whoever comes first: to close(), or to our write of what the guest says.
+test.skipIf(process.platform !== 'linux')('a player that is reset while its guest talks is a reset for the guest too. One that has finished and closed is not, also if it was still told something', async () => {
+  const seen: unknown[] = [];
+  for (const goes of ['terminate', 'end'] as const) for (const first of ['the guest', 'the player']) {
+    let edgeWs: any, got = 0, code = 0;
+    const e = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(r, s) { s.upgrade(r); return undefined as any; }, websocket: {
+      open(ws) { edgeWs = ws; }, message(_ws, b) { got += b.length; }, close(_ws, c) { code = c; },
+    } });
+    cleanups.push(() => e.stop(true));
+    const publicPort = await freePort();
+    await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`).refresh();
+    const player = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { open(s) { s.write('an upload'); }, data() {} } });
+    await until('the edge has the upload', () => got === 9);
+    await Bun.sleep(20);
+    const talks = () => { for (let i = 0; i < 2; i++) edgeWs.send(new Uint8Array(100)); }, leaves = () => { player.write(' and its end'); player[goes](); };
+    for (const act of first === 'the guest' ? [talks, leaves] : [leaves, talks]) act();
+    await until('the edge sees an end', () => code !== 0);
+    seen.push([goes, first, code, ...(goes === 'end' ? [got] : [])]);
+  }
+  expect(seen).toEqual([['terminate', 'the guest', 1011], ['terminate', 'the player', 1011], ['end', 'the guest', 1000, 21], ['end', 'the player', 1000, 21]]);
+});
+
 const ZEROS = new Uint8Array(1 << 20);
 
 /** An edge that sends its answer, what the guest says and the guest's end in one go, `after` ms after the request. `has`: the control

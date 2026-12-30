@@ -20,7 +20,17 @@
 // left this process, and no event tells when they arrive. Its table of
 // connections says it, and that is a file: no native call is needed.
 import { fstatSync, promises as files } from 'node:fs';
+import { constants } from 'node:os';
 import type { Socket } from 'bun';
+
+/** Writes what the socket takes, and returns how much that is. `reset`: the other side was reset. So not all it had to say is here,
+ *  and its end must not pass for a normal one. The kernel tells that once, to whoever comes first: to close(), or to a write, and
+ *  only a negative number says it then (Bun 1.4.2; -1 is a socket that is closed). `EPIPE`: it had ended normally before. */
+export function write(socket: Socket<{ reset?: boolean }>, bytes: Uint8Array | string): number {
+  const n = socket.write(bytes);
+  if (n < -1 && n !== -constants.errno.EPIPE) socket.data.reset = true;
+  return Math.max(n, 0);
+}
 
 /** The wait is over once nothing more was delivered for this long. Not sooner, even if everything was: that says its
  *  kernel has it. The program may still be reading, and give up at the first write that fails. */

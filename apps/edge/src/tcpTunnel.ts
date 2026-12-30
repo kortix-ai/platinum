@@ -6,9 +6,8 @@
 // It plugs into the WebSocket proxy as a PreparedWsProxy (wsProxy.ts): the guest
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
-import { constants } from 'node:os';
 import type { Socket } from 'bun';
-import { endAfterDelivery, type Ending } from './endSocket';
+import { endAfterDelivery, write, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import type { WsBudget } from './wsBudget';
 
@@ -223,17 +222,8 @@ export function isTcpExposure(exposures: Record<string, unknown>, port: number):
   return (exposures[String(port)] as { protocol?: string } | undefined)?.protocol === 'tcp';
 }
 
-/** `reset`: see `write`. */
+/** `reset`: see write() in endSocket.ts. */
 type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean; reset?: boolean };
-
-/** Writes what the guest takes, and returns how much that is. A guest that was reset has not said all it had to say. The kernel
- *  tells that once, to whoever comes first: to close(), or to a write, and only a negative number says it then (Bun 1.4.2; -1 is
- *  a socket that is closed). `EPIPE`: the guest had ended normally before, so all it said is here. */
-function write(guest: Socket<GuestState>, bytes: Uint8Array | string): number {
-  const n = guest.write(bytes);
-  if (n < -1 && n !== -constants.errno.EPIPE) guest.data.reset = true;
-  return Math.max(n, 0);
-}
 
 export function prepareTcpTunnel(
   target: TcpTunnelTarget,
@@ -349,11 +339,11 @@ export function prepareTcpTunnel(
           }
           if (st.ending) finish(guest);
         },
-        close(guest, e?: Error & { code?: string }) {
+        close(guest, e) {
           guestEnd?.closed();
           if (linger) clearTimeout(linger);
           guest.data.queue = []; guest.data.queued = 0; uncharge(charged);   // for good: Bun brings no message of a client that was closed
-          if (guest.data.reset || e && e.code !== 'EPIPE') endClient(1011, 'guest reset'); else endClient(1000, 'guest closed');
+          if (e || guest.data.reset) endClient(1011, 'guest reset'); else endClient(1000, 'guest closed');
         },
         error(_guest, e) { endClient(1011, `guest error: ${e?.message ?? e}`); },
         connectError(_guest, e) {
