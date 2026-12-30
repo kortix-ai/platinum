@@ -394,6 +394,7 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 		w.c.setParent(tr.dir, 1)
 		w.c.setParent(tr.ino, tr.dir)
 		w.c.putInode(r.Inode)
+		w.c.settle(r.Stamp) // it has heard of the file before it does anything
 		w.fd, _ = w.c.file(tr.ino)
 		w.fd.observe(r.Inode)
 	}
