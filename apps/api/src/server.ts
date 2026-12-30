@@ -30,6 +30,7 @@ import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken
 import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { scopedVolumeIds, volumeOutOfScope } from './volumeScope';
+import { appKeyRefusal, boundApp } from './appScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installBootHintDbWake, installHostDbWake, installSandboxEventsDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
@@ -2408,6 +2409,12 @@ app.use('/v1/*', async (c: any, next: any) => {
       error: 'request path must not contain percent-encoding or dot segments',
       code: 'bad_request',
     }, 400);
+  }
+  // A key bound to an app is held to a list of routes of its own, and nothing below grades it (appScope.ts).
+  const boundTo = boundApp(auth.scopes);
+  if (boundTo) {
+    const no = appKeyRefusal(boundTo, method, path);
+    return no ? c.json(no, 403) : next();
   }
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
@@ -5132,3 +5139,5 @@ process.on('uncaughtException', (err) => {
 });
 
 export default server;
+/** For a test that asks something of every route (appScope.full.int.test.ts). */
+export const serverRoutes = () => app.routes;

@@ -71,6 +71,7 @@ import { finiteInt } from './queryInt';
 import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
+import { boundApp } from '../appScope';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
 import { hookView, makeHook, removeHook } from './appDeployHook';
@@ -1032,7 +1033,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth'), ask = pageAsked(c, APPS_PAGE_MAX);
     if (ask instanceof Response) return ask;
-    const { rows, next } = await appsPage(orgScope(auth, apps), ask.limit, ask.after);
+    // A key bound to an app learns of no other.
+    const only = boundApp(auth.scopes), whose = and(orgScope(auth, apps), only ? eq(apps.id, only.id) : undefined);
+    const { rows, next } = await appsPage(whose, ask.limit, ask.after);
     const views = await viewsOf(rows);
     return c.json(ask.paged ? { apps: views, next_cursor: next } : views);
   })
