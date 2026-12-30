@@ -21,6 +21,11 @@ class ReliabilityMetricsTest(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
+            def do_POST(self):
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b'{}')
+
             def do_GET(self):
                 if self.headers.get('Authorization') != 'Bearer synthetic-admin':
                     code, body = 401, '# /metrics requires the admin token\n'
@@ -79,3 +84,17 @@ class ReliabilityMetricsTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class OperationMetricsTest(ReliabilityMetricsTest):
+    def test_registered_operation_check_requires_actual_fixed_stages(self):
+        type(self).scrape += 'platinum_operation_stage_available{operation="expose",stage="api_queue"} 0\n'
+        for stage, outcome in [('api_total', 'error'), ('db_driver_wait', 'ok'), ('db_assigned_round_trip', 'ok')]:
+            type(self).scrape += f'platinum_operation_stage_seconds_count{{operation="expose",stage="{stage}",outcome="{outcome}"}} 1\n'
+        target = Target('local', f'http://127.0.0.1:{self.server.server_port}', 'synthetic-org',
+                        meta={'admin_key_file': self.key.name, 'reliability_metrics_enabled': True})
+        result = run_check(REGISTRY['meta.reliability_operation_stages'], target, 'fixture')
+        self.assertEqual(result['status'], 'pass', result)
+        self.assertEqual(result['metrics']['operation_series'], 3)
+        type(self).scrape = self.scrape.replace('stage="api_total"', 'stage="private-path"')
+        self.assertEqual(run_check(REGISTRY['meta.reliability_operation_stages'], target, 'fixture')['status'], 'fail')
