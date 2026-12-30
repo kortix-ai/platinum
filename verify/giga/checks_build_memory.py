@@ -1,7 +1,8 @@
 """What one template build may hold in memory (hosts/host-agent build_memory.go): a quarter of the host's, at most 32 GiB.
 
 A build that needs more is ended whole, the owner reads how much a build may use, and it is not tried again. The build
-beside it goes on. Before, a build could take the memory of the sandboxes on its host.
+beside it goes on, or has its turn after it on a host that builds one at a time. Before, a build could take the memory of
+the sandboxes on its host.
 """
 import io
 import re
@@ -17,15 +18,18 @@ NOT_ENDED, NO_ROOM = "giga: not ended at", "giga: no room at"
 # Takes 64 MiB at a time and says how much it holds. Where nothing ends it, it stops by itself 1 GiB past the limit this
 # host has to have, or before that when the host has less than a tenth of its memory left. Then it gives all of it back
 # and ends well: a step that failed would be tried again, and take it all again.
-HOG = f'''import time
+# On a host that builds in VMs (checks_build_vm.py) it has a VM's memory to itself, and that is the limit. Pages that are
+# all alike go into the VM's compressed swap, so it can hold some more than that.
+HOG = f'''import glob, time
 def mem(name):
     return next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith(name + ":")) / (1 << 20)
 total, held = mem("MemTotal"), []
-most = min(32, max(1, int(total) // 4)) + 1
+own_vm = any("pt-build-out" in open(p).read() for p in glob.glob("/sys/block/vd*/serial"))
+most = 2 * int(total) if own_vm else min(32, max(1, int(total) // 4)) + 1
 print("giga: start", int(time.time()), flush=True)
 while True:
     gib = len(held) / 16
-    if gib >= most or mem("MemAvailable") < total / 10:
+    if gib >= most or not own_vm and mem("MemAvailable") < total / 10:
         print("{NOT_ENDED}" if gib >= most else "{NO_ROOM}", gib, "GiB", flush=True)
         break
     if len(held) % 16 == 0:

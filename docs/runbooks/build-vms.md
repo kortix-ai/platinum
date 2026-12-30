@@ -48,5 +48,6 @@ another host. Have two before you start, so that one can be away.
 
 ## Not there yet
 
-- No layer is kept between builds. Each pulls its base image and runs every step.
+- No layer is kept between builds. Each runs every step and pulls its base image from its registry, whose pull limit
+  then counts every build. Build VMs do not use the host's Docker mirror yet. Move no region before one of the two is there.
 - A static site's folder is not taken out of an image that was built in a VM.
