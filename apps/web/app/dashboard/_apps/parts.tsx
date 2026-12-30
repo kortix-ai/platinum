@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/feedback';
 import { Button, type ButtonVariant } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
-  afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, fromFolder, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
+  afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, extraUrls, fmtDuration, fromFolder, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
   shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type SkippedPush, type StepStatus, type Tone,
 } from '@/lib/apps';
 
@@ -266,13 +266,20 @@ export function Copy({ value, what }: { value: string; what: string }) {
   };
   return <Button variant="ghost" size="sm" icon aria-label={`Copy ${what.toLowerCase()}`} onClick={copy}><CopySimple aria-hidden /></Button>;
 }
-/** The app's address: a link while it answers, plain text when nothing is behind it. A lock says it is not public. */
-export function AppUrl({ app, className }: { app: App; className: string }) {
+/** The app's address, and that of its extra port: links while it answers, plain text when nothing is behind them. A lock says it is not public. `brief`: of the second only its name. */
+export function AppUrl({ app, className, brief = false }: { app: App; className: string; brief?: boolean }) {
   if (app.access_mode === 'none') return <span className={className}>No address</span>;
   if (!app.url) return null;
   const lock = app.access_mode && app.access_mode !== 'public' && <><Lock size={14} aria-hidden /><span className="sr-only">Needs a {app.access_mode}: </span></>;
-  if (!app.currentDeploymentId || app.state === 'stopped') return <span className={className}>{lock}<span className="truncate">{hostOf(app.url)}</span></span>;
-  return <a className={className} href={app.url} target="_blank" rel="noopener noreferrer">{lock}<span className="truncate">{hostOf(app.url)}</span><ArrowSquareOut size={14} aria-hidden /><NewTab /></a>;
+  const answers = !!app.currentDeploymentId && app.state !== 'stopped';
+  const at = (url: string, name?: string) => {
+    const text = <>{lock}<span className="truncate">{name ?? hostOf(url)}</span></>;
+    if (!answers) return <span key={url} className={className}>{text}</span>;
+    return <a key={url} className={className} href={url} title={name && hostOf(url)} target="_blank" rel="noopener noreferrer">{text}<ArrowSquareOut size={14} aria-hidden /><NewTab /></a>;
+  };
+  const extra = extraUrls(app);
+  if (!extra.length) return at(app.url);
+  return <span className="ap-urls" data-brief={brief || undefined}>{at(app.url)}{extra.map(([name, url]) => at(url, brief ? name : undefined))}</span>;
 }
 export const hostOf = (url?: string) => (url || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
 

@@ -384,6 +384,8 @@ export const portForm = (ports?: Record<string, number>): PortForm => { const [n
 export const portsValue = (f: PortForm): Record<string, number> | null => (f.name ? { [f.name]: Number(f.port) } : null);
 /** Where the app answers on a port of this name: the API puts the name behind the app's own. */
 export const portUrl = (a: Pick<App, 'url'>, name: string): string => (a.url && name ? a.url.replace('.', `--${name}.`) : '');
+/** Where the app answers beside its own address, by the name of the port. A static site has one address, whatever port it kept. */
+export const extraUrls = (a: Pick<App, 'url' | 'source' | 'port_urls'>): Array<[name: string, url: string]> => (a.url && a.source?.kind !== 'static' ? Object.entries(a.port_urls ?? {}) : []);
 /** Why its name cannot be one, by the API's rules (apps/api/src/apps/ports.ts). */
 export function portNameProblem(name: string, slug: string): string | null {
   if (name && !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) return 'Use lowercase letters, digits and single hyphens.';

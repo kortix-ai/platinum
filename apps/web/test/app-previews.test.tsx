@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import type { ReactNode } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
-import { previewsBlocked, previewsMove, previewState, pullCost, pullNumber, pullUrl, type Previews, type PullRequest } from '../lib/appPreviews';
+import { previewsBlocked, previewsMove, previewState, previewUrls, pullCost, pullNumber, pullUrl, type Previews, type PullRequest } from '../lib/appPreviews';
 import { appTabs, type App, type AppTab } from '../lib/apps';
 import { mount, type Page } from './apps-rig';
 
@@ -105,6 +105,13 @@ test('a pull request is deployed by its number or from its row, and stands in li
     await press(/^Deploy #7$/);
     assert.deepEqual([sent, toasts], [['POST /v1/apps/app_1/previews/7/deploy'], ['error: the pull request is closed']]);
   }, { answer: async () => { throw { body: { error: 'the pull request is closed' } }; } });
+});
+
+test('a preview answers on the extra port of its app too, at its own address', () => {
+  const two: App = { ...APP, ports: { admin: 9000 }, port_urls: { admin: 'https://shop--admin.apps.test/' } }, urls = (of: App, slug = 'shop-pr-5') => previewUrls(of, pull(5, 'live', {}, { slug, url: `https://${slug}.apps.test/` }).preview!);
+  assert.deepEqual([urls(two), urls(APP)], [[['admin', 'https://shop-pr-5--admin.apps.test/']], []]);
+  // An address is 63 characters at most before its first dot. The API gives a preview no second one that is longer.
+  assert.deepEqual([urls(two, 'a'.repeat(56)).length, urls(two, 'a'.repeat(57)).length], [1, 0]);
 });
 
 test('while GitHub does not let the App in, the list says so and deploys nothing', async () => {

@@ -17,6 +17,7 @@ MARKERS = (
     'label:"Access",hint:',  # and the form for a new app
     "The app stops answering on it.",
     "Nobody can open it. For workers, bots and databases.",
+    '"ap-urls"',  # the address of an extra port beside the app's own: it has no words of its own
     "Folder in the volume",
     "From the Dockerfile",
     " vCPU (default)",
