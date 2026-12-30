@@ -82,8 +82,9 @@ type underWay struct {
 
 func newUnderWay(t *testing.T, pieces int) *underWay {
 	a, _, mk := realPair(t, nil)
-	c := mkLeases(t, a, "c", false)
-	u := &underWay{T: t, c: c, h: newHoldUp(c), mk: mk, want: make([]byte, pieces*int(cs))}
+	u := &underWay{T: t, mk: mk, want: make([]byte, pieces*int(cs))}
+	c := mkLeases(t, a, "c", false, func(c *Client) { u.h = newHoldUp(c) })
+	u.c = c
 	ino := create(t, a, "f")
 	copy(u.want[len(u.want)-3:], "end")
 	writeAll(t, a, ino, int64(len(u.want)-3), []byte("end"))
@@ -224,11 +225,9 @@ func TestAppendWithoutAnAnswerIsAskedAgainSoon(t *testing.T) {
 	for _, open := range []bool{true, false} {
 		t.Run(map[bool]string{true: "open", false: "closed"}[open], func(t *testing.T) {
 			a, _, mk := realPair(t, nil)
-			c := mkLeases(t, a, "c", false)
-			c.cfg.ReqTimeout = 100 * time.Millisecond
 			var asked int
 			var mu sync.Mutex
-			c.testCall = func(req *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+			call := func(req *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
 				if req.Op == wire2.OAppend {
 					mu.Lock()
 					asked++
@@ -242,6 +241,7 @@ func TestAppendWithoutAnAnswerIsAskedAgainSoon(t *testing.T) {
 				}
 				return send()
 			}
+			c := mkLeases(t, a, "c", false, func(c *Client) { c.cfg.ReqTimeout, c.testCall = 100*time.Millisecond, call })
 			ino := create(t, a, "f")
 			writeAll(t, a, ino, 0, []byte("begin "))
 			waitFor(t, func() bool { return string(readAll(t, c, "f")) == "begin " })
