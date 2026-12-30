@@ -1115,7 +1115,7 @@ describe('run', () => {
     const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, dbCapacity });
     expect(alerts.map((a) => `${a.key} ${a.severity}`)).toEqual(['db_connections_high:us-east critical']);
     expect(posts[0].payload.severity).toBe('critical');
-    expect(alerts[0]!.message).toContain('89 of 97 connection slots in use (92%');
+    expect(alerts[0]!.message).toContain('89 of 97 connection slots in use (91%');
     expect(calls).toBe(1);
     expect(saved).toHaveLength(1);
     const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, dbCapacity });

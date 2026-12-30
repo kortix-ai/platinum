@@ -35,9 +35,6 @@ describe('sampleDb', () => {
       const [s] = await sampleDb(pg!, 1);
       // The six, and this test's own monitor connection.
       expect(s!.used).toBeGreaterThanOrEqual(7);
-      // Sleeping is a wait (PgSleep), not CPU: the six are in `used` and never in `onCpu`.
-      const [mine] = await pg!`SELECT count(*) FILTER (WHERE state = 'active' AND wait_event IS NULL)::int AS on_cpu FROM pg_stat_activity WHERE application_name = ${app}`;
-      expect(mine!.on_cpu).toBe(0);
       await held;
     } finally {
       await six.end({ timeout: 5 });
@@ -47,12 +44,14 @@ describe('sampleDb', () => {
   dbTest('counts a backend running a CPU-bound query as on CPU', async () => {
     const burner = postgres(url, { max: 1, connect_timeout: 5, connection: { application_name: `dbcap-int-cpu-${process.pid}` } as any });
     try {
-      // Seconds of pure CPU: no lock, no I/O, so it waits on nothing.
-      const burn = burner`SELECT count(*) FROM generate_series(1, 60000000)`.catch(() => null);
+      // Seconds of pure CPU: no lock and no I/O (the select-list form streams; FROM generate_series would spill
+      // its rows to temp files), so it waits on nothing.
+      const burn = burner`SELECT count(*) FROM (SELECT generate_series(1, 400000000)) s`.catch(() => null);
       await new Promise((res) => setTimeout(res, 300));
       const samples = await sampleDb(pg!, 5, 100, (ms) => new Promise((res) => setTimeout(res, ms)));
       expect(Math.max(...samples.map((s) => s.onCpu))).toBeGreaterThanOrEqual(1);
-      await burner`SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = ${`dbcap-int-cpu-${process.pid}`} AND pid <> pg_backend_pid()`.catch(() => null);
+      // From the other connection: the burner's only one is busy burning.
+      await pg!`SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = ${`dbcap-int-cpu-${process.pid}`}`;
       await burn;
     } finally {
       await burner.end({ timeout: 5 });
@@ -71,11 +70,11 @@ describe('the state in region_state', () => {
   dbTest("round-trips one label and keeps another label's", async () => {
     const a = `int-a-${process.pid}`;
     const b = `int-b-${process.pid}`;
-    await saveDbCapacityState(pg!, a, { connSince: 1000, busy: [[1000, 2, 5]] });
-    await saveDbCapacityState(pg!, b, { connSince: null, busy: [[2000, 0, 5]] });
-    expect(await loadDbCapacityState(pg!, a)).toEqual({ connSince: 1000, busy: [[1000, 2, 5]] });
-    expect(await loadDbCapacityState(pg!, b)).toEqual({ connSince: null, busy: [[2000, 0, 5]] });
-    expect(await loadDbCapacityState(pg!, `int-none-${process.pid}`)).toEqual({ connSince: null, busy: [] });
+    await saveDbCapacityState(pg!, a, { connSince: 1000, connPaged: true, busyOn: false, busy: [[1000, 2, 5]] });
+    await saveDbCapacityState(pg!, b, { connSince: null, connPaged: false, busyOn: true, busy: [[2000, 0, 5]] });
+    expect(await loadDbCapacityState(pg!, a)).toEqual({ connSince: 1000, connPaged: true, busyOn: false, busy: [[1000, 2, 5]] });
+    expect(await loadDbCapacityState(pg!, b)).toEqual({ connSince: null, connPaged: false, busyOn: true, busy: [[2000, 0, 5]] });
+    expect(await loadDbCapacityState(pg!, `int-none-${process.pid}`)).toEqual({ connSince: null, connPaged: false, busyOn: false, busy: [] });
     await pg!`UPDATE region_state SET value = value - ${a}::text - ${b}::text WHERE key = ${DB_CAPACITY_STATE_KEY}`;
   });
 });

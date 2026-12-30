@@ -1,7 +1,7 @@
 // db_connections_high and db_busy (dbCapacityAlert.ts): thresholds, windows and what each alert says to look at.
 import { describe, expect, test } from 'bun:test';
 import {
-  BUSY_MIN_SPAN_MS, BUSY_WINDOW_MS, CONN_WARN_HOLD_MS, DB_CAPACITY_STATE_KEY, PRODUCTION_DB_VCPUS,
+  BUSY_MIN_SPAN_MS, BUSY_WINDOW_MS, CONN_STRETCH_GAP_MS, CONN_WARN_HOLD_MS, PRODUCTION_DB_VCPUS,
   dbCapacityCheck, dbCapacityLabel, dbCapacityTick, emptyDbCapacityState, parseDbVcpus,
   type DbCapacityAlert, type DbCapacityState, type DbSample,
 } from './dbCapacityAlert';
@@ -21,10 +21,10 @@ describe('db_connections_high', () => {
     expect(a).toBeDefined();
     expect(a!.key).toBe('db_connections_high:us-east');
     expect(a!.severity).toBe('critical');
-    expect(a!.message).toContain('88 of 97 connection slots in use (91%');
+    expect(a!.message).toContain('88 of 97 connection slots in use (90%');
     expect(a!.message).toContain('max_connections 100, 3 reserved for superusers');
     expect(a!.message).toContain('SELECT application_name, state, count(*) FROM pg_stat_activity');
-    expect(a!.message).toContain('leaked colour');
+    expect(a!.message).toContain('a colour that did not close its pools');
     expect(a!.message).toContain('PT_DB_SCRIPT_POOL_MAX');
   });
 
@@ -33,8 +33,13 @@ describe('db_connections_high', () => {
     let s = dbCapacityTick(emptyDbCapacityState(), 'us-east', at(87), null, T0);
     expect(conn(s)).toEqual([]);
     expect(s.state.connSince).toBe(T0);
+    // A run's busy entry is what tells the next run the stretch went on.
+    s = dbCapacityTick(s.state, 'us-east', at(87), null, T0 + 2 * MIN);
+    s = dbCapacityTick(s.state, 'us-east', at(87), null, T0 + 4 * MIN);
     s = dbCapacityTick(s.state, 'us-east', at(87), null, T0 + CONN_WARN_HOLD_MS);
     expect(conn(s).map((a) => a.severity)).toEqual(['warning']);
+    // 89.7% reads 89%, not a critical-looking 90%.
+    expect(conn(s)[0]!.message).toContain('(89%, at 80%+ for 5 min');
     const below = dbCapacityTick(emptyDbCapacityState(), 'us-east', at(77), null, T0);
     expect(conn(below)).toEqual([]);
     expect(below.state.connSince).toBeNull();
@@ -45,6 +50,8 @@ describe('db_connections_high', () => {
     let s = dbCapacityTick(emptyDbCapacityState(), 'global', at(78), 1, T0);
     expect(conn(s)).toEqual([]);
     s = dbCapacityTick(s.state, 'global', at(78), 1, T0 + 2 * MIN);
+    expect(conn(s)).toEqual([]);
+    s = dbCapacityTick(s.state, 'global', at(78), 1, T0 + 4 * MIN);
     expect(conn(s)).toEqual([]);
     s = dbCapacityTick(s.state, 'global', at(78), 1, T0 + 5 * MIN);
     const [a] = conn(s);
@@ -62,6 +69,37 @@ describe('db_connections_high', () => {
   test('a run reads its median sample: one sample caught mid-swap is not the run', () => {
     const samples = [...at(60, 0, 4), { maxConn: 100, reserved: 3, used: 95, onCpu: 0 }];
     expect(conn(dbCapacityTick(emptyDbCapacityState(), 'us-east', samples, null, T0))).toEqual([]);
+  });
+
+  test('exactly 80% and exactly 90% count', () => {
+    // max 103, 3 reserved: 100 usable.
+    const x = (used: number) => [{ maxConn: 103, reserved: 3, used, onCpu: 0 }];
+    expect(conn(dbCapacityTick(emptyDbCapacityState(), 'us-east', x(90), null, T0)).map((a) => a.severity)).toEqual(['critical']);
+    expect(conn(dbCapacityTick(emptyDbCapacityState(), 'us-east', x(89), null, T0))).toEqual([]);
+    expect(dbCapacityTick(emptyDbCapacityState(), 'us-east', x(80), null, T0).state.connSince).toBe(T0);
+    expect(dbCapacityTick(emptyDbCapacityState(), 'us-east', x(79), null, T0).state.connSince).toBeNull();
+  });
+
+  test('a stretch that paged critical keeps alerting while it stays at 80%+, so 91% / 89% / 91% pages once', () => {
+    let s = dbCapacityTick(emptyDbCapacityState(), 'us-east', at(88), null, T0); // 90.7%
+    expect(conn(s).map((a) => a.severity)).toEqual(['critical']);
+    s = dbCapacityTick(s.state, 'us-east', at(86), null, T0 + 2 * MIN); // 88.7%: inside the hold, still said
+    expect(conn(s).map((a) => a.severity)).toEqual(['warning']);
+    s = dbCapacityTick(s.state, 'us-east', at(70), null, T0 + 4 * MIN); // the stretch ends
+    expect(conn(s)).toEqual([]);
+    expect(s.state.connPaged).toBe(false);
+  });
+
+  test('after a gap in runs the stretch starts again: no "for N min" nobody measured', () => {
+    let s = dbCapacityTick(emptyDbCapacityState(), 'us-east', at(80), null, T0);
+    // The cron was down (or the database blind) for an hour, and the window kept nothing from before.
+    s = dbCapacityTick(s.state, 'us-east', at(80), null, T0 + 60 * MIN);
+    expect(conn(s)).toEqual([]);
+    expect(s.state.connSince).toBe(T0 + 60 * MIN);
+    // A gap just past CONN_STRETCH_GAP_MS also restarts it.
+    let g = dbCapacityTick(emptyDbCapacityState(), 'us-east', at(80), null, T0);
+    g = dbCapacityTick(g.state, 'us-east', at(80), null, T0 + CONN_STRETCH_GAP_MS + 1);
+    expect(g.state.connSince).toBe(T0 + CONN_STRETCH_GAP_MS + 1);
   });
 
   test('reserved_connections counts against the usable slots too', () => {
@@ -111,11 +149,15 @@ describe('db_busy', () => {
   });
 
   test('just under 0.8 of its vCPUs is nothing', () => {
-    // 0.75 mean: 3 of 4 runs have 1 on CPU in every sample, the fourth none.
-    expect(busy(runFor(16, (i) => (i % 4 === 3 ? 0 : 1), 1))).toEqual([]);
+    // 0.75 in every run: 3 of 4 samples see one backend on CPU.
+    let s = emptyDbCapacityState();
+    let r: ReturnType<typeof dbCapacityTick> = { state: s, alerts: [] };
+    for (let i = 0; i <= 8; i++) { r = dbCapacityTick(s, 'global', [...at(40, 1, 3), ...at(40, 0, 1)], 1, T0 + i * 2 * MIN); s = r.state; }
+    expect(busy(r)).toEqual([]);
   });
 
-  test('demand past the machine for 15 minutes pages', () => {
+  test('demand past the machine for 15 minutes pages; exactly 1.0 of its vCPUs counts', () => {
+    expect(busy(runFor(16, () => 1, 1)).map((a) => a.severity)).toEqual(['critical']);
     const r = runFor(16, () => 2, 1);
     expect(busy(r).map((a) => a.severity)).toEqual(['critical']);
     expect(busy(r)[0]!.message).toContain('200% of its 1 vCPU');
@@ -145,8 +187,40 @@ describe('db_busy', () => {
     expect(busy(tick((i) => (i % 2 ? fifth : at(40, 0))))).toEqual([]);
   });
 
-  test('no vCPUs configured for the database: no db_busy, whatever the load', () => {
+  test('no vCPUs configured for the database (or 0, switched off): no db_busy, whatever the load', () => {
     expect(busy(runFor(30, () => 8, null))).toEqual([]);
+    expect(busy(runFor(30, () => 8, 0))).toEqual([]);
+  });
+
+  test('too few runs, however long they span, are not a window', () => {
+    // Four runs over 14 min (the cron missing most of its ticks).
+    let s = emptyDbCapacityState();
+    let r: ReturnType<typeof dbCapacityTick> = { state: s, alerts: [] };
+    for (const m of [0, 5, 10, 14]) { r = dbCapacityTick(s, 'global', at(40, 3), 1, T0 + m * MIN); s = r.state; }
+    expect(busy(r)).toEqual([]);
+    r = dbCapacityTick(s, 'global', at(40, 3), 1, T0 + 14.5 * MIN);
+    expect(busy(r)).toHaveLength(1);
+  });
+
+  test('once on, db_busy clears only below 0.7 of its vCPUs, so a mean at the line does not page on every crossing', () => {
+    let s = emptyDbCapacityState();
+    for (let i = 0; i <= 8; i++) s = dbCapacityTick(s, 'global', at(40, 1), 1, T0 + i * 2 * MIN).state;
+    expect(s.busyOn).toBe(true);
+    // 0.75 on CPU from here: under the 0.8 line, over the 0.7 one, so it is still said.
+    const mix = [...at(40, 1, 3), ...at(40, 0, 1)];
+    let r: ReturnType<typeof dbCapacityTick> = { state: s, alerts: [] };
+    for (let i = 9; i <= 17; i++) { r = dbCapacityTick(s, 'global', mix, 1, T0 + i * 2 * MIN); s = r.state; }
+    expect(busy(r).map((a) => a.severity)).toEqual(['warning']);
+    expect(busy(r)[0]!.message).toContain('0.75 backends');
+    // The same 0.75 from a cold start says nothing.
+    let cold = emptyDbCapacityState();
+    let c: ReturnType<typeof dbCapacityTick> = { state: cold, alerts: [] };
+    for (let i = 0; i <= 8; i++) { c = dbCapacityTick(cold, 'global', mix, 1, T0 + i * 2 * MIN); cold = c.state; }
+    expect(busy(c)).toEqual([]);
+    // Under 0.7 it clears.
+    for (let i = 18; i <= 26; i++) { r = dbCapacityTick(s, 'global', at(40, 0), 1, T0 + i * 2 * MIN); s = r.state; }
+    expect(busy(r)).toEqual([]);
+    expect(s.busyOn).toBe(false);
   });
 
   test('the window keeps 15 minutes: an old busy stretch ages out', () => {
@@ -175,7 +249,7 @@ describe('labels and config', () => {
   });
 
   test('PT_ALERT_DB_VCPUS parses, and production knows its two databases', () => {
-    expect(parseDbVcpus('global=1, us-east=0.25,bad,x=0,y=-1,z=abc')).toEqual({ global: 1, 'us-east': 0.25 });
+    expect(parseDbVcpus('global=1, us-east=0.25,bad,x=0,y=-1,z=abc,w=')).toEqual({ global: 1, 'us-east': 0.25, x: 0 });
     expect(parseDbVcpus(undefined)).toEqual({});
     expect(PRODUCTION_DB_VCPUS).toEqual({ global: 1, 'us-east': 0.25 });
   });
@@ -187,22 +261,20 @@ describe('dbCapacityCheck', () => {
     const alerts = await dbCapacityCheck({} as any, {
       label: 'us-east', vcpus: { 'us-east': 0.25 }, now: () => T0 + CONN_WARN_HOLD_MS,
       sample: async () => at(80),
-      load: async () => ({ connSince: T0, busy: [] }),
+      load: async () => ({ connSince: T0, busy: [[T0 + 3 * MIN, 0, 5]] }),
       save: async (_s, label, state) => { saved.push({ label, state }); },
     });
     expect(alerts.map((a) => `${a.key} ${a.severity}`)).toEqual(['db_connections_high:us-east warning']);
     expect(saved).toHaveLength(1);
     expect(saved[0]!.label).toBe('us-east');
     expect(saved[0]!.state.connSince).toBe(T0);
-    expect(saved[0]!.state.busy).toEqual([[T0 + CONN_WARN_HOLD_MS, 0, 5]]);
+    expect(saved[0]!.state.busy.at(-1)).toEqual([T0 + CONN_WARN_HOLD_MS, 0, 5]);
   });
 
-  test('never throws: a sampler that fails, or answers nothing, is no alerts', async () => {
+  test('never throws: a sampler or a state write that fails, or no samples, is no alerts', async () => {
     expect(await dbCapacityCheck({} as any, { label: 'global', sample: async () => { throw new Error('boom'); } })).toEqual([]);
     expect(await dbCapacityCheck({} as any, { label: 'global', sample: async () => [] })).toEqual([]);
-  });
-
-  test('state lives under one region_state key, one entry per label', () => {
-    expect(DB_CAPACITY_STATE_KEY).toBe('alert.db_capacity');
+    expect(await dbCapacityCheck({} as any, { label: 'global', sample: async () => at(95), load: async () => emptyDbCapacityState(),
+      save: async () => { throw new Error('read-only'); } })).toEqual([]);
   });
 });
