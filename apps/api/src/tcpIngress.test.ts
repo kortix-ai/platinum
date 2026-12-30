@@ -498,6 +498,12 @@ function lateTable(ms: number) {
   cleanups.push(() => late.mockRestore());
 }
 
+/** From now on nobody can read that table. */
+function noTable() {
+  const none = spyOn(files, 'readFile').mockImplementation((async () => { throw new Error('no such file'); }) as unknown as typeof files.readFile);
+  cleanups.push(() => none.mockRestore());
+}
+
 /** Two clients with a tiny receive buffer. One reads 1 KiB every 25 ms at first: for a second at a time the kernel of the sender has no room for more. */
 const SLOW = `
 import select, socket, sys, time
@@ -508,16 +514,22 @@ if sys.argv[2] == 'reads':
 else:
     p = select.poll(); p.register(s, 0); p.poll(); print('reset' if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) else 'closed')
 `;
-for (const [much, size, late] of [['', 1 << 18, 0], [', also if so much waits that this end is not even seen', 4 << 20, 0], [', also if the kernel takes long to say what is left', 1 << 18, 200]] as const) {
+for (const [much, size, table, took = '0.4 s, '] of [
+  ['', 1 << 18],
+  [', also if so much waits that this end is not even seen', 4 << 20],
+  [', also if the kernel takes long to say what is left', 1 << 18, () => lateTable(200)],
+  [', also if the kernel does not say what is left', 1 << 18, noTable, '1.2 s, at least '],
+  [', also if both is so', 4 << 20, noTable, '1.2 s, at least '],
+] as Array<[much: string, size: number, table?: () => void, took?: string]>) {
   test.skipIf(process.platform !== 'linux')(`a client that stops reading is let go after a while when its guest has closed${much}, and the log says so. One that reads slowly gets everything`, async () => {
-    if (late) lateTable(late);
+    table?.();
     const log: string[] = [], publicPort = await freePort(), stalled = () => log.filter((l) => l.includes('took nothing'));
     const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(pattern(size)).url, undefined, undefined, undefined, { stalledMs: 400, log: (l) => log.push(l) });
     await ing.refresh();
     slowLinkSendBuffer(publicPort);
     const [reads, takesNothing] = ['reads', 'takes nothing'].map((how) => new Response(Bun.spawn(['python3', '-c', SLOW, String(publicPort), how], { stdout: 'pipe' }).stdout).text());
     expect(await takesNothing).toBe('reset\n');
-    expect(stalled()).toEqual([expect.stringMatching(/^\[tcp-ingress\] :\d+ → sbx_a:80 reset a client that took nothing for 0.4 s, \d{6,7} bytes not delivered$/)]);
+    expect(stalled()).toEqual([expect.stringMatching(new RegExp(`^\\[tcp-ingress\\] :\\d+ → sbx_a:80 reset a client that took nothing for ${took}\\d{6,7} bytes not delivered$`))]);
     expect(await reads).toBe(`${size} normal end\n`);
     expect([stalled().length, ing.stats().connections]).toEqual([1, 0]);
   }, 20_000);

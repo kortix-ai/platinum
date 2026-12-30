@@ -61,6 +61,8 @@ type TcpIngressDeps = {
 const HIGH_WATER = 1024 * 1024;
 const MAX_QUEUED = 16 * 1024 * 1024;
 const EDGE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+/** See letGoIfStalled(). */
+const BLIND = 3;
 
 type Conn = { clientIp: string; binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket; leg?: PreparedGuestWebSocket };
 /** `closed`: this connection holds nothing here any more. `ending`: the guest has closed, and the player has not taken all of the
@@ -109,17 +111,20 @@ export function createTcpIngress(deps: TcpIngressDeps) {
   };
   // A player can stop reading for good. Nobody else ends its connection if its guest has closed, or if so much is queued that the
   // edge leg is paused: then that end is not seen here, nor that the edge gives the leg up after 2 minutes. So a player that took
-  // nothing between two looks, END_MAX_MS apart, is reset.
+  // nothing between two looks, END_MAX_MS apart, is reset. If the kernel does not say what it still has, a shorter queue here
+  // tells the same, only later: it takes up to 4 MB more at a time. So then it needs `BLIND` looks.
   const letGoIfStalled = (c: Conn) => {
     const st = c.socket.data, { sbxId, port, publicPort } = c.binding, ms = deps.stalledMs ?? END_MAX_MS;
     if (st.closed || st.stalled) return;
-    let before = NaN;
+    let before = NaN, had = Infinity, looks = 0;
     st.stalled = setInterval(async () => {
       const { queued } = st, kernel = await undelivered(c.socket);
       if (st.closed) return;
       const rest = st.queued === queued ? kernel + queued : NaN;   // else some of it went from here to the kernel meanwhile
-      if (!(rest >= before)) { before = rest; return; }   // it took some, or that is not known
-      log(`[tcp-ingress] :${publicPort} → ${sbxId}:${port} reset a client that took nothing for ${ms / 1000} s, ${rest} bytes not delivered`);
+      const took = rest < before || st.queued < had, tookNothing = !took && rest >= before;
+      if (took) looks = 0;
+      if (!tookNothing && looks++ < BLIND) { before = rest || before; had = st.queued; return; }
+      log(`[tcp-ingress] :${publicPort} → ${sbxId}:${port} reset a client that took nothing for ${ms * (tookNothing ? 1 : BLIND) / 1000} s, ${rest || `at least ${queued}`} bytes not delivered`);
       close(c, 'client not reading', true);
     }, ms);
   };
