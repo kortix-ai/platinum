@@ -139,6 +139,10 @@ export interface AppInfo {
   ports?: Record<string, number>;
   /** The address of each of `ports`, by its name. A preview whose name is too long for one has none. Absent as `ports` is. */
   port_urls?: Record<string, string>;
+  /** How many minutes the app may take to start; null: the usual 3. Absent: this API cannot set it yet. */
+  start_timeout_minutes?: number | null;
+  /** How many minutes the release command may run; null: the usual 5. Absent: this API cannot set it yet. */
+  release_timeout_minutes?: number | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   /** The size its owner set; null: not set. What it then gets is in `size`. */
@@ -265,6 +269,11 @@ export interface AppCreateOptions {
    *  (`port_urls`), to whom it lets in on the main one. At most one. null or {}: none.
    *  An API that cannot set it yet refuses it (400, `not available yet`). */
   ports?: Record<string, number> | null;
+  /** How many minutes the app may take to start, 1 to 15, before a release is given up. null: the usual 3.
+   *  An API that cannot set it yet refuses it (400, `not available yet`). */
+  start_timeout_minutes?: number | null;
+  /** How many minutes the release command may run, 1 to 30. null: the usual 5. */
+  release_timeout_minutes?: number | null;
 }
 
 export interface AppUpdateOptions {
@@ -303,6 +312,13 @@ export interface AppUpdateOptions {
    *  (`port_urls`), to whom it lets in on the main one. At most one; setting it deploys the image the app has, without a
    *  build. null or {}: none. An API that cannot set it yet refuses it (400, `not available yet`). */
   ports?: Record<string, number> | null;
+  /** How many minutes the app may take to start, 1 to 15, before a release is given up. Setting it deploys nothing: the next deploy has it.
+   *  null: the usual 3.
+   *  An API that cannot set it yet refuses it (400, `not available yet`). */
+  start_timeout_minutes?: number | null;
+  /** How many minutes the release command may run, 1 to 30. Setting it deploys nothing: the next deploy has it.
+   *  null: the usual 5. */
+  release_timeout_minutes?: number | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -679,7 +695,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd', 'ports',
+  'volumes', 'release_cmd', 'start_cmd', 'ports', 'start_timeout_minutes', 'release_timeout_minutes',
 ]);
 
 const LOG_TARGETS = '/v1/apps/log-targets';
