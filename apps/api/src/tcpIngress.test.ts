@@ -629,8 +629,21 @@ test.skipIf(process.platform !== 'linux')('a client that answers while it reads 
   expect([Bun.hash(concat(heard)) === Bun.hash(answer), saw]).toEqual([true, 'normal end']);
 });
 
+test.skipIf(process.platform !== 'linux')('a client that begins an upload when its guest has closed and it has our end already sees a reset, also if the kernel does not say in time what is left', async () => {
+  lateTable(1_000);
+  const seen = [];
+  for (const words of ['bye', PAGE]) {
+    const e = edge(burstGuest(Buffer.from(words)).port), publicPort = await freePort();
+    await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`).refresh();
+    const { heard, end } = await uploads(publicPort, 4 << 20, { piece: 64 << 10, wait: 300 });   // that takes 0.6 s
+    seen.push([new TextDecoder().decode(heard) === words, end]);
+  }
+  expect(seen).toEqual([[true, 'reset'], [true, 'reset']]);
+}, 20_000);
+
 // As over HTTP, when a server answers before it has read the whole request, and closes.
 test('a client that still sends when the guest has answered and closed gets the whole answer: a normal end behind it if that was little, a reset in the middle of an upload', async () => {
+  if (process.platform === 'linux') lateTable(0);   // however busy the machine is
   const answer = pattern(4 << 20), e = edge(burstGuest(answer).port), publicPort = await freePort();
   await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`).refresh();
   const seen = await Promise.all([48 << 10, 64 << 20].map((size) => uploads(publicPort, size, { wait: 300 })));
@@ -650,6 +663,7 @@ test('the answer of the edge, the words of the guest and its end arrive together
 
 for (const [who, uploading, end] of [['', false, 'normal end'], [' in the middle of an upload', true, 'reset']] as const) {
   test(`a client that ends its side${who} when its guest has closed still gets all that the guest had sent, and a ${end}`, async () => {
+    if (process.platform === 'linux') lateTable(0);
     const answer = pattern(1 << 20), e = abruptEdge(answer, 200), publicPort = await freePort();
     const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], e.url);
     await ing.refresh();

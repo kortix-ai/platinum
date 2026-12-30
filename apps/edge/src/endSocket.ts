@@ -27,10 +27,13 @@ export const END_STALL_MS = 5_000;
 export const END_MAX_MS = 10 * 60_000;
 /** Sockets of this process that may wait at a time, and those of them of one sandbox. One past that is closed at once. */
 export const ENDING_MAX = 1_000, ENDING_MAX_EACH = ENDING_MAX / 4;
-/** How often the kernel is asked, once for all sockets that wait: less often where its table is long, so that it takes a
- *  twentieth of the time, but never less often than every `LOOK_MAX_MS`: a client in the middle of an upload gets its reset only
- *  then. Most ends are over before the first time: then it is not asked. */
-const LOOK_MS = 500, LOOK_MAX_MS = 1_000;
+/** How often the kernel is asked, once for all sockets that wait. Most ends are over before the first time: then it is not asked. */
+const LOOK_MS = 500;
+/** A client in the middle of an upload gets a reset as soon as it has everything. If our end is out by then, it can be through with
+ *  the upload before that, and take our end for the answer: a wrong "all arrived", and nothing is worse. So the kernel is asked
+ *  this often while there is such a client. And if it has not said `LATE` times in a row that this one has yet to get something, the
+ *  reset comes all the same. The last bytes of the program can be lost then, as with end(). */
+const SOON_MS = 50, LATE = 4;
 /** A program that cannot get rid of its answers may not read either, so they are read for nobody. But it may also send for
  *  ever, so a socket may take `EACH_AT_ONCE`, what its kernel and ours can hold together (4 and 6 MB): a program that has
  *  closed by then is done with. And as much again in every `PAUSE_MS`; for more it is paused. All of them together may take
@@ -78,8 +81,11 @@ export type Ending = { drop(bytes: Uint8Array): void; closed(): void };
 type Share = { sandbox: string; waiting: number; read: number };
 /** `left`: what the kernel still had to deliver when it was asked last, our end counts as a byte. `missed`: how many times in a
  *  row its table did not list the paused socket. `sent`: what was read for nobody since the end, `run`: what of it has not
- *  faded yet, `at`: when the last of it came. `enough`: with more than that sent, it is reset once no more than `flies` is left. */
-type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number; enough: number; flies: number; talk?: Talk };
+ *  faded yet, `at`: when the last of it came. `enough`: with more than that sent, it is reset once no more than `flies` is left.
+ *  `out`: our end is out. `late`: see `LATE`. */
+type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number; enough: number; flies: number; out?: boolean; late: number; talk?: Talk };
+/** Nobody takes what it sends: a reset is what it gets, and never a normal end. */
+const due = (w: Waiting) => w.sent > w.enough;
 const waiting = new Map<Socket<any>, Waiting>(), paused = new Set<Socket<any>>(), shares = new Map<string, Share>();
 /** How many wait now. */
 export const endsWaiting = () => waiting.size;
@@ -99,25 +105,35 @@ function forget(socket: Socket<any>) {
  *  socket. Over TLS that waits for the other side, and if that one never closes, nothing can cut it any more (Bun 1.4.2).
  *  Nor does a paused TLS socket close. */
 function close(socket: Socket<any>) {
+  const w = waiting.get(socket);
   forget(socket);
-  try { socket.resume(); socket.shutdown(); socket.end(); } catch { try { socket.terminate(); } catch {} }
+  try {
+    if (w && due(w)) socket.terminate(); else { socket.resume(); socket.shutdown(); socket.end(); }
+  } catch { try { socket.terminate(); } catch {} }
 }
 
 /** Our end, behind the last byte. A client in the middle of an upload must not see one: it could be through with that before the
  *  reset comes, and take our end for the answer to it. So it has to be silent for twice its longest pause first. */
 function end(socket: Socket<any>) {
   const w = waiting.get(socket), now = clock.now();
-  if (!w || w.sent > w.enough) return;   // gone, or a reset is what it gets
+  if (!w || due(w)) return;
   const wait = w.talk?.uploads(now) ? w.talk.heardAt + Math.min(2 * w.talk.pause, QUIET_MS) - now : 0;
   if (wait > 0) clock.later(() => end(socket), wait);
-  else try { socket.shutdown(); } catch { close(socket); }   // without an argument: our side only
+  else try { w.out = true; socket.shutdown(); } catch { close(socket); }   // without an argument: our side only
 }
 
-let timer: unknown;
+let timer: unknown, soon: unknown;
 let askedAt: number | undefined, askAt = 0;
 
 function look() {
   timer = waiting.size ? clock.later(look, LOOK_MS) : undefined;   // first, so that nothing below can lose it
+  check();
+}
+
+/** See `SOON_MS`. It counts how often it came, not the time: so a moment in which this process did nothing at all cuts nobody off. */
+function hurry() {
+  soon = undefined;
+  for (const w of waiting.values()) if (w.out && due(w)) { w.late++; soon ??= clock.later(hurry, SOON_MS); }
   check();
 }
 
@@ -129,20 +145,22 @@ function check() {
   ask().catch(() => {}).finally(() => { askedAt = undefined; letGo(true); });
 }
 
-/** What the kernel still has to deliver on every connection, by the inode of its socket. */
+/** What the kernel still has to deliver on every connection, by the inode of its socket. `took`: the time of this thread. */
 async function readTable() {
   const table = new Map<string, number>();
-  let whole = true;
+  let whole = true, took = 0;
   for (const half of ['tcp', 'tcp6']) {
-    const [, ...rows] = (await files.readFile(`/proc/self/net/${half}`, 'latin1').catch(() => '')).split('\n');   // not Linux: no rows
+    const text = await files.readFile(`/proc/self/net/${half}`, 'latin1').catch(() => ''), from = clock.now();   // not Linux: no rows
+    const [, ...rows] = text.split('\n');
     if (rows.pop() !== '') whole = false;   // it breaks off
     for (const line of rows) {
       // ` 0: 0100007F:1F90 0100007F:B3C2 04 0027BD07:00000000 01:00000014 00000000  1000        0 48213 ...`: to deliver:to read, ..., inode.
       const row = /^ *\d+: \S+ \S+ \S+ ([0-9A-F]{8}):\S+ \S+ \S+ +\d+ +\d+ (\d+) /.exec(line);
       if (row) table.set(row[2]!, parseInt(row[1]!, 16)); else whole = false;
     }
+    took += clock.now() - from;
   }
-  return { table, whole };
+  return { table, whole, took };
 }
 
 const inodeOf = (socket: Socket<any>) => String(fstatSync((socket as Socket<any> & { fd?: number }).fd ?? -1).ino);   // `fd` is not in Bun's types
@@ -150,8 +168,8 @@ const inodeOf = (socket: Socket<any>) => String(fstatSync((socket as Socket<any>
 export const undelivered = async (socket: Socket<any>) => { try { const inode = inodeOf(socket); return (await readTable()).table.get(inode) ?? NaN; } catch { return NaN; } };
 
 async function ask() {
-  const began = clock.now(), { table, whole } = await readTable(), now = clock.now();
-  askAt = now + Math.min(LOOK_MAX_MS, 20 * (now - began));   // about 2 ms for every 1,000 connections of the machine, most of it in another thread
+  const began = clock.now(), { table, whole, took } = await readTable(), now = clock.now();
+  askAt = began + Math.max(SOON_MS / 2, 10 * took);   // a tenth of this thread's time at most: 1,000 connections of the machine take it 0.4 ms
   for (const [socket, w] of waiting) {
     if (w.began >= began) continue;   // this may be from before its last bytes
     const left = table.get(w.inode);
@@ -161,6 +179,7 @@ async function ask() {
       if (left! <= FEW) w.flies = left!;
       else if (!w.enough) { w.enough = UPLOAD; end(socket); }   // it has yet to read, so it may answer that
     }
+    if (left! > w.flies) w.late = 0;
     if (left !== undefined && left < w.left) { w.left = left; w.movedAt = now; }
   }
 }
@@ -169,9 +188,9 @@ async function ask() {
 function letGo(stalled: boolean) {
   const now = clock.now(), secs = (since: number) => `${Math.round((now - since) / 1000)} s`;
   for (const [socket, w] of waiting) {
-    if (w.sent > w.enough && w.left <= w.flies) { forget(socket); try { socket.terminate(); } catch {} continue; }
+    if (due(w) && w.left <= w.flies) { close(socket); continue; }
     const over = w.missed > 1;   // once can be a row that was skipped, as others went while the table was read
-    if (!over && now - w.began < w.maxMs && !(stalled && now - w.movedAt >= w.stallMs)) continue;
+    if (!over && w.late < LATE && now - w.began < w.maxMs && !(stalled && now - w.movedAt >= w.stallMs)) continue;
     if (over || w.left > 1) console.warn(`[end-socket] sandbox ${w.of.sandbox}, ${w.who}: closed ${over ? 'as the kernel does not list the connection any more' : `with ${w.left === Infinity ? 'an unknown number of' : w.left} bytes not delivered yet, ${secs(w.movedAt)} after the last progress`}, ${secs(w.began)} after its end`);
     close(socket);
   }
@@ -230,7 +249,7 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
     full(of.waiting >= ENDING_MAX_EACH ? `${of.waiting} sockets of sandbox ${sandbox}` : `${ENDING_MAX} sockets`);
     close(socket);
   } else try {
-    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? UPLOAD : 0, flies: 0, talk });
+    waiting.set(socket, { who, of, inode: inodeOf(socket), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began, enough: !talk ? Infinity : answers ? UPLOAD : 0, flies: 0, late: 0, talk });
     of.waiting++;
     shares.set(sandbox, of);
     timer ??= clock.later(look, LOOK_MS);
@@ -248,7 +267,9 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
       w.at = now; w.sent += byteLength;
       talk?.client(byteLength);
       if (w.run > EACH_AT_ONCE || pays(w.of)) hold(socket);
-      if (w.sent > w.enough && askedAt === undefined && now >= askAt) check();   // has it got everything by now?
+      if (!due(w)) return;
+      if (w.out) soon ??= clock.later(hurry, SOON_MS);
+      if (askedAt === undefined && now >= askAt) check();   // has it got everything by now?
     },
     closed() { forget(socket); },
   };

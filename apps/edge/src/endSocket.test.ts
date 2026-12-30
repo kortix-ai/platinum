@@ -14,6 +14,11 @@ const SIZE = 4 * 1024 * 1024, WAIT = 300;
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
 async function until(cond: () => boolean) { for (const end = Date.now() + 20_000; !cond() && Date.now() < end;) await Bun.sleep(5); }
+/** The kernel's own table, but at once, however busy the machine is. */
+function tableAtOnce() {
+  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => readFileSync(path, 'latin1')) as unknown as typeof files.readFile);
+  cleanups.push(() => read.mockRestore());
+}
 /** Elsewhere the kernel has no such table, and macOS closes a paused socket whose own side has ended. */
 const onLinux = (name: string, run: () => Promise<void>) => test.skipIf(process.platform !== 'linux')(name, run, 30_000);
 
@@ -129,6 +134,7 @@ for (const [who, { end, quiet, ahead, behind, ...opts }] of Object.entries<{ qui
   'answers a program that had been quiet, but not until it had everything': { answers: true, quiet: QUIET_MS * 2, behind: true, end: 'normal' },
 })) {
   onLinux(`a client whose program has closed gets every byte, and if it ${who} a ${end === 'normal' ? 'normal end' : 'reset'} behind them`, async () => {
+    tableAtOnce();
     const r = reader({ ...opts, pause: () => 20 });
     await sender(r.port, SIZE, (s) => endPaused(s, () => endAfterDelivery(s, 'a', 'client', { stallMs: 60_000, talk: talked(SIZE, { quiet, ahead }), behind })));
     await until(() => r.saw.end !== '');
@@ -138,15 +144,19 @@ for (const [who, { end, quiet, ahead, behind, ...opts }] of Object.entries<{ qui
 
 /** A client whose program closes now. `left`: what the kernel says is not delivered yet, of this client only. No timer runs by itself. */
 async function clientOf(said: number, { behind, ...how }: { quiet?: number; ahead?: number; pause?: number; behind?: boolean }, left: number) {
-  const { by, endsWaiting, takes, forward, Talk } = await byHand(), saw: string[] = [], kernel = { left, reads: 0 }; let client!: Socket<any>, ino = 0;
+  const { by, endsWaiting, takes, forward, warn, Talk } = await byHand(), saw: string[] = [], kernel = { left, reads: 0, says: undefined as Promise<void> | undefined }; let client!: Socket<any>, ino = 0;
   const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { client = s; }, data() {}, end() { saw.push('end'); }, close(_s, e) { if (e) saw.push('reset'); } } });
-  const read = spyOn(files, 'readFile').mockImplementation((async () => (kernel.reads++, `\n 0: 0100007F:1F90 0100007F:B3C2 04 ${kernel.left.toString(16).toUpperCase().padStart(8, '0')}:00000000 01:00000014 00000000  1000        0 ${ino} 2\n`)) as unknown as typeof files.readFile);
+  const read = spyOn(files, 'readFile').mockImplementation((async () => {
+    kernel.reads++;
+    await kernel.says;
+    return `\n 0: 0100007F:1F90 0100007F:B3C2 04 ${kernel.left.toString(16).toUpperCase().padStart(8, '0')}:00000000 01:00000014 00000000  1000        0 ${ino} 2\n`;
+  }) as unknown as typeof files.readFile);
   cleanups.push(() => l.stop(true), () => read.mockRestore());
   const me = await sender(l.port, 10, (s) => { ino = fstatSync((s as any).fd).ino; const e = by(s, 'a', 'client', { talk: talked(said, { ...how, now: 0, talk: new Talk() }), behind }); takes(1); return e; });
   const now = async (ms = 0) => { await Bun.sleep(50); await forward(ms); await Bun.sleep(20); return saw.join(); };
   await now();   // what it had sent by then was read
   return {
-    kernel, endsWaiting,
+    kernel, endsWaiting, takes, warn,
     /** What the client has seen, and what `ms` later. */
     now,
     async says(bytes: number) { const all = me.dropped + bytes; client.write(block.subarray(0, bytes)); await until(() => me.dropped >= all || me.gone > 0); return now(); },
@@ -160,8 +170,7 @@ onLinux('a client is reset as soon as it has sent more than an answer, if the re
     if (rest === FEW) continue;
     for (const left of [FEW, 0]) {   // the last bytes of a long answer need not be on their way
       c.kernel.left = left;
-      await c.now(100);
-      expect(await c.says(1)).toBe(left ? 'end' : 'end,reset');
+      expect(await c.now(100)).toBe(left ? 'end' : 'end,reset');
     }
   }
 });
@@ -173,8 +182,7 @@ for (const [who, how] of Object.entries({ 'a client that had just sent a lot': {
     c = await clientOf(SIZE, how, FEW + 1);
     expect([await c.now(), await c.says(UPLOAD), await c.says(1)]).toEqual(['end', 'end', 'end']);   // it may answer that
     c.kernel.left = 0;
-    await c.now(100);
-    expect(await c.says(1)).toBe('end,reset');
+    expect(await c.now(100)).toBe('end,reset');
   });
   onLinux(`${who} is closed at once if its program has said little in all`, async () => {
     for (const said of [0, FEW, FEW + 1]) {
@@ -201,6 +209,31 @@ onLinux('a client that was just sending sees no end before it is silent for twic
   expect([await c.now(QUIET_MS - 2), await c.now(1)]).toEqual(['', 'end']);
   c = await clientOf(SIZE, { ...how, ahead: FEW }, 0);
   expect(await c.now()).toBe('end');   // this one had only answered
+});
+
+const never = new Promise<void>(() => {});
+onLinux('a client in the middle of an upload that has our end already must not take it for the answer: the reset does not wait for a kernel that says nothing', async () => {
+  const c = await clientOf(SIZE, {}, 1 << 20), { kernel } = c, late = Promise.withResolvers<void>();
+  expect([await c.says(UPLOAD), await c.says(1)]).toEqual(['end', 'end']);
+  // It has yet to read. So the kernel is asked every 50 ms, however often the client says something.
+  const before = kernel.reads;
+  expect([await c.now(1000), await c.says(1), await c.says(1), kernel.reads - before]).toEqual(['end', 'end', 'end', 2 * 20]);
+  c.takes(1000);
+  expect(await c.now()).toBe('end');   // this process had stood still, not the kernel
+  kernel.says = late.promise;
+  expect(await c.now(199)).toBe('end');
+  late.resolve();
+  expect(await c.now()).toBe('end');   // it says so once more
+  kernel.says = never;
+  expect([await c.now(150), await c.now(1)]).toEqual(['end', 'end,reset']);   // its last word came 200 ms ago
+  expect(c.warn.mock.calls.flat().join()).toMatch(/^\[end-socket\] sandbox a, client: closed with 1048576 bytes not delivered yet, 2 s after the last progress, 2 s after its end$/);
+});
+
+onLinux('a client in the middle of an upload that has seen no end from us gets a reset, however late: also when its time is over', async () => {
+  const c = await clientOf(SIZE, { ahead: FEW + 1, pause: 20 }, 1 << 20);
+  c.kernel.says = never;
+  expect([await c.says(1), await c.now(END_STALL_MS)]).toEqual(['', '']);
+  expect(await c.now(500)).toBe('reset');
 });
 
 onLinux('what a client had sent when its program closed is read first, if its socket was paused: one in the middle of an upload sees no end', async () => {
@@ -274,8 +307,7 @@ onLinux('a program that streams, reads slowly and gives up at its first failed w
 
 onLinux('a reader that takes its last bytes in crumbs cannot hold a socket for ever, and the log says what it had not taken', async () => {
   const { by, endsWaiting, warn, forward } = await byHand();
-  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => readFileSync(path, 'latin1')) as unknown as typeof files.readFile);   // the real table, and at once
-  cleanups.push(() => read.mockRestore());
+  tableAtOnce();
   let pause = 1000;
   const r = reader({ pause: () => pause }), s = await sender(r.port, SIZE, (s) => by(s, 'a', 'reader', { maxMs: 1000 }));
   await until(() => endsWaiting() > 0);
@@ -515,21 +547,20 @@ onLinux('a socket that cannot wait is closed at once and holds no place', async 
   }
 });
 
-onLinux('the table of the kernel is read only if an end takes long, and the longer that takes, the less often, but after a second in any case. The longest wait holds in between', async () => {
-  const { by, endsWaiting, takes, forward } = await byHand(); let half = 20;
-  const read = spyOn(files, 'readFile').mockImplementation((async () => { takes(half); return ''; }) as unknown as typeof files.readFile);
+onLinux('the table of the kernel is read only if an end takes long, and the longer that keeps this process busy, the less often. The longest wait holds in between', async () => {
+  const { by, endsWaiting, takes, forward } = await byHand(); let late = 400, half = 0;
+  const read = spyOn(files, 'readFile').mockImplementation((async () => { takes(late / 2); return { split() { takes(half); return ['', '']; } }; }) as unknown as typeof files.readFile);
   cleanups.push(() => read.mockRestore());
   /** How often it was read `ms` later. */
   const reads = async (ms: number) => { await forward(ms); return read.mock.calls.length / 2; };
   const [quick] = await ended(1, { by });
   quick!.e.closed();
   expect(await reads(700)).toBe(0);
-  const [long] = await ended(1, { by, maxMs: 750 }), [quiet] = await ended(1, { by });
-  expect(await reads(600)).toBe(1);   // its two halves took 40 ms, so it is left alone for 800 ms
-  expect([await reads(500), endsWaiting()]).toEqual([1, 1]);
-  half = 100;
-  expect(await reads(500)).toBe(2);   // that would be 4 s now
-  expect(await reads(1000)).toBe(2);
+  const [long] = await ended(1, { by, maxMs: 1250 }), [quiet] = await ended(1, { by });
+  expect(await reads(600)).toBe(1);   // it came 400 ms late, but that was no work here
+  late = 0; half = 30;
+  expect(await reads(500)).toBe(2);   // its two halves took 60 ms, so it is left alone for 600 ms
+  expect([await reads(500), endsWaiting()]).toEqual([2, 1]);
   expect(await reads(500)).toBe(3);
   await Bun.sleep(20);
   expect([long!.gone > 0, quiet!.gone]).toEqual([true, 0]);
