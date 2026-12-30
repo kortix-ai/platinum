@@ -31,6 +31,10 @@ export function portUrls(a: { slug: string; ports: Record<string, number> | null
     .filter(([, label]) => label.length <= LABEL_MAX).map(([name, label]) => [name, `${appScheme()}://${appAuthority(label)}/`]));
 }
 
+/** What the app's VMs are told of them: PT_APP_URL_ADMIN, without the slash at the end, for its program to link to. */
+export const portVars = (a: Parameters<typeof portUrls>[0]): Record<string, string> =>
+  Object.fromEntries(Object.entries(portUrls(a)).map(([name, url]) => [`PT_APP_URL_${name.toUpperCase().replaceAll('-', '_')}`, url.slice(0, -1)]));
+
 /** Why an app cannot have these ports; null when it can. That no other app has the name of one is asked apart (api/apps.ts slugTaken). */
 export function portsRefusal(a: { slug: string; source: Pick<AppSource, 'kind'>; port: number; ports: Record<string, number> | null }): { error: string; code: string } | null {
   const no = (error: string) => ({ error, code: 'port_refused' });

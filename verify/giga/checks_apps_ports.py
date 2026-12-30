@@ -118,3 +118,32 @@ def second_port(ctx):
         answers("a rollback", "9000")
         edit(ports=None)
         answers("the port taken off", 404)
+
+
+@check("apps.second_port_told", "lifecycle", kind="correctness", cost="light", serial=True)
+def second_port_told(ctx):
+    """The program of an app finds the address of its other port in PT_APP_URL_<NAME>, the same one the API gives; a variable of that name the owner set is the one it gets; with the port taken off it is told none."""
+    say = SAY.replace('f"{self.server.server_port} {self.headers.get(\'X-Forwarded-Host\')}"', "os.environ.get('PT_APP_URL_MY_ADMIN', 'nothing')")
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": "python:3.12-alpine"}, start_cmd=["python3", "-c", say], cpu=1, ram_mb=384, disk_gb=2, ports={"my-admin": 9000}, runtime_env={"OPEN": {"value": "80 9000"}})
+        apps.live(a["id"], a["deployment"]["id"])
+        address, steps = a["port_urls"]["my-admin"].rstrip("/"), 0
+
+        def is_told(want, after):
+            nonlocal steps
+            got = []
+            try:
+                _until(after, lambda: got.append(apps.visit(a)) or got[-1] == (200, want), 30)
+            except Fail:
+                raise Fail(f"after {after} the app says it was told {got[-1]}, want {want}") from None
+            steps += 1
+            ctx.metric("apps_second_port_told_steps", steps)
+
+        def edit(**body):
+            apps.live(a["id"], apps.call("PATCH", f"/{a['id']}", {"env_mode": "merge", **body})["deployment"]["id"])
+
+        is_told(address, "its first release")
+        edit(runtime_env={"PT_APP_URL_MY_ADMIN": {"value": "https://admin.example.com"}})
+        is_told("https://admin.example.com", "its owner set the variable")
+        edit(runtime_env={"PT_APP_URL_MY_ADMIN": None}, ports=None)
+        is_told("nothing", "the port was taken off")

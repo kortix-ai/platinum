@@ -101,6 +101,19 @@ dbTest('an app from before that has the address keeps it, whoever has it; one na
   await rig.call('DELETE', `/${again.body.id}`);
 });
 
+dbTest('its VMs are told the address, also the one of its release command, until the port is taken off; its own variable wins', async () => {
+  const a = await rig.createWithCmd('web:told', 'told', ['migrate'], { ports: { 'my-admin': 9000 } }), first = await rig.ended(a.d);
+  const told = async (vm: string) => { const [s] = await pg`SELECT env_vars FROM sandboxes WHERE id = ${vm}`; return Object.fromEntries(Object.entries(s!.env_vars).filter(([k]) => k.startsWith('PT_APP_URL_'))); };
+  const has = { PT_APP_URL_MY_ADMIN: `https://${a.slug}--my-admin.apps.sbx.test` };
+  expect([first.status, await told(first.sandbox_id), await told(rig.ran.at(-1)!.sandboxId)]).toEqual(['live', has, has]);
+  const edit = async (body: object) => told((await rig.ended((await rig.call('PATCH', `/${a.id}`, body)).body.deployment.id)).sandbox_id);
+  const mine = { PT_APP_URL_MY_ADMIN: 'https://admin.example.com' };
+  expect(await edit({ env_mode: 'merge', runtime_env: { PT_APP_URL_MY_ADMIN: { value: mine.PT_APP_URL_MY_ADMIN } } })).toEqual(mine);
+  expect(await edit({ ports: null, env_mode: 'merge', runtime_env: { PT_APP_URL_MY_ADMIN: null } })).toEqual({});
+  // Without an address nobody reaches either port, so it is told of neither.
+  expect(await edit({ access_mode: 'none', ports: { 'my-admin': 9000 } })).toEqual({});
+}, 60_000);
+
 dbTest('no new app gets a name with "--"', async () => {
   expect(await said(make(`${rig.slug()}--admin`, {}))).toContain('kept for the other ports of an app');
 });
