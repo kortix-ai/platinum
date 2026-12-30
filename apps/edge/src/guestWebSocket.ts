@@ -37,7 +37,7 @@ import type { Socket } from 'bun';
 import { createHash, randomBytes } from 'node:crypto';
 import { endAfterDelivery, END_FAULT_MS, unfinished, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
-import { enqueue, type WsBudget } from './wsBudget';
+import { dequeue, enqueue, type Queue, type WsBudget } from './wsBudget';
 
 export const WS_ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 /** The guest's 101 response head, at most. Bun's client allowed about this much. */
@@ -477,8 +477,6 @@ function concat(parts: Uint8Array[], total: number): Uint8Array {
  *  taken away? A client that just goes has none of them, and 1012 is a restart of ours. */
 const isFault = (code = 1000) => code > 1001 && code < 3000 && code !== 1012;
 
-type GuestState = { queue: Uint8Array[]; queued: number };
-
 /**
  * Dial the guest, complete its handshake, and resolve a PreparedWsProxy once it
  * accepted. Rejects (and leaves nothing open) when the guest refuses, the
@@ -512,7 +510,7 @@ export function prepareGuestWebSocket(
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let guest: Socket<GuestState> | undefined;
+    let guest: Socket<Queue> | undefined;
     let client: (ClientSocket & { send(d: string | Uint8Array): number }) | undefined;
     let terminal: { code: number; reason: string } | undefined;   // decided before the client attached
     let clientEnded = false;
@@ -669,7 +667,7 @@ export function prepareGuestWebSocket(
     const failAfter = (ms: number, what: string) => setTimeout(() => fail(new Error(`${what} ${ms} ms after the dial`)), ms);
     if (target.tls) tlsTimer = failAfter(EDGE_TLS_HANDSHAKE_TIMEOUT_MS, 'edge TLS handshake not done');
     answerTimer = failAfter(limits.answerMs, 'no answer to the WebSocket upgrade');
-    connect<GuestState>({
+    connect<Queue>({
       hostname: target.hostname,
       port: target.port,
       ...(target.tls ? { tls: pinnedTlsOptions(target.tls) } : {}),
@@ -749,18 +747,8 @@ export function prepareGuestWebSocket(
           reader.push(bytes);
         },
         drain(g) {
-          const st = g.data;
-          while (st.queue.length) {
-            const head = st.queue[0]!;
-            const n = g.write(head);
-            if (n < head.byteLength) {
-              const wrote = Math.max(n, 0);
-              st.queue[0] = head.subarray(wrote); st.queued -= wrote; hold(-wrote);
-              return;
-            }
-            st.queue.shift(); st.queued -= head.byteLength; hold(-head.byteLength);
-          }
-          guestEnd?.written();
+          hold(-dequeue(g.data, g));
+          if (!g.data.queued) guestEnd?.written();
         },
         close(g) {
           unfinished.delete(g);

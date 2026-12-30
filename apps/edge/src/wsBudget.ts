@@ -121,24 +121,47 @@ export function createWsBudget(limits: WsBudgetLimits, onRefused?: (r: WsBudgetR
   };
 }
 
+/** What waits for a slow socket. `queued`: how many bytes that is. */
+export type Queue = { queue: Uint8Array[]; queued: number };
+
 const PIECE_BYTES = 64 * 1024;
 /**
- * Adds to what waits for a slow socket, so that what is held is what is charged:
- * in buffers of 64 KiB, each filled up before the next. Queued as it came, an
- * 8 MiB frame would be held whole until its last byte is written, with only that
- * byte still charged, and a message of one byte costs a few hundred.
+ * What waits is charged, so no more than twice that may be held for it. It is
+ * kept in buffers of up to 64 KiB, each filled up before the next, and none is
+ * larger than twice what is in it. Queued as it came, an 8 MiB frame would be
+ * held whole until its last byte is written, with only that byte still charged,
+ * and a message of one byte costs a few hundred.
  */
-export function enqueue(to: { queue: Uint8Array[]; queued: number }, bytes: Uint8Array): void {
+export function enqueue(to: Queue, bytes: Uint8Array): void {
   const { queue } = to;
   to.queued += bytes.byteLength;
   while (bytes.byteLength) {
-    const last = queue.at(-1), end = last ? last.byteOffset + last.byteLength : PIECE_BYTES;
-    if (end === PIECE_BYTES) { queue.push(new Uint8Array(PIECE_BYTES).subarray(0, 0)); continue; }
-    const n = Math.min(bytes.byteLength, PIECE_BYTES - end);
-    new Uint8Array(last!.buffer, end, n).set(bytes.subarray(0, n));
-    queue[queue.length - 1] = new Uint8Array(last!.buffer, last!.byteOffset, last!.byteLength + n);
+    const last = queue.at(-1) ?? new Uint8Array(0), has = last.byteLength, end = last.byteOffset + has;
+    const n = Math.min(bytes.byteLength, last.buffer.byteLength - end);
+    if (!n) {   // full: a small one gets a larger buffer, else the next one begins
+      const keeps = has < PIECE_BYTES / 2 ? has : 0, next = new Uint8Array(Math.min(PIECE_BYTES, keeps + Math.max(keeps, bytes.byteLength)));
+      next.set(last.subarray(0, keeps));
+      if (keeps) queue.pop();
+      queue.push(next.subarray(0, keeps));
+      continue;
+    }
+    new Uint8Array(last.buffer, end, n).set(bytes.subarray(0, n));
+    queue[queue.length - 1] = new Uint8Array(last.buffer, last.byteOffset, has + n);
     bytes = bytes.subarray(n);
   }
+}
+
+/** Writes what waits until the socket takes no more. Returns how much it took. */
+export function dequeue(from: Queue, socket: { write(bytes: Uint8Array): number }): number {
+  const before = from.queued;
+  while (from.queue.length) {
+    const head = from.queue[0]!, rest = head.subarray(Math.max(socket.write(head), 0));
+    from.queued -= head.byteLength - rest.byteLength;
+    if (!rest.byteLength) { from.queue.shift(); continue; }
+    from.queue[0] = rest.byteLength < rest.buffer.byteLength / 2 ? rest.slice() : rest;
+    break;
+  }
+  return before - from.queued;
 }
 
 const processBudget = createWsBudget(wsBudgetLimitsFromEnv(process.env), rateLimitedBudgetLog());

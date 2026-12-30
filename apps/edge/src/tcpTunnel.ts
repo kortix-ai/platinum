@@ -9,7 +9,7 @@
 import type { Socket } from 'bun';
 import { endAfterDelivery, unfinished, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
-import { enqueue, type WsBudget } from './wsBudget';
+import { dequeue, enqueue, type Queue, type WsBudget } from './wsBudget';
 
 // Client → guest bytes the edge holds while the guest is not reading. The guest
 // socket is paused while anything is queued for the client; a WebSocket cannot
@@ -216,8 +216,6 @@ export function isTcpExposure(exposures: Record<string, unknown>, port: number):
   return (exposures[String(port)] as { protocol?: string } | undefined)?.protocol === 'tcp';
 }
 
-type GuestState = { queue: Uint8Array[]; queued: number };
-
 export function prepareTcpTunnel(
   target: TcpTunnelTarget,
   opts: {
@@ -248,7 +246,7 @@ export function prepareTcpTunnel(
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    connect<GuestState>({
+    connect<Queue>({
       hostname: target.hostname,
       port: target.port,
       data: { queue: [], queued: 0 },
@@ -313,14 +311,8 @@ export function prepareTcpTunnel(
           if (sent === 0) { log('[edge-tcp] client not reading — closing'); endClient(1011, 'client not reading'); guest.terminate(); }
         },
         drain(guest) {
-          const st = guest.data;
-          while (st.queue.length) {
-            const head = st.queue[0]!;
-            const n = guest.write(head);
-            if (n < head.byteLength) { const w = Math.max(n, 0); st.queue[0] = head.subarray(w); st.queued -= w; uncharge(w); return; }
-            st.queue.shift(); st.queued -= head.byteLength; uncharge(head.byteLength);
-          }
-          guestEnd?.written();
+          uncharge(dequeue(guest.data, guest));
+          if (!guest.data.queued) guestEnd?.written();
         },
         close(guest) {
           unfinished.delete(guest);
