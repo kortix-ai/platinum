@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import gutil
 from checks_deep_account import mutating
@@ -13,20 +14,28 @@ from core import Fail, Skip, check
 def exact_grant(ctx):
     """An admin grants one owned block volume a higher stored cap; normal GET reads it back,
     another volume, size and retention stay unchanged, and unset restores the original cap.
-    Existing recovery grants are never replaced. Optional target metadata supplies owned local
-    fixtures when no volume gateway runs; otherwise the check creates and cleans up its own pair."""
+    Runs only on an exclusively owned local test org; never shares grants with an operator.
+    Target metadata must identify that org. Optional metadata supplies owned local fixtures
+    when no volume gateway runs; otherwise the check creates and cleans up its own pair."""
     with gutil.VOLUME_LOCK:
         _exact_grant(ctx)
 
 
 def _exact_grant(ctx):
     mutating(ctx)
+    if urlsplit(ctx.t.api).hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise Skip("grant eval requires an exclusively owned isolated local organization")
+    isolated_org = ctx.t.meta.get("stored_budget_isolated_org")
+    if not isolated_org:
+        raise Skip("grant eval requires explicit isolated local organization ownership")
     code, me, _ = ctx.req("GET", "/v1/me")
     if code != 200 or not isinstance(me, dict):
         raise Fail(f"identity -> {code}")
     if me.get("role") != "admin":
         raise Skip("exact-volume recovery grant needs a platform admin; org credentials cannot enable it")
     org = me["orgId"]
+    if org != isolated_org:
+        raise Skip("authenticated org is not the exclusively owned local fixture org")
     admin = f"/internal/admin/org-overrides/{org}"
     code, state, _ = ctx.req("GET", f"/internal/admin/orgs/{org}/volume-limits")
     if code != 200:
