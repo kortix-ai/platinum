@@ -19,9 +19,8 @@ runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
                                    completion answers 200 under the public id with a positive
                                    usage.cost, served by Morph (morph-ergo). One completion of at most
                                    256 output tokens: under $0.01 a run.
-  inference.ergo_fallback          with the run's org granted Ergo's second vendor (limits.org_overrides[org].inferenceErgoFallback,
-                                   put back after): a plain and a streamed completion answer under ergo-1.0. Where
-                                   Morph refuses this target's key, as Development's does, only the second vendor can answer.
+  inference.ergo_fallback          Ergo's second vendor alone (the operator's x-platinum-upstream header) answers a plain and a
+                                   streamed completion under ergo-1.0. Skip where the target has no key for it.
 """
 import base64
 import contextlib
@@ -379,39 +378,27 @@ def ergo_served(ctx):
 
 @check("inference.ergo_fallback", "inference", kind="correctness", cost="light")
 def ergo_fallback(ctx):
-    """With the org granted Ergo's second vendor, a plain and a streamed completion answer under ergo-1.0; the grant is put back.
-    A target with no vendor key refuses it by name instead."""
+    """Ergo's second vendor itself, not Morph, answers a plain and a streamed completion under ergo-1.0: the operator's
+    x-platinum-upstream header sends the request to that vendor alone. Run it before flags.inference_ergo_fallback goes on."""
     admin = _operator_key(ctx)
     if not admin:
         raise Skip("no operator credential for this target (meta.admin_key_file)")
-    code, me, _ = ctx.req("GET", "/v1/me")
-    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
-    if not org:
-        raise Fail(f"GET /v1/me -> {code}: no orgId")
-    field = "inferenceErgoFallback"
-    old = (_config_value(ctx, admin, "limits.org_overrides") or {}).get(org, {}).get(field)
-    try:
-        _grant(ctx, admin, org, {"set": {field: True}})
-        time.sleep(SETTLE_S)
-        for stream in (False, True):
-            c, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {
-                "model": ERGO, "max_tokens": 256, "reasoning_effort": "low", "stream": stream,
-                "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False, raw=True)
-            text = (b or b"").decode("utf-8", "replace") if isinstance(b, bytes) else str(b)
-            if c == 402:
-                raise Skip(f"this target's org cannot pay for inference: {text[:200]}")
-            if c == 503 and "model_unavailable" in text:
-                if _listed(ctx, ERGO):
-                    raise Fail(f"{ERGO} is listed, and its completion -> 503 model_unavailable")
-                ctx.metric("ergo_known_without_vendor_key", 1)
-                return
-            if c != 200 or f'"model":"{ERGO}"' not in text:
-                raise Fail(f"{ERGO} with {field}, stream={stream} -> {c} {text[:300]}")
-            if stream and "[DONE]" not in text:
-                raise Fail(f"{ERGO} with {field}: the stream did not end with [DONE]: {text[-200:]}")
-    finally:
-        with ctx.cleanup_phase():
-            _grant(ctx, admin, org, {"set": {field: old}} if isinstance(old, bool) else {"unset": [field]})
+    # An API that ignored the header would let Morph answer below, and prove nothing.
+    c, b = _chat(ctx, ERGO, headers={**_as(admin), "x-platinum-upstream": "no-such-vendor"})
+    if c != 503 or "model_unavailable" not in str(b):
+        raise Fail(f"x-platinum-upstream: no-such-vendor -> {c} {str(b)[:200]} (wanted 503 model_unavailable: the header is not honoured)")
+    for stream in (False, True):
+        c, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+            "model": ERGO, "max_tokens": 256, "reasoning_effort": "low", "stream": stream,
+            "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False, raw=True,
+            headers={**_as(admin), "x-platinum-upstream": "zen"})
+        text = b.decode("utf-8", "replace") if isinstance(b, bytes) else str(b)
+        if c == 503 and "model_unavailable" in text:
+            raise Skip("this target has no key for Ergo's second vendor")
+        if c != 200 or f'"model":"{ERGO}"' not in text:
+            raise Fail(f"{ERGO} on its second vendor, stream={stream} -> {c} {text[:300]}")
+        if stream and "[DONE]" not in text:
+            raise Fail(f"{ERGO} on its second vendor: the stream did not end with [DONE]: {text[-200:]}")
 
 
 ABLITERATED = {

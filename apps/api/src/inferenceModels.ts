@@ -180,8 +180,8 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   // $0.033 / $3.30, cache writes $1.375, zero retention (opencode.ai/docs/zen,
   // 2026-12-30), with a 1,048,576 context and 131,072 output (models.dev). Those
   // are Bedrock US's prices to the cent, so Zen is taken to serve it from Bedrock
-  // and gets Bedrock's fields. Not yet called with a key: grant one org first
-  // (giga check inference.ergo_fallback).
+  // and gets Bedrock's fields. Not yet called with a key: run the
+  // giga check inference.ergo_fallback before granting an org.
   // Amazon Bedrock direct (`bedrock` upstream, keys in
   // every lane) is wired but out of the chain until AWS raises the account's
   // Ergo token limit: Bedrock counts each request's max_tokens against it, and

@@ -84,14 +84,16 @@ once on Zen, at the same price to the caller. Turn it on for one org:
 `PATCH /internal/admin/org-overrides/:orgId` with `{"set": {"inferenceErgoFallback": true}}`
 
 (`false` keeps one org on Morph while the flag is on). Zen's Ergo has not been
-called with a key yet: grant one org, run the giga check
-`inference.ergo_fallback`, then set the flag.
+called with a key yet: run the giga check `inference.ergo_fallback` first. It
+sends an operator's request to Zen alone with the header
+`x-platinum-upstream: zen` (operators only; ignored from an org).
 
 - **Limits.** Zen's Ergo takes 1,048,576 prompt plus output tokens and 131,072
   output tokens. A request over either is not sent to Zen and never cut: Morph
   is then its last upstream, and if Morph fails the 503 (or 429) names the limit.
-  The prompt is estimated at 4 characters a token, so one near the context limit
-  can still reach Zen and get its 400.
+  The prompt is counted at one token a byte, more than any text needs, so a
+  request that does not fit never reaches Zen; English over about 230,000 tokens
+  also stays on Morph.
 - **Fields.** Zen's prices are Bedrock US's to the cent, so its Ergo gets only
   the fields Bedrock takes (`bedrockFields`).
 - **Alerts.** Zen's probe asks for DeepSeek, so it shows a dead key or an empty

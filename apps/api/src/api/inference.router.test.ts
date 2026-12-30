@@ -315,15 +315,24 @@ for (const stream of [false, true]) {
   test(`Ergo with the grant, ${how}: a request over Zen's token limits is never sent there or cut; the error says which limit`, async () => {
     grantErgoFallback();
     plan.morph = 424;
-    // About 4 characters a token: ~1,000,000 prompt tokens fit alone, and not with 131,072 output tokens on top.
-    const long = [{ role: 'user', content: 'x'.repeat(4_000_000) }];
+    // The context limit is checked on the body's bytes, which no tokenizer can exceed: the largest prompt that fits, and one byte more.
+    const sized = (bytes: number, unit = 'x') => {
+      const body = (content: string) => ({ messages: [{ role: 'user', content }], reasoning: { effort: 'high' }, model: 'ergo-1.0', stream, max_tokens: 1_000 });
+      const room = bytes - Buffer.byteLength(JSON.stringify(body('')));
+      return body(unit.repeat(Math.floor(room / Buffer.byteLength(unit))) + 'x'.repeat(room % Buffer.byteLength(unit)));
+    };
+    const max = 1_048_576 - 1_000;
     for (const [body, limit] of [
       [{ max_tokens: 131_073 }, /at most 131072 output tokens and this request asks for 131073/],
       [{ max_completion_tokens: 131_073 }, /at most 131072 output tokens/],
-      [{ messages: long, max_tokens: 131_072 }, /at most 1048576 prompt plus output tokens and this request needs about 11310\d\d/],
+      [sized(max + 1), /at most 1048576 prompt plus output tokens and this request can need up to 1048577/],
+      // Token-dense text: at 4 characters a token its 349,000 characters would pass as 87,000 tokens.
+      [sized(max + 1, '字'), /at most 1048576 prompt plus output tokens/],
+      // No output limit asked for: the vendor's whole output is counted.
+      [{ ...sized(max), max_tokens: undefined }, /can need up to 11\d{5}/],
     ] as const) {
       hits = [];
-      const res = await chat({ model: 'ergo-1.0', stream, ...body });
+      const res = await chat(Object.assign({ model: 'ergo-1.0', stream }, body));
       expect(res.status).toBe(503);
       const { error } = await res.json() as any;
       expect(error).toMatchObject({ type: 'upstream_error', code: 503 });
@@ -331,11 +340,15 @@ for (const stream of [false, true]) {
       expect(error.message).not.toMatch(VENDOR_TRACE);
       expect(hits.map((h) => h.upstream)).toEqual(['morph']);
     }
-    hits = [];
-    expect((await chat({ model: 'ergo-1.0', stream, messages: long, max_tokens: 1_000 })).status).toBe(200);
-    expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+    for (const unit of ['x', '字']) {
+      hits = []; __resetBreakersForTest();
+      const body = sized(max, unit);
+      expect((await chat(body)).status).toBe(200);
+      expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+      expect(hits[1]!.body.messages[0].content).toBe(body.messages[0]!.content);
+    }
     // The limits are the fallback's: a healthy Morph gets the same request untouched.
-    hits = []; plan = {};
+    hits = []; plan = {}; __resetBreakersForTest();
     expect((await chat({ model: 'ergo-1.0', stream, max_tokens: 131_073 })).status).toBe(200);
     expect(hits.map((h) => [h.upstream, h.body.max_tokens])).toEqual([['morph', 131_073]]);
   });
@@ -363,6 +376,25 @@ test('an agent-shaped Ergo request reaches Zen without the fields Bedrock, whose
   expect(hits[0]!.body).toMatchObject({ top_k: 20, frequency_penalty: 0.1 });
   for (const f of ['top_k', 'frequency_penalty', 'parallel_tool_calls', 'reasoning']) expect(hits[1]!.body[f]).toBeUndefined();
   expect(hits[1]!.body.reasoning_effort).toBe('high');
+});
+
+test('x-platinum-upstream sends an operator\'s request to that vendor alone, grant or not; an org\'s is ignored', async () => {
+  const pin = { 'x-platinum-upstream': 'zen' };
+  expect((await chat({ model: 'ergo-1.0' }, pin)).status).toBe(200);
+  expect(hits.map((h) => h.upstream)).toEqual(['zen']);
+  hits = []; plan.zen = 503;
+  expect((await chat({ model: 'ergo-1.0' }, pin)).status).toBe(503);
+  expect(hits.map((h) => h.upstream)).toEqual(['zen']);
+  // `inference: true` lets an org past the paid gate without a database.
+  hits = []; plan = {};
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_plain: { inference: true } });
+  const org = new Hono<{ Variables: { auth: any } }>()
+    .use('*', async (c, next) => { c.set('auth', { orgId: 'org_plain', userId: 'u1', role: 'org' }); await next(); })
+    .route('/v1/inference', inferenceRoute);
+  const res = await org.request('/v1/inference/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', ...pin },
+    body: JSON.stringify({ model: 'ergo-1.0', messages: [{ role: 'user', content: 'hi' }] }) });
+  expect(res.status).toBe(200);
+  expect(hits.map((h) => h.upstream)).toEqual(['morph']);
 });
 
 test('Ergo is listed only while a vendor this org may reach has a key', async () => {

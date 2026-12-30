@@ -451,17 +451,17 @@ function outputChars(part: any): number {
 /**
  * Why a request does not fit a step's token limits, or null. Such a step is
  * never tried: nothing is cut to fit it.
- * ponytail: the prompt is counted at 4 characters a token, so one near the
- * context limit can land on either side; the vendor's own 400 then answers. A
- * tokenizer if that ever matters.
+ * ponytail: a token is at least one byte, so the body's bytes bound the prompt.
+ * Safe for any text, but English over ~230k tokens is kept off a step it would
+ * fit; the model's tokenizer if long prompts need the fallback.
  */
 function overLimit(req: UpstreamRequest, body: Record<string, any>): string | null {
   const limits = 'limits' in req.step ? req.step.limits : undefined;
   if (!limits) return null;
-  const output = Math.max(Number(body.max_tokens) || 0, Number(body.max_completion_tokens) || 0);
+  const output = Math.max(Number(body.max_tokens) || 0, Number(body.max_completion_tokens) || 0) || limits.output;
   if (output > limits.output) return `at most ${limits.output} output tokens and this request asks for ${output}`;
-  const total = Math.ceil(promptChars(body) / CHARS_PER_TOKEN) + output;
-  return total > limits.context ? `at most ${limits.context} prompt plus output tokens and this request needs about ${total}` : null;
+  const total = Buffer.byteLength(JSON.stringify(body)) + output;
+  return total > limits.context ? `at most ${limits.context} prompt plus output tokens and this request can need up to ${total}` : null;
 }
 function estimatedSettle(model: InferenceModel, req: UpstreamRequest, inChars: number, outChars: number): Settled | null {
   const s = settleUsage({
@@ -790,7 +790,10 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
 
   // A step the request does not fit is dropped here, not in the loop: the step before it is then the last one.
   let unfit: string | null = null;
-  const requests = routeOrder(model, session, orgId).map((step) => upstreamRequest(step, payload, session, today))
+  // An operator can send a request to one vendor alone, to prove it before orgs are routed there.
+  const pin = auth.role === 'admin' ? c.req.header('x-platinum-upstream') : undefined;
+  const steps = pin ? model.chain.filter((s) => s.upstream === pin) : routeOrder(model, session, orgId);
+  const requests = steps.map((step) => upstreamRequest(step, payload, session, today))
     .filter((r): r is UpstreamRequest => {
       const why = r && overLimit(r, body);
       if (why) unfit = why;
