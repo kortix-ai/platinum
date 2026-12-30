@@ -1,3 +1,4 @@
+import { operationStart, noteOperationStage } from '../reliabilityMetrics';
 // The volume gateway: file access without a sandbox. Every vol_v>=1 host-agent
 // serves it on the existing vsock-rpc HTTPS listener (:18048) under
 // /v1/vol-gw/. The CP picks one gateway host per volume (volumes.gateway_host_id)
@@ -183,6 +184,7 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
   const replayable = !(body instanceof ReadableStream);
   const started = Date.now();
   for (;;) {
+    const metric = operationStart();
     try {
       res = await fetch(url, {
         method, headers, body, signal: ctl.signal,
@@ -191,8 +193,10 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
         // A streamed request body needs half-duplex.
         ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as any);
+      noteOperationStage(metric, 'storage_gateway_round_trip', res.ok ? 'ok' : 'error');
       break;
     } catch (e: any) {
+      noteOperationStage(metric, 'storage_gateway_round_trip', e?.name === 'AbortError' ? 'deadline' : 'error');
       if (replayable && e?.name !== 'AbortError' && isConnectRefused(e) && Date.now() - started < CONNECT_RETRY_MS) {
         await Bun.sleep(250);
         continue;

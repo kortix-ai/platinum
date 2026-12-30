@@ -201,7 +201,7 @@ import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { joinMetricsText } from './metricsText';
-import { reliabilityMetricsLines } from './reliabilityMetrics';
+import { reliabilityMetricsLines, operationMetrics } from './reliabilityMetrics';
 import { readBillingHealth } from './billingHealth';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
@@ -287,6 +287,7 @@ setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) con
 // The answer to a request ingress found a planted session cookie on
 // (auth/plantedSessionCookie.ts) expires every copy it could have come from.
 // Outermost, so a refusal from any later middleware carries it too.
+app.use('*', operationMetrics);
 app.use('*', plantedSessionExpiry(() => process.env.PT_COOKIE_DOMAIN || undefined));
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();

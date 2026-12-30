@@ -1,6 +1,8 @@
 // Bounded process-local diagnostics on the existing admin-only /metrics.
 // No SQL, errors, request paths, tokens or customer identities enter this module.
 import { Counter, Histogram } from './runners/ops/prom';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { MiddlewareHandler } from 'hono';
 
 let enabled = false;
 let generation = 0;
@@ -24,7 +26,7 @@ export type PreviewVerdict = 'public' | 'unverified' | 'bad_token' | 'allowed' |
 export function requestQueryObserver(pool: 'request' | 'overflow', inRequest: () => boolean) {
   return () => {
     if (!enabled || !inRequest()) return null;
-    const start = performance.now(), epoch = generation;
+    const start = performance.now(), epoch = generation, operation = operationStart();
     let assigned: number | null = null;
     return {
       assigned() { assigned ??= performance.now(); },
@@ -32,6 +34,8 @@ export function requestQueryObserver(pool: 'request' | 'overflow', inRequest: ()
         if (!enabled || generation !== epoch) return;
         const end = performance.now();
         dbPhaseSeconds.observe(((assigned ?? end) - start) / 1000, { pool, phase: 'driver_wait', outcome });
+        noteOperationStage(operation, 'db_driver_wait', outcome, ((assigned ?? end) - start) / 1000);
+        if (assigned !== null) noteOperationStage(operation, 'db_assigned_round_trip', outcome, (end - assigned) / 1000);
         if (assigned !== null) dbPhaseSeconds.observe((end - assigned) / 1000, { pool, phase: 'assigned_round_trip', outcome });
       },
     };
@@ -50,8 +54,63 @@ export function reliabilityMetricsLines(): string[] {
     `platinum_reliability_metrics_enabled ${enabled ? 1 : 0}`,
     // Retained totals are not presented as current observations after switch-off.
     ...(enabled ? [...dbPhaseSeconds.render(), ...revocationSeconds.render(), ...previewVerdicts.render()] : []),
+    ...operationMetricsLines(),
     '# HELP platinum_request_db_server_execution_available Pure server SQL execution is not measured by this client; zero means unavailable, NOT zero latency.',
     '# TYPE platinum_request_db_server_execution_available gauge',
     'platinum_request_db_server_execution_available 0',
+  ];
+}
+
+// Only two fixed operation classes. No request/sandbox/volume/command id is stored.
+
+type Operation = 'expose' | 'volume_attach';
+type Stage = 'api_total' | 'db_driver_wait' | 'db_assigned_round_trip' | 'storage_gateway_round_trip' | 'host_command_wait';
+type Outcome = 'ok' | 'error' | 'deadline';
+const scope = new AsyncLocalStorage<Operation>();
+export const operationStageSeconds = new Histogram('platinum_operation_stage_seconds',
+  'Fixed operations: API entry to answer; actual DB Query phases, storage gateway RPC and host-command completion wait. Stages overlap and are NOT an additive wall-clock decomposition; gateway/host waits include their DB/network work.',
+  [0.001, 0.005, 0.025, 0.1, 0.5, 1, 2, 5, 20, 60]);
+
+// A generation is captured by reliabilityStart: switch-off invalidates in-flight work.
+export type OperationStart = { operation: Operation; start: ReliabilityStart };
+export function operationStart(): OperationStart | null {
+  if (!reliabilityMetricsEnabled()) return null;
+  const operation = scope.getStore(), start = reliabilityStart();
+  return operation && start ? { operation, start } : null;
+}
+export function noteOperationStage(mark: OperationStart | null, stage: Stage, outcome: Outcome, seconds?: number): void {
+  if (!mark || !reliabilityMetricsEnabled()) return;
+  const current = reliabilityStart();
+  if (!current || current.generation !== mark.start.generation) return;
+  operationStageSeconds.observe(seconds ?? (performance.now() - mark.start.at) / 1000, { operation: mark.operation, stage, outcome });
+}
+
+/** Registered before auth so API total includes middleware, not only the handler.
+ * Bun does not expose request arrival before dispatch: API scheduler queue is unavailable. */
+export const operationMetrics: MiddlewareHandler = async (c, next) => {
+  if (!reliabilityMetricsEnabled() || c.req.method !== 'POST') return next();
+  const path = c.req.path;
+  const operation: Operation | null = /^\/v1\/sandboxes\/[^/]+\/expose$/.test(path) ? 'expose'
+    : /^\/v1\/sandboxes\/[^/]+\/volumes\/[^/]+$/.test(path) ? 'volume_attach' : null;
+  if (!operation) return next();
+  return scope.run(operation, async () => {
+    const mark = operationStart();
+    let outcome: Outcome = 'error';
+    try { await next(); outcome = c.res.status < 400 ? 'ok' : 'error'; }
+    finally { noteOperationStage(mark, 'api_total', outcome); }
+  });
+};
+
+export function operationMetricsLines(): string[] {
+  return [
+    ...(reliabilityMetricsEnabled() ? operationStageSeconds.render() : []),
+    '# HELP platinum_operation_stage_available Whether a stage can be measured at this process boundary; 0 means unavailable, never zero duration.',
+    '# TYPE platinum_operation_stage_available gauge',
+    'platinum_operation_stage_available{operation="expose",stage="api_queue"} 0',
+    'platinum_operation_stage_available{operation="volume_attach",stage="api_queue"} 0',
+    'platinum_operation_stage_available{operation="expose",stage="storage"} 0',
+    'platinum_operation_stage_available{operation="expose",stage="host_command"} 0',
+    'platinum_operation_stage_available{operation="volume_attach",stage="storage_server_execution"} 0',
+    'platinum_operation_stage_available{operation="volume_attach",stage="host_execution"} 0',
   ];
 }

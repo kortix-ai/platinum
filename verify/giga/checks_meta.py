@@ -950,3 +950,39 @@ def reliability_metrics(ctx):
         raise Fail("disabled diagnostics exposed retained observations")
     ctx.metric("enabled", expected)
     ctx.metric("phase_series", len(rows))
+
+
+
+@check("meta.reliability_operation_stages", "meta", kind="correctness", cost="light")
+def reliability_operation_stages(ctx):
+    """No resource mutation: a fresh nonexistent synthetic sandbox must refuse expose.
+    Enabled operator-only diagnostics show actual API/DB work, never invented queues.
+    Opt-in because it sends a POST, even though its resource cannot exist."""
+    if ctx.t.meta.get("reliability_metrics_enabled") is not True:
+        raise Skip("operation diagnostics requires explicit enabled synthetic target")
+    if ctx.t.name == "prod":
+        raise Skip("synthetic operation-stage probe never runs on Production")
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("existing admin_key_file required; no credential widening")
+    name = "sbx_" + uuid.uuid4().hex[:26].upper()
+    code, _, _ = _http(ctx, "POST", f"/v1/sandboxes/{name}/expose", key=admin,
+                       data=b'{"port":8080,"public":false}', headers={"Content-Type": "application/json"})
+    if code != 404:
+        raise Fail(f"nonexistent synthetic expose returned {code}, expected 404")
+    code, _, body = _http(ctx, "GET", "/metrics", key=admin)
+    if code != 200:
+        raise Fail(f"operator scrape returned {code}")
+    text = body.decode()
+    rows = [r for r in text.splitlines() if r.startswith("platinum_operation_stage_seconds_count{")]
+    needed = ('operation="expose",stage="api_total",outcome="error"',
+              'operation="expose",stage="db_driver_wait",outcome="ok"',
+              'operation="expose",stage="db_assigned_round_trip",outcome="ok"')
+    if any(not any(n in r for r in rows) for n in needed):
+        raise Fail("synthetic request did not produce actual API and DB phases")
+    if 'platinum_operation_stage_available{operation="expose",stage="api_queue"} 0' not in text:
+        raise Fail("API pre-dispatch queue must be explicitly unavailable")
+    pattern = r'platinum_operation_stage_seconds_count\{operation="(expose|volume_attach)",stage="(api_total|db_driver_wait|db_assigned_round_trip|storage_gateway_round_trip|host_command_wait)",outcome="(ok|error|deadline)"\} [0-9.eE+\-]+'
+    if any(not re.fullmatch(pattern, r) for r in rows):
+        raise Fail("stage labels are not fixed classes")
+    ctx.metric("operation_series", len(rows))

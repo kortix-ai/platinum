@@ -1014,3 +1014,34 @@ storage. Do not grant the whole `/metrics` response (other sections contain IP,
 fleet and billing data), forward raw journals, create a second telemetry stack,
 or confuse tenant app telemetry with operator diagnostics. Collection/access
 setup is not part of this change.
+
+### Expose and volume-attach stages (KRTX-6310, step 2)
+
+The same default-off `flags.reliability_metrics` adds
+`platinum_operation_stage_seconds{operation,stage,outcome}`. Operations are only
+`expose` (`POST /v1/sandboxes/:id/expose`) and `volume_attach`
+(`POST /v1/sandboxes/:id/volumes/:mount`); no id or mount path is retained.
+
+- `api_total`: first Hono middleware entry to response, including auth/gates,
+  for accepted and refused requests. Bun exposes no pre-dispatch arrival
+  timestamp, so **API scheduler/ingress queue is unavailable**, not zero.
+- `db_driver_wait` / `db_assigned_round_trip`: actual request-pool Query hooks
+  from step 1 scoped to the operation, including transaction work; no inferred
+  SQL server duration. Internal driver retries stay within their logical Query.
+- `storage_gateway_round_trip`: each actual volume gateway fetch to response
+  headers, including TLS/transport and host storage handling. JSON/body decode,
+  streaming completion and the host's internal S3/disk times are **not measured**.
+  Existing connect-refusal retries stay unchanged and count their actual attempts.
+- `host_command_wait`: the actual existing `waitForCommand` invocation until
+  terminal row/event, error or unchanged deadline. Includes DB rereads, poll
+  backstop and command pickup/execution, NOT pure host execution or queue time.
+
+These are overlapping histograms, **not an additive request decomposition**;
+concurrent DB work and host-command polling must not be summed into API total.
+Storage is emitted only if a gateway RPC actually runs; a head-only block-volume
+attach can make no storage call. HTTP expose has no storage/host-command stage.
+`platinum_operation_stage_available` explicitly marks API queue, pure host and
+storage server execution, and expose's non-existent storage/host stages as 0
+(unavailable). Absence of a sample is never a measured zero-duration stage.
+No new queue, scheduling, retry, deadline, request header or response behavior.
+Same process-local scrape, privacy, disable and visibility boundaries as step 1.
