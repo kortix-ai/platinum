@@ -1,6 +1,6 @@
 // What the telemetry process is told of log targets, and what is kept of what it says, over a real Postgres and with the
 // real sender on the other end. Run: bun test src/apps/logTargets.int.test.ts
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, setDefaultTimeout } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { LOG_TARGETS, LOG_TARGET_SECRETS, LogExport, type TargetList, type Targe
 import type { LogRow } from '../telemetry/rows';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
+setDefaultTimeout(30_000);
 const pg = intPg(2), MIN = 60_000, DAY = 24 * 60 * MIN;
 let x: typeof import('./logTargets');
 let org = '', other = '', host = '';
@@ -38,10 +39,10 @@ async function app(slug: string, deletedDaysAgo?: number) {
   return id;
 }
 /** The sender as the process runs it, with a receiver that answers `status`, and all that was said to it. */
-function box() {
-  const dir = mkdtempSync(join(tmpdir(), 'logtargets-')), r = { status: 200, got: [] as { url: string; token: string | null }[], said: [] as [string, any][], now: Date.now() };
+function box(dir = mkdtempSync(join(tmpdir(), 'logtargets-'))) {
+  const r = { status: 200, got: [] as { url: string; token: string | null }[], said: [] as [string, any][], now: Date.now() };
   const e = new LogExport({ dir: join(dir, 'export'), stateDir: dir, box: 'box1', now: () => r.now, queue: { free: async () => 1e12 }, post: async (url, init) => { r.got.push({ url, token: new Headers(init.headers).get('authorization') }); return new Response('', { status: r.status }); } });
-  made.push(() => e.stop(), () => rmSync(dir, { recursive: true, force: true }));
+  made.unshift(() => e.stop()); made.push(() => rmSync(dir, { recursive: true, force: true }));
   // Over JSON, as it goes over the socket.
   const say = async (route: string, what: object) => {
     const sent = JSON.parse(JSON.stringify(what));
@@ -49,7 +50,7 @@ function box() {
     return JSON.parse(JSON.stringify(route === LOG_TARGETS ? await e.feed(sent as TargetList) : (e.told(sent as TargetSecrets), {})));
   };
   const line: LogRow = { org_id: org, app_id: 'app_1', ts: '2026-12-28T10:00:00.123Z', sandbox_id: 'sbx_1', boot: 'b1', pos: 0, release: 7, source: 'app', level: 'info', line: 'hello' };
-  return { r, e, feed: () => x.feedTargets(say as any), print: async () => { e.take([line]); await e.tick(); await Bun.sleep(50); } };
+  return { r, e, dir, say, feed: () => x.feedTargets(say as any), print: async () => { e.take([line]); await e.tick(); await Bun.sleep(50); } };
 }
 const kept = () => pg`SELECT target_id, box, rev, status, http_status, sent_lines::int, waiting_bytes::int, seen_at FROM app_log_target_state WHERE org_id = ${org} ORDER BY box`;
 
@@ -141,7 +142,7 @@ dbTest('a target that a box switched off is off on every box, until it is change
   const a = await target(), b = box();
   b.r.status = 503;
   await b.feed(); await b.print();
-  for (let i = 0; i < 80; i++) { b.r.now += 60 * MIN; await b.feed(); await b.print(); }
+  for (let i = 0; i < 7; i++) { b.r.now += DAY / 2; await b.feed(); await b.print(); }
   const { answer } = await b.feed();
   expect(answer.states.find((s) => s.target === a.id)!.status).toBe('off');
   await x.keepStates(answer);
@@ -164,7 +165,7 @@ dbTest('a database that was put back: a change with the rev of an earlier one th
   b.r.status = 503;
   b.r.now -= 4 * DAY;
   await b.feed(); await b.print();
-  for (let i = 0; i < 80; i++) { b.r.now += 60 * MIN; await b.feed(); await b.print(); }
+  for (let i = 0; i < 7; i++) { b.r.now += DAY / 2; await b.feed(); await b.print(); }
   await x.keepStates((await b.feed()).answer);
   expect([(await kept()).map((r) => [r.box, r.rev, r.status]), !!await off()]).toEqual([[['', 900, 'off'], ['box1', 900, 'off']], true]);
   await pg`UPDATE app_log_targets SET rev = 900, updated_at = now(), secret_enc = ${pg.json(x.sealTo({ url, headers: {} }, { id: a.id, orgId: org }) as any)} WHERE id = ${a.id}`;
@@ -176,6 +177,34 @@ dbTest('a database that was put back: a change with the rev of an earlier one th
   await pg`UPDATE app_log_target_state SET seen_at = now() - interval '3 days' WHERE target_id = ${a.id}`;
   await x.forgetStates(await x.targetList());
   expect(await kept()).toHaveLength(0);
+});
+
+dbTest('two control planes at once, and one of them read that a target is off a moment before the other: no line goes there', async () => {
+  const a = await target(), first = box(), dir = first.dir;
+  await first.feed(); first.r.status = 503; await first.print(); await first.e.stop();
+  rmSync(join(dir, 'log-export.json'));
+  // What the first reads, as its list takes long on its way. The second reads the same targets, and what was found out since: that is another database.
+  const b = box(dir), early = await x.targetList();
+  await pg`INSERT INTO app_log_target_state (target_id, box, org_id, rev, status, since) VALUES (${a.id}, '', ${org}, 1, 'off', now())`;
+  const list = { ...await x.targetList(), read: early.read }, tell = async (ticket: string, need: string[]) => { await b.say(LOG_TARGET_SECRETS, { ticket, targets: await x.secretsOf(need) }); };
+  expect([early, list].map((l) => !!l.targets.find((t) => t.id === a.id)!.off)).toEqual([false, true]);
+  const second = await b.say(LOG_TARGETS, list), late = await b.say(LOG_TARGETS, early);
+  await tell(late.ticket, late.need); await b.print();
+  await tell(second.ticket, second.need); await b.print(); await b.feed(); await b.print();
+  expect([b.r.got, b.e.states().map((s) => [s.status, s.waiting_bytes, s.dropped_lines])]).toEqual([[], [['off', 0, 1]]]);
+});
+
+dbTest('a control plane read the targets, another one all there is, and then it was found out that one is off, which the first read last: no line goes there, though its list is the older one', async () => {
+  const a = await target(), b = box(), early = await x.targetList();
+  await target({ slot: 2, url: 'https://other.example.test/' });
+  await b.feed(); await b.print();
+  expect([b.r.got.length, b.r.got[0]!.url]).toEqual([2, a.to.url]);
+  await pg`INSERT INTO app_log_target_state (target_id, box, org_id, rev, status, since) VALUES (${a.id}, '', ${org}, 1, 'off', now())`;
+  // The first reads what was found out only now.
+  const said = (await x.targetList()).targets.find((t) => t.id === a.id)!.off;
+  await b.say(LOG_TARGETS, { ...early, targets: early.targets.map((t) => (t.id === a.id ? { ...t, off: said } : t)) });
+  await b.print();
+  expect([b.r.got.slice(2).map((g) => g.url), b.e.states().find((s) => s.target === a.id)!.status]).toEqual([['https://other.example.test/'], 'off']);
 });
 
 dbTest('sealed again: a target that is off stays off, and one that is not stays so, on every box', async () => {

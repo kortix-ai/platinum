@@ -11,6 +11,7 @@
 // it, once: that whoever sends had it settled (settle), or that it is lost (`dropped`, with the reason). A file is settled
 // from its front, so what is left of one that was sent in part is known here and not by the sender. That is on the disk
 // before the next part goes, so that another process goes on from there. Where the disk did not take it, unsaved() says so.
+// What is given up while it is written or sent (empty) goes as soon as that ends, whatever has become of its target by then.
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -39,9 +40,13 @@ export type Waiting = Omit<Head, 'sizes'> & {
   done: number; doneLines: number;
   /** What the disk says of `done`. */
   marked: number;
+  /** `at` on the clock that only goes forward. */
+  born: number;
+  /** Given up while it was busy. */
+  given?: Gone;
 };
 type Target = { files: Waiting[]; size: number; made: boolean };
-type Pending = { chunks: Chunk[]; bytes: number; lines: number; at: number };
+type Pending = { chunks: Chunk[]; bytes: number; lines: number } & Pick<Waiting, 'at' | 'born' | 'given'>;
 
 const ID = /^[\w-]{1,64}$/;
 /** Targets written at once. */
@@ -59,12 +64,16 @@ export type ExportQueueOptions = {
   /** Free bytes on the disk. */
   free?: () => Promise<number>;
   now?: () => number;
+  /** A clock that only goes forward, for how long lines have waited. What an earlier process left goes by `now` at the start. */
+  steady?: () => number;
   write?: typeof writeWhole;
 };
 
 export class ExportQueue {
   private targets = new Map<string, Target>();
   private pending = new Map<string, Pending>();
+  /** On its way to the disk. `lines`: those that are not there yet. */
+  private out = new Map<string, Pending>();
   /** On the disk, and in memory. */
   private size = 0;
   private memory = 0;
@@ -76,11 +85,13 @@ export class ExportQueue {
   private writing: Promise<void> | null = null;
   private limits: typeof LIMITS;
   private now: () => number;
+  private steady: () => number;
 
   /** Reads what an earlier process left. Not for two processes at once: whoever makes it has the directory (process.ts lock). */
   constructor(private o: ExportQueueOptions) {
     this.limits = { ...LIMITS, ...o.limits };
     this.now = o.now ?? Date.now;
+    this.steady = o.steady ?? this.now;
     mkdirSync(o.dir, { recursive: true, mode: 0o700 });
     for (const target of readdirSync(o.dir)) {
       const dir = join(o.dir, target);
@@ -93,9 +104,10 @@ export class ExportQueue {
         if (f.endsWith('.done') && files.includes(`${f.slice(0, -5)}.seg`)) continue;
         // One that was being written as the process ended: what it was to replace is still there.
         if (!f.endsWith('.seg')) { rmSync(path, { recursive: true, force: true }); continue; }
-        const w: Waiting = { id, target, at: 0, lines: 0, bytes: 0, size: 0, busy: false, done: 0, doneLines: 0, marked: 0 };
+        const w: Waiting = { id, target, at: 0, lines: 0, bytes: 0, size: 0, busy: false, done: 0, doneLines: 0, marked: 0, born: 0 };
         this.lastId = Math.max(this.lastId, Number(id) || 0);
-        if (this.look(w)) { t.files.push(w); t.size += w.size; this.size += w.size; } else { this.unlink(w); o.dropped(target, 0, 'damaged'); continue; }
+        // One that is of later than now, as the clock was put back, is of now.
+        if (this.look(w)) { w.born = this.steady() - Math.max(0, this.now() - w.at); t.files.push(w); t.size += w.size; this.size += w.size; } else { this.unlink(w); o.dropped(target, 0, 'damaged'); continue; }
         if (files.includes(`${id}.done`)) this.resume(w);
       }
       if (!t.files.length) { rmSync(dir, { recursive: true, force: true }); this.targets.delete(target); }
@@ -124,7 +136,7 @@ export class ExportQueue {
     for (const c of chunks) {
       if (this.memory + c.bytes.length > this.limits.memory) { this.o.dropped(target, c.lines, 'memory'); continue; }
       let p = this.pending.get(target);
-      if (!p) this.pending.set(target, p = { chunks: [], bytes: 0, lines: 0, at: this.now() });
+      if (!p) this.pending.set(target, p = { chunks: [], bytes: 0, lines: 0, at: this.now(), born: this.steady() });
       p.chunks.push(c); p.bytes += c.bytes.length; p.lines += c.lines;
       this.memory += c.bytes.length;
       if (p.bytes >= this.limits.body) void this.flush();
@@ -137,8 +149,8 @@ export class ExportQueue {
     // What the disk would not take before.
     for (const t of this.targets.values()) for (const w of t.files) if (w.marked !== w.done) this.mark(w);
     for (const path of this.left.keys()) this.remove(path);
-    const old = this.now() - this.limits.target.ms;
-    for (const t of this.targets.values()) for (const w of t.files.filter((x) => x.at < old && !x.busy)) this.drop(w, 'old');
+    const old = this.steady() - this.limits.target.ms;
+    for (const t of this.targets.values()) for (const w of t.files.filter((x) => x.born < old && !x.busy)) this.drop(w, 'old');
     if (!this.pending.size) return;
     try { this.lowDisk = await (this.o.free ?? (async () => { const s = await statfs(this.o.dir); return s.bavail * s.bsize; }))() < MIN_FREE_BYTES; } catch { this.lowDisk = true; }
     const work = [...this.pending.keys()];
@@ -149,11 +161,11 @@ export class ExportQueue {
   private async writeOut(target: string): Promise<void> {
     const p = this.pending.get(target);
     if (!p) return;
-    this.pending.delete(target);
+    this.pending.delete(target); this.out.set(target, p);
     const last = this.of(target).files.at(-1);
-    let into = last && !last.busy && this.now() - last.at < EXPORT_JOIN_MS ? last : null, body: Chunk[] = [], room = this.limits.body - (into?.bytes ?? 0);
+    let into = last && !last.busy && this.steady() - last.born < EXPORT_JOIN_MS ? last : null, body: Chunk[] = [], room = this.limits.body - (into?.bytes ?? 0);
     const end = async () => {
-      if (body.length) await this.save(target, into, p.at, body);
+      if (body.length) await this.save(target, into, p, body);
       into = null; body = []; room = this.limits.body;
     };
     // Nobody takes it while the lines for it are gathered.
@@ -164,11 +176,11 @@ export class ExportQueue {
         body.push(c); room -= c.bytes.length;
       }
       await end();
-    } finally { this.memory -= p.bytes; }
+    } finally { this.memory -= p.bytes; this.out.delete(target); }
   }
 
-  /** Writes them, or counts them as lost. Whatever fails, the file is free again and the sizes are right. */
-  private async save(target: string, into: Waiting | null, at: number, chunks: Chunk[]): Promise<void> {
+  /** Writes them, which are of `p`, or counts them as lost. Whatever fails, the file is free again and the sizes are right. */
+  private async save(target: string, into: Waiting | null, p: Pending, chunks: Chunk[]): Promise<void> {
     const t = this.of(target), lines = sum(chunks, 'lines');
     /** The file they go to, once it has its place, and what they add to the sizes. */
     let w = into, more = 0, begun = false;
@@ -176,13 +188,13 @@ export class ExportQueue {
       const before = into && await this.whole(into);
       if (!before) w = into = null;
       const raw = Buffer.concat([...before ? [await gunzip(before.gz)] : [], ...chunks.map((c) => c.bytes)]);
-      const h: Head = { at: into?.at ?? at, lines: (into?.lines ?? 0) + lines, bytes: raw.length, sizes: [...before?.sizes ?? [], ...chunks.map((c): [number, number] => [c.bytes.length, c.lines])] };
+      const h: Head = { at: into?.at ?? p.at, lines: (into?.lines ?? 0) + lines, bytes: raw.length, sizes: [...before?.sizes ?? [], ...chunks.map((c): [number, number] => [c.bytes.length, c.lines])] };
       const gz = await gzip(raw, { level: 3 }), { front } = headed(h, gz), size = front.length + gz.length, adds = size - (into?.size ?? 0);
       if (!this.makeRoom(t, adds, into ? 0 : 1)) { if (into) into.busy = false; this.o.dropped(target, lines, 'full'); return; }
       // It has its place, and counts, before it is there: others are written meanwhile.
       if (!w) {
         this.lastId = Math.max(this.lastId + 1, Date.now());
-        t.files.push(w = { id: String(this.lastId).padStart(14, '0'), target, at, lines: 0, bytes: 0, size: 0, busy: true, done: 0, doneLines: 0, marked: 0 });
+        t.files.push(w = { id: String(this.lastId).padStart(14, '0'), target, at: p.at, born: p.born, lines: 0, bytes: 0, size: 0, busy: true, done: 0, doneLines: 0, marked: 0 });
       }
       more = adds; t.size += more; this.size += more;
       if (!t.made) { mkdirSync(join(this.o.dir, target), { recursive: true, mode: 0o700 }); t.made = true; }
@@ -199,6 +211,9 @@ export class ExportQueue {
       if (w) { t.size += w.size - was; this.size += w.size - was; w.busy = false; }
       if (w && !into && !there) { this.forget(w); this.unlink(w); }
       if (!there || w!.lines !== had + lines) this.o.dropped(target, lines, 'disk');
+    } finally {
+      p.lines -= lines;
+      if (p.given && w) this.drop(w, p.given);
     }
     this.o.ready?.(target);
   }
@@ -255,10 +270,10 @@ export class ExportQueue {
     const lines = sizes.reduce((n, s) => n + s[1], 0);
     w.done += sizes.length; w.doneLines += lines; w.busy = false;
     if (why) this.o.dropped(w.target, lines, why);
-    if (w.doneLines >= w.lines) { this.forget(w); this.unlink(w); } else if (w.marked !== w.done) this.mark(w);
+    if (w.doneLines >= w.lines) { this.forget(w); this.unlink(w); } else if (w.given) this.drop(w, w.given); else if (w.marked !== w.done) this.mark(w);
   }
   /** They are not, and wait on. */
-  back(w: Waiting): void { w.busy = false; }
+  back(w: Waiting): void { w.busy = false; if (w.given) this.drop(w, w.given); }
   /** Writes how far a file is settled. A few bytes, and only after a part of one was sent. */
   private mark(w: Waiting): void {
     if (!this.targets.get(w.target)?.files.includes(w)) return;
@@ -285,17 +300,21 @@ export class ExportQueue {
     return lines;
   }
 
-  /** Lets go of all that waits for a target, but for what is being sent or written at this moment. */
+  /** Lets go of all that waits for a target: at once, and what is being sent or written at this moment once that ends. */
   empty(target: string, why: Gone): void {
     const p = this.pending.get(target);
     if (p) { this.pending.delete(target); this.memory -= p.bytes; this.o.dropped(target, p.lines, why); }
-    for (const w of this.targets.get(target)?.files.filter((x) => !x.busy) ?? []) this.drop(w, why);
+    const out = this.out.get(target);
+    if (out) out.given ??= why;
+    for (const w of [...this.targets.get(target)?.files ?? []]) if (w.busy) w.given ??= why; else this.drop(w, why);
   }
-  private drop(w: Waiting, why: Gone): void { this.forget(w); this.unlink(w); this.o.dropped(w.target, w.lines - w.doneLines, why); }
-  private forget(w: Waiting): void {
+  private drop(w: Waiting, why: Gone): void { if (!this.forget(w)) return; this.unlink(w); this.o.dropped(w.target, w.lines - w.doneLines, why); }
+  /** False: it is not one of these any more. */
+  private forget(w: Waiting): boolean {
     const t = this.targets.get(w.target), i = t?.files.indexOf(w) ?? -1;
-    if (i < 0) return;
+    if (i < 0) return false;
     t!.files.splice(i, 1); t!.size -= w.size; this.size -= w.size;
+    return true;
   }
   private unlink(w: Waiting): void { this.left.set(this.path(w), w.lines); this.remove(this.path(w)); }
   /** Of the two the lines first: one that says how far they were sent is nothing without them. */
@@ -320,7 +339,7 @@ export class ExportQueue {
 
   /** What waits for a target. `at`: since when, in ms. */
   used(target: string): { lines: number; size: number; files: number; at: number | null } {
-    const t = this.targets.get(target), p = this.pending.get(target);
-    return { lines: (t?.files.reduce((n, w) => n + w.lines - w.doneLines, 0) ?? 0) + (p?.lines ?? 0), size: t?.size ?? 0, files: t?.files.length ?? 0, at: t?.files[0]?.at ?? p?.at ?? null };
+    const t = this.targets.get(target), p = this.pending.get(target), out = this.out.get(target);
+    return { lines: (t?.files.reduce((n, w) => n + w.lines - w.doneLines, 0) ?? 0) + (out?.lines ?? 0) + (p?.lines ?? 0), size: t?.size ?? 0, files: t?.files.length ?? 0, at: t?.files[0]?.at ?? out?.at ?? p?.at ?? null };
   }
 }
