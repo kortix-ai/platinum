@@ -149,7 +149,7 @@ pub const AGENT_KEEP_SH: &str = r#"ptxp_is_agent() {
 ptxp_gone() {
   [ -n "$1" ] || return 0
   for i in $(seq 1 30); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done
-  if ptxp_is_agent "$1"; then kill -9 "$1" 2>/dev/null; sleep 0.3; fi
+  if ptxp_is_agent "$1"; then kill -9 "$1" 2>/dev/null || true; sleep 0.3; fi
   return 0
 }
 ptxp_ver() { "$1" --version 2>/dev/null </dev/null | sed -n '1s/^ptxp \([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p'; }

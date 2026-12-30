@@ -232,26 +232,36 @@ fn probe_port() -> u16 {
 
 /// How long one check on the box may take: past it, the row says it
 /// stalled (a provider's CLI waiting on its network, the link's agent).
-pub const CHECK_LIMIT_S: u64 = 20;
+pub const CHECK_LIMIT_S: u64 = 15;
 
-/// How long the whole doctor may wait on the box: every check runs at once,
-/// so this is one check's limit and the exec's own overhead.
-pub const BOX_BUDGET: Duration = Duration::from_secs(CHECK_LIMIT_S + 25);
+/// Checks that run at once (a small box never starts every provider's CLI
+/// together).
+pub const AT_ONCE: usize = 16;
+
+/// How long the doctor may wait on the box for `n` checks: one check's
+/// limit (and its KILL grace) per group of [`AT_ONCE`], and the exec's own.
+pub fn box_budget(n: usize) -> Duration {
+    Duration::from_secs(n.div_ceil(AT_ONCE).max(1) as u64 * (CHECK_LIMIT_S + 2) + 15)
+}
 
 /// The one script: each check, one `@@<i>\t<exit>\t<first line>` line per check.
 pub fn script(cs: &[&Check]) -> String {
     script_with(cs, CHECK_LIMIT_S)
 }
 
-/// [`script`] with each check's limit. The checks run at once, each into
-/// its own files (a check's stray child never holds up the answer), so the
-/// script takes one check's limit at most, not their sum: one after
-/// another, 25 s each, a broken link held `ptxp doctor` until it was
-/// interrupted (2026-12-29). A check past its limit is `stalled`, by name.
+/// [`script`] with each check's limit. The checks run [`AT_ONCE`] at a
+/// time, each into its own files (a check's stray child never holds up the
+/// answer), so the script takes one check's limit per group, not the sum:
+/// one after another, 25 s each, a broken link held `ptxp doctor` until it
+/// was interrupted (2026-12-29). A check past its limit is `stalled`, by name.
 pub fn script_with(cs: &[&Check], limit_s: u64) -> String {
-    let mut s = String::from("D=$(mktemp -d \"${TMPDIR:-/tmp}/ptxp-doctor.XXXXXX\")\n");
+    // A full disk (/tmp is on it) must not turn every row into "stalled".
+    let mut s = String::from("D=$(mktemp -d \"${TMPDIR:-/tmp}/ptxp-doctor.XXXXXX\" 2>/dev/null || mktemp -d /dev/shm/ptxp-doctor.XXXXXX)\n");
     for (i, c) in cs.iter().enumerate() {
         s.push_str(&format!("(timeout -k 2 {limit_s} sh -c {} >\"$D/{i}.out\" 2>&1 </dev/null; echo $? >\"$D/{i}.c\") &\n", exec::sh_quote(&c.script)));
+        if (i + 1) % AT_ONCE == 0 {
+            s.push_str("wait\n");
+        }
     }
     s.push_str("wait\n");
     s.push_str(&format!(
@@ -304,7 +314,7 @@ pub async fn run(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<CheckResult>> {
         }
     };
     let sc = script(&cs);
-    let (srv, r) = tokio::join!(server, exec::exec(ctx, b, &sc, BOX_BUDGET));
+    let (srv, r) = tokio::join!(server, exec::exec(ctx, b, &sc, box_budget(cs.len())));
     let r = r?;
     let port = port.filter(|_| srv.is_ok());
     let got = parse(&r.stdout);
@@ -508,6 +518,17 @@ mod tests {
             [(0, false, "stalled: no answer in 1 s (last: started)".into()), (1, false, "stalled: no answer in 1 s".into()), (2, true, "fine".into())]
         );
         assert!(took < Duration::from_secs(6), "one limit, not the sum: {took:?}");
+    }
+
+    /// Every check fits in two groups: the doctor waits on the box at most
+    /// about 50 s, whatever hangs there.
+    #[test]
+    fn the_box_checks_fit_two_groups() {
+        assert!(checks().len() <= 2 * AT_ONCE, "{} checks", checks().len());
+        assert!(box_budget(checks().len()) <= Duration::from_secs(50), "{:?}", box_budget(checks().len()));
+        let fake: Vec<Check> = (0..AT_ONCE + 1).map(|_| Check { name: "x", script: "true".into(), fix: "", kind: None }).collect();
+        let cs: Vec<&Check> = fake.iter().collect();
+        assert_eq!(script_with(&cs, 1).matches("\nwait\n").count(), 2, "one wait per group");
     }
 
     /// A local stage past its budget is a row naming it, at the budget.

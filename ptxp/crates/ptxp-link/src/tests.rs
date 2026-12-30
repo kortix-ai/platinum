@@ -1315,7 +1315,17 @@ fn fake_ptxp(dir: &Path, argv: &str) -> std::process::Child {
         std::fs::copy("/usr/bin/perl", &bin).unwrap();
     }
     let code = format!("$SIG{{TERM}} = sub {{ open(my $f, '>', '{}/got-term'); close($f) }}; $0 = '{argv}'; sleep 60 while 1;", dir.display());
-    let c = std::process::Command::new(&bin).args(["-e", &code]).spawn().unwrap();
+    // Just written: a fork elsewhere in this process may still hold it open
+    // for writing for a moment (ETXTBSY), so the start is retried.
+    let c = (0..100)
+        .find_map(|_| match std::process::Command::new(&bin).args(["-e", &code]).spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            }
+            r => Some(r.unwrap()),
+        })
+        .expect("the fake ptxp started");
     // $0 is set once perl runs the script.
     let want = argv.replace(' ', "\0");
     for _ in 0..100 {
@@ -1619,6 +1629,11 @@ async fn link_status_says_the_box_side_is_down_while_the_agent_does_not_start() 
     assert!(!ok, "{line}");
     assert!(line.starts_with("this computer's side only: main's side is not connected") && line.contains("Address in use"), "{line}");
     assert!(!daemon::status_line("main", false, None).0);
+    // A stopped box: the link waits, said as such (doctor does not fail it).
+    let stopped = json!({"connected": false, "box_running": false, "why": "main is stopped: the link resumes when it runs"});
+    assert_eq!(daemon::status_line("main", true, Some(&stopped)).1, "this computer's side runs; main is stopped: the link resumes when it runs");
+    assert_eq!(body["box_running"], true);
+    assert_eq!(body["preparing"], false, "a failure is not 'preparing'");
     h.abort();
 }
 

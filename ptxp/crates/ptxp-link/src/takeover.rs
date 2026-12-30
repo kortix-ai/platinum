@@ -118,7 +118,8 @@ pub async fn judge(t: &Takeover, listen: std::net::SocketAddr) -> Holder {
     let found = tokio::task::spawn_blocking(move || holders(&procfs, port)).await.unwrap_or_default();
     // SAFETY: plain query.
     let me = unsafe { libc::getuid() };
-    let Some(&pid) = found.iter().find(|p| uid_of(&t.procfs, **p) == Some(me) && (t.is_agent)(&t.procfs, **p)) else {
+    let mine = |pid: u32| pid != std::process::id() && uid_of(&t.procfs, pid) == Some(me) && (t.is_agent)(&t.procfs, pid);
+    let Some(&pid) = found.iter().find(|p| mine(**p)) else {
         return Holder::Other(found.first().copied());
     };
     let ip = if listen.ip().is_unspecified() { std::net::IpAddr::from([127, 0, 0, 1]) } else { listen.ip() };
@@ -127,6 +128,13 @@ pub async fn judge(t: &Takeover, listen: std::net::SocketAddr) -> Holder {
         if answers(at, t.health_wait).await {
             return Holder::Live(pid);
         }
+    }
+    // Verified again right before the signal: the health tries took
+    // seconds, and a pid that exited in them may be another process now.
+    let procfs = t.procfs.clone();
+    let still = tokio::task::spawn_blocking(move || holders(&procfs, port)).await.unwrap_or_default();
+    if !(still.contains(&pid) && mine(pid)) {
+        return Holder::Stopped(pid);
     }
     eprintln!("{} pid {pid} holds :{port} and does not answer /health: stopping it", super::clock());
     signal(pid, libc::SIGTERM);
@@ -138,7 +146,7 @@ pub async fn judge(t: &Takeover, listen: std::net::SocketAddr) -> Holder {
         // The same process, still holding the port (never a pid reused since).
         let procfs = t.procfs.clone();
         let still = tokio::task::spawn_blocking(move || holders(&procfs, port)).await.unwrap_or_default();
-        if still.contains(&pid) && (t.is_agent)(&t.procfs, pid) {
+        if still.contains(&pid) && mine(pid) {
             eprintln!("{} pid {pid} ignored TERM for {} s: killing it", super::clock(), t.term_wait.as_secs());
             signal(pid, libc::SIGKILL);
             let until = Instant::now() + Duration::from_secs(2);

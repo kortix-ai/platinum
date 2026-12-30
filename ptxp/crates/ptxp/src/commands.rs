@@ -3138,7 +3138,7 @@ async fn doctor_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Resu
             Err(row) => return Ok(vec![row]),
         };
         // The box's checks run at once (doctor::script): one check's limit, plus the exec.
-        let budget = doctor::BOX_BUDGET + Duration::from_secs(20);
+        let budget = doctor::box_budget(doctor::checks().len()) + Duration::from_secs(20);
         let on_box = |what: &str| format!("{what} on {}", b.name);
         let restart = format!("ptxp restart {}   (if it stalls again)", b.name);
         tk.set(&format!("{}: every check at once (at most {} s)", b.name, budget.as_secs()));
@@ -3149,12 +3149,10 @@ async fn doctor_cmd(g: &Global, name: Option<String>, fix: bool) -> anyhow::Resu
         if !fix {
             return Ok(rows);
         }
-        // --fix: the repairs, then every check again.
+        // --fix: the repairs (no probe budget: a disk cleanup takes as long
+        // as it takes, its own limit is run_long's), then every check again.
         tk.set(&format!("{}: repairing", b.name));
-        match doctor::within(&on_box("Repairs"), budget, &restart, doctor::fix(&c, &b, &rows)).await {
-            Ok(r) => repaired.extend(r?),
-            Err(row) => return Ok(vec![row]),
-        }
+        repaired.extend(doctor::fix(&c, &b, &rows).await?);
         tk.set(&format!("{}: checking again", b.name));
         match doctor::within(&on_box("Checks"), budget, &restart, doctor::run(&c, &b)).await {
             Ok(r) => r,

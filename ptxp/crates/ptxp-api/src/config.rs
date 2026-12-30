@@ -531,7 +531,8 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> 
             let owner = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.uid(), m.gid()));
             // SAFETY: plain query.
             if let Some((uid, gid)) = owner_to_keep(unsafe { libc::geteuid() }, owner(path), owner(dir)) {
-                std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+                // Best effort: a mount that refuses chown still gets the write.
+                let _ = std::os::unix::fs::fchown(&f, Some(uid), Some(gid));
             }
         }
         f.sync_all()?;

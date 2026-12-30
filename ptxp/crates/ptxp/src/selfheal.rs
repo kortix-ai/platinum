@@ -270,9 +270,12 @@ fn link(fix: bool, repaired: &mut Vec<String>) -> CheckResult {
         let health = ptxp_api::ws::link_health(&name, Duration::from_secs(2));
         // No answer: a daemon of an older build (its own row says so).
         let Some(h) = health else { return row(LINK_ROW, true, format!("running for {label}"), "") };
-        let (ok, line) = ptxp_link::daemon::status_line(&label, true, Some(&h));
+        let (connected, line) = ptxp_link::daemon::status_line(&label, true, Some(&h));
+        // A stopped box, or a first prepare under way: waiting, not broken.
+        let waiting = h.get("box_running").and_then(|v| v.as_bool()) == Some(false) || h.get("preparing").and_then(|v| v.as_bool()) == Some(true);
         let fix = format!("ptxp link --stop && ptxp link   (prepares the link again; its log: {})", log.display());
-        return row(LINK_ROW, ok, if ok { format!("running for {label}: {}", line.trim_start_matches("true · ")) } else { line }, fix);
+        let detail = if connected { format!("running for {label}: {}", line.trim_start_matches("true · ")) } else { line };
+        return row(LINK_ROW, connected || waiting, detail, fix);
     }
     let detail = if running {
         format!("running for {}", ptxp_api::primary::label(&name))

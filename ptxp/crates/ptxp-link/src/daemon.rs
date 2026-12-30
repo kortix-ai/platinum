@@ -485,9 +485,9 @@ rm -f "$pidf"
 # A log box setup's root shell opened is root's: dev could not append, and the agent never started.
 touch {AGENT_LOG} && chown dev:dev {AGENT_LOG} 2>/dev/null || true
 su - dev -s /bin/sh -c {start}
-# 10 s: a box under I/O pressure took 4 s to start it (2026-12-30), and an
-# agent that finds a stuck one on the port stops it first (takeover.rs).
-for i in $(seq 1 100); do
+# 15 s: a box under I/O pressure took 4 s to start it (2026-12-30), and an
+# agent that finds a stuck one on the port stops it first (takeover.rs, ~9 s).
+for i in $(seq 1 150); do
   p=$(cat "$pidf" 2>/dev/null || true)
   if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then exit 0; fi
   sleep 0.1
@@ -699,6 +699,9 @@ pub(crate) struct Session {
     /// Why the box's side is not connected, and since when: the last
     /// prepare or `/link` failure (`ptxp link --status`, doctor).
     down: Mutex<Option<(String, std::time::SystemTime)>>,
+    /// The box is not running (stopped, starting): the link waits for it,
+    /// nothing is wrong with the link.
+    box_away: std::sync::atomic::AtomicBool,
     /// This computer slept or its network changed ([`ptxp_api::wake`]):
     /// every connection from before is dropped and redialled at once.
     pub wakes: ptxp_api::wake::Wakes,
@@ -712,8 +715,8 @@ struct Metrics {
     region: Option<String>,
 }
 
-/// The process's descriptor limit raised to what the system allows: soft
-/// to hard (on macOS at most OPEN_MAX, which setrlimit takes). A daemon started from launchd or an app gets macOS's soft 256;
+/// The process's descriptor limit raised toward the hard one: at most
+/// OPEN_MAX on macOS (what setrlimit takes there), 65536 elsewhere. A daemon started from launchd or an app gets macOS's soft 256;
 /// forwarding ~70 box ports (two listeners each) and their connections ran
 /// it out, and every accept failed "Too many open files" (2026-12-29
 /// 23:58Z). Returns (soft before, soft after, hard).
@@ -725,8 +728,10 @@ pub fn raise_fd_limit() -> (u64, u64, u64) {
     }
     let before = r.rlim_cur;
     // macOS refuses a soft limit past OPEN_MAX (10240) whatever the hard
-    // one says (often infinite); elsewhere at most a million.
-    let cap: libc::rlim_t = if cfg!(target_os = "macos") { 10240 } else { 1 << 20 };
+    // one says (often infinite). Elsewhere 65536: what this process starts
+    // (a box's shells, `ptxp local exec`) inherits it, and some programs
+    // walk every descriptor up to the limit.
+    let cap: libc::rlim_t = if cfg!(target_os = "macos") { 10240 } else { 65536 };
     let want = r.rlim_max.min(cap);
     if want > r.rlim_cur {
         let n = libc::rlimit { rlim_cur: want, rlim_max: r.rlim_max };
@@ -755,6 +760,10 @@ pub fn status_line(box_name: &str, running: bool, health: Option<&serde_json::Va
         return (true, format!("true · {box_name}'s side connected{beat}"));
     }
     let why = h.get("why").and_then(|v| v.as_str()).unwrap_or("not connected");
+    // A box that is not running: the link waits for it, nothing is broken.
+    if h.get("box_running").and_then(|v| v.as_bool()) == Some(false) {
+        return (false, format!("this computer's side runs; {why}"));
+    }
     let since = h.get("down_s").and_then(|v| v.as_u64()).map(|s| format!(", for {}", ptxp_ui::fmt_duration(Duration::from_secs(s)))).unwrap_or_default();
     (false, format!("this computer's side only: {box_name}'s side is not connected ({why}{since})"))
 }
@@ -921,6 +930,7 @@ impl Session {
             wakes: ptxp_api::wake::Wakes::manual(),
             link_up: Default::default(),
             down: Mutex::default(),
+            box_away: Default::default(),
         })
     }
 
@@ -949,8 +959,12 @@ impl Session {
             "transport": self.has_transport(),
             "heartbeat_ms": quiet.map(|q| q.as_millis() as u64),
         });
+        v["box_running"] = serde_json::json!(!self.box_away.load(Relaxed));
         if !connected {
-            let why = match self.down.lock().unwrap().clone() {
+            let down = self.down.lock().unwrap().clone();
+            // Started, nothing failed yet: the first prepare is under way.
+            v["preparing"] = serde_json::json!(down.is_none() && !link);
+            let why = match down {
                 Some((w, since)) => (w, since.elapsed().map(|d| d.as_secs()).ok()),
                 None if link => (format!("no heartbeat from the box's agent for {} s", quiet.map_or(0, |q| q.as_secs())), None),
                 None => ("the link to the box is being prepared".to_string(), None),
@@ -2469,6 +2483,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                         if waiting_for.as_ref() != Some(&b.state) {
                             log(&format!("{} is {}: the link resumes when it runs", b.name, b.state.as_str()));
                             s.set_down(format!("{} is {}: the link resumes when it runs", b.name, b.state.as_str()));
+                            s.box_away.store(true, std::sync::atomic::Ordering::Relaxed);
                             waiting_for = Some(b.state.clone());
                             waiting_since.get_or_insert_with(Instant::now);
                         }
@@ -2487,6 +2502,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                     }
                     Ok(b) => b,
                 };
+                s.box_away.store(false, std::sync::atomic::Ordering::Relaxed);
                 waiting_for = None;
                 waiting_since = None;
                 let mut span = ptxp_api::metrics::Span::start("link.prepare");
