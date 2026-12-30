@@ -35,16 +35,13 @@
 // the edge answers its own client 101, so a guest that refuses is a 502.
 import type { Socket } from 'bun';
 import { createHash, randomBytes } from 'node:crypto';
-import { endAfterDelivery, type Ending } from './endSocket';
+import { endAfterDelivery, END_STALL_MS, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
-import type { WsBudget } from './wsBudget';
+import { enqueue, type WsBudget } from './wsBudget';
 
 export const WS_ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 /** The guest's 101 response head, at most. Bun's client allowed about this much. */
 export const GUEST_WS_MAX_HANDSHAKE_BYTES = 64 * 1024;
-/** After the edge sends its close frame, how long the guest gets to close the TCP connection.
- *  Once our own end is on its way behind that frame, endSocket.ts waits instead. */
-export const GUEST_WS_CLOSE_LINGER_MS = 5_000;
 
 /**
  * The largest single message a preview WebSocket carries, per direction. The
@@ -474,7 +471,11 @@ function concat(parts: Uint8Array[], total: number): Uint8Array {
   return out;
 }
 
-type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean };
+/** Does this code say that something is wrong: a broken frame, a message or a backlog that is too large, no budget left, access
+ *  taken away? A client that just goes has none of them, and 1012 is a restart of ours. */
+const isFault = (code = 1000) => code > 1001 && code < 3000 && code !== 1012;
+
+type GuestState = { queue: Uint8Array[]; queued: number };
 
 /**
  * Dial the guest, complete its handshake, and resolve a PreparedWsProxy once it
@@ -499,6 +500,7 @@ export function prepareGuestWebSocket(
   // Everything this connection holds is charged here, and released exactly once.
   let charged = 0;
   const hold = (delta: number): boolean => {
+    delta = Math.max(delta, -charged);   // a close frame can be queued without a charge
     if (delta > 0 && budget && !budget.take(sandboxKey, delta)) return false;
     if (delta < 0 && budget) budget.give(sandboxKey, -delta);
     charged += delta;
@@ -515,11 +517,12 @@ export function prepareGuestWebSocket(
     let headBuf = '';
     let accepted = false;
     let sentClose = false;
+    let cut = false;               // a frame went out in part, and there was no room to keep the rest
     let finished = false;
     let eof = false;
     let guestPaused = false;
     let clientQueued = 0;          // charge for messages Bun.serve is still holding for the client
-    let linger: ReturnType<typeof setTimeout> | undefined;
+    let maxMs: number | undefined;   // what the guest gets at most to take its queue, if something is wrong
     let guestEnd: Ending | undefined;
     let reader: ServerFrameReader;
 
@@ -535,31 +538,29 @@ export function prepareGuestWebSocket(
     if (signal?.aborted) { abort(); return; }
     signal?.addEventListener('abort', abort, { once: true });
 
-    // The client hears one close: the first reason the connection ended.
+    // The client hears one close: the first reason the connection ended. Then the guest's socket is ended too.
     const endClient = (code: number, reason: string) => {
       if (clientEnded) return;
       clientEnded = true;
       if (client) { try { client.close(code, reason); } catch {} }
       else terminal = { code, reason };
+      endGuest();
     };
     const relayToClient = (code: number, reason: string) => { const c = relayClose(code, reason); endClient(c.code, c.reason); };
-    // Half-close once what is queued for the guest is written.
+    // End the guest's socket behind what is queued for it, the close frame last. What it says from here on is for nobody, so
+    // that queue is all that is still held.
     const endGuest = () => {
-      if (eof) return;
       const g = guest;
-      if (!g) return;
-      if (g.data.queue.length === 0) finishGuest(g);
-      else g.data.ending = true;
-    };
-    // The kernel has everything for the guest: end behind it. This leg holds nothing from here on.
-    const finishGuest = (g: Socket<GuestState>) => {
-      guestEnd ??= endAfterDelivery(g, sandboxKey, `WebSocket to ${target.hostname}:${target.port}`);
-      finish();
+      if (!g || eof || guestEnd) return;
+      reader?.discard();
+      clientQueued = 0;
+      if (cut) return g.terminate();   // what it has of that frame must not look like the end of the stream
+      hold(g.data.queued - charged);
+      guestEnd = endAfterDelivery(g, sandboxKey, `WebSocket to ${target.hostname}:${target.port}`, { queued: () => g.data.queued, maxMs });
     };
     const finish = () => {
       if (finished) return;
       finished = true;
-      if (linger) clearTimeout(linger);
       reader?.discard();
       // What was queued for a guest that is gone goes with it.
       if (guest) { guest.data.queue = []; guest.data.queued = 0; }
@@ -569,30 +570,28 @@ export function prepareGuestWebSocket(
       if (!finished && !clientEnded) relayToClient(1006, '');
       finish();
     };
-    // `bytes` is always a frame this leg just built, never a buffer someone
-    // reuses, so what is left of it is queued as is.
-    const writeRaw = (bytes: Uint8Array): boolean => {
+    // One frame. What the socket does not take now is queued. False: there is no room for that, and nothing may follow a frame that
+    // went out in part. The close frame, the `last` one, is a few bytes and needs no room.
+    const writeRaw = (frame: Uint8Array, last = false): boolean => {
       const g = guest;
-      if (!g || eof) return false;
-      const st = g.data;
-      if (st.queue.length === 0) {
-        const n = g.write(bytes);
-        if (n >= bytes.byteLength) return true;
-        bytes = bytes.subarray(Math.max(n, 0));
-      }
-      if (!hold(bytes.byteLength)) return false;
-      st.queue.push(bytes);
-      st.queued += bytes.byteLength;
+      if (!g || eof || cut) return false;
+      const st = g.data, wrote = st.queue.length ? 0 : Math.max(g.write(frame), 0), rest = frame.byteLength - wrote;
+      if (!rest) return true;
+      if (!hold(rest) && !last) { cut = wrote > 0; return false; }
+      enqueue(st, frame.subarray(wrote));
       return true;
     };
     const sendClose = (code: number | undefined, reason: string) => {
       if (sentClose || !guest || eof) return;
       sentClose = true;
       const c = code !== undefined && sendableCode(code) ? code : code === undefined ? undefined : 1000;
-      writeRaw(encodeClientFrame(8, closePayload(c, reason)));
-      // The guest closes the TCP connection after its own close frame; one that
-      // never does is cut off.
-      linger = setTimeout(() => { try { guest?.terminate(); } catch {} }, GUEST_WS_CLOSE_LINGER_MS);
+      writeRaw(encodeClientFrame(8, closePayload(c, reason)), true);
+      if (isFault(code)) maxMs = END_STALL_MS;
+    };
+    const overBudget = () => {
+      log(`[edge-ws] sandbox ${sandboxKey || '?'} is over its WebSocket memory budget — closing`);
+      sendClose(1013, 'edge memory budget');
+      endClient(1013, 'edge memory budget');
     };
     // False when the client is backed up: the reader and the guest socket stop
     // until the client drains.
@@ -620,14 +619,13 @@ export function prepareGuestWebSocket(
     const onEvent = (e: FrameEvent | { kind: 'refused' }): void | false => {
       switch (e.kind) {
         case 'message': return deliver(e.text, e.data, e.held) ? undefined : false;
-        case 'ping': writeRaw(encodeClientFrame(10, e.data)); return;
+        case 'ping': writeRaw(encodeClientFrame(10, e.data)); if (cut) overBudget(); return;
         case 'pong': return;
         case 'close': {
           sendClose(e.code, e.code === undefined ? '' : e.reason);
           // Only codes a frame may carry are relayed as such; relayedClose (in
           // wsProxy) turns 1005/1001 into codes that survive the next hop.
           relayToClient(e.code === undefined ? 1005 : e.code, e.reason);
-          endGuest();
           return;
         }
         case 'error': {
@@ -636,19 +634,23 @@ export function prepareGuestWebSocket(
           endClient(e.code, e.code === 1009 ? 'guest message too big' : e.reason.slice(0, 120));
           return;
         }
-        case 'refused': {
-          log(`[edge-ws] sandbox ${sandboxKey || '?'} is over its WebSocket memory budget — closing`);
-          sendClose(1013, 'edge memory budget');
-          endClient(1013, 'edge memory budget');
-          return;
-        }
+        case 'refused': return overBudget();
       }
+    };
+
+    /** The client is gone, or has been closed. */
+    const leave = (code?: number, reason?: string) => {
+      clientEnded = true;
+      if (eof) return finish();
+      // 1005/1006 (and none) are report-only: close without a code.
+      sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
+      endGuest();
     };
 
     /** The client can take more: first what was kept, then the guest's socket again. */
     const readOn = () => {
       reader.resume();
-      if (reader.isPaused) return;
+      if (reader.isPaused || guestEnd) return;   // the end was in what was kept: endSocket.ts reads on, or does not
       if (eof) return completeEof();
       if (guestPaused) { guestPaused = false; try { guest?.resume(); } catch {} }
     };
@@ -712,27 +714,15 @@ export function prepareGuestWebSocket(
                     if (eof || sentClose || finished) return;
                     const text = typeof m === 'string';
                     const bytes = text ? enc.encode(m as string) : m instanceof ArrayBuffer ? new Uint8Array(m) : new Uint8Array((m as Uint8Array).buffer, (m as Uint8Array).byteOffset, (m as Uint8Array).byteLength);
-                    if (!writeRaw(encodeClientFrame(text ? 1 : 2, bytes))) {
-                      log(`[edge-ws] sandbox ${sandboxKey || '?'} is over its WebSocket memory budget — closing`);
-                      sendClose(1013, 'edge memory budget');
-                      endClient(1013, 'edge memory budget');
-                    }
+                    if (!writeRaw(encodeClientFrame(text ? 1 : 2, bytes))) overBudget();
                   },
-                  close: (code?: number, reason?: string) => {
-                    if (eof) return finish();
-                    // 1005/1006 (and none) are report-only: close without a code.
-                    sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
-                  },
+                  close: leave,
                   terminate: () => { if (eof) return finish(); try { g.terminate(); } catch {} },
                 } as unknown as WebSocket;
                 if (terminal) try { ws.close(terminal.code, terminal.reason); } catch {}
                 else readOn();
               },
-              close(code, reason) {
-                if (eof) return finish();
-                sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
-                endGuest();
-              },
+              close: leave,
               drain() {
                 if (finished) return;
                 // Bun fires drain on every flush. Until the client's buffer is
@@ -761,7 +751,7 @@ export function prepareGuestWebSocket(
             }
             st.queue.shift(); st.queued -= head.byteLength; hold(-head.byteLength);
           }
-          if (st.ending) finishGuest(g);
+          guestEnd?.written();
         },
         close() {
           clearTimeout(tlsTimer);
