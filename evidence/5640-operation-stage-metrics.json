@@ -1,7 +1,7 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "operation-stage-metrics",
-  "pr": 999998,
+  "pr": 5640,
   "commit": "5111a444a168c467f66352fc01ffb106958a8568",
   "claim": "Opt-in expose and volume-attach diagnostics measure actual API, DB, gateway and command waits; API queue remains unavailable.",
   "metrics": [
