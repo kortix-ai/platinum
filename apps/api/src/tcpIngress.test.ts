@@ -213,8 +213,8 @@ test('a player that stops reading pauses the chain back to the guest: the CP hol
   player.end();
 }, 70_000);
 
-test('what waits here for a player holds no more than twice its size, however large the message was that it came in', async () => {
-  const size = 8 << 20, e = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(r, s) { s.upgrade(r); return undefined as any; }, websocket: { open(ws) { ws.send(new Uint8Array(size)); }, message() {} } });
+test('what waits here for a player holds no more than twice its size, however large the message was that it came in. The edge is read again once nothing waits', async () => {
+  const size = 8 << 20, e = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(r, s) { s.upgrade(r); return undefined as any; }, websocket: { open(ws) { ws.send(new Uint8Array(size)); ws.send(new Uint8Array(100)); }, message() {} } });
   cleanups.push(() => e.stop(true));
   const publicPort = await freePort(), listen = spyOn(Bun, 'listen');
   cleanups.push(() => listen.mockRestore());
@@ -232,6 +232,11 @@ test('what waits here for a player holds no more than twice its size, however la
   const buffers = new Set(player.data.queue.map((b: Uint8Array) => b.buffer)) as Set<ArrayBuffer>;
   expect(player.data.queued).toBe(10);
   expect([...buffers].reduce((n, b) => n + b.byteLength, 0)).toBeLessThanOrEqual(20);
+  await Bun.sleep(100);
+  expect(player.data.queued).toBe(10);
+  room = 10;
+  drain(player);
+  await until('the next message is here', () => player.data.queued === 100);
 });
 
 test('a refused route closes the client without a byte', async () => {
