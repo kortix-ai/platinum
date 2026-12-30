@@ -1304,7 +1304,7 @@ func TestVMScopesStopAfterTheAgent(t *testing.T) {
 	if !strings.Contains(args, "--property=Before=platinum-host-agent.service") {
 		t.Fatalf("scope args %q order nothing after the agent", args)
 	}
-	props, err := nativeVMScopeProperties(1, 2, 2, 1024)
+	props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 1, 2, 2, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}

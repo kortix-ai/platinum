@@ -20,7 +20,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { encodeTime, ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
 import { recordDeliveryOutcome } from './webhookDeliveryState';
-import { embeddedV4, isBlockedIp, v4Int, v6Hextets } from './net/publicEgress';
+import { canonicalIp, firstBytes, isBlockedIp } from './net/publicEgress';
 
 // Resolve a webhook row's HMAC signing secret: prefer the encrypted column
 // (AES-256-GCM at rest), fall back to the legacy plaintext `secret` for rows
@@ -70,6 +70,8 @@ export const WEBHOOK_EVENTS = [
   // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
   // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
   'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
+  // A deploy of an app went live, or failed (apps/deployWebhooks.ts).
+  'app.deploy_succeeded', 'app.deploy_failed',
   // An app is in trouble, or out of it again (apps/alertNotify.ts).
   'app.alert_fired', 'app.alert_resolved',
 ] as const;
@@ -101,21 +103,7 @@ function sample(s: string, max = 500): string {
 
 // The address ranges live in net/publicEgress.ts, shared with every other
 // customer-named endpoint (a connected bucket's).
-export { isBlockedIp };
-
-// One spelling per address, so a resolved `::ffff:51.158.1.2` and a stored
-// `51.158.1.2` compare equal. null for anything that is not an IP literal.
-export function canonicalIp(ip: string): string | null {
-  const s = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  const n = v4Int(s);
-  if (n !== null) return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
-  const pct = s.indexOf('%');
-  const hx = v6Hextets(pct >= 0 ? s.slice(0, pct) : s);
-  if (!hx) return null;
-  const v4 = embeddedV4(hx);
-  if (v4 && !(hx[0] === 0x2002)) return v4;   // mapped / translated / compat / NAT64 name the v4 itself
-  return hx.map((h) => h.toString(16)).join(':');
-}
+export { canonicalIp, isBlockedIp };
 
 // THE PLATFORM'S OWN HOSTS. A host's edge on :80 trusts the control plane as
 // its one peer (EDGE_PEER_GATE), and its vsock-rpc proxy on :18048 answers the
@@ -214,31 +202,11 @@ const RESPONSE_READ_MAX_BYTES = 4096;
 export const COMPRESSED_BODY_NOTE = '[compressed response body]';
 
 async function readResponseSample(res: Response): Promise<string> {
-  const body = res.body;
-  if (!body) return '';
-  const reader = body.getReader();
   // Fetched with decompress: false and accept-encoding: identity, so an encoded
   // body is a receiver that ignored that: its bytes are not text, say so instead.
   const enc = (res.headers.get('content-encoding') ?? '').trim().toLowerCase();
-  if (enc && enc !== 'identity') { reader.cancel().catch(() => {}); return COMPRESSED_BODY_NOTE; }
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (total < RESPONSE_READ_MAX_BYTES) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value?.byteLength) continue;
-      const take = Math.min(value.byteLength, RESPONSE_READ_MAX_BYTES - total);
-      chunks.push(take === value.byteLength ? value : value.subarray(0, take));
-      total += take;
-    }
-  } catch { /* reset or timed out mid-body: keep what arrived */ }
-  // Stop pulling: the rest is never read, and cancelling closes the connection.
-  reader.cancel().catch(() => {});
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const ch of chunks) { out.set(ch, off); off += ch.byteLength; }
-  return new TextDecoder().decode(out);
+  if (res.body && enc && enc !== 'identity') { res.body.cancel().catch(() => {}); return COMPRESSED_BODY_NOTE; }
+  return new TextDecoder().decode(await firstBytes(res, RESPONSE_READ_MAX_BYTES));
 }
 
 // `p`, or an AbortError the moment `signal` aborts, whichever is first. The DNS
@@ -340,16 +308,20 @@ export const __deliverForTests = deliver;
 // coherence mechanism. Empty results are cached too — that is the common case.
 const SUBS_TTL_MS = 10_000;
 const subsCache = new Map<string, { rows: any[]; expires: number }>();
-export function invalidateWebhookSubs(orgId: string): void { subsCache.delete(orgId); }
+let subsEvictions = 0;
+export function invalidateWebhookSubs(orgId: string): void { subsEvictions++; subsCache.delete(orgId); }
 export function __resetWebhookSubsCacheForTests(): void { subsCache.clear(); }
 export async function enabledSubscriptions(orgId: string): Promise<any[]> {
   const now = Date.now();
   const hit = subsCache.get(orgId);
   if (hit && hit.expires > now) return hit.rows;
+  const evictions = subsEvictions;
   const rows = await db.execute(sql`
     SELECT id, org_id, url, secret, secret_enc, events FROM ${webhooks}
      WHERE org_id = ${orgId} AND enabled = true
   `) as any;
+  // Read before a write that evicted meanwhile: kept, it would hide that write for the whole TTL.
+  if (evictions !== subsEvictions) return rows;
   subsCache.set(orgId, { rows, expires: now + SUBS_TTL_MS });
   if (subsCache.size > 10_000) {
     for (const [k, v] of subsCache) { if (v.expires < now) subsCache.delete(k); if (subsCache.size < 5_000) break; }

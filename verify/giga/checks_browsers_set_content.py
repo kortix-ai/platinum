@@ -127,7 +127,7 @@ def browsers_set_content(ctx):
     node = shutil.which("node")
     if not node:
         raise Skip("no node on PATH to run Playwright")
-    dirs = [(v, sdk_dir((f"playwright-core@{v}",), env=f"GIGA_PLAYWRIGHT_{v.replace('.', '_')}_DIR")) for v in VERSIONS]
+    dirs = [(v, sdk_dir((f"playwright-core@{v}",), env=f"GIGA_PLAYWRIGHT_{v.replace('.', '_')}_DIR", bun_ok=True)) for v in VERSIONS]
     with browsers_on(ctx), failure_metric(ctx):
         made = _create_current(ctx)
         try:

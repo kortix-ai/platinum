@@ -11,8 +11,8 @@ setDefaultTimeout(40_000);
 const pg = intPg(4), rig = new Rig(pg), socket = `/tmp/last-lines-${process.pid}.sock`;
 /** What was asked, and how long each question was open that got no answer, in ms. */
 let asked: LastLines[] = [], held: number[] = [], silent = true, process_: ReturnType<typeof Bun.serve>;
-/** The rig's VMs have no agent: a call for a failed app's own log would be tried again for 12 s, as while a host's agent restarts. */
-const noAgent = { appLog: async () => '' };
+/** The rig's VMs have no agent: a call for a failed app's own log, or its ports, would be tried again for 12 s, as while a host's agent restarts. */
+const noAgent = { appLog: async () => '', listening: async () => null };
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();

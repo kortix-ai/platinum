@@ -38,7 +38,7 @@ export type Head = {
 };
 /** A message of a control plane, `key` its sender and kind and `n` its number, and how many of its rows were taken. */
 export type Answer = { key: string; n: number; taken: number };
-type Written = Head & { body: { bytes: number; crc: number } };
+type Written = Head & Body;
 export type Segment = {
   id: string; lane: Lane; kind: Kind; rows: number;
   /** When it was written, and when its first row was handed over, in ms. */
@@ -86,8 +86,8 @@ export class Spool {
       for (const f of readdirSync(dir).sort()) {
         const path = join(dir, f);
         if (!f.endsWith('.seg')) { rmSync(path, { force: true }); continue; }
-        let h: ReturnType<typeof readHead> = null;
-        try { h = readHead(path); } catch { /* the disk does not give it back */ }
+        let h: { head: Written; from: number } | null = null;
+        try { h = readHead<Written>(path); } catch { /* the disk does not give it back */ }
         if (!h || LANE[h.head.kind] !== lane) { rmSync(path, { force: true }); o.dropped(null, lane, 'damaged'); continue; }
         const s = segment(f.slice(0, -4), lane, h.head, h.from);
         this.enter(s, h.head);
@@ -151,11 +151,7 @@ export class Spool {
 
   /** Resolves once the batch would survive a power cut. Throws, and then nothing of it is kept. One at a time. */
   async add(id: string, h: Head, gz: Uint8Array): Promise<Segment> {
-    const lane = LANE[h.kind], limit = this.limits[lane], head: Written = { ...h, body: { bytes: gz.length, crc: crc32(gz) } };
-    const text = Buffer.from(JSON.stringify(head)), front = Buffer.alloc(FRONT);
-    if (text.length > HEAD_MAX) throw new RangeError(`a head is at most ${HEAD_MAX} bytes`);
-    front.writeUInt32LE(text.length, 0); front.writeUInt32LE(crc32(text), 4);
-    const s = segment(id, lane, head, FRONT + text.length);
+    const lane = LANE[h.kind], limit = this.limits[lane], { head, front } = headed(h, gz), s = segment(id, lane, head, front.length);
     const cap = await this.capacity(lane, s.bytes), list = this.lanes.get(lane)!;
     while (this.bytes.get(lane)! + s.bytes > cap || list.length >= limit.files) {
       const oldest = list.find((x) => !x.sending && (this.o.spare?.(x) ?? true));
@@ -167,7 +163,7 @@ export class Spool {
       this.o.dropped(was, lane, 'spool_full');
     }
     const path = this.path(s);
-    try { await writeWhole(path, [front, text, gz]); } catch (e: any) {
+    try { await writeWhole(path, [front, gz]); } catch (e: any) {
       await rm(path, { force: true }).catch(() => {});
       console.warn(`[telemetry] a batch could not be written to the spool: ${e?.code ?? e?.name}`);
       throw new Refused('disk');
@@ -178,7 +174,7 @@ export class Spool {
 
   path(s: Segment): string { return join(this.o.dir, s.lane, `${s.id}.seg`); }
   /** null: it is not as it was written. */
-  head(s: Segment): Written | null { try { return readHead(this.path(s))?.head ?? null; } catch { return null; } }
+  head(s: Segment): Written | null { try { return readHead<Written>(this.path(s))?.head ?? null; } catch { return null; } }
   /** Whether the rows are as they were written. Read a little at a time; an error of the disk is thrown. */
   async whole(s: Segment, head: Written): Promise<boolean> {
     let crc = 0;
@@ -195,10 +191,19 @@ function segment(id: string, lane: Lane, head: Written, from: number): Segment {
   return { id, lane, kind: head.kind, rows: head.rows, at: Number(id.split('-')[0]), since: head.since, bytes: from + head.body.bytes, from, refused: 0, last: false, sending: false };
 }
 
+/** What a file here says of its rows beside its head: their length and checksum, as they are in it. */
+export type Body = { body: { bytes: number; crc: number } };
 /** The head's length and its checksum. */
 const FRONT = 8;
-/** null: not a file of this spool, or not as it was written. Throws when the disk does not give it back. */
-function readHead(path: string): { head: Written; from: number } | null {
+/** `head` as a file that holds `gz` after it begins. */
+export function headed<H extends object>(h: H, gz: Uint8Array): { head: H & Body; front: Buffer } {
+  const head = { ...h, body: { bytes: gz.length, crc: crc32(gz) } }, text = Buffer.from(JSON.stringify(head)), front = Buffer.alloc(FRONT);
+  if (text.length > HEAD_MAX) throw new RangeError(`a head is at most ${HEAD_MAX} bytes`);
+  front.writeUInt32LE(text.length, 0); front.writeUInt32LE(crc32(text), 4);
+  return { head, front: Buffer.concat([front, text]) };
+}
+/** The head of a file and where its body begins. null: not such a file, or not as it was written. Throws when the disk does not give it back. */
+export function readHead<H extends Body>(path: string): { head: H; from: number } | null {
   const fd = openSync(path, 'r');
   try {
     const front = Buffer.alloc(FRONT);
@@ -207,8 +212,8 @@ function readHead(path: string): { head: Written; from: number } | null {
     if (!n || n > HEAD_MAX) return null;
     const text = Buffer.alloc(n);
     if (readSync(fd, text, 0, n, FRONT) !== n || crc32(text) !== front.readUInt32LE(4)) return null;
-    const head = JSON.parse(text.toString()) as Written;
-    return LANE[head.kind] && fstatSync(fd).size === FRONT + n + head.body.bytes ? { head, from: FRONT + n } : null;
+    const head = JSON.parse(text.toString()) as H;
+    return fstatSync(fd).size === FRONT + n + head.body.bytes ? { head, from: FRONT + n } : null;
   } finally { closeSync(fd); }
 }
 

@@ -171,13 +171,15 @@ export async function openTelemetry(o: Options) {
    * the day's limit of their app or org, and are counted. Rejects with Refused when none was taken because there is no
    * room; the caller still has them. `note` is given to onStored once the store has every one of `rows`: so never when
    * fewer were taken than there are, or when there are none. `since`: when the caller had the first of them, in ms.
+   * `each` is given the rows that were taken: a long one can be over the limit and a short one after it not.
    *
    * Rows of logs and spans in one call belong to one org, so that no org waits for another's room.
    */
-  async function ship<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, since?: number): Promise<number> {
+  async function ship<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, since?: number, each?: (rows: readonly RowOf[K][]) => void): Promise<number> {
     if (ending) throw new Refused('stopping');
-    const { taken, safe } = await take(kind, rows, note, { since });
+    const { taken, safe, which } = await take(kind, rows, note, { since });
     await safe;
+    each?.(which);
     return taken;
   }
 
@@ -206,7 +208,7 @@ export async function openTelemetry(o: Options) {
   /** Puts rows in a batch. `safe` settles when that is on the disk, or is not kept. `own`: rows this process makes itself.
    *  They are bounded by how often it does (tell()), not by a day's allowance. `message`: they came in one, of any orgs. An
    *  org that has its share of the disk is left out of it: the others would wait in the control plane until it has room. */
-  async function take<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, { own = false, since = Date.now(), message }: { own?: boolean; since?: number; message?: Message } = {}): Promise<{ taken: number; safe: Promise<void> }> {
+  async function take<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, { own = false, since = Date.now(), message }: { own?: boolean; since?: number; message?: Message } = {}): Promise<{ taken: number; safe: Promise<void>; which: readonly RowOf[K][] }> {
     if (!books.known) throw new Refused('starting');
     if (rows.length > SHIP_ROWS) throw new RangeError(`ship: at most ${SHIP_ROWS} rows at once`);
     const noteBytes = note === undefined ? 0 : Buffer.byteLength(JSON.stringify(note));
@@ -222,13 +224,13 @@ export async function openTelemetry(o: Options) {
     try {
       if (!message && spool.orgFull(lane, org)) throw new Refused('org_full');
       if (await spool.full(lane)) throw new Refused('spool_full');
-      const flush = ++shipped, lines: string[] = [];
+      const flush = ++shipped, lines: string[] = [], which: RowOf[K][] = [];
       const stamped = kind === 'requests' || kind === 'usage';
       let bytes = 0;
       /** What is left out: told once the rest is safe, because a caller who is refused brings it all again. */
       const over = new Map<string, Parameters<typeof say>>();
       for (const of of together(kind, rows)) {
-        const made: string[] = [], r = rows[of[0]!]!;
+        const made: string[] = [], ofThem: RowOf[K][] = [], r = rows[of[0]!]!;
         let size = 0;
         for (const i of of) {
           const row = rows[i]!;
@@ -236,7 +238,7 @@ export async function openTelemetry(o: Options) {
           // Room for the next row before it is written out. Only this loop holds more than it asked for, one row's worth.
           if (!memory(bytes + size + noteBytes + MiB)) throw new Refused('memory');
           const line = JSON.stringify(stamped && !(row as any).writer ? { ...row, writer, flush, row: i } : row);
-          made.push(line); size += Buffer.byteLength(line) + 1;
+          made.push(line); ofThem.push(row); size += Buffer.byteLength(line) + 1;
         }
         if (!made.length) continue;
         const limit = own ? null : message && spool.orgFull(lane, r.org_id) ? 'spool_full' : books.take(kind, r.org_id, r.app_id, size, made.length);
@@ -249,6 +251,7 @@ export async function openTelemetry(o: Options) {
           continue;
         }
         for (const line of made) lines.push(line);
+        for (const row of ofThem) which.push(row);
         bytes += size;
         if (own) continue;
         const key = `${r.org_id}\t${r.app_id}`, c = counts.get(key);
@@ -256,7 +259,7 @@ export async function openTelemetry(o: Options) {
         if (bytes > SHIP_BYTES) throw new RangeError(`ship: at most ${SHIP_BYTES} bytes at once`);
       }
       const tellOver = () => { for (const x of over.values()) say(...x); };
-      if (!lines.length) { tellOver(); if (message) books.tookNone(message.key, message.n); done(); return { taken: 0, safe: Promise.resolve() }; }
+      if (!lines.length) { tellOver(); if (message) books.tookNone(message.key, message.n); done(); return { taken: 0, safe: Promise.resolve(), which }; }
       const apps = [...counts.values()], head = Buffer.byteLength(JSON.stringify(apps)) + noteBytes + 512;
       if (head > HEAD_MAX / 2) throw new RangeError(`ship: at most ${HEAD_MAX / 2} bytes of apps and notes at once`);
       if (!memory(bytes + head)) throw new Refused('memory');
@@ -269,7 +272,7 @@ export async function openTelemetry(o: Options) {
       const safe = new Promise<void>((ok, no) => parts.push({ org, data, rows: lines.length, counts: apps, note: lines.length === rows.length ? note : undefined, since, message, ok, no })).then(tellOver).finally(done);
       // So a head is at most this and one call's, which its reader takes.
       if (b.bytes >= BATCH_BYTES || b.head >= MiB) close(kind);
-      return { taken: lines.length, safe };
+      return { taken: lines.length, safe, which };
     } catch (e) { books.giveBack(kind, [...counts.values()]); done(); throw e; }
   }
 
