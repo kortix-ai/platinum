@@ -79,12 +79,13 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     return n;
   };
 
-  const close = (c: Conn, why: string) => {
+  // `lost`: the player may miss bytes, so it gets a reset. A normal close would pass for a complete stream.
+  const close = (c: Conn, why: string, lost = false) => {
     if (c.socket.data.closed) return;
     c.socket.data.closed = true;
     conns.delete(c);
     try { c.leg ? c.leg.close(1000, why.slice(0, 120)) : c.ws?.close(1000, why.slice(0, 120)); } catch {}
-    try { c.socket.end(); } catch {}
+    try { if (lost) c.socket.terminate(); else c.socket.end(); } catch {}
   };
   // The guest finished: deliver what is still queued for the client, then end.
   // Ending at once dropped the tail of a response the guest sent right before
@@ -104,7 +105,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     }
     st.queue.push(bytes.slice());
     st.queued += bytes.byteLength;
-    if (st.queued > MAX_QUEUED) close(c, 'client not reading');
+    if (st.queued > MAX_QUEUED) close(c, 'client not reading', true);
   };
   const flushToClient = (c: Conn) => {
     const st = c.socket.data;
@@ -197,7 +198,11 @@ export function createTcpIngress(deps: TcpIngressDeps) {
         writeToClient(c, d);
         return c.socket.data.queued > HIGH_WATER ? -1 : d.byteLength;
       },
-      close(code: number, reason: string) { endAfterFlush(c, `edge closed ${code} ${reason}`); },
+      // 1000: the guest closed, and all it sent is here. Any other code: the edge lost bytes, or is gone.
+      close(code: number, reason: string) {
+        const why = `edge closed ${code} ${reason}`;
+        if (code === 1000) endAfterFlush(c, why); else close(c, why, true);
+      },
     };
     leg.attach(sink);
     c.leg = leg;

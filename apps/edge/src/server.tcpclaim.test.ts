@@ -9,9 +9,11 @@
 // of it — with a route hint (so no database is needed) for a stopped sandbox,
 // and read the edge's verdict header: `tcp-claim-*` is the claim refusing,
 // anything later means the request got past it. No guest is dialled: the
-// sandbox is stopped, and the wake goes to a fake control plane that says no.
+// sandbox is stopped, and the wake goes to a fake control plane that says no,
+// except in the last test, which needs a machine with a guest address.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import { join } from 'node:path';
+import { networkInterfaces } from 'node:os';
 import { signTcpClaim } from './tcpTunnel';
 
 const HINT_KEY = 'tcpclaim-test-hint-key';
@@ -19,11 +21,15 @@ const HMAC_KEY = 'tcpclaim-test-edge-hmac-key-0123456789abcdef';
 const SHORT = '01m5cj7thefw06b513q5sejpgq';
 const HOST = `25565-${SHORT}.sbx.example.com`;
 const CLIENT = '203.0.113.7 51234', DST = '198.51.100.1 20001';
+// A guest is dialled only at a guest address (upstreamPin.ts: 10.42.x); a Platinum box has one.
+const GUEST_IP = Object.values(networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && /^10\.42\.(?!0\.1$)\d+\.\d+$/.test(a.address))?.address;
 
 type Edge = { port: number; proc: ReturnType<typeof Bun.spawn>; logs: () => string };
 let strict: Edge, lenient: Edge;
 let cp: ReturnType<typeof Bun.serve>;
 const resumes: string[] = [];
+/** A wake is refused, unless a test sets what /resume waits for and the row that is running after it. */
+let wake: { resumed: () => Promise<void>; row: object } | undefined;
 
 async function freePort(): Promise<number> {
   const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
@@ -60,10 +66,10 @@ async function expectLogged(edge: Edge, line: string): Promise<void> {
 }
 
 beforeAll(async () => {
-  cp = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
+  cp = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const p = new URL(req.url).pathname;
-    if (p.endsWith('/resume')) resumes.push(p);
-    return new Response('no', { status: 403 });
+    if (p.endsWith('/resume')) { resumes.push(p); await wake?.resumed(); }
+    return wake ? Response.json(wake.row) : new Response('no', { status: 403 });
   } });
   strict = await spawnEdge({ EDGE_TCP_REQUIRE_CLAIM: '1' });
   lenient = await spawnEdge({});
@@ -75,11 +81,11 @@ const toB64u = (u: Uint8Array) => {
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 };
 /** A route hint signed as the CP's buildRouteHint signs one: a stopped sandbox. */
-async function hint(autoResume: boolean): Promise<Record<string, string>> {
+async function hint(autoResume: boolean, port = 25565): Promise<Record<string, string>> {
   const payload = btoa(JSON.stringify({
-    id: `sbx_${SHORT.toUpperCase()}`, internalIp: '10.42.0.2', ports: [25565, 8080], orgId: 'org_t',
+    id: `sbx_${SHORT.toUpperCase()}`, internalIp: '10.42.0.2', ports: [port, 8080], orgId: 'org_t',
     state: 'stopped', deleted: false, autoResume, iat: Math.floor(Date.now() / 1000),
-    exposures: { '25565': { public: true, protocol: 'tcp' }, '8080': { public: true } },
+    exposures: { [port]: { public: true, protocol: 'tcp' }, '8080': { public: true } },
   }));
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(HINT_KEY), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = toB64u(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload))));
@@ -150,4 +156,23 @@ test('previews are not tunnels: a WebSocket or HTTP request with no claim is jud
   const preview = { host: `8080-${SHORT}.sbx.example.com`, ...(await hint(false)) };
   expect((await send(strict.port, { ...preview, ...WS })).verdict).toBe('auto-resume-disabled');
   expect((await send(strict.port, preview)).verdict).toBe('auto-resume-disabled');
+});
+
+test.skipIf(!GUEST_IP)('the control plane goes away before the tunnel opens: the guest sees a reset, not a client that finished', async () => {
+  let saw: string | undefined;
+  const guest = Bun.listen({ hostname: GUEST_IP!, port: 0, socket: { data() {}, close(_s, e: any) { saw = e ? e.code : 'normal end'; } } });
+  try {
+    const host = `${guest.port}-${SHORT}.sbx.example.com`;
+    const client = await Bun.connect({ hostname: '127.0.0.1', port: strict.port, socket: { data() {} } });
+    // It leaves while the sandbox wakes: the guest is dialled after that, and the upgrade finds nobody.
+    wake = {
+      resumed: async () => { client.terminate(); await Bun.sleep(100); },
+      row: { id: `sbx_${SHORT.toUpperCase()}`, state: 'running', internal_ip: GUEST_IP, exposed_ports: [guest.port], org_id: 'org_t', metadata: { exposures: { [guest.port]: { public: true, protocol: 'tcp' } } } },
+    };
+    const headers = { ...(await tunnel(true, await signTcpClaim(HMAC_KEY, host, CLIENT, DST))), host, ...(await hint(true, guest.port)) };
+    client.write(`GET / HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`);
+    for (let i = 0; i < 200 && !saw; i++) await Bun.sleep(25);
+    expect(saw).toBe('ECONNRESET');
+    expect(strict.logs()).not.toContain(`${host} → ${GUEST_IP}:${guest.port} open`);
+  } finally { wake = undefined; guest.stop(true); }
 });

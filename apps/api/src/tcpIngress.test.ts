@@ -327,6 +327,20 @@ test('a guest that writes 8 MiB and closes at once: the client still receives ev
   expect(Bun.hash(r.got)).toBe(Bun.hash(body));
 }, 40_000);
 
+test('the player sees a normal end only when the guest closed; an edge that lost bytes, or died, is a reset', async () => {
+  const seen: string[] = [];
+  for (const end of [(ws: any) => ws.close(1000, 'guest closed'), (ws: any) => ws.close(1011, 'client not reading'), (ws: any) => ws.terminate()]) {
+    const e = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(r, s) { s.upgrade(r); return undefined as any; }, websocket: { open(ws) { ws.send(new Uint8Array(3)); setTimeout(end, 50, ws); }, message() {} } });
+    cleanups.push(() => e.stop(true));
+    const publicPort = await freePort();
+    await ingress([{ sbxId: 'sbx_a', port: 25565, publicPort }], `ws://127.0.0.1:${e.port}/`).refresh();
+    seen.push(await new Promise<string>((resolve, reject) => {
+      Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { data() {}, close(_s, err: any) { resolve(err ? err.code : 'normal end'); } } }).catch(reject);
+    }));
+  }
+  expect(seen).toEqual(['normal end', 'ECONNRESET', 'ECONNRESET']);
+});
+
 test('a client that writes 8 MiB and closes at once: the guest still receives every byte', async () => {
   const body = pattern(8 << 20);
   const { g, got } = sinkGuest(1000);
