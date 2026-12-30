@@ -28,8 +28,9 @@ export const END_MAX_MS = 10 * 60_000;
 /** Sockets of this process that may wait at a time, and those of them of one sandbox. One past that is closed at once. */
 export const ENDING_MAX = 1_000, ENDING_MAX_EACH = ENDING_MAX / 4;
 /** How often the kernel is asked, once for all sockets that wait: less often where its table is long, so that it takes a
- *  twentieth of the time at most. Most ends are over before the first time: then it is not asked. */
-const LOOK_MS = 500;
+ *  twentieth of the time, but never less often than every `LOOK_MAX_MS`: a client in the middle of an upload gets its reset only
+ *  then. Most ends are over before the first time: then it is not asked. */
+const LOOK_MS = 500, LOOK_MAX_MS = 1_000;
 /** A program that cannot get rid of its answers may not read either, so they are read for nobody. But it may also send for
  *  ever, so a socket may take `EACH_AT_ONCE`, what its kernel and ours can hold together (4 and 6 MB): a program that has
  *  closed by then is done with. And as much again in every `PAUSE_MS`; for more it is paused. All of them together may take
@@ -150,7 +151,7 @@ export const undelivered = async (socket: Socket<any>) => { try { const inode = 
 
 async function ask() {
   const began = clock.now(), { table, whole } = await readTable(), now = clock.now();
-  askAt = now + Math.min(END_STALL_MS, 20 * (now - began));   // about 2 ms for every 1,000 connections of the machine, most of it in another thread
+  askAt = now + Math.min(LOOK_MAX_MS, 20 * (now - began));   // about 2 ms for every 1,000 connections of the machine, most of it in another thread
   for (const [socket, w] of waiting) {
     if (w.began >= began) continue;   // this may be from before its last bytes
     const left = table.get(w.inode);
@@ -220,10 +221,10 @@ function full(who: string) {
 
 /** End a socket that all bytes were written to. `sandbox` is the id of the sandbox it belongs to: the places and what may be
  *  read for nobody are shared out by it. `who` is the other side, for the log. `talk`: if that is a client whose program has
- *  closed. */
-export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS, talk }: { stallMs?: number; maxMs?: number; talk?: Talk } = {}): Ending {
+ *  closed. `behind`: if the last words of the program had to wait for it, so it has yet to read a lot. */
+export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS, talk, behind }: { stallMs?: number; maxMs?: number; talk?: Talk; behind?: boolean } = {}): Ending {
   const began = clock.now(), of = shares.get(sandbox) ?? { sandbox, waiting: 0, read: 0 };
-  const answers = talk && !talk.uploads(began) && began - talk.saidAt <= QUIET_MS;
+  const answers = talk && (behind || !talk.uploads(began) && began - talk.saidAt <= QUIET_MS);
   if (talk && !answers && talk.said <= FEW) try { socket.end(); } catch {}   // that little is on its way, and end() brings the reset if it sends on
   else if (waiting.size >= ENDING_MAX || of.waiting >= ENDING_MAX_EACH) {
     full(of.waiting >= ENDING_MAX_EACH ? `${of.waiting} sockets of sandbox ${sandbox}` : `${ENDING_MAX} sockets`);

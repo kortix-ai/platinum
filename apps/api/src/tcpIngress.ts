@@ -104,7 +104,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     if (st.closed) return;
     if (st.queue.length) { st.ending = true; letGoIfStalled(c); return; }
     // The kernel still has up to 4 MB of it: a plain end() loses them if the player says something now.
-    st.end = endAfterDelivery(c.socket, c.binding.sbxId, `player on :${c.binding.publicPort}`, { talk: st.talk });
+    st.end = endAfterDelivery(c.socket, c.binding.sbxId, `player on :${c.binding.publicPort}`, { talk: st.talk, behind: st.ending });
     close(c, why);
   };
   // A player can stop reading for good. Nobody else ends its connection if its guest has closed, or if so much is queued that the
@@ -115,8 +115,9 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     if (st.closed || st.stalled) return;
     let before = NaN;
     st.stalled = setInterval(async () => {
-      const rest = await undelivered(c.socket) + st.queued;
+      const { queued } = st, kernel = await undelivered(c.socket);
       if (st.closed) return;
+      const rest = st.queued === queued ? kernel + queued : NaN;   // else some of it went from here to the kernel meanwhile
       if (!(rest >= before)) { before = rest; return; }   // it took some, or that is not known
       log(`[tcp-ingress] :${publicPort} → ${sbxId}:${port} reset a client that took nothing for ${ms / 1000} s, ${rest} bytes not delivered`);
       close(c, 'client not reading', true);

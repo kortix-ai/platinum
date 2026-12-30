@@ -4,7 +4,7 @@
 // and reach a TCP echo server standing in for the guest. Only the route lookup
 // is injected; every hop below it is the production code.
 import { test, expect, afterEach, spyOn } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { promises as files, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Server, Socket, TCPSocketListener } from 'bun';
 import { createTcpIngress, TCP_EXPOSURE_JSONPATH, type TcpBinding } from './tcpIngress';
@@ -66,9 +66,14 @@ function edge(guestPort: number, opts: { opening?: () => Promise<void>; budget?:
   return srv;
 }
 
+let lastPort = Math.floor(Math.random() * 10_000);
+/** Not one of those that the kernel gives to a listener without a port: the next guest or edge of a test could get it, before the
+ *  control plane listens there. */
 async function freePort(): Promise<number> {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const p = l.port; l.stop(true); return p;
+  for (;;) {
+    const port = 20_000 + ++lastPort % 10_000;
+    try { Bun.listen({ hostname: '127.0.0.1', port, socket: { data() {} } }).stop(true); return port; } catch {}
+  }
 }
 
 function ingress(bindings: TcpBinding[], edgeUrl: string | null, maxConnsPerPort?: number, maxConnsPerIp?: number, proxyClaimSecret?: string, more: Partial<Parameters<typeof createTcpIngress>[0]> = {}) {
@@ -487,6 +492,12 @@ function abruptEdge(says: Uint8Array, after = 0) {
   return { url: `ws://127.0.0.1:${e.port}/`, has: has.promise };
 }
 
+/** From now on each half of the kernel's table of connections comes `ms` late. */
+function lateTable(ms: number) {
+  const late = spyOn(files, 'readFile').mockImplementation((async (path: string) => { const rows = readFileSync(path, 'latin1'); await Bun.sleep(ms); return rows; }) as unknown as typeof files.readFile);
+  cleanups.push(() => late.mockRestore());
+}
+
 /** Two clients with a tiny receive buffer. One reads 1 KiB every 25 ms at first: for a second at a time the kernel of the sender has no room for more. */
 const SLOW = `
 import select, socket, sys, time
@@ -497,8 +508,9 @@ if sys.argv[2] == 'reads':
 else:
     p = select.poll(); p.register(s, 0); p.poll(); print('reset' if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) else 'closed')
 `;
-for (const [much, size] of [['', 1 << 18], [', also if so much waits that this end is not even seen', 4 << 20]] as const) {
+for (const [much, size, late] of [['', 1 << 18, 0], [', also if so much waits that this end is not even seen', 4 << 20, 0], [', also if the kernel takes long to say what is left', 1 << 18, 200]] as const) {
   test.skipIf(process.platform !== 'linux')(`a client that stops reading is let go after a while when its guest has closed${much}, and the log says so. One that reads slowly gets everything`, async () => {
+    if (late) lateTable(late);
     const log: string[] = [], publicPort = await freePort(), stalled = () => log.filter((l) => l.includes('took nothing'));
     const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(pattern(size)).url, undefined, undefined, undefined, { stalledMs: 400, log: (l) => log.push(l) });
     await ing.refresh();
@@ -575,7 +587,7 @@ async function goneEarly(pieces: Array<[speed: string, size: number, piece?: num
 test('a client whose guest closes or crashes in the middle of an upload sees a reset, and before it all that the guest said', async () => {
   const seen = [
     ...await goneEarly([['as fast as it can', 32 << 20], ['slowly', 8 << 20, 64 << 10]], [['', ''], ['', 'too large'], ['hello, ', ''], ['hello, ', 'too large'], ['', PAGE], [PAGE, '']]),
-    ...await goneEarly([['in crumbs', 15_000, 100]], [['', ''], ['hello, ', ''], [PAGE, '']]),
+    ...await goneEarly([['in crumbs', 40_000, 100]], [['', ''], ['hello, ', ''], [PAGE, '']]),
   ];
   expect(seen).toEqual(seen.map(({ name }) => ({ name, all: true, end: 'reset' })));
   expect(seen.length).toBe(30);
@@ -588,7 +600,8 @@ test('a client that still says a little when its guest has said something and go
 
 // A request of 40,000 bytes, an answer, and what the client still says behind that: is its connection reset?
 test('a client that had just sent a lot and says one more word when its guest has closed gets a reset behind the answer, unless that was as long', async () => {
-  const seen = await Promise.all(([[10, ''], [10, 'x'], [20_000, ''], [20_000, 'x'], [40_000, 'x']] as const).map(async ([size, word]) => {
+  const cases = [[10, '', false], [10, 'x', true], [20_000, '', false], [20_000, 'x', true], [40_000, 'x', false]] as const;
+  const seen = await Promise.all(cases.map(async ([size, word, sees]) => {
     const answer = pattern(size), e = edge(answeringGuest(40_000, answer).port), publicPort = await freePort(), heard: Uint8Array[] = []; let ended = false, reset = false;
     await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`).refresh();
     const client = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, allowHalfOpen: true, socket: {
@@ -597,10 +610,23 @@ test('a client that had just sent a lot and says one more word when its guest ha
     cleanups.push(() => client.terminate());
     await until('it sees an end', () => ended);
     if (word) client.write(word);
-    for (let i = 0; i < 50 && !reset; i++) await Bun.sleep(10);
-    return [size, word, Bun.hash(concat(heard)) === Bun.hash(answer), reset];
+    if (sees) await until('it sees a reset', () => reset); else await Bun.sleep(500);
+    return [size, word, reset, Bun.hash(concat(heard)) === Bun.hash(answer)];
   }));
-  expect(seen).toEqual([[10, '', true, false], [10, 'x', true, true], [20_000, '', true, false], [20_000, 'x', true, true], [40_000, 'x', true, false]]);
+  expect(seen).toEqual(cases.map((c) => [...c, true]));
+});
+
+test.skipIf(process.platform !== 'linux')('a client that answers while it reads a long answer gets all of it and a normal end, however late the kernel says what is left', async () => {
+  lateTable(300);
+  const answer = pattern(1 << 20), publicPort = await freePort(), heard: Uint8Array[] = []; let saw = '';
+  await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(answer).url).refresh();
+  slowLinkSendBuffer(publicPort);   // so the last words of the guest wait in the control plane
+  await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+    open(s) { ciReceiveBuffer(s); s.pause(); setTimeout(() => s.resume(), 1_200); },   // it was quiet for longer than a second by then
+    data(s, b) { heard.push(b.slice()); s.write('ok'); }, close(_s, err) { saw = err ? 'reset' : 'normal end'; },
+  } });
+  await until('the client sees an end', () => saw !== '');
+  expect([Bun.hash(concat(heard)) === Bun.hash(answer), saw]).toEqual([true, 'normal end']);
 });
 
 // As over HTTP, when a server answers before it has read the whole request, and closes.
