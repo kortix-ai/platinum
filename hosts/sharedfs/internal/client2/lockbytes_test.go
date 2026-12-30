@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -231,6 +232,25 @@ func TestBytesWrittenUnderAnExpiredLock(t *testing.T) {
 			t.Errorf("%s: an unlock after a new open: %v", c.name, errno)
 		}
 		closeH(h)
+	}
+}
+
+// Bytes that a cut takes away are no lock's any more, whoever cuts.
+func TestACutTakesTheMarksBehindIt(t *testing.T) {
+	for name, by := range map[string]*writeLock{"under another lock": {gen: 2}, "under no lock": nil} {
+		fd, w := &fileData{}, &writeLock{gen: 1}
+		fd.noteLocked(w, 0, 10)
+		fd.noteLocked(w, cs+20, 2*cs+5)
+		fd.noteLockedSize(by, cs+30)
+		got := map[int][]span{}
+		for _, b := range fd.locked {
+			if b.writeLock == *w {
+				got = b.spans
+			}
+		}
+		if want := (map[int][]span{0: {{0, 10}}, 1: {{20, 30}}}); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: marked %v, want %v", name, got, want)
+		}
 	}
 }
 
