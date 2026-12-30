@@ -6,20 +6,24 @@ import { GLOBAL_ARGS, handler, note } from '../util';
 import { getToken } from '../auth';
 import { refuseOtherKey } from '../context';
 import { performLogin } from './login';
-import { paint } from '../output';
+import { paint, termSafe } from '../output';
+import { signedInAs } from '../login-org';
 
-function quickstart(): string {
-  const cmd = (c: string, what: string) => `  ${paint.cyan(c.padEnd(30))} ${paint.dim(what)}`;
-  return [
-    '',
-    'Next steps:',
+/** What to run next. A key that is bound to one app can do nothing but with that app. */
+function quickstart(app?: { id: string; may: 'read' | 'write' }): string {
+  const cmd = (c: string, what: string) => `  ${paint.cyan(c.padEnd(app ? 50 : 30))} ${paint.dim(what)}`;
+  const id = app && termSafe(app.id);
+  const steps = app ? [
+    ...(app.may === 'write' ? [cmd(`pt app deploy ${id}`, 'deploy the app this key is for again, or a new source of it')] : []),
+    cmd(`pt app deployments ${id}`, 'list its releases'),
+    cmd(`pt app logs ${id}`, 'see what it prints'),
+  ] : [
     cmd('pt sandbox create', "create a sandbox (auto-picks a ready template; waits until running)"),
     cmd('pt sandbox list', 'see your sandboxes'),
     cmd('pt template list', 'list available VM templates'),
     cmd('pt open', 'open the dashboard'),
-    '',
-    `Run ${paint.cyan('pt --help')} for the full command list.`,
-  ].join('\n');
+  ];
+  return ['', 'Next steps:', ...steps, '', `Run ${paint.cyan('pt --help')} for the full command list.`].join('\n');
 }
 
 export const initCommand = defineCommand({
@@ -32,15 +36,15 @@ export const initCommand = defineCommand({
   run: handler(async (ctx, args) => {
     if (!args.token) refuseOtherKey(args.profile);
     // Already authenticated with a working key? Don't drag the user through login again.
-    const me = getToken(ctx.profile) && !args.token
+    let me = getToken(ctx.profile) && !args.token
       ? await ctx.client.get('/v1/auth/me').catch(() => null)
       : null;
     if (me) {
-      note(ctx, paint.green('✓') + ` already logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`
+      note(ctx, paint.green('✓') + ` already logged in as ${signedInAs(me)} @ ${me?.activeOrg?.name ?? me?.orgId}`
         + paint.dim('  (use `pt login` to switch accounts)'));
     } else {
-      await performLogin(ctx, args);
+      me = await performLogin(ctx, args);
     }
-    note(ctx, quickstart());
+    note(ctx, quickstart(me?.app));
   }, { auth: false }),
 });
