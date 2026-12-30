@@ -32,6 +32,7 @@ import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 import { sharedfsHealthCheck } from '../src/sharedfsHealth';
 import { volApiHealthCheck, type VolApiLimits } from '../src/vol/volApiStats';
 import { globalReplicationCheck } from '../src/replicationAlert';
+import { globalDbCheck } from '../src/globalDbAlert';
 import { controlPlaneDbConnections } from '../src/db/poolSize';
 
 export type Severity = 'critical' | 'warning';
@@ -3485,6 +3486,8 @@ export interface RunDeps {
   replication?: (sql: postgres.Sql) => Promise<Alert[]>;
   /** The volume S3 API / shared volume file API counters (main() passes volApiHealthCheck); unset = not checked. */
   volApi?: (sql: postgres.Sql, limits: VolApiLimits) => Promise<Alert[]>;
+  /** This node's control plane's global-database breaker and the settlement/audit outboxes (main() passes globalDbCheck); unset = not checked. */
+  globalDb?: (sql: postgres.Sql) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -3859,6 +3862,18 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       console.error('[alert-cron] volume API check failed:', (e as Error)?.message ?? e);
     }
   }
+  // The global database as this node's control plane sees it, and the outboxes that
+  // carry this region's money and audit rows to it (src/globalDbAlert.ts). Prod us-east
+  // 2026-12-29: 2 h 46 min of refused global calls and a 3.2 h settlement backlog paged
+  // nobody. Only on a tick where this region's database answered.
+  if (deps.globalDb && !alerts.some((a) => a.key === 'db_unreachable')) {
+    enterPhase('global-db');
+    try {
+      alerts.push(...await deps.globalDb(sql));
+    } catch (e) {
+      console.error('[alert-cron] global database check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   enterPhase('deliver');
@@ -4010,7 +4025,7 @@ async function main() {
     process.exit(2);
   }
   try {
-    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s, { kv: { commitMs: cfg.sharedfsKvCommitMs, grvMs: cfg.sharedfsKvGrvMs } }), replication: (s) => globalReplicationCheck(s), volApi: (s, l) => volApiHealthCheck(s, l) });
+    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s, { kv: { commitMs: cfg.sharedfsKvCommitMs, grvMs: cfg.sharedfsKvGrvMs } }), replication: (s) => globalReplicationCheck(s), volApi: (s, l) => volApiHealthCheck(s, l), globalDb: (s) => globalDbCheck(s) });
     enterPhase('heartbeat');
     await recordRunHeartbeat(sql, { ms: Date.now() - startedAt, alerts: raised.length,
       release: alertCronRelease(process.env.PT_SOURCE_VERSION), host: os.hostname() });
