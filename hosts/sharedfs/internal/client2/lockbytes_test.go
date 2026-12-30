@@ -671,12 +671,16 @@ func TestLateBytesOfAFileUnderADirectoryLease(t *testing.T) {
 						t.Fatal("the lock was not served under the directory's lease")
 					}
 					c.run(e)
+					lost := e.a.stats.locksLost.Load() > 0
 					told := e.h.Flush(bg)
+					// Without a change of this file its lock moves to metad, or
+					// is lost with the lease if that is what A hears of first.
+					lost = c.lost || c.want != "BBBB" && (lost || told != 0 && e.a.stats.locksLost.Load() > 0)
 					if errno := e.a.flushFor(e.ino); errno != 0 {
 						t.Errorf("flush: %v", errno)
 					}
-					if gone := c.want == "BBBB"; (told == syscall.EIO) != (gone || c.lost) || len(e.a.Losses()) > 0 != gone {
-						t.Errorf("close: %v, reported %+v; want EIO %v, reported %v", told, e.a.Losses(), gone || c.lost, gone)
+					if gone := c.want == "BBBB"; (told == syscall.EIO) != (gone || lost) || len(e.a.Losses()) > 0 != gone {
+						t.Errorf("close: %v, reported %+v; want EIO %v, reported %v", told, e.a.Losses(), gone || lost, gone)
 					}
 					h := openH(t, e.b, e.ino)
 					got := make([]byte, 4)
