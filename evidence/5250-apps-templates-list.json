@@ -1,0 +1,62 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-templates-list",
+  "pr": 5250,
+  "commit": "d16091b3e703fd586788cd287db23db186eaec24",
+  "claim": "GET /v1/apps/templates lists the programs that are ready to run as an app (1 so far) with image, size and access; a file with an unpinned image or a secret is refused.",
+  "metrics": [
+    {
+      "name": "templates the API lists to an organization that has Apps",
+      "unit": "templates",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.templates_list on a control plane of this commit on a build machine, with Postgres; before: the route is not there"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_templates.py::apps.templates_list",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.templates_list",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/templates.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/templates.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/apps.templates.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.templates.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the route the list is 404 'app not found': the word templates is read as the id of an app"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "d16091b3e703fd586788cd287db23db186eaec24",
+      "result": "pass",
+      "detail": "apps.templates_list passed once, in 70.1 s, of which most is switching Apps on and off.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.templates_list"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the listed template as a running app",
+      "why": "nothing can be deployed from the list in this change; the change that deploys one runs it on a real VM"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored."
+}

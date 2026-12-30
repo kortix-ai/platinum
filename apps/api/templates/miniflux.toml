@@ -1,0 +1,20 @@
+# Always on: it fetches the feeds by itself.
+name = "Miniflux"
+about = "A small, fast feed reader"
+docs = "https://miniflux.app/docs"
+image = "docker.io/miniflux/miniflux:2.3.7"
+port = 8080
+health_path = "/healthcheck"
+cpu = 1
+ram = 512
+sleep = 0
+access = "public"
+note = "Sign in as admin with ADMIN_PASSWORD, which is shown once, when the app is made."
+
+[env]
+DATABASE_URL = { ask = "An empty Postgres database: postgres://user:password@host:5432/name (with ?sslmode=disable when the server has no TLS)" }
+RUN_MIGRATIONS = "1"
+CREATE_ADMIN = "1"
+ADMIN_USERNAME = "admin"
+ADMIN_PASSWORD = { generate = "hex32" }
+BASE_URL = { url = true }

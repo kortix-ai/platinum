@@ -67,13 +67,16 @@ test('a missing input fails even without --parts', () => {
   expect(merge([unit, join(dir, 'nope.info')], []).code).toBe(1);
 });
 
-test("tests.yml names one coverage part per api-int shard, and the shard count matches TEST_SHARD's", () => {
+test("tests.yml names one coverage part per api-unit and api-int shard, and the shard counts match TEST_SHARD's", () => {
   const yml = readFileSync(join(import.meta.dir, '../../../.github/workflows/tests.yml'), 'utf8');
-  const job = yml.slice(yml.indexOf('\n  api-int:'), yml.indexOf('\n  edge:'));
-  const shards = job.match(/^\s+shard: \[([^\]]*)\]/m)![1].split(',').map((s) => s.trim());
-  expect(job).toContain(`TEST_SHARD="\${{ matrix.shard }}/${shards.length}"`);
+  const partsOf = (name: string) => {
+    const job = yml.slice(yml.indexOf(`\n  ${name}:`) + 1).split(/\n(?=  [\w-]+:\n)/)[0]!;
+    const shards = job.match(/^\s+shard: \[([^\]]*)\]/m)![1].split(',').map((s) => s.trim());
+    expect(job).toContain(`TEST_SHARD="\${{ matrix.shard }}/${shards.length}"`);
+    return shards.map((s) => `${name}-${s}.info`);
+  };
   const parts = [...yml.matchAll(/"\$RUNNER_TEMP\/parts\/(api-[\w-]+\.info)"/g)].map((m) => m[1]);
-  expect(parts).toEqual(['api-unit.info', ...shards.map((s) => `api-int-${s}.info`)]);
+  expect(parts).toEqual([...partsOf('api-unit'), ...partsOf('api-int')]);
 });
 
 // The sticky comment step itself (tests.yml), run with a stub GitHub client.

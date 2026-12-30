@@ -17,7 +17,7 @@ import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
 import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
 import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
-import { db, dbControl, sql, preflightDB, sqlControl, stallOverflowMetricsLines, startPoolMonitor } from './db/client';
+import { db, dbControl, sql, preflightDB, sqlControl, stallOverflowMetricsLines, startPoolFloor, startPoolMonitor } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
 import { conflictCopyMetricsLines } from './vol/commits';
@@ -108,7 +108,10 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { APP_WEBHOOK_PATH } from './apps/github';
 import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback } from './api/apps';
+import { appProjectsRoute } from './api/appProjects';
+import { runHook } from './api/appDeployHook';
 import { appAlertsRoute } from './api/observe/alerts';
+import { appLogTargetsRoute } from './api/appLogTargets';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
@@ -127,6 +130,7 @@ import { startCommitStatuses } from './apps/commitStatus';
 import { startPreviews } from './apps/previewPass';
 import { startAppsAlerts } from './apps/alerts';
 import { startLogFeed } from './apps/logFeed';
+import { startLogTargets } from './apps/logTargets';
 import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
@@ -234,6 +238,7 @@ import { edgeListenPort, edgeAuthority } from './edgePort';
 import { appsTlsAsk, edgeTlsAsk, tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
 import { buildInfo, healthHandler } from './health';
+import { globalDbHealth } from './db/global';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
@@ -1621,7 +1626,7 @@ app.get('/internal/tls-ask', tlsAsk);
 app.get('/internal/apps/tls-ask', appsTlsAsk);
 app.get('/internal/edge/tls-ask', edgeTlsAsk);
 
-app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION)));
+app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION), () => ({ global_db: globalDbHealth() })));
 
 // /health proves the DB answers a SELECT. It does NOT prove the DB accepts
 // WRITES, and those are not the same failure: a node in recovery (or one with
@@ -2111,6 +2116,8 @@ app.get('/v1/runners/readyz', async (c) => {
 // X-Hub-Signature-256 HMAC over the raw body, verified in the handler; 404s
 // when flags.apps_enabled is off. Remove this line with the apps feature.
 app.post('/v1/apps/:id/git-push', handleGitPush);
+// An app's deploy hook, PUBLIC like the push above: the secret in its address is the credential, checked in the handler.
+app.post('/v1/apps/:id/deploy-hook/run', runHook);
 // GitHub App install redirect target — PUBLIC (GitHub calls it after a user
 // installs the App; the org is carried in a signed state param, verified in the
 // handler). 404s when apps / the App are unconfigured.
@@ -2549,6 +2556,11 @@ app.route('/v1/deploy', deployRoute);
 // lines + the import + the apps/ module + api/apps.ts + the migration to remove.
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// Ahead of appsRoute, so `projects` is never read as an app's id.
+app.route('/v1/apps/projects', appProjectsRoute);
+
+// Before the apps: there `log-targets` would be read as the id of one.
+app.route('/v1/apps/log-targets', appLogTargetsRoute);
 app.route('/v1/apps', appsRoute);
 app.route('/v1/apps', appAlertsRoute);
 // EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for
@@ -3875,6 +3887,8 @@ if (import.meta.main) {
   await preflightDB();
   // Only the serving process: a script's idle pools say nothing about requests (db/client.ts).
   startPoolMonitor();
+  // The floor too: a script that loads node.env must not hold the API's PT_DB_POOL_MIN connections (db/client.ts).
+  startPoolFloor();
 }
 // Bootstrap platform admins from PT_ADMIN_EMAILS (idempotent, config-driven —
 // replaces manual `UPDATE bauth_user SET role='admin'` on fresh clusters).
@@ -4057,6 +4071,8 @@ startPreviews(() => regionLeader.isLeader());
 startAppsAlerts(() => regionLeader.isLeader());
 // Which VMs' logs the telemetry process beside it reads (apps/logFeed.ts). Nothing without a store.
 startLogFeed(() => regionLeader.isLeader());
+// Where the lines go beside the store, if their owner named a place (apps/logTargets.ts). Every control plane tells the process on its own box.
+startLogTargets(() => regionLeader.isLeader());
 // What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
 startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());

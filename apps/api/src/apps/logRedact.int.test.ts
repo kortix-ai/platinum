@@ -128,6 +128,25 @@ describe('secrets in what a release printed', () => {
     await done(a.id);
   });
 
+  dbTest('what Postgres refuses, in an app\'s last words: its release still ends, and the health of its VM is still written down', async () => {
+    const { __setMonitorPlatformForTests, monitorPass } = await import('./monitor');
+    const env = { K: { value: 'rt-s3cret-42', secret: true } };
+    rig.answers.set('mute', { down: true });
+    // A NUL, one inside a secret, and an emoji that the cut at 500 characters halves: the hint is jsonb, which takes neither.
+    guestLog = `[platinum] The program quit:\0 rt-s3\0cret-42 ${'x'.repeat(500 - 'The program quit:\0 rt-s3\0cret-42 '.length - 1)}😀 and more\n`;
+    const a = await rig.create('web:7', 'mute', { runtime_env: { RELEASE: { value: 'mute' }, ...env } }), d = await rig.ended(a.d);
+    expect(d).toMatchObject({ status: 'failed', error: { code: 'health_failed' } });
+    expect(d.error.hint).toMatch(/^The program quit: \[REDACTED\] x+\uFFFD Nothing answered/);
+    await done(a.id);
+
+    const b = await rig.create('web:8', 'one', { runtime_env: { RELEASE: { value: 'one' }, ...env } });
+    expect((await rig.ended(b.d)).status).toBe('live');
+    __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: 'hung\0 on rt-s3\0cret-42' }) as any, vmAnswers: async () => true });
+    try { await monitorPass(); } finally { __setMonitorPlatformForTests(null); }
+    expect((await pg`SELECT detail FROM app_runtime WHERE app_id = ${b.id}`)[0]!.detail).toBe('hung on [REDACTED]');
+    await done(b.id);
+  });
+
   dbTest('a health path that carries one, in the message and in the hint', async () => {
     rig.answers.set('*', { status: 404 });
     const a = await rig.create('web:5', 'one', { health_path: '/check?token=hint-canary-71', runtime_env: { RELEASE: { value: 'one' }, K: { value: 'rt-s3cret-42', secret: true } } });

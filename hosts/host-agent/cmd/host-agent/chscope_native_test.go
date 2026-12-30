@@ -24,7 +24,7 @@ func TestNativeCreateScopePropertiesMatchLaunchLimits(t *testing.T) {
 	}{{4, 4, 8192, 400, 4000000}, {0, 0, 0, 100, 1000000}, {1, 1, 512, 100, 1000000},
 		// A burst VM (cpu_burst.go): weighted as its charge, capped at its threads.
 		{1, 4, 2048, 100, 4000000}} {
-		props, err := nativeVMScopeProperties(123, tc.cpu, tc.cpuMax, tc.ram)
+		props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 123, tc.cpu, tc.cpuMax, tc.ram)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +283,7 @@ func TestNativeScopeSetupBoundsStalledAuthentication(t *testing.T) {
 	}
 }
 func TestNativeScopeDBusPropertySignature(t *testing.T) {
-	props, err := nativeVMScopeProperties(123, 4, 4, 8192)
+	props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 123, 4, 4, 8192)
 	if err != nil {
 		t.Fatal(err)
 	}
