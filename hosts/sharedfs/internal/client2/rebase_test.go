@@ -264,3 +264,35 @@ func TestUploadAheadOfALateAnswer(t *testing.T) {
 		}
 	}
 }
+
+// A truncate makes the file longer, and the answer to its save is lost. The other
+// sandbox cuts the file before the next save here. That one asks for the end of its
+// own bytes, not for the length of the truncate again: this would undo the cut.
+func TestALengthIsAskedForOnce(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for _, n := range []int64{2*cs + 20, 2*cs + 700, 3 * cs} { // the last piece longer, one more
+			for _, refused := range []bool{false, true} {
+				t.Run(fmt.Sprintf("whole chunks %v, made %d long, refused %v", whole, n, refused), func(t *testing.T) {
+					tr := newTruth(t, false)
+					for _, w := range tr.w {
+						w.c.noMerge.Store(whole)
+					}
+					for k := range 4 { // the last save: goes through, or fails at its k-th request
+						if _, err := tr.run([]step{
+							{who: 1, do: "write", n: 2*cs + 10},
+							{who: 1, do: "save"},
+							{do: "truncate", n: n},
+							{do: "save", failAt: 1, refused: refused},
+							{who: 1, do: "truncate", n: cs + 50},
+							{who: 1, do: "save"},
+							{do: "write", off: cs + 70, n: 60},
+							{do: "save", failAt: k, refused: true},
+						}); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+			}
+		}
+	}
+}

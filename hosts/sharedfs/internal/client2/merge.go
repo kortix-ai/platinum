@@ -117,6 +117,7 @@ type mflight struct {
 	spans map[int][]span
 	first map[int]uint64
 	full  map[int]bool // the chunks it names whole
+	grown int64        // the length it asks for, if a truncate made the file longer
 	req   wire2.Req
 	snap  map[string][]byte // whole chunks to upload before it goes
 	t0    time.Time
@@ -497,8 +498,9 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 		}
 	}
-	fl := &mflight{spans: pub, first: map[int]uint64{}, full: full, snap: snap, t0: t0,
+	fl := &mflight{spans: pub, first: map[int]uint64{}, full: full, grown: fd.grown, snap: snap, t0: t0,
 		req: wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: data}}
+	fd.grown = 0 // asked for once: with the next publish as well it would undo a cut that comes between
 	if fd.wlast == nil {
 		fd.wlast = map[int]wmark{}
 	}
@@ -576,6 +578,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 			m.first = fl.first[i]
 			fd.wlast[i] = m
 		}
+		fd.grown = max(fd.grown, fl.grown)
 		if errno == syscall.EINVAL && !c.noMerge.Load() {
 			c.noMerge.Store(true)
 			c.logf("publish ino=%d: metad refused a merge publish (%s): classic publishes from now on", fd.ino, detail(r))
@@ -662,8 +665,7 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 			}
 			fd.size = in.Size
 		}
-		fd.grown, fd.mtime = 0, 0
-		fd.wlast = nil
+		fd.mtime, fd.wlast = 0, nil
 		defer func() {
 			if err := fd.ensureShas(); err != nil { // as a classic publish knows its list
 				c.vlogf("publish ino=%d: list: %v", fd.ino, err)
@@ -691,9 +693,6 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 				fd.unfill(i)
 			}
 		}
-	}
-	if fd.grown <= fd.size && !fd.isDirty() {
-		fd.grown = 0
 	}
 	fd.growPresent()
 	fd.c1Keep(in, whole0)
