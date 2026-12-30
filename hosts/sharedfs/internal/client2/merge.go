@@ -657,7 +657,7 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 			}
 			fd.size = in.Size
 		}
-		fd.mtime, fd.wlast = 0, nil
+		fd.nothingUnsaved()
 		defer func() {
 			if err := fd.ensureShas(); err != nil { // as a classic publish knows its list
 				c.vlogf("publish ino=%d: list: %v", fd.ino, err)
