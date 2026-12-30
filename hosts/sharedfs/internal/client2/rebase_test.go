@@ -2,6 +2,7 @@ package client2
 
 import (
 	"bytes"
+	"fmt"
 	"syscall"
 	"testing"
 
@@ -166,6 +167,36 @@ func TestSavesUnderALeaseAreNotRebased(t *testing.T) {
 	for _, w := range []*writer{{c: a, fd: fd}, {c: b, fd: fb}} {
 		if got, err := w.all(); err != nil || !bytes.Equal(got, want) {
 			t.Fatal(w.c.cfg.ID, err, diff(got, want))
+		}
+	}
+}
+
+// A mount cuts a file to nothing and writes it anew, another one saves the file
+// meanwhile, and then the first gets the lease of the directory. Its save goes out
+// in the lease's queue, where the service refuses one that lies on an older version,
+// and all that is behind it.
+func TestSaveUnderALeaseTakenAfterAnothersSave(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		for name, first := range map[string][]step{
+			"cut to nothing": {{who: 1, do: "append", n: 5000}, {who: 1, do: "truncate"}},
+			"cut to a part":  {{who: 1, do: "append", n: 3 * cs}, {who: 1, do: "truncate", n: cs + 100}},
+			"not cut":        {{who: 1, do: "append", n: 3 * cs}, {who: 1, do: "save"}},
+		} {
+			t.Run(fmt.Sprintf("%s, whole chunks %v", name, whole), func(t *testing.T) {
+				tr := newTruth(t, true)
+				for _, w := range tr.w {
+					w.c.noMerge.Store(whole)
+				}
+				if _, err := tr.run(append(first,
+					step{do: "write", off: 8192, n: cs + 100},
+					step{do: "save"},
+					step{who: 1, do: "write", off: 8192, n: cs + 100},
+					step{who: 1, do: "lease"},
+					step{who: 1, do: "save"},
+				)); err != nil {
+					t.Error(err)
+				}
+			})
 		}
 	}
 }
