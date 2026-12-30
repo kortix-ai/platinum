@@ -85,6 +85,8 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   if (args.volume) body.volumes = appVolumes(args.volume);
   for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
   if (args['extra-port'] !== undefined) body.ports = extraPort(args['extra-port']);
+  // 0: the usual time, which the API calls null.
+  for (const [flag, field] of [['start-timeout', 'start_timeout_minutes'], ['release-timeout', 'release_timeout_minutes']] as const) if (args[flag] !== undefined) body[field] = digits(args[flag]) || (/^0+$/.test(args[flag]) ? null : NaN);
   if (args.region !== undefined) body.region = args.region;
   if (args.access !== undefined) body.access_mode = args.access;
   // The variable is for a rule that needs it: `--access public` and `none` leave it alone, no --access at all is refused below.
@@ -158,6 +160,8 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   replicas: whole('--replicas', 1, 10),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   watch_paths: (v: string[]) => (v.length > 20 ? `--watch-path: at most 20, and these are ${v.length}` : v.map(upTo('a --watch-path', 200)).find(Boolean) ?? null),
+  start_timeout_minutes: (v) => (v === null ? null : whole('--start-timeout', 0, 15)(v)),
+  release_timeout_minutes: (v) => (v === null ? null : whole('--release-timeout', 0, 30)(v)),
   region: upTo('the region', 64),
   release_cmd: shellLine('--release-cmd'), start_cmd: shellLine('--start-cmd'), ports: extraPorts,
   runtime_env: variables('runtime variables'), build_env: variables('build variables'), volumes: mounts,
