@@ -386,9 +386,9 @@ test('a client that never closes its side and sends for ever: it holds no place 
   await until('the download is over', () => over);
   expect(ing.stats().connections).toBe(0);
   const t0 = performance.now();
-  await until('the client is let go', () => gone, 14_000);
+  await until('the client is let go', () => gone, 24_000);
   expect(sent / (performance.now() - t0)).toBeLessThan(100_000);   // bytes per ms
-}, 20_000);
+}, 30_000);
 
 test('the player sees a normal end only when the guest closed; an edge that lost bytes, or died, is a reset', async () => {
   const seen: string[] = [];

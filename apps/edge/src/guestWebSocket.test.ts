@@ -454,15 +454,15 @@ test('a guest that never closes its side and sends for ever: its memory is given
       expect(l.budget.diagnostics().heldBytes).toBe(0);
     }
     const t0 = performance.now();
-    await until(() => [...legs, stuck].every((l) => l.leg.gone), 14_000);
+    await until(() => [...legs, stuck].every((l) => l.leg.gone), 24_000);
     for (const l of legs) expect([l.leg.gone, l.leg.read / (performance.now() - t0) < 100_000]).toEqual([true, true]);   // bytes per ms
     expect(stuck.leg.gone).toBe(true);
     expect(warn.mock.calls.flat().join('\n')).toMatch(new RegExp(`^\\[end-socket\\] sandbox s, WebSocket to 127\\.0\\.0\\.1:${stuck.guest.port}: closed with .+ bytes not delivered yet`, 'm'));
   } finally { warn.mockRestore(); for (const l of [...legs, stuck]) l.guest.stop(true); }
-}, 20_000);
+}, 30_000);
 
 test.skipIf(process.platform !== 'linux')('previews and TCP tunnels of a sandbox share its places among those that wait for their end', async () => {
-  await until(() => endsWaiting() === 0, 14_000);
+  await until(() => endsWaiting() === 0, 24_000);
   const quiet = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: {   // shakes hands, and never closes its side
     data(s, b) {
       const key = /sec-websocket-key: (\S+)/i.exec(b.toString('latin1'))?.[1];
@@ -477,7 +477,7 @@ test.skipIf(process.platform !== 'linux')('previews and TCP tunnels of a sandbox
     for (const l of legs) l.close(1000, '');
     expect(endsWaiting()).toBe(ENDING_MAX_EACH);
   } finally { quiet.stop(true); }
-}, 20_000);
+}, 30_000);
 
 /** A leg whose guest is a script: its socket takes what `takes` says at each write, then all. `got`: the bytes it took.
  *  `early`: what it says before the client is there. */
@@ -707,7 +707,7 @@ test('a client that never comes: the guest gets the close, and its leg is gone w
   const budget = watchedBudget(), before = seen.closeCodes.length;
   const p = await prepareGuestWebSocket(T('/many'), LIMITS, { connect, budget, log: () => {} });
   p.close(1011, 'client upgrade failed');
-  await until(() => gone && seen.closeCodes.length > before, 2000);   // the wait is 5 s
+  await until(() => gone && seen.closeCodes.length > before, 2000);   // the wait is longer
   expect(seen.closeCodes.at(-1)).toBe(1011);
   expect(budget.diagnostics().heldBytes).toBe(0);
 });

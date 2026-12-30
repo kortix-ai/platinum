@@ -273,7 +273,7 @@ test('a client that leaves a guest that never reads: the guest leg is cut after 
     ...o, socket: { ...o.socket, close(s: any, e: any) { edgeGuestClosedAt ||= Date.now(); return (o.socket.close as any)?.(s, e); } },
   } as any)) as typeof Bun.connect;
   try {
-    const lingerMs = 300;   // 5 s in production (endSocket.ts), counted from the last byte that the guest took
+    const lingerMs = 300;   // 15 s in production (endSocket.ts), counted from the last byte that the guest took
     const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port },
       { budget, sandboxKey: 'sbx_tcp_linger', log: () => {}, connect, closeLingerMs: lingerMs } as Parameters<typeof prepareTcpTunnel>[1]);
     const ws: any = { data: {}, send() { return 1; }, close() {} };

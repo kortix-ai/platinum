@@ -35,7 +35,7 @@
 // the edge answers its own client 101, so a guest that refuses is a 502.
 import type { Socket } from 'bun';
 import { createHash, randomBytes } from 'node:crypto';
-import { endAfterDelivery, END_STALL_MS, unfinished, type Ending } from './endSocket';
+import { endAfterDelivery, END_FAULT_MS, unfinished, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import { enqueue, type WsBudget } from './wsBudget';
 
@@ -595,7 +595,7 @@ export function prepareGuestWebSocket(
       sentClose = true;
       const c = code !== undefined && sendableCode(code) ? code : code === undefined ? undefined : 1000;
       writeRaw(encodeClientFrame(8, closePayload(c, reason)), true);
-      if (isFault(code)) maxMs = END_STALL_MS;
+      if (isFault(code)) maxMs = END_FAULT_MS;
     };
     const overBudget = () => {
       log(`[edge-ws] sandbox ${sandboxKey || '?'} is over its WebSocket memory budget — closing`);

@@ -19,11 +19,14 @@
 import { fstatSync, promises as files } from 'node:fs';
 import type { Socket } from 'bun';
 
-/** The wait is over once nothing more was delivered for this long. Not sooner, even if everything was: that says its
- *  kernel has it. The program may still be reading, and give up at the first write that fails. */
-export const END_STALL_MS = 5_000;
+/** The wait is over once nothing more was delivered for this long: a program with one CPU and 140 connections leaves one of them
+ *  alone for up to 8 s. Not sooner, even if everything was: that says its kernel has it. The program may still be reading, and
+ *  give up at the first write that fails. */
+export const END_STALL_MS = 15_000;
 /** And after this long in any case: the rest can be taken in crumbs. */
 export const END_MAX_MS = 10 * 60_000;
+/** An error is not worth that wait: the other side has so long in all then. */
+export const END_FAULT_MS = 5_000;
 /** Sockets of this process that may wait at a time, and those of them of one sandbox. One past that is closed at once. */
 export const ENDING_MAX = 1_000, ENDING_MAX_EACH = ENDING_MAX / 4;
 /** What may still be queued for them in this process, and for those of one sandbox. Open connections need that memory too, so

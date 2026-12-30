@@ -154,7 +154,7 @@ onLinux('a socket that is not read for now is written all the same', async () =>
 
 onLinux('bytes that only went from the queue to the kernel are no progress, those that were delivered are. The longest wait holds for a queue too', async () => {
   const { by, warn, forward } = await byHand(), KiB = 1 << 10;
-  const [[moves, taken], [crumbs]] = await Promise.all([ended(2, { by, stallMs: END_STALL_MS, queued: 10_000 * KiB }), ended(1, { by, sandbox: 'b', stallMs: END_STALL_MS, maxMs: 8000, queued: 10_000 * KiB })]) as [Awaited<ReturnType<typeof ended>>, Awaited<ReturnType<typeof ended>>];
+  const [[moves, taken], [crumbs]] = await Promise.all([ended(2, { by, stallMs: END_STALL_MS, queued: 10_000 * KiB }), ended(1, { by, sandbox: 'b', stallMs: END_STALL_MS, maxMs: END_STALL_MS + 3000, queued: 10_000 * KiB })]) as [Awaited<ReturnType<typeof ended>>, Awaited<ReturnType<typeof ended>>];
   const kernel = new Map([moves!, taken!, crumbs!].map((x) => [x, 4000 * KiB]));
   table([moves!, taken!, crumbs!], (x) => {
     const left = kernel.get(x)!;
@@ -163,7 +163,7 @@ onLinux('bytes that only went from the queue to the kernel are no progress, thos
     return left;
   });
   const gone = async () => { await Bun.sleep(20); return [moves!, taken!, crumbs!].map((x) => x.gone > 0); };
-  await forward(5000);
+  await forward(END_STALL_MS);
   expect(await gone()).toEqual([false, false, false]);
   await forward(500);
   expect(await gone()).toEqual([true, false, false]);
@@ -172,9 +172,19 @@ onLinux('bytes that only went from the queue to the kernel are no progress, thos
   await forward(100);
   expect(await gone()).toEqual([true, false, true]);
   expect(warn.mock.calls.map(String)).toEqual([
-    `[end-socket] sandbox a, reader: closed with ${14_000 * KiB} bytes not delivered yet, 5 s after the last progress, 6 s after its end`,
-    `[end-socket] sandbox b, reader: closed with ${14_000 * KiB - 14} bytes not delivered yet, 1 s after the last progress, 8 s after its end`,
+    `[end-socket] sandbox a, reader: closed with ${14_000 * KiB} bytes not delivered yet, 15 s after the last progress, 16 s after its end`,
+    `[end-socket] sandbox b, reader: closed with ${14_000 * KiB - 34} bytes not delivered yet, 1 s after the last progress, 18 s after its end`,
   ]);
+});
+
+onLinux('a program that is busy with others takes nothing for 10 s: its socket is still there, also if its sandbox has no place and no room left', async () => {
+  const { by, forward } = await byHand();
+  await ended(ENDING_MAX_EACH, { by });
+  const all = [...await ended(1, { by, stallMs: END_STALL_MS, queued: 2 * QUEUED_MAX_EACH }), ...await ended(1, { by, sandbox: 'b', stallMs: END_STALL_MS, queued: 1000 })];
+  table(all, () => 1000);
+  await forward(10_000);
+  await Bun.sleep(20);
+  expect(all.map((x) => x.gone)).toEqual([0, 0]);
 });
 
 onLinux('one sandbox has filled its part of the room for queues: its next one is reset after the first seconds, those of others are not, and later there is room again', async () => {
@@ -185,25 +195,25 @@ onLinux('one sandbox has filled its part of the room for queues: its next one is
   let left = 1 << 22;
   const taking = (...all: typeof a) => table(all, () => --left);   // each of them takes something all the time
   taking(...a, ...b);
-  await forward(4900);
+  await forward(END_STALL_MS - 100);
   expect([await rest(a), await rest(b)]).toEqual([most + 1, 2]);
   await forward(200);
   expect([await rest(a), await rest(b)]).toEqual([most, 2]);
   expect(a.at(-1)!.gone).toBeGreaterThan(0);   // those that wait longer keep their place
   expect(warn.mock.calls.map(String)).toEqual([
     `[end-socket] ${most} sockets of sandbox a with 128 MiB in this process wait for their end: more are closed at once and can lose their last bytes`,
-    expect.stringMatching(/^\[end-socket\] sandbox a, reader: closed with \d+ bytes not delivered yet, \d s after the last progress, 5 s after its end$/),
+    expect.stringMatching(/^\[end-socket\] sandbox a, reader: closed with \d+ bytes not delivered yet, \d s after the last progress, 15 s after its end$/),
   ]);
   // One of them has shrunk, another one is gone: room for one more. An end without a queue needs none.
   a[0]!.q.bytes = queue / 2; a[1]!.q.bytes = queue / 2;
   const more = [...await slow(1, 'a'), ...await slow(1, 'a'), ...await ended(1, { by, sandbox: 'a' })];
   taking(...a.slice(0, most), ...b, ...more);
-  await forward(5500);
+  await forward(END_STALL_MS + 500);
   expect([await rest(a), await rest(b), more.map((x) => x.gone > 0)]).toEqual([most, 2, [false, true, false]]);
   // All sandboxes together have an end too, and it is not that of the sockets.
   const others = [...await slow(most - 2, 'b'), ...await slow(most, 'c'), ...await slow(most, 'd'), ...await slow(1, 'e')], quiet = await ended(1, { by, sandbox: 'e' });
   taking(...a.slice(0, most), ...b, ...more.filter((x) => !x.gone), ...others, ...quiet);
-  await forward(5500);
+  await forward(END_STALL_MS + 500);
   expect([await rest(others), others.at(-1)!.gone > 0, await rest(quiet), await rest(b)]).toEqual([others.length - 1, true, 1, 2]);
   expect(QUEUED_MAX).toBe(4 * QUEUED_MAX_EACH);
   for (const x of [...a, ...b, ...more, ...others, ...quiet]) x.e.closed();
@@ -217,7 +227,7 @@ onLinux('a sandbox without a free place: its socket with a queue has the first s
   let left = 1000;
   table([slow!, quick!, other!], () => --left);
   const gone = async () => { await Bun.sleep(20); return [slow!, quick!, other!].map((x) => x.gone > 0); };
-  await forward(4900);
+  await forward(END_STALL_MS - 100);
   expect(await gone()).toEqual([false, false, false]);
   quick!.q.bytes = 0; quick!.e.written();
   expect(await gone()).toEqual([false, true, false]);
@@ -591,7 +601,7 @@ onLinux('a socket that ends while the table is read is judged from the next one 
   go();
   await Bun.sleep(20);
   const gone = async () => { await Bun.sleep(20); return x!.gone > 0; };
-  for (let i = 1; i <= 12; i++) { left = SIZE - i; await forward(500); }
+  for (let i = 1; i <= 32; i++) { left = SIZE - i; await forward(500); }
   expect(await gone()).toBe(false);
   await forward(END_STALL_MS);   // nothing more is taken
   expect(await gone()).toBe(true);
@@ -608,7 +618,7 @@ onLinux('a table that never comes: the limits hold without it', async () => {
   await forward(END_STALL_MS);
   expect(await gone()).toEqual([true, true]);
   expect(read).toHaveBeenCalledTimes(1);
-  expect(warn.mock.calls.flat().join()).toMatch(/sandbox a, reader: closed with an unknown number of bytes not delivered yet, 6 s after the last progress/);
+  expect(warn.mock.calls.flat().join()).toMatch(/sandbox a, reader: closed with an unknown number of bytes not delivered yet, 16 s after the last progress/);
 });
 
 // Its timers go on until a GiB that it has read for nobody has faded: 16 s.
