@@ -129,6 +129,7 @@ import { startCommitStatuses } from './apps/commitStatus';
 import { startPreviews } from './apps/previewPass';
 import { startAppsAlerts } from './apps/alerts';
 import { startLogFeed } from './apps/logFeed';
+import { startLogTargets } from './apps/logTargets';
 import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
@@ -4063,6 +4064,8 @@ startPreviews(() => regionLeader.isLeader());
 startAppsAlerts(() => regionLeader.isLeader());
 // Which VMs' logs the telemetry process beside it reads (apps/logFeed.ts). Nothing without a store.
 startLogFeed(() => regionLeader.isLeader());
+// Where the lines go beside the store, if their owner named a place (apps/logTargets.ts). Every control plane tells the process on its own box.
+startLogTargets(() => regionLeader.isLeader());
 // What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
 startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());

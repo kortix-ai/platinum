@@ -1,0 +1,216 @@
+// The places organizations want the log lines of their apps sent (app_log_targets), as the telemetry process beside this
+// control plane is told of them, and how each does, as that process says. telemetry/logExport.ts does the sending.
+//
+//   every control plane, every 5 seconds   the whole list, without addresses and headers  →  the process
+//                                          ←  how each target does here, and which it lacks the address of
+//                                          those addresses and headers, once              →  the process
+//
+// Every control plane and not only the leader: each box has a process of its own with queues of its own, and one that
+// hears of no targets sends nothing. Nothing here is done where no store is configured, as no process reads logs there.
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { and, eq, gt, inArray, isNull, lt, ne, not, or, sql } from 'drizzle-orm';
+import { appsDomain } from '../appDomain';
+import { capabilityLost } from '../capabilityLoss';
+import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
+import { hosts } from '../db/schema';
+import { decryptWithAad, encryptWithAad } from '../secrets';
+import { LOG_TARGETS, LOG_TARGET_SECRETS, type ReadAt, type TargetAnswer, type TargetList, type TargetSecrets, type TargetState, type To } from '../telemetry/logExport';
+import { FEED_EVERY_MS, toProcess } from './logFeed';
+import { appLogTargetState, appLogTargets, apps } from './schema';
+
+type TargetRow = typeof appLogTargets.$inferSelect;
+const DAY_MS = 24 * 3600_000;
+
+// ── where a target is, at rest ─────────────────────────────────────────────────────────────────────────────────────
+/** Binds a ciphertext to its row, as webhookSecret.ts does and for its reason: copied into another row it does not open. */
+function aad(t: Pick<TargetRow, 'id' | 'orgId'>): Buffer {
+  if (!t.id || !t.orgId) throw new Error('log target: id and org are required');
+  return Buffer.concat(['pt.app_log_target.v1', 'AES-256-GCM', t.orgId, t.id].flatMap((s) => { const body = Buffer.from(s), size = Buffer.alloc(4); size.writeUInt32BE(body.length); return [size, body]; }));
+}
+export const sealTo = (to: To, t: Pick<TargetRow, 'id' | 'orgId'>) => encryptWithAad(JSON.stringify({ url: to.url, headers: to.headers }), aad(t));
+
+const unreadable = new Set<string>();
+/** null: this control plane has not the key it was sealed with, or it is another row's. */
+export function openTo(t: Pick<TargetRow, 'id' | 'orgId' | 'secretEnc'>): To | null {
+  try { const to = JSON.parse(decryptWithAad(t.secretEnc, aad(t))) as To; unreadable.delete(t.id); return to; }
+  catch {
+    // It is asked for every few seconds, and said once.
+    if (!unreadable.has(t.id)) capabilityLost('apps.log_target', `the address of log target ${t.id} cannot be decrypted here: its lines wait for a day, and then the oldest go. Check that this region has the same PT_SECRETS_KEY.`);
+    unreadable.add(t.id);
+    return null;
+  }
+}
+
+// ── addresses that are ours ────────────────────────────────────────────────────────────────────────────────────────
+const OURS_MS = 60_000;
+let ours: { ips: string[]; until: number } | null = null;
+type Lookup = (host: string) => Promise<string[]>;
+const resolve: Lookup = async (host) => (await dnsLookup(host, { all: true })).map((r) => r.address);
+
+/**
+ * The hosts of this region, and what the names of apps and sandboxes resolve to. A target is never at one of them: from
+ * here such a request would come with an address of ours, and an app that is sent its own lines prints more of them.
+ *
+ * Throws where they are not known, so that nothing is sent then. webhookEmitter.ts has a list of hosts too, which is
+ * empty when it could not be read.
+ */
+export async function ourAddresses(now = Date.now(), find = resolve): Promise<string[]> {
+  if (ours && now < ours.until) return ours.ips;
+  try {
+    const own = db.select({ public: hosts.publicIp, internal: hosts.internalIp }).from(hosts).where(ne(hosts.state, 'gone'));
+    // Any name under either: they are wildcards.
+    const fronts = [appsDomain(), (process.env.PT_SBX_DOMAIN ?? '').trim().replace(/^\.+|\.+$/g, '')].filter(Boolean)
+      .map((d) => find(`log-target.${d}`).catch((e: any) => { if (e?.code === 'ENOTFOUND' || e?.code === 'ENODATA') return [] as string[]; throw e; }));
+    const [rows, ...named] = await Promise.all([own, ...fronts]);
+    const ips = [...rows.flatMap((h) => [h.public, h.internal]), ...named.flat()];
+    ours = { ips: [...new Set(ips.filter((ip): ip is string => !!ip))], until: now + OURS_MS };
+  } catch (e) {
+    // What was known holds until it can be read again.
+    if (!ours) throw e;
+    ours.until = now + FEED_EVERY_MS;
+  }
+  return ours.ips;
+}
+export function __forgetOurAddressesForTests(): void { ours = null; }
+
+// ── what the process is told ───────────────────────────────────────────────────────────────────────────────────────
+/**
+ * When the database saw what a statement read, to tell two lists apart: no clock of a box does, and the one that was read
+ * first can arrive last. Of a snapshot `xmin:xmax:those,that,ran` the xmax only grows. Of two with the same one, whatever
+ * still ran for the later ran for the earlier too, so fewer of them is later, or the same moment.
+ */
+export function readAt(snapshot: string): ReadAt {
+  const [, xmax, ran] = snapshot.split(':');
+  return [Number(xmax), ran ? -ran.split(',').length : 0];
+}
+/**
+ * What goes where, as one word that is another one after any change of it. `rev` alone does not say it: a database that was
+ * put back to an earlier day can count to the same number again with another address. Of the sealed value, so it says
+ * nothing, and is another one too once that is sealed again.
+ */
+const version = sql<string>`left(encode(sha256(convert_to(jsonb_build_array(${appLogTargets.rev}, ${appLogTargets.appId}, ${appLogTargets.format}, ${appLogTargets.secretEnc})::text, 'UTF8')), 'hex'), 32)`;
+/** One change by its owner, and no other: the time of it does not come back, as `rev` can. Sealing it again is none. */
+const change = sql<string>`${appLogTargets.rev} || '.' || (extract(epoch from ${appLogTargets.updatedAt}) * 1000000)::bigint`;
+/**
+ * Whether what was said of a target being off is of it as it is now: found out after its last change. `rev` alone does not
+ * say it, as it can come back after a restore, and the time of a change does not. Two clocks are compared here, a box's and
+ * the database's. That is safe: a target is off three days after a change at the earliest, and between an earlier finding
+ * and a change after a restore is the restore.
+ */
+const isOff = (t: Pick<TargetRow, 'rev' | 'updatedAt'>, said: Pick<typeof appLogTargetState.$inferSelect, 'rev' | 'since'>): boolean => said.rev === t.rev && said.since >= t.updatedAt;
+
+/** Every target of every organization, whatever region its apps are in: a box has lines only of those that run in its own. */
+export async function targetList(): Promise<TargetList> {
+  // One row at least, as an empty list has its moment too.
+  const all = await dbGlobal.select({ snapshot: sql<string>`pg_current_snapshot()::text`, id: appLogTargets.id, org: appLogTargets.orgId, app: appLogTargets.appId, format: appLogTargets.format, rev: appLogTargets.rev, version, change, updatedAt: appLogTargets.updatedAt })
+    .from(sql`(select 1) as one`).leftJoin(appLogTargets, sql`true`).orderBy(appLogTargets.id);
+  const rows = all.flatMap(({ snapshot: _, ...t }) => (t.id === null ? [] : [t as Omit<TargetList['targets'][number], 'off'> & { updatedAt: Date }]));
+  const [off, named, ips] = await Promise.all([
+    db.select({ id: appLogTargetState.targetId, rev: appLogTargetState.rev, since: appLogTargetState.since }).from(appLogTargetState).where(eq(appLogTargetState.box, NO_BOX)),
+    // One that was just deleted still has lines that wait.
+    rows.length ? dbGlobal.select({ id: apps.id, slug: apps.slug }).from(apps).where(and(
+      inArray(apps.orgId, [...new Set(rows.map((r) => r.org))]), or(isNull(apps.deletedAt), gt(apps.deletedAt, new Date(Date.now() - DAY_MS))))) : [],
+    ourAddresses(),
+  ]);
+  const found = new Map(off.map((o) => [o.id, o]));
+  return { read: readAt(all[0]!.snapshot), targets: rows.map(({ updatedAt, ...r }) => { const o = found.get(r.id); return { ...r, off: o && isOff({ rev: r.rev, updatedAt }, o) ? o.since.toISOString() : null }; }), names: Object.fromEntries(named.map((a) => [a.id, a.slug])), ours: ips };
+}
+async function secretsOf(ids: string[]): Promise<TargetSecrets['targets']> {
+  const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, version, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
+  return Object.fromEntries(rows.map((r) => [r.id, { version: r.version, to: openTo(r) }]));
+}
+/** Targets whose addresses and headers go at once: each is under 30 KB, and the route takes 1 MiB. */
+const SECRETS = 30;
+
+export type Say = <T>(route: string, what: object) => Promise<T>;
+const say: Say = (route, what) => toProcess(route, what, FEED_EVERY_MS);
+
+/**
+ * One round. Answers what was told, and what the process said of it. An address is read after the answer whose ticket goes
+ * with it, never before: the process sends to it on the word of that (telemetry/exportOrder.ts).
+ */
+export async function feedTargets(to: Say = say): Promise<{ list: TargetList; answer: TargetAnswer }> {
+  const list = await targetList(), answer = await to<TargetAnswer>(LOG_TARGETS, list);
+  for (let i = 0; i < answer.need.length; i += SECRETS) await to(LOG_TARGET_SECRETS, { ticket: answer.ticket, targets: await secretsOf(answer.need.slice(i, i + SECRETS)) } satisfies TargetSecrets);
+  return { list, answer };
+}
+
+// ── how each does ──────────────────────────────────────────────────────────────────────────────────────────────────
+/**
+ * The row of a target and box is written once in WRITE_MS at most, and in ALIVE_MS at least; one that was not for GONE_MS is
+ * of a target or box that is no more. After a change it is written at once, so that its owner sees what came of it. Who
+ * changes a target in a loop causes one write in FEED_EVERY_MS for each control plane beside a box that has lines for it,
+ * however many changes there were, as the process hears of the last one only, and always of the same row.
+ */
+const WRITE_MS = 60_000, ALIVE_MS = 10 * 60_000, GONE_MS = 2 * DAY_MS;
+/** That a target is off is said once for the region, in the row of no box: the boxes that found it out may be gone by now. */
+export const NO_BOX = '';
+/** What this process wrote, so as not to ask the database each time. Which rows may be written it says itself, as there can be several of us. */
+const wrote = new Map<string, { at: number; rev: number; text: string }>();
+export function __forgetWrittenForTests(): void { wrote.clear(); }
+
+/** Answers how many rows of the box were written. */
+export async function keepStates({ box, states }: TargetAnswer, now = Date.now()): Promise<number> {
+  const texts = new Map(states.map((s) => [s.target, JSON.stringify(s)]));
+  for (const id of wrote.keys()) if (!texts.has(id)) wrote.delete(id);
+  const due = states.filter((s) => {
+    // A box that had no line for it has nothing to say: that is every box but the one that reads.
+    if (s.status === 'ok' && !s.sent_lines && !s.dropped_lines && !s.waiting_bytes) return false;
+    const had = wrote.get(s.target);
+    return !had || had.rev !== s.rev || now - had.at >= (had.text === texts.get(s.target) ? ALIVE_MS : WRITE_MS);
+  });
+  // What was before a change does not go over what is after it. A row that nobody spoke for since long goes, whatever it says: the database may have been put back.
+  const date = (iso: string | null) => (iso ? new Date(iso) : null), off = due.filter((s) => s.status === 'off'), newer = sql`(excluded.rev > ${appLogTargetState.rev} or excluded.seen_at >= ${appLogTargetState.seenAt} + ${2 * ALIVE_MS}::int * interval '1 millisecond')`;
+  for (let i = 0; i < off.length; i += 1_000) await db.insert(appLogTargetState).values(off.slice(i, i + 1_000).map((s) => ({
+    targetId: s.target, box: NO_BOX, orgId: s.org, rev: s.rev, status: s.status, since: new Date(s.since), httpStatus: s.http_status, error: s.error, seenAt: new Date(now),
+  }))).onConflictDoUpdate({ target: [appLogTargetState.targetId, appLogTargetState.box], set: excluded('rev', 'since', 'http_status', 'error', 'seen_at'), setWhere: newer });
+  let written = 0;
+  for (let i = 0; i < due.length; i += 1_000) {
+    const part = due.slice(i, i + 1_000);
+    const done = await db.insert(appLogTargetState).values(part.map((s: TargetState) => ({
+      targetId: s.target, box, orgId: s.org, rev: s.rev, status: s.status, since: new Date(s.since), httpStatus: s.http_status, error: s.error, sentAt: date(s.sent_at),
+      sentLines: s.sent_lines, sentBytes: s.sent_bytes, droppedLines: s.dropped_lines, waitingBytes: s.waiting_bytes, oldestAt: date(s.oldest_at), seenAt: new Date(now),
+    }))).onConflictDoUpdate({
+      target: [appLogTargetState.targetId, appLogTargetState.box],
+      set: excluded('rev', 'status', 'since', 'http_status', 'error', 'sent_at', 'sent_lines', 'sent_bytes', 'dropped_lines', 'waiting_bytes', 'oldest_at', 'seen_at'),
+      // Another control plane beside the same process may have been here a moment ago, or knows of a change that this one does not.
+      setWhere: sql`${newer} or (excluded.rev = ${appLogTargetState.rev} and excluded.seen_at >= ${appLogTargetState.seenAt} + ${WRITE_MS}::int * interval '1 millisecond')`,
+    }).returning({ id: appLogTargetState.targetId });
+    const revs = new Map(part.map((s) => [s.target, s.rev]));
+    for (const { id } of done) wrote.set(id, { at: now, rev: revs.get(id)!, text: texts.get(id)! });
+    written += done.length;
+  }
+  return written;
+}
+/** These columns as the row has them that would have been inserted. */
+const excluded = (...columns: string[]) => Object.fromEntries(columns.map((c) => [c.replace(/_(.)/g, (_, x: string) => x.toUpperCase()), sql.raw(`excluded.${c}`)]));
+
+/** Deletes the rows nobody writes any more. Not the one of no box that says that a living target is off, as it is now: without it the target would be tried anew. */
+export async function forgetStates(list: TargetList, now = Date.now()): Promise<number> {
+  const off = list.targets.filter((t) => t.off).map((t) => `${t.id}:${t.rev}`);
+  const keep = off.length ? not(and(eq(appLogTargetState.box, NO_BOX), inArray(sql`${appLogTargetState.targetId} || ':' || ${appLogTargetState.rev}`, off))!) : undefined;
+  return (await db.delete(appLogTargetState).where(and(lt(appLogTargetState.seenAt, new Date(now - GONE_MS)), keep)).returning({ id: appLogTargetState.targetId })).length;
+}
+
+const FORGET_EVERY_MS = 3600_000;
+export function startLogTargets(isLeader: () => boolean): void {
+  if (!process.env.PT_TELEMETRY_WRITE_URL) return;
+  let feeding = false, said = '', forgotAt = 0;
+  const round = async () => {
+    const { list, answer } = await feedTargets();
+    await keepStates(answer);
+    if (!isLeader() || Date.now() - forgotAt < FORGET_EVERY_MS) return;
+    await forgetStates(list);
+    forgotAt = Date.now();
+  };
+  setInterval(() => {
+    if (feeding) return;
+    feeding = true;
+    void round().then(() => { said = ''; }, (e) => {
+      // The process restarts, or a database is away: lines wait in their queues. Once for each fault.
+      const why = `${e?.message ?? e}`.slice(0, 200);
+      if (why !== said) console.warn(`[apps] log targets: ${said = why}`);
+    }).finally(() => { feeding = false; });
+  }, FEED_EVERY_MS).unref();
+}

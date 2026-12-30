@@ -546,8 +546,9 @@ export const appLogTargets = pgTable('app_log_targets', {
 }));
 
 // How a target does, as each box that sends to it last said: written over, never added to, once a minute at most. So one
-// row for a target and box, and one that was not written for two days is of a target or box that is gone, and goes. The
-// region that sends has it, so there is no foreign key.
+// row for a target and box, and one that was not written for two days is of a target or box that is gone, and goes. That
+// a target is off is said in one more, of the box '': one for a target, by the primary key, and it stays while that is so.
+// The region that sends has it, so there is no foreign key.
 export const appLogTargetState = pgTable('app_log_target_state', {
   targetId: text('target_id').notNull(),
   box: text('box').notNull(),

@@ -78,7 +78,7 @@ export async function feedLogs(send: (feed: LogFeed) => Promise<LogFeedAnswer>, 
 }
 
 /** To the telemetry process beside this one. */
-async function toProcess<T>(route: string, what: object, timeoutMs: number): Promise<T> {
+export async function toProcess<T>(route: string, what: object, timeoutMs: number): Promise<T> {
   const res = await handOver(route, Buffer.from(JSON.stringify(what)), { timeoutMs });
   if (!res) throw new Error('the telemetry process cannot be reached');
   if (!res.ok) { await res.body?.cancel(); throw new Error(`the telemetry process answered HTTP ${res.status}`); }
