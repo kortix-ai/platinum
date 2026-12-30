@@ -1,7 +1,7 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "request-db-revocation-metrics",
-  "pr": 999999,
+  "pr": 5637,
   "commit": "a3983e234479e58d756a1faa7de933f72f9950d4",
   "claim": "Opt-in metrics distinguish 2 request DB client phases and 3 revocation read outcomes without changing admission.",
   "metrics": [
