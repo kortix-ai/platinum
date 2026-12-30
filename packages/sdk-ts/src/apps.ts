@@ -139,6 +139,8 @@ export interface AppInfo {
   ports?: Record<string, number>;
   /** The address of each of `ports`, by its name. A preview whose name is too long for one has none. Absent as `ports` is. */
   port_urls?: Record<string, string>;
+  /** The project it is in; null: none. Absent: this API cannot put an app in one yet. */
+  project_id?: string | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   /** The size its owner set; null: not set. What it then gets is in `size`. */
@@ -265,6 +267,8 @@ export interface AppCreateOptions {
    *  (`port_urls`), to whom it lets in on the main one. At most one. null or {}: none.
    *  An API that cannot set it yet refuses it (400, `not available yet`). */
   ports?: Record<string, number> | null;
+  /** The project to make it in. */
+  project_id?: string | null;
 }
 
 export interface AppUpdateOptions {
@@ -303,6 +307,8 @@ export interface AppUpdateOptions {
    *  (`port_urls`), to whom it lets in on the main one. At most one; setting it deploys the image the app has, without a
    *  build. null or {}: none. An API that cannot set it yet refuses it (400, `not available yet`). */
   ports?: Record<string, number> | null;
+  /** The project to put it in; null takes it out. Changed without a release. */
+  project_id?: string | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -570,6 +576,17 @@ export interface AppLogTargetUpdateOptions {
 /** What a log target answered to a test line. `error` says why there was no answer. */
 export type AppLogTargetTest = { ok: boolean; http_status: number | null; error: AppLogTarget['error'] };
 
+/** Apps that belong together. */
+export interface AppProject {
+  id: string;
+  name: string;
+  /** Absent: this API cannot put an app in one yet. */
+  apps?: Array<{ id: string; slug: string; name: string | null }>;
+  created_at: string;
+  created_by: string | null;
+  updated_at: string;
+}
+
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
 /** Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time. */
@@ -679,8 +696,13 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd', 'ports',
+  'volumes', 'release_cmd', 'start_cmd', 'ports', 'project_id',
 ]);
+
+function projectBody(opts: { name: string }, what: string): { name: string } {
+  if (!isPlainObject(opts) || typeof opts.name !== 'string' || !opts.name.trim()) throw refuse('name', `${what} needs { name }`);
+  return { name: opts.name };
+}
 
 const LOG_TARGETS = '/v1/apps/log-targets';
 const logTargetPath = (id: string) => `${LOG_TARGETS}/${resourceIdSegment(id, 'log target id')}`;
@@ -738,7 +760,7 @@ export class AppsClient {
     return this.change('POST', '/v1/apps', appBody(opts, 'apps.create'), reqOpts);
   }
 
-  /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
+  /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, project, sleep,
    *  access, deploy-on-push and watch path settings do not); with
    *  `waitForLive`, one that does not go live throws `AppDeploymentNotLiveError`. An edit naming
    *  nothing is refused before any request. */
@@ -964,6 +986,25 @@ export class AppsClient {
     delete: async (id: string): Promise<{ ok: true }> => this.change('DELETE', logTargetPath(id)),
     /** POST /v1/apps/log-targets/:id/test — send it one line now. A target that does not take it is an answer with `ok: false`, not an error. */
     test: async (id: string): Promise<AppLogTargetTest> => this.change('POST', `${logTargetPath(id)}/test`, {}),
+  };
+
+  private project(id: string): string { return `/v1/apps/projects/${resourceIdSegment(id, 'project id')}`; }
+
+  /** Projects: apps that belong together. An app is put in one by its `project_id`. */
+  readonly projects = {
+    /** GET /v1/apps/projects */
+    list: async (): Promise<AppProject[]> => this.read('/v1/apps/projects'),
+    /** POST /v1/apps/projects. A name the organization has already, in capitals or not, is a 409 `project_name_taken`. */
+    create: async (opts: { name: string }): Promise<AppProject> => this.change('POST', '/v1/apps/projects', projectBody(opts, 'projects.create')),
+    /** GET /v1/apps/projects/:id */
+    get: async (id: string): Promise<AppProject> => this.read(this.project(id)),
+    /** PATCH /v1/apps/projects/:id: give it another name. */
+    update: async (id: string, opts: { name: string }): Promise<AppProject> => {
+      const path = this.project(id);
+      return this.change('PATCH', path, projectBody(opts, 'projects.update'));
+    },
+    /** DELETE /v1/apps/projects/:id. One that still has apps is a 409 `project_has_apps`, with their slugs in the error's body. */
+    delete: async (id: string): Promise<{ id: string; deleted: true }> => this.change('DELETE', this.project(id)),
   };
 
   /** Saved git credentials a git source names by `connection_id`. */
