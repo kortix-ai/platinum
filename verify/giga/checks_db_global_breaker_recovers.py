@@ -10,7 +10,9 @@ database under a second address, which is what PT_DATABASE_URL_GLOBAL names ther
   - while cut, global writes (an API key: api_keys is a global table) fail, the breaker opens, and with it open a
     global write is refused in under 2 s with the retryable 503;
   - after the link is back, a global write succeeds within 60 s and /health reads the circuit closed;
-  - every write is where its answer said: a success exactly once, a retryable 503 never (nothing sent after it).
+  - every write is where its answer said: a success exactly once, a retryable 503 never. (The mint's first global
+    call is a read, so while the link is cut or the breaker open a mint ends there and its insert never starts;
+    the second half guards against any write the cut let through after its caller was told to retry.)
 The cut is an nft table on the CP box with a dead-man restore scheduled before it is added (chaos.py pattern).
 
 Selected only on a target whose meta names global_db_second_host (Check.requires_meta): without it there is no
@@ -26,10 +28,25 @@ from checks_deep_account import call, hide, iso_in, show
 from core import Fail, check
 
 TABLE = "inet giga_globaldb"
+GONE = f"! nft list table {TABLE} >/dev/null 2>&1"
 UNIT = "giga-globaldb-restore"
 CUT_S = 15
 RECOVER_S = 60
 REFUSED_FAST_MS = 2_000
+
+
+def _restore(run):
+    """Remove the cut and prove it is gone, a few times over. Raises if it cannot: the dead-man is then left armed."""
+    last = None
+    for _ in range(3):
+        try:
+            run(f"nft delete table {TABLE} 2>/dev/null; {GONE}", check=True, timeout=60)
+            return
+        except Exception as e:  # noqa: BLE001 — an ssh hiccup, a sudo refusal: try again
+            last = e
+            time.sleep(2)
+    raise Fail(f"could not remove nft table {TABLE} on the control plane ({last}); its dead-man timer {UNIT} stays armed "
+               f"and removes it within {CUT_S + 120} s of the cut")
 
 
 def _global_db(ctx):
@@ -70,6 +87,10 @@ def global_breaker_recovers(ctx):
     def run(cmd, **kw):
         return cp_run(ctx, cmd, **kw)
 
+    # A cut a previous run could not remove (it Failed saying so) is removed first: left, it holds the lane
+    # off its global database and every later run would fail before reaching this point.
+    _restore(run)
+    _cancel(run, UNIT)
     code, g = _global_db(ctx)
     if code != 200 or not g or g.get("separate") is not True:
         raise Fail(f"GET /health global_db = {g} (HTTP {code}): the control plane has no separate global database; "
@@ -88,8 +109,10 @@ def global_breaker_recovers(ctx):
     try:
         _deadman(run, UNIT, CUT_S + 120, f"nft delete table {TABLE}")
         try:
+            # Priority -150, before NAT's output hook (-100): the address matched is the one the control plane
+            # dialled, even where the second address is a DNAT alias.
             run(f"nft delete table {TABLE} 2>/dev/null; nft add table {TABLE} && "
-                f"nft add chain {TABLE} out '{{ type filter hook output priority -10 ; }}' && "
+                f"nft add chain {TABLE} out '{{ type filter hook output priority -150 ; }}' && "
                 f"nft add rule {TABLE} out ip daddr {host} tcp dport {port} drop", check=True)
             t_cut = time.time()
             # Three global writes at once: three connection failures open the breaker (TRIP_AFTER).
@@ -114,7 +137,7 @@ def global_breaker_recovers(ctx):
             if left > 0:
                 time.sleep(left)
         finally:
-            run(f"nft delete table {TABLE} 2>/dev/null; true")
+            _restore(run)          # raises without cancelling the dead-man if the cut cannot be proven gone
             _cancel(run, UNIT)
         t_back = time.time()
 

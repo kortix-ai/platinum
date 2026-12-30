@@ -157,7 +157,7 @@ def cmd_catalog(a):
                 selected = select(reg, a, target, result["check_ids"])
                 allowed = {c.id for c in selected}
                 result = {**result, "selected_check_ids": [c.id for c in selected],
-                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters"}
+                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters or target meta"}
                                               for cid in result["check_ids"] if cid not in allowed],
                           "execution_scope": "Giga checks only; suite refs require tests/test.ts resolution",
                           "target_safety": "not evaluated; run retains target, fixture and budget gates",

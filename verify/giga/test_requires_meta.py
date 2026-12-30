@@ -12,11 +12,9 @@ from core import REGISTRY, Target
 
 CHECK = "db.global_breaker_recovers"
 PLAIN = "test.requires_meta_plain_destructive"
-
-
-@core.check(PLAIN, "meta", cost="destructive")
-def _plain(ctx):  # a destructive check that names no meta key: selected either way
-    pass
+# A local registry: the real one plus a destructive check that names no meta key (selected either way),
+# so no other test in the process sees a fake check.
+REG = {**REGISTRY, PLAIN: core.Check(id=PLAIN, fn=lambda ctx: None, category="meta", kind="correctness", cost="destructive")}
 
 
 def _args(**kw):
@@ -37,19 +35,19 @@ class RequiresMeta(unittest.TestCase):
         self.assertEqual(c.requires_meta, ("global_db_second_host",))
 
     def test_not_selected_without_the_meta_key(self):
-        ids = {c.id for c in giga.select(REGISTRY, _args(cost="destructive"), _target({"cp_ssh": {"host": "root@x"}}))}
+        ids = {c.id for c in giga.select(REG, _args(cost="destructive"), _target({"cp_ssh": {"host": "root@x"}}))}
         self.assertNotIn(CHECK, ids)
         self.assertIn(PLAIN, ids)   # other destructive checks are still selected
 
     def test_selected_with_the_meta_key(self):
-        ids = {c.id for c in giga.select(REGISTRY, _args(cost="destructive"),
+        ids = {c.id for c in giga.select(REG, _args(cost="destructive"),
                                          _target({"global_db_second_host": "127.0.0.2"}))}
         self.assertIn(CHECK, ids)
         self.assertIn(PLAIN, ids)
 
     def test_a_catalog_plan_without_meta_does_not_crash(self):
         plan = type("CatalogPlan", (), {"allow": ("light", "heavy", "destructive")})()
-        ids = {c.id for c in giga.select(REGISTRY, _args(), plan)}
+        ids = {c.id for c in giga.select(REG, _args(), plan)}
         self.assertNotIn(CHECK, ids)
 
     def test_every_other_check_declares_no_meta(self):
