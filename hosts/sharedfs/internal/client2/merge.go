@@ -266,7 +266,7 @@ func (fd *fileData) publishMerge() syscall.Errno {
 			return errno
 		}
 		if !fd.mergeOK() {
-			fd.waitMerge()
+			fd.waitOut()
 			if fd.isDirty() {
 				return fd.publishLocked()
 			}
@@ -335,6 +335,9 @@ func (fd *fileData) kickMerge() {
 func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	for len(fd.flights) >= mergeDepth || (hold && len(fd.flights) > 0) {
 		fd.mergeWait()
+	}
+	if !fd.mergeOK() {
+		return 0 // something else is pending since the wait: the caller looks again
 	}
 	c := fd.c
 	defer track("c:merge_publish").done()

@@ -124,7 +124,7 @@ type fileData struct {
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
 	// onto the newer version on ESTALE, so concurrent appenders never lose lines.
 	// Other dirty data has its place in the file, so the two are never pending
-	// together (saveOther; turning: it runs, and all writers wait).
+	// together (ready; turning: one kind is being published, all writers wait).
 	appendOnly bool
 	appendBuf  []byte
 	turning    bool
@@ -846,11 +846,7 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 func (fd *fileData) write(data []byte, off int64) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	fd.waitAppend()
-	if errno := fd.resolveUnknown(); errno != 0 {
-		return 0, errno
-	}
-	if errno := fd.saveOther(false); errno != 0 {
+	if errno := fd.ready(false, false); errno != 0 {
 		return 0, errno
 	}
 	if !fd.isDirty() || !fd.have {
@@ -867,33 +863,46 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	return n, err
 }
 
-// saveOther publishes what is pending if that is of the other kind than the
-// write about to be made (appends: O_APPEND). An append goes behind whatever
-// other mounts appended meanwhile, bytes with a place of their own do not:
-// pending together, the append had to take a place as well, the end this
-// mount knew, and lay over what another mount had appended there. While it
-// runs no writer adds to the file, else it might never end. fd.mu held.
-func (fd *fileData) saveOther(appends bool) syscall.Errno {
+// ready waits until a write may be made: appends, an O_APPEND one, else one
+// with a place of its own (alone: a truncate). What is pending of the other
+// kind is published first. An append goes behind whatever other mounts appended
+// meanwhile, bytes with a place do not: pending together, the append had to take
+// a place as well, the end this mount knew, and lay over what another mount had
+// appended there. While that publish runs no writer adds to the file, else it
+// might never end.
+//
+// Each wait lets other programs at the file, so everything is looked at again
+// after it. When ready returns, fd.mu was held since the last look.
+func (fd *fileData) ready(appends, alone bool) syscall.Errno {
 	if fd.pubCond == nil {
 		fd.pubCond = sync.NewCond(&fd.mu)
 	}
-	for fd.turning {
-		fd.pubCond.Wait()
-	}
-	if !fd.isDirty() || fd.appendOnly == appends {
-		return 0
-	}
-	fd.turning = true
+	turn := false
 	defer func() {
-		fd.turning = false
-		fd.pubCond.Broadcast()
+		if turn {
+			fd.turning = false
+			fd.pubCond.Broadcast()
+		}
 	}()
-	for fd.isDirty() && fd.appendOnly != appends {
-		if errno := fd.publishOne(); errno != 0 {
+	for {
+		var errno syscall.Errno
+		switch {
+		case fd.turning && !turn, fd.appending && !appends:
+			fd.pubCond.Wait()
+		case fd.unk != nil && !appends:
+			errno = fd.resolveUnknown()
+		case fd.isDirty() && fd.appendOnly != appends:
+			fd.turning, turn = true, true
+			errno = fd.publishOne()
+		case len(fd.flights) > 0 && (appends || alone):
+			fd.mergeWait()
+		default:
+			return 0
+		}
+		if errno != 0 {
 			return errno
 		}
 	}
-	return 0
 }
 
 // appendWrite: an O_APPEND write lands at our EOF (the kernel's offset may
@@ -901,8 +910,7 @@ func (fd *fileData) saveOther(appends bool) syscall.Errno {
 func (fd *fileData) appendWrite(data []byte) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	fd.waitMerge()
-	if errno := fd.saveOther(true); errno != 0 {
+	if errno := fd.ready(true, false); errno != 0 {
 		return 0, errno
 	}
 	if !fd.isDirty() {
@@ -1059,26 +1067,16 @@ func (fd *fileData) truncate(n int64) error {
 	}
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	fd.waitAppend()
-	fd.waitMerge()
-	if errno := fd.resolveUnknown(); errno != 0 {
+	if errno := fd.ready(false, true); errno != 0 {
 		return errno
 	}
-	for {
-		if !fd.isDirty() || !fd.have {
-			if err := fd.ensureCurrent(); err != nil {
-				return err
-			}
+	if !fd.isDirty() || !fd.have {
+		if err := fd.ensureCurrent(); err != nil {
+			return err
 		}
-		if n == fd.size {
-			return nil // what is pending stays pending
-		}
-		if !fd.isDirty() || !fd.appendOnly {
-			break
-		}
-		if errno := fd.saveOther(false); errno != 0 {
-			return errno
-		}
+	}
+	if n == fd.size {
+		return nil
 	}
 	if err := fd.truncateLocked(n); err != nil {
 		return err
@@ -1181,6 +1179,15 @@ func shaHexB(b []byte) string {
 func (fd *fileData) waitAppend() {
 	for fd.appending {
 		fd.pubCond.Wait()
+	}
+}
+
+// waitOut waits until nothing of the file is out, no merge publish and no append
+// request: what is pending then is in none of them. fd.mu held.
+func (fd *fileData) waitOut() {
+	for len(fd.flights) > 0 || fd.appending {
+		fd.waitMerge()
+		fd.waitAppend()
 	}
 }
 
@@ -1459,7 +1466,7 @@ func (fd *fileData) keepPending(rest []byte) {
 // publishLocked: publish with fd.mu held: conditional publish + rebase for
 // O_APPEND data, last publish wins otherwise.
 func (fd *fileData) publishLocked() syscall.Errno {
-	fd.waitMerge()
+	fd.waitOut()
 	if errno := fd.resolveUnknown(); errno != 0 {
 		return errno
 	}
@@ -1504,14 +1511,17 @@ func (fd *fileData) publishLocked() syscall.Errno {
 			}
 			return errno
 		}
+		in := fd.staleIn
+		fd.staleIn = nil
 		if try >= 3 { // contended: back off with jitter so the appenders interleave
 			d := time.Duration(mrand.Int63n(int64(time.Millisecond) * int64(min(try, 20))))
 			fd.mu.Unlock()
 			time.Sleep(d)
 			fd.mu.Lock()
+			if !fd.appendOnly || fd.appending || fd.unk != nil || in != nil && in.Ver <= fd.ver {
+				return fd.publishLocked() // another program's save here went on meanwhile
+			}
 		}
-		in := fd.staleIn
-		fd.staleIn = nil
 		if err := fd.rebaseAppendTo(in); err != nil {
 			fd.c.logf("publish ino=%d: rebase: %v", fd.ino, err)
 			return syscall.EIO
