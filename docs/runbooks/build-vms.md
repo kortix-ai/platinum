@@ -20,7 +20,7 @@ Each heartbeat of such a host says `metadata.vmBuildV`: `1` when it can build, `
 never builds another way.
 
 - After a start of the agent it is `0` until a VM did a small build's work there, which takes some seconds.
-- It falls when a part goes missing or a build's VM does not start. The agent tries again after a minute, then
+- It falls when a part goes missing or a build's VM does not get ready. The agent tries again after a minute, then
   less often, up to every 10 minutes, and it rises by itself.
 - The log says why, after `[build-vm]`.
 
