@@ -18,6 +18,14 @@ The cut is an nft table on the CP box with a dead-man restore scheduled before i
 Selected only on a target whose meta names global_db_second_host (Check.requires_meta): without it there is no
 separate global database to cut, and the check is not run at all. A target that names it but gives no CP shell
 (meta.cp_ssh, or a runner on the CP box) Fails.
+
+Do NOT give the shared release lane a separate global database to run this. A control plane whose
+PT_DATABASE_URL_GLOBAL is set is a region with its global tables elsewhere, and features that only exist in the home
+region with one database turn themselves off there: apps/previews.ts previewsHere() is isHomeRegion() &&
+!GLOBAL_DB_IS_SEPARATE, so apps.github_previews gets 409 region_unsupported. 2026-12-30: the lane ran with
+PT_DATABASE_URL_GLOBAL for one evening, and two release gates (2f49d0675, 086a63b37) failed on apps.github_previews
+until it was taken back. Run it on a target of its own, or against a copy of the control plane (cp_copy.with_copy)
+started with the second address, so the lane keeps prod's home-region shape.
 """
 import re
 import threading
