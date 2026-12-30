@@ -111,6 +111,19 @@ export const SCOPE_PRESETS = [
 export function normalizeScopes(input: string[]): string[] {
   const out = new Set<string>();
   const volumeConfined = input.some((raw) => /^volume:/i.test(String(raw).trim()));
+  // `app:<id or slug>[:read]` (SINGULAR) binds the key to the app it names, and to nothing else (appScope.ts). Before
+  // '*' below, which would drop it and make the key one for everything. The mint route turns a slug into the app's id,
+  // and refuses more than one app (apps/keys.ts).
+  const bound = input.map((raw) => String(raw).trim()).filter(Boolean);
+  if (bound.some((s) => /^app:/i.test(s))) {
+    for (const s of bound) {
+      if (!/^app:/i.test(s)) throw new Error(`an app:<id> scope binds a key to that app and cannot be combined with "${s}"`);
+      const [, ref, read] = APP_SCOPE_RE.exec(s) ?? [];
+      if (!ref) throw new Error(`invalid app scope "${s}" — expected app:<app id or slug>, or app:<app id or slug>:read to only read it`);
+      out.add(`app:${ref}${read ? ':read' : ''}`);
+    }
+    return [...out];
+  }
   for (const raw of input) {
     const trimmed = String(raw).trim();
     // `volume:<id or name>` (SINGULAR) confines the key's volume access to the
@@ -183,6 +196,7 @@ export function normalizeScopes(input: string[]): string[] {
 
 // A volume id (vol_ + ULID) or a volume name, as a volume:<ref> scope names it.
 const VOLUME_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+const APP_SCOPE_RE = /^app:([A-Za-z0-9][A-Za-z0-9_-]{0,99})(:read)?$/i;
 
 // Map a request path to its scopeable resource, or null for account-level routes.
 // e.g. /v1/sandboxes/abc → 'sandboxes', /v1/billing → null.
