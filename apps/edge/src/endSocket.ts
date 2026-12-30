@@ -119,7 +119,7 @@ function close(socket: Socket<any>) {
  *  has gone on since its program closed. */
 function end(socket: Socket<any>) {
   const w = waiting.get(socket), now = clock.now();
-  if (!w || due(w)) return;
+  if (!w || w.out || due(w)) return;
   const wait = w.talk?.uploads(now) ? w.talk.heardAt + (w.sent ? QUIET_MS : Math.min(2 * w.talk.pause, QUIET_MS)) - now : 0;
   if (wait > 0) clock.later(() => end(socket), wait);
   else try { w.out = true; socket.shutdown(); } catch { close(socket); }   // without an argument: our side only
