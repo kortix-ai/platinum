@@ -250,3 +250,15 @@ window remain unverified; this is the missing-evidence slice, not a capacity fix
   `TestPregrowCleanupSparesActiveCopy` reproduces both deletion paths and
   verifies eviction does not publish an obsolete variant. The exact Dev
   event's interleaving and post-deploy 24-hour quietness remain unverified.
+
+- **A regional control plane's global-database breaker could stay half-open for
+  ever**: `db/breaker.ts` handed back the bare query from `.values()`, so when a
+  drizzle select was the half-open trial its outcome was never recorded and every
+  later global write was refused against a healthy database. Production us-east
+  2026-12-29, about 21:12-23:58 UTC: template builds answered 503 `database
+  connection reset`, some creates 500 `.values is not a function` (a refusal was a
+  bare rejected promise), both outboxes grew. `platinum_global_db_circuit_open`
+  read 0 all along, while `_circuit_refused_total` climbed. A wrapper around a
+  lazy query must return itself from every chainable method, and any single-flight
+  permit needs an expiry. `src/db/breaker.test.ts` holds both (9 tests red without
+  the fix). What broke the link the first time is unverified.
