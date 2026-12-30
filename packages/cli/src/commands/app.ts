@@ -10,6 +10,7 @@ import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
+import { cron, mustHaveCrons, setCrons } from './appCron';
 import { appLogTarget } from './appLogTarget';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
 import { envFileOf, setFrom } from './appEnvFile';
@@ -231,6 +232,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   if (args.static) {
     const [given] = NOT_STATIC.filter((k) => args[k] !== undefined || (k === 'env' && Object.keys(file.env).length));
     if (given) throw new CliError(`${written(given) || '--'}${given}: a static site runs no process`, 'leave it out, or deploy the folder without --static');
+    if (file.crons.length) throw new CliError(`${file.at('cron')}cron: a static site has no VM to run a command in`, 'leave it out, or deploy the folder without --static');
   }
   const dockerfile = args.static ? '' : dockerfileOf(dir, args.dockerfile, written('dockerfile'));
   // What it deploys from: all that will be sent of it but the upload's key.
@@ -259,6 +261,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
       delete settings.access_secret;
     }
   }
+  if (file.crons.length) await mustHaveCrons(ctx, app?.id);
   const port = args.static ? UNUSED_PORT : exposedPort(dockerfile ?? '', Object.values((settings.ports ?? {}) as Record<string, number>));
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', dockerfile === null ? 'give --port 3000' : 'give --port 3000, or add EXPOSE to the Dockerfile');
   if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
@@ -301,6 +304,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url && access !== 'none') note(ctx, `  ${now.url}`);
   sayPorts(ctx, r.port_urls ? r : now);
+  if (file.crons.length) await setCrons(ctx, now.id, file.crons);
   render(r, ctx.output);
 }
 
@@ -308,7 +312,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, extra_port, health_path, cpu, ram (MB), replicas, region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, extra_port, health_path, cpu, ram (MB), replicas, region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, plain variables under [env], and cron jobs, each a [[cron]] with name, schedule and command. No secret goes in it. `
       + 'With --static its files are served as they are, with no VM. '
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
@@ -987,7 +991,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, template, hook, 'log-target': appLogTarget, rm, delete: rm,
+    domain, traces, trace, alert, cron, preview, template, hook, 'log-target': appLogTarget, rm, delete: rm,
   },
 });
 
