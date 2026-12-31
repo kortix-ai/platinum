@@ -26,19 +26,32 @@
 --         pool connection. Checkpoints had passed since the prune, so each page
 --         went to the WAL whole a second time.
 --
--- Paced: 200 cost points per 10 ms. Each page the vacuum dirties costs 20, so
--- it dirties at most ~1,000 pages (~8 MB of full-page WAL) a second. That is
--- below the rates measured as harmless above. The 03:27 vacuum takes ~3 min
--- instead of ~1 min, and the table still has plenty of headroom: it dirties
--- ~320k new TOAST pages an hour, and paced vacuum can handle ~3.6M an hour.
+-- Paced: 200 cost points per 10 ms (this server runs cost_limit 600, delay
+-- 2 ms). A dirtied page costs 20 plus its hit (1) or miss (2), so the vacuum
+-- dirties at most ~950 pages a second: ~8 MB of full-page WAL, below the
+-- rates measured as harmless above (visibility-map and index records come on
+-- top, uncharged). The 03:27 vacuum takes ~3 min instead of ~1 min. Headroom:
+-- ~2.5 GiB/h of new bodies is ~320k TOAST pages an hour; with each pruned page
+-- dirtied twice plus index and all-visible work that is ~0.7-1M pages an
+-- hour against ~3.4M an hour paced. An anti-wraparound pass over all 3.47M
+-- pages would take ~1 h at this pace (the failsafe age lifts the delay).
 -- The heap gets the same pace: its vacuum at 03:23 wrote ~420 MB in ~30 s.
 -- The trigger thresholds stay at their defaults.
 --
 -- Hand lane, like 2026-11-14-volume-commit-uploads-autovacuum.sql: a
--- catalogue change under a brief SHARE UPDATE EXCLUSIVE lock (an autovacuum
--- worker on the table yields to it), not a rewrite. Reads and writes go on.
+-- catalogue change under SHARE UPDATE EXCLUSIVE on the table and its TOAST
+-- relation, not a rewrite. Reads and writes go on beside it, and they do not
+-- queue behind it while it waits (ROW EXCLUSIVE does not conflict with it).
+-- What it does wait for is an autovacuum of this table. PostgreSQL cancels a
+-- (non-wraparound) autovacuum that blocks a lock request only after
+-- deadlock_timeout (1 s), and the runner's 1 s lock_timeout fires first: on
+-- PG16 and PG18 the ALTER then failed on every try while the vacuum went on
+-- (reproduced locally). So this file waits up to 5 s, long enough for the
+-- cancel. An anti-wraparound vacuum never yields: then all of the runner's
+-- tries fail and the deploy stops before the swap, as for any held lock.
 -- IDEMPOTENT. Revert: ALTER TABLE volume_commit_meta RESET (...) with the
 -- same four names.
+SET lock_timeout = '5s';
 ALTER TABLE volume_commit_meta SET (
   autovacuum_vacuum_cost_delay = 10,
   autovacuum_vacuum_cost_limit = 200,

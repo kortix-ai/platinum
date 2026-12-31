@@ -57,7 +57,7 @@ dbTest('the migrated volume_commit_meta paces its autovacuum, heap and TOAST', a
     const delay = Number(opts.get('autovacuum_vacuum_cost_delay'));
     const limit = Number(opts.get('autovacuum_vacuum_cost_limit'));
     expect(delay).toBeGreaterThanOrEqual(10);
-    expect(limit).toBeGreaterThan(0);
+    expect(limit).toBeGreaterThanOrEqual(100);
     expect(limit / delay / 20).toBeLessThanOrEqual(1);
   }
 });
