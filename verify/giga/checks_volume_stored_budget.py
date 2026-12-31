@@ -35,7 +35,7 @@ def _operator_key(ctx):
 
 def _exact_grant(ctx):
     mutating(ctx)
-    host = (urlsplit(ctx.t.api).hostname or "").lower()
+    host = (urlsplit(ctx.t.api).hostname or "").lower().rstrip(".")
     local = host in ("localhost", "127.0.0.1", "::1")
     isolated_org = ctx.t.meta.get("stored_budget_isolated_org")
     if not isolated_org:
@@ -99,10 +99,13 @@ def _exact_grant(ctx):
         desired = cap * 2
         if desired > 10 * 1024 ** 4:
             raise Skip("owned fixture's budget cannot be doubled within the 10 TiB recovery bound")
+        # Applied from the moment the PATCH is sent: a grant the server stored but whose answer was lost
+        # (a timeout is code 0; an audit-row error after the save is a 400) must still be unset below,
+        # or the next run skips on it ("already exists") and the feature stays unproven. Unset repeats safely.
+        applied = True
         code, _, _ = admin_req("PATCH", admin, {"set": {"volStoredBudget": {"volumeId": ids[0], "bytes": desired}}})
         if code != 200:
             raise Fail(f"grant -> {code}, wanted 200")
-        applied = True
         def wait_cap(expected):
             end = time.monotonic() + 60
             while True:
@@ -130,11 +133,14 @@ def _exact_grant(ctx):
         wait_cap(cap)
         ctx.metric("cap_restored_bytes", cap)
     finally:
+        problems = []
         if applied:
             code, _, _ = admin_req("PATCH", admin, {"unset": ["volStoredBudget"]})
             if code != 200:
-                raise Fail(f"cleanup could not reset the owned grant: {code}")
+                problems.append(f"cleanup could not reset the owned grant: {code}")
         for vid in owned:
             code, _, _ = ctx.req("DELETE", f"/v1/volumes/{vid}")
             if code not in (204, 404):
-                raise Fail(f"cleanup of owned volume -> {code}")
+                problems.append(f"cleanup of owned volume -> {code}")
+        if problems:
+            raise Fail("; ".join(problems))

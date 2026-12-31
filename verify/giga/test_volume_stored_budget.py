@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 from checks_volume_stored_budget import _exact_grant
-from core import Skip
+from core import Fail, Skip
 
 
 class ExistingGrant(unittest.TestCase):
@@ -68,7 +68,7 @@ class IsolatedTarget(unittest.TestCase):
     def test_platinum_dev_environments_never_reach_a_request(self):
         token = _token_file(self)
         for api in ("https://api-dev.platinum.dev", "https://api-staging.platinum.dev",
-                    "https://us-east.api.platinum.dev", "https://api.platinum.dev"):
+                    "https://us-east.api.platinum.dev", "https://api-dev.platinum.dev.", "https://api.platinum.dev"):
             with self.subTest(api=api):
                 calls = []
                 class Ctx:
@@ -162,6 +162,66 @@ class IsolatedTarget(unittest.TestCase):
         self.assertEqual(len(patches), 2)
         self.assertTrue(all(auth == "Bearer operator-token" for _, _, auth in patches))
         self.assertTrue(all(auth is None for m, p, auth in calls if p.startswith("/v1/")))
+
+
+class LaneFake:
+    """A lane-like API: an org key in OWNED, an operator token for /internal/admin, one grant per org."""
+
+    def __init__(self, token, grant_reply=200, unset_reply=200, delete_reply=204):
+        self.t = SimpleNamespace(name="lane", api=LANE, meta={"stored_budget_isolated_org": OWNED, "admin_key_file": token})
+        self.grant, self.volumes, self.calls, self.metrics = None, {}, [], {}
+        self.grant_reply, self.unset_reply, self.delete_reply = grant_reply, unset_reply, delete_reply
+
+    def metric(self, k, v):
+        self.metrics[k] = v
+
+    def req(self, method, path, body=None, headers=None):
+        self.calls.append((method, path))
+        if path == "/v1/me":
+            return 200, {"role": "org", "orgId": OWNED}, 0
+        if path.endswith("/volume-limits"):
+            return 200, {"override": {}, "effective": {}}, 0
+        if path == "/internal/admin/config.json":
+            return 200, {"config": [{"key": "limits.org_overrides", "value": {}}]}, 0
+        if method == "POST":
+            vid = f"vol_{len(self.volumes)}"
+            self.volumes[vid] = True
+            return 201, {"id": vid}, 0
+        if method == "GET":
+            vid = path.rsplit("/", 1)[1]
+            cap = self.grant[1] if self.grant and self.grant[0] == vid else 4 * GIB
+            return 200, {"id": vid, "limits": {"stored_bytes": cap}}, 0
+        if method == "PATCH" and "set" in body:
+            g = body["set"]["volStoredBudget"]
+            self.grant = (g["volumeId"], g["bytes"])   # stored, whatever the reply says
+            return self.grant_reply, {}, 0
+        if method == "PATCH":
+            if self.unset_reply == 200:
+                self.grant = None
+            return self.unset_reply, {}, 0
+        if method == "DELETE":
+            if self.delete_reply == 204:
+                self.volumes.pop(path.rsplit("/", 1)[1], None)
+            return self.delete_reply, None, 0
+        raise AssertionError(f"unexpected request {method} {path}")
+
+
+class Cleanup(unittest.TestCase):
+    def test_a_grant_stored_with_a_lost_reply_is_still_unset(self):
+        for reply in (0, 400):
+            with self.subTest(reply=reply):
+                api = LaneFake(_token_file(self), grant_reply=reply)
+                with self.assertRaisesRegex(Fail, f"grant -> {reply}"):
+                    _exact_grant(api)
+                self.assertIsNone(api.grant, "the stored grant must not outlive the run")
+                self.assertEqual(api.volumes, {})
+
+    def test_a_failed_unset_still_deletes_the_owned_volumes(self):
+        api = LaneFake(_token_file(self), unset_reply=500)
+        with self.assertRaisesRegex(Fail, "reset -> 500|could not reset"):
+            _exact_grant(api)
+        self.assertEqual(api.volumes, {})
+        self.assertEqual(sum(1 for m, _ in api.calls if m == "DELETE"), 2)
 
 
 if __name__ == "__main__":
