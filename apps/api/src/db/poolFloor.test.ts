@@ -110,7 +110,8 @@ function scriptUnits(): Array<{ unit: string; script: string; text: string }> {
   for (const f of readdirSync(dir).filter((n) => n.endsWith('.service'))) {
     const text = readFileSync(join(dir, f), 'utf8');
     if (!/^EnvironmentFile=-?\/etc\/platinum\/node\.env$/m.test(text)) continue;
-    const m = text.match(/^ExecStart=.*\bbun (?:run )?(?:--?\S+ )*(\S+\.ts)\s*$/m);
+    // Bun accepts runtime flags before `run` too (the CP header parser limit).
+    const m = text.match(/^ExecStart=.*\bbun (?:--?\S+ )*(?:run )?(?:--?\S+ )*(\S+\.ts)\s*$/m);
     if (m) out.push({ unit: f, script: m[1]!, text });
   }
   const bundle = readFileSync(join(REPO, 'infra/deploy-bundle.sh'), 'utf8');
