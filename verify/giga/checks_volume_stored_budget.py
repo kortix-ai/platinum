@@ -1,6 +1,7 @@
-"""An operator's reversible exact-volume stored-byte grant. Never runs on Production."""
+"""An operator's reversible exact-volume stored-byte grant. Never runs on a platinum.dev environment."""
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -14,33 +15,60 @@ from core import Fail, Skip, check
 def exact_grant(ctx):
     """An admin grants one owned block volume a higher stored cap; normal GET reads it back,
     another volume, size and retention stay unchanged, and unset restores the original cap.
-    Runs only on an exclusively owned local test org; never shares grants with an operator.
-    Target metadata must identify that org. Optional metadata supplies owned local fixtures
-    when no volume gateway runs; otherwise the check creates and cleans up its own pair."""
+    Runs only on an org the target gives it (meta.stored_budget_isolated_org): a local stack's
+    admin org, or a disposable target such as the bench's load lane that also holds its own
+    operator token (meta.admin_key_file); never a platinum.dev environment, and never over an
+    existing grant. Optional metadata supplies owned local fixtures when no volume gateway runs;
+    otherwise the check creates and cleans up its own pair."""
     with gutil.VOLUME_LOCK:
         _exact_grant(ctx)
 
 
+def _operator_key(ctx):
+    """The target's operator token (meta.admin_key_file), or None."""
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    with open(os.path.expanduser(p)) as f:
+        return f.read().strip() or None
+
+
 def _exact_grant(ctx):
     mutating(ctx)
-    if urlsplit(ctx.t.api).hostname not in ("localhost", "127.0.0.1", "::1"):
-        raise Skip("grant eval requires an exclusively owned isolated local organization")
+    host = (urlsplit(ctx.t.api).hostname or "").lower()
+    local = host in ("localhost", "127.0.0.1", "::1")
     isolated_org = ctx.t.meta.get("stored_budget_isolated_org")
     if not isolated_org:
         raise Skip("grant eval requires explicit isolated local organization ownership")
+    # Off a local stack, only a disposable target that names the org it gives this check (the bench's
+    # load lane, whose release gate must prove the feature) and holds its own operator token. Never a
+    # platinum.dev environment: Production, Staging and Development orgs are shared with operators.
+    operator = None
+    if not local:
+        if host == "platinum.dev" or host.endswith(".platinum.dev"):
+            raise Skip("grant eval requires an exclusively owned isolated local organization")
+        operator = _operator_key(ctx)
+        if not operator:
+            raise Skip("grant eval off a local stack needs the target's operator token (meta.admin_key_file)")
+
+    def admin_req(method, path, body=None):
+        if operator:
+            return ctx.req(method, path, body, headers={"Authorization": f"Bearer {operator}"})
+        return ctx.req(method, path, body)
+
     code, me, _ = ctx.req("GET", "/v1/me")
     if code != 200 or not isinstance(me, dict):
         raise Fail(f"identity -> {code}")
-    if me.get("role") != "admin":
+    if not operator and me.get("role") != "admin":
         raise Skip("exact-volume recovery grant needs a platform admin; org credentials cannot enable it")
     org = me["orgId"]
     if org != isolated_org:
         raise Skip("authenticated org is not the exclusively owned local fixture org")
     admin = f"/internal/admin/org-overrides/{org}"
-    code, state, _ = ctx.req("GET", f"/internal/admin/orgs/{org}/volume-limits")
+    code, state, _ = admin_req("GET", f"/internal/admin/orgs/{org}/volume-limits")
     if code != 200:
         raise Fail(f"read existing override -> {code}")
-    code, config, _ = ctx.req("GET", "/internal/admin/config.json")
+    code, config, _ = admin_req("GET", "/internal/admin/config.json")
     if code != 200:
         raise Fail(f"read stored grants -> {code}")
     settings = [row for row in config.get("config", []) if row.get("key") == "limits.org_overrides"]
@@ -71,7 +99,7 @@ def _exact_grant(ctx):
         desired = cap * 2
         if desired > 10 * 1024 ** 4:
             raise Skip("owned fixture's budget cannot be doubled within the 10 TiB recovery bound")
-        code, _, _ = ctx.req("PATCH", admin, {"set": {"volStoredBudget": {"volumeId": ids[0], "bytes": desired}}})
+        code, _, _ = admin_req("PATCH", admin, {"set": {"volStoredBudget": {"volumeId": ids[0], "bytes": desired}}})
         if code != 200:
             raise Fail(f"grant -> {code}, wanted 200")
         applied = True
@@ -90,12 +118,12 @@ def _exact_grant(ctx):
                 raise Fail(f"grant changed {key}, not just the stored allowance")
         if view(ids[1])["limits"] != sibling["limits"]:
             raise Fail("grant changed another volume's limits")
-        code, current, _ = ctx.req("GET", f"/internal/admin/orgs/{org}/volume-limits")
+        code, current, _ = admin_req("GET", f"/internal/admin/orgs/{org}/volume-limits")
         if code != 200 or current["effective"] != state["effective"]:
             raise Fail("grant changed organization quotas")
         ctx.metric("cap_before_bytes", cap)
         ctx.metric("cap_granted_bytes", desired)
-        code, _, _ = ctx.req("PATCH", admin, {"unset": ["volStoredBudget"]})
+        code, _, _ = admin_req("PATCH", admin, {"unset": ["volStoredBudget"]})
         if code != 200:
             raise Fail(f"reset -> {code}")
         applied = False
@@ -103,7 +131,7 @@ def _exact_grant(ctx):
         ctx.metric("cap_restored_bytes", cap)
     finally:
         if applied:
-            code, _, _ = ctx.req("PATCH", admin, {"unset": ["volStoredBudget"]})
+            code, _, _ = admin_req("PATCH", admin, {"unset": ["volStoredBudget"]})
             if code != 200:
                 raise Fail(f"cleanup could not reset the owned grant: {code}")
         for vid in owned:
