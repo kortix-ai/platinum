@@ -50,8 +50,12 @@ open(log, 'w').close()
 open(d + '/github.ts', 'w').write(A['standin'])
 for k in ('NOTIFY_SOCKET', 'WATCHDOG_USEC', 'WATCHDOG_PID', 'PT_WORKER_STORAGE_PORT', *[k for k in env if k.startswith(tuple(A.get('without', ())))]): env.pop(k, None)
 env.update(PORT=str(port), PT_HEALTH_PORT=str(health), BUN_OPTIONS='--preload=' + d + '/github.ts', GIGA_GITHUB_TOKEN=token, GIGA_GITHUB_LOG=log, **A.get('env', {}))
-# What the check runs before the copy starts, with env in hand (a stand-in the copy must find listening, say).
-if A.get('before'): exec(A['before'], globals())
+# What the check runs before the copy starts, with env in hand (a stand-in the copy must find listening, say). It runs
+# before the try below, so a failure here (end() included) removes the copy's directory itself.
+if A.get('before'):
+    try: exec(A['before'], globals())
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True); raise
 out = open(d + '/log', 'w')
 p = subprocess.Popen(['timeout', '-k', '5', str(int(A.get('life', 120)))] + read('cmdline'), cwd=os.readlink('/proc/%s/cwd' % pid), env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
 def call(method, path, body=None):

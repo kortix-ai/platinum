@@ -51,8 +51,8 @@ def echo_server():
     return s
 
 
-def relay(url):
-    ns = {"env": {"DATABASE_URL": url}, "urllib": urllib, "time": time, "end": _end}
+def relay(url, port=1, health=2):
+    ns = {"env": {"DATABASE_URL": url}, "urllib": urllib, "time": time, "end": _end, "port": port, "health": health}
     exec(gbr.RELAY, ns)
     return ns
 
@@ -108,9 +108,40 @@ class Relay(unittest.TestCase):
         c.sendall(b"again")
         self.assertEqual(answer(c, 5), b"again")
 
+    def test_never_takes_the_copys_ports(self):
+        real = socket.create_server
+        # The first port the kernel hands out is declared the copy's: the relay must bind again.
+        probe = real(("127.0.0.1", 0))
+        first = probe.getsockname()[1]
+        probe.close()
+        with patch.object(socket, "create_server", side_effect=[real(("127.0.0.1", first)), real(("127.0.0.1", 0))]):
+            ns = relay(f"postgres://u@127.0.0.1:{self.port}/db", port=first, health=-1)
+        self.assertNotEqual(urllib.parse.urlsplit(ns["env"]["PT_DATABASE_URL_GLOBAL"]).port, first)
+        ns["_lsn"].close()
+
     def test_drive_compiles(self):
         compile(gbr.DRIVE, "drive", "exec")
         compile(gbr.RELAY, "relay", "exec")
+
+
+class OutboxCleanup(unittest.TestCase):
+    def test_removes_only_this_runs_mint_rows(self):
+        cmds = []
+
+        def cp_run(_ctx, cmd, timeout=120, check=False, stdin=None):
+            cmds.append(cmd)
+            return "1\n1\n"
+        with patch.object(gbr, "cp_run", cp_run):
+            n = gbr._drop_outbox_rows(SimpleNamespace(), "giga-gdb-20261231T000242-aea183")
+        self.assertEqual(n, 2)
+        self.assertIn("DELETE FROM audit_outbox WHERE payload->>'action' = 'apikey.created' "
+                      "AND payload->'metadata'->>'name' LIKE 'giga-gdb-20261231T000242-aea183-%'", cmds[0])
+
+    def test_refuses_an_unexpected_prefix(self):
+        with patch.object(gbr, "cp_run", lambda *a, **k: self.fail("ran")):
+            for bad in ("giga-gdb-x' OR '1'='1", "other-prefix", "giga-gdb-"):
+                with self.assertRaises(gbr.Fail):
+                    gbr._drop_outbox_rows(SimpleNamespace(), bad)
 
 
 class WithCopy(unittest.TestCase):
@@ -128,7 +159,8 @@ class WithCopy(unittest.TestCase):
         self.assertEqual(seen, {"answered": []})
         self.assertEqual((a["before"], a["life"], a["prefix"]), (gbr.RELAY, gbr.LIFE_S, "p"))
         self.assertEqual(timeout, gbr.LIFE_S + 30)
-        self.assertIn("A.get('before')", cp_copy.DRIVE)
+        self.assertIn("exec(A['before'], globals())", cp_copy.DRIVE)
+        self.assertIn("shutil.rmtree(d, ignore_errors=True); raise", cp_copy.DRIVE)   # a failed `before` leaves no dir
         self.assertIn("str(int(A.get('life', 120)))", cp_copy.DRIVE)
 
     def test_default_life_unchanged(self):

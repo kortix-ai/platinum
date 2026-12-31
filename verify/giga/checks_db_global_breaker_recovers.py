@@ -21,9 +21,14 @@ that drops packets would. Then:
     call is a read, so while the link is cut or the breaker open a mint ends there and its insert never starts;
     the second half guards against any write the cut let through after its caller was told to retry: the relay
     delivers what it held once the cut ends, as a network does after a blip.)
-The relay lives in the driving process, so it ends with the copy whatever happens: nothing is left on the box.
+The relay lives in the driving process, so it ends with the copy whatever happens: nothing is left on the box. The
+copy's successful mints leave their audit rows in the target's audit_outbox (a region with a separate global database
+ships them; the target is not one), so the check removes this run's rows afterwards.
 Never on production (the copy carries the control plane's secrets); skipped where there is no CP shell.
 """
+import re
+
+from chaos import cp_run
 from checks_deep_account import call, iso_in, show
 from core import Fail, check
 from cp_copy import refuse_production, with_copy
@@ -42,7 +47,12 @@ _parked = []
 _db = urllib.parse.urlsplit(env.get('DATABASE_URL', ''))
 if _db.scheme not in ('postgres', 'postgresql') or not _db.hostname: end('DATABASE_URL names no database host')
 _to = (_db.hostname, _db.port or 5432)
-_lsn = _so.create_server(('127.0.0.1', 0))
+# Never one of the two ports the copy was given: they were picked by binding port 0 and closing, so the kernel may
+# hand one of them out again.
+while True:
+    _lsn = _so.create_server(('127.0.0.1', 0))
+    if _lsn.getsockname()[1] not in (port, health): break
+    _lsn.close()
 def _pump(a, b):
     try:
         while True:
@@ -134,6 +144,20 @@ finally:
 """
 
 
+def _drop_outbox_rows(ctx, prefix):
+    """The copy's global database is "separate", so its mint wrote its audit row to audit_outbox in the target's own
+    database, for a shipper that only a leader with a separate global database runs: on a target whose database is the
+    global one, nothing ever ships it. Remove this run's rows (each names its key), and only those. The keys themselves
+    are deleted through the target's API, which audits the delete directly."""
+    if not re.fullmatch(r"giga-gdb-[A-Za-z0-9_-]{1,80}", prefix):
+        raise Fail(f"unexpected key prefix {prefix!r}")
+    q = ("DELETE FROM audit_outbox WHERE payload->>'action' = 'apikey.created' "
+         f"AND payload->'metadata'->>'name' LIKE '{prefix}-%' RETURNING 1")
+    out = cp_run(ctx, "set -a; . /etc/platinum/control-plane.env 2>/dev/null || . /etc/platinum.env; set +a; "
+                      f"psql \"$DATABASE_URL\" -X -q -A -t -c \"{q}\"", timeout=60)
+    return len([x for x in out.splitlines() if x.strip() == "1"])
+
+
 def _keys(ctx, prefix):
     code, b, _ = call(ctx, "GET", "/v1/auth/api-keys", record=False)
     if code != 200 or not isinstance(b, list):
@@ -186,3 +210,7 @@ def global_breaker_recovers(ctx):
                 call(ctx, "DELETE", f"/v1/auth/api-keys/{k['id']}", record=False)
         except Exception as e:  # noqa: BLE001
             ctx.note(f"cleanup of {prefix} keys failed: {e}")
+        try:
+            ctx.metric("audit_outbox_rows_removed", _drop_outbox_rows(ctx, prefix))
+        except Exception as e:  # noqa: BLE001
+            ctx.note(f"cleanup of {prefix} audit_outbox rows failed: {e}")
