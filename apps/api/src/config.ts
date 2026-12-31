@@ -33,6 +33,7 @@ import { privateKeyProblem } from './github/client';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 import { syncReliabilityMetrics } from './reliabilityMetrics';
 import { VOLUME_ID_RE } from './vol/paths';
+import { waitSamplingExpiryError } from './dbWaitSampling';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -1576,6 +1577,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // missing/wrong-shape/wrong-host snapshot or attached volumes just give a
   // normal cold-boot. See docs/stateful-templates.md.
   'flags.stateful_templates': { type: 'boolean', default: true, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). ON by default; cold-boot is always the fallback (missing snapshot, shape mismatch, volumes attached).' },
+  'flags.db_wait_sampling_until_ms': { type: 'number', default: 0, min: 0, validate: waitSamplingExpiryError, category: 'flags', description: 'Opt-in region-leader DB wait sampling every 2s until this epoch-ms expiry (0=off, at most 60 min). Existing max-one diagnostics pool; 500ms statement timeout. Fixed aggregate categories only; process-local 1800 sample/4MiB history, wait-only logs at most once per 30s. No new grants, exports or storage.' },
   'flags.deletion_diagnostics': { type: 'boolean', default: false, category: 'flags', description: 'Admin-only bounded aggregate deletion-ledger diagnostics. Returns statement-shape candidates and backup presence, never identifiers or raw queries. Does not change deletion, recovery or alerts.' },
   'flags.memory_clone': { type: 'boolean', default: false, category: 'flags', description: 'POST /v1/sandboxes/:id/fork {memory: true} on a STOPPED sandbox starts new sandboxes from its stop snapshot (host op sandbox.clone with memory: true): processes continue from the stop. OFF by default; same host only.' },
   'flags.inline_guest_contract': { type: 'boolean', default: false, category: 'flags', description: 'Default and inline-image templates (`inline-<spec hash>`, what a create with no template or `pt-base` boots) include GUEST_CONTRACT (apps/api/src/guestContract.ts) in their cache key, so a guest-facing change to template-from-docker.sh (pt-init, env files, sysctl.d, entrypoint) reaches them. Without it they never rebuild: the cache is keyed by the image spec alone (giga eval 2026-10-16: ^C, HOME and snapshot scrub fixes merged and never reached any default template). On a bump the next create is served the previous ready build at once while the new one builds in the background; nobody waits a build. The in-VM agent itself reaches old templates through PT_PLATFORM_AGENT=1 on the host, not through this. Read per-call; OFF keeps the old names byte for byte.' },
