@@ -37,7 +37,7 @@ export function relayConfig(env: Record<string, string | undefined> = process.en
 }
 
 const requestHeaders = ['content-type', 'x-kortix-relay', 'x-kortix-relay-meta', 'x-kortix-relay-probe', 'x-kortix-session-token', 'x-kortix-workspace-id', 'x-kortix-secret-identifier'];
-const responseHeaders = ['content-type', 'x-kortix-relay-status', 'x-kortix-relay-error', 'x-kortix-relay'];
+const responseHeaders = ['content-type', 'retry-after', 'x-kortix-relay-status', 'x-kortix-relay-error', 'x-kortix-relay'];
 const error = (status: number, code: string) => Response.json({ error: code, code }, { status, headers: { 'cache-control': 'no-store' } });
 function headerFits(headers: Headers): boolean {
   let bytes = 0;

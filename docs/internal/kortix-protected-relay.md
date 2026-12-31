@@ -48,8 +48,8 @@ origin plus `/v1/internal/provider-relay/platinum/{operation}`, replacing
 Authorization with the integration bearer and adding `x-pt-relay-version: 1`,
 `x-pt-sandbox-id`, `x-pt-relay-agent`, `x-pt-relay-generation`.
 
-Response status, opaque body and only `content-type`, `x-kortix-relay-status`,
-`x-kortix-relay-error`, `x-kortix-relay` pass back. No decompression, redirect
+Response status, opaque body and only `content-type`, `retry-after`,
+`x-kortix-relay-status`, `x-kortix-relay-error`, `x-kortix-relay` pass back. No decompression, redirect
 following, automatic POST retry or sentinel rewriting. Header budget 128 KiB;
 encoded relay metadata 65,536 bytes; streamed body 1 GiB each way. Header wait
 30s after upload EOF, rolling stream idle 600s, no total stream lifetime.

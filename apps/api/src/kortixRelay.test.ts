@@ -78,6 +78,30 @@ describe('fixed opaque host relay', () => {
     expect(call.init.redirect).toBe('manual');
     const headers = new Headers(call.init.headers); expect(headers.get('authorization')).toBe('Bearer synthetic'); expect(headers.get('x-evil')).toBeNull(); expect(headers.get('x-pt-sandbox-id')).toBe('sbx_a'); expect(headers.get('x-pt-relay-version')).toBe('1');
   });
+  test('429 broker and streaming responses retain Retry-After without widening other headers', async () => {
+    for (const op of ['broker', 'relay']) {
+      for (const retryAfter of ['7', 'Wed, 21 Oct 2037 07:28:00 GMT']) {
+        const bytes = new Uint8Array([0, 255, 7]);
+        const f = fixture({ forward: async (_url, init) => {
+          expect([...new Uint8Array(await new Response(init.body).arrayBuffer())]).toEqual([1, 0, 255]);
+          return new Response(new ReadableStream<Uint8Array>({ start(c) {
+            c.enqueue(bytes.slice(0, 1)); c.enqueue(bytes.slice(1)); c.close();
+          } }), { status: 429, headers: {
+            'retry-after': retryAfter, 'content-type': 'application/octet-stream',
+            'x-kortix-relay-error': 'rate_limited', 'set-cookie': 'never=forward',
+            'authorization': 'never-forward', 'x-not-allowed': 'drop',
+          } });
+        } });
+        const response = await f.relay({}, op);
+        expect(response.status).toBe(429);
+        expect(response.headers.get('retry-after')).toBe(retryAfter);
+        expect(response.headers.get('content-type')).toBe('application/octet-stream');
+        expect(response.headers.get('x-kortix-relay-error')).toBe('rate_limited');
+        for (const key of ['set-cookie', 'authorization', 'x-not-allowed']) expect(response.headers.get(key)).toBeNull();
+        expect([...new Uint8Array(await response.arrayBuffer())]).toEqual([...bytes]);
+      }
+    }
+  });
   test('old identity, other sandbox/host, unknown op and query cannot forward', async () => {
     const f = fixture(); expect((await f.relay({ 'X-PT-Relay-Agent': 'old' })).status).toBe(409);
     expect((await f.relay({}, 'broker', 'sbx_other')).status).toBe(404);

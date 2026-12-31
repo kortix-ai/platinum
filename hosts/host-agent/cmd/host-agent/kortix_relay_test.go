@@ -172,6 +172,51 @@ func TestKortixRelayOpaqueStreamingAndAllowlist(t *testing.T) {
 	}
 }
 
+func TestKortixRelayRateLimitResponseHeaders(t *testing.T) {
+	for _, op := range []string{"broker", "relay"} {
+		for _, retryAfter := range []string{"7", "Wed, 21 Oct 2037 07:28:00 GMT"} {
+			t.Run(op+"/"+retryAfter, func(t *testing.T) {
+				sentinel := "\x00rate-limited\xff\n"
+				id := relayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/internal/hosts/host_fixture/kortix-relay/sbx_A/"+op {
+						t.Error("wrong fixed operation")
+					}
+					io.Copy(io.Discard, r.Body)
+					w.Header().Set("Retry-After", retryAfter)
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("X-Kortix-Relay-Error", "rate_limited")
+					w.Header().Set("Set-Cookie", "never=forward")
+					w.Header().Set("Authorization", "never-forward")
+					w.Header().Set("X-Not-Allowed", "drop")
+					w.WriteHeader(http.StatusTooManyRequests)
+					io.WriteString(w, sentinel[:1])
+					w.(http.Flusher).Flush()
+					io.WriteString(w, sentinel[1:])
+				})
+				if _, err := relayActivateRecovered(id); err != nil {
+					t.Fatal(err)
+				}
+				response, _ := relayPost(t, id, "/"+op, "", "request")
+				if response.StatusCode != http.StatusTooManyRequests || response.Header.Get("Retry-After") != retryAfter {
+					t.Fatalf("rate limit response: status=%d retry-after=%q", response.StatusCode, response.Header.Get("Retry-After"))
+				}
+				if response.Header.Get("Content-Type") != "application/octet-stream" || response.Header.Get("X-Kortix-Relay-Error") != "rate_limited" {
+					t.Fatal("existing response metadata changed")
+				}
+				for _, key := range []string{"Set-Cookie", "Authorization", "X-Not-Allowed"} {
+					if response.Header.Get(key) != "" {
+						t.Fatalf("unrelated response header forwarded: %s", key)
+					}
+				}
+				body, err := io.ReadAll(response.Body)
+				if err != nil || string(body) != sentinel {
+					t.Fatalf("rate limit body changed: %q %v", body, err)
+				}
+			})
+		}
+	}
+}
+
 func TestKortixRelayRevokeClosesStreamAndCancelsCP(t *testing.T) {
 	cancelled := make(chan struct{})
 	id := relayFixture(t, func(w http.ResponseWriter, r *http.Request) {

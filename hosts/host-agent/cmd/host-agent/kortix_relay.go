@@ -403,7 +403,7 @@ var kortixRelayRequestHeaders = map[string]bool{
 	"X-Kortix-Workspace-Id": true, "X-Kortix-Secret-Identifier": true,
 }
 var kortixRelayResponseHeaders = map[string]bool{
-	"Content-Type": true, "X-Kortix-Relay-Status": true, "X-Kortix-Relay-Error": true, "X-Kortix-Relay": true,
+	"Content-Type": true, "Retry-After": true, "X-Kortix-Relay-Status": true, "X-Kortix-Relay-Error": true, "X-Kortix-Relay": true,
 }
 
 func (h *kortixRelayListener) handle(w http.ResponseWriter, r *http.Request) {
