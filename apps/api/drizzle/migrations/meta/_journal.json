@@ -2066,6 +2066,20 @@
       "when": 1798545323398,
       "tag": "0306_app_time_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 307,
+      "version": "7",
+      "when": 1798545383398,
+      "tag": "0307_app_autoscale",
+      "breakpoints": true
+    },
+    {
+      "idx": 308,
+      "version": "7",
+      "when": 1798811531117,
+      "tag": "0308_volume_pending_provisional",
+      "breakpoints": true
     }
   ]
 }

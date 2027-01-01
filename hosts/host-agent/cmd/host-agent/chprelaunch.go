@@ -120,6 +120,9 @@ func prelaunchCHVia(sandboxID string, cpu, ramMb int, args []string, chLog *os.F
 	if !chPrelaunchEnabled() || !useSystemdRun() || len(gpuArgs(args)) > 0 {
 		return nil
 	}
+	if isPendingRecovery(sandboxID) || vmEnding(sandboxID) {
+		return nil // the classic launch refuses it (startCH)
+	}
 	for _, a := range args {
 		if strings.ContainsAny(a, "\n\x00") {
 			return nil

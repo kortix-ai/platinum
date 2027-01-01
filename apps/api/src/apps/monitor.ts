@@ -40,6 +40,7 @@ import { appDeployments, appRuntime, appVms, apps } from './schema';
 import { AppVolumeRefusal } from './volumes';
 import { platformLine, type Wrong } from './platformLines';
 import type { AppMetricPoint } from './schema';
+import { autoscale } from './autoscale';
 import { sleepMinutesOf } from './sleep';
 import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, refreshAppStates, type AppRow, type DeploymentRow } from './state';
 import { RUNTIME, agree, perVmOf, replaceVm, repoint, runtimePatch, unsettled, vmsAndSample, vmsNow, vmsOf, withHealth, withVms, type VmPatch, type VmRow } from './vms';
@@ -183,6 +184,7 @@ export async function checkApp(app: AppRow, clock = () => new Date()): Promise<v
   const vms = serving(rows).filter((v) => v.deploymentId === d.id);
   await Promise.all(vms.map((v) => inTurn(() => checkVm(app, d, v, rows, clock))));
   if (!app.stoppedAt) await inTurn(() => sample(app, d, vms, clock(), sampledAt));
+  if (app.autoscale) await inTurn(() => autoscale(app, d, clock));
 }
 
 /** What a VM that runs says of its app. `sure`: waiting for it to pass would only be waiting. */
@@ -193,7 +195,7 @@ async function ask(app: AppRow, d: DeploymentRow, id: string): Promise<Answer> {
     const said = await on.inside(id, health);
     if (said.is === 'well') return { ok: true };
     if (said.is === 'unreachable') return { ok: null, detail: said.detail };
-    return { ok: false, wrong: said.is, detail: said.is === 'silent' ? NOTHING_ANSWERS : said.detail, sure: said.is === 'ended' };
+    return { ok: false, wrong: said.is === 'cmd_failed' && said.exit !== undefined ? { exit: said.exit } : said.is, detail: said.is === 'silent' ? NOTHING_ANSWERS : said.detail, sure: said.is === 'ended' };
   }
   const said = await on.probe(id, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
   if (said.kind === 'unreachable') return { ok: null, detail: said.detail };

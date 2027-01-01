@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- `health_cmd` on `apps.create` and `apps.update`: a command that says whether the app is well, in place of its health path. With
+  neither (`health_path: null`) it is well while its program runs. `port` is optional with `access_mode: 'none'`.
 - `access_mode: 'none'` on `apps.create` and `apps.update`: the app has no address, for a worker, a bot or a database. Its `url`
   is then an empty string.
 - `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.
@@ -32,6 +34,10 @@
 - `apps.create` needs no `port` for an app from a git repository: it takes the one its Dockerfile exposes, else 3000.
 - `ports` on `apps.create` and `apps.update`: a port beside the main one, by name (`{ admin: 9000 }`). The app answers on it at
   an address of its own, which `apps.get` shows in `port_urls`. `null` takes it off. An API that cannot set it yet refuses it with a 400.
+- `username` and `token` on an `image` source of `apps.create`, `apps.update` and `apps.deploy`: the login of a registry that
+  asks for one. It is kept while the image stays in its repository, and `token: null` removes it: on `apps.update` also without
+  an `image`, which keeps the one the app has and deploys nothing. `apps.get` shows `username`
+  and `has_token`, never the token.
 - `start_timeout_minutes` (1 to 15, usually 3) and `release_timeout_minutes` (1 to 30, usually 5) on `apps.create` and `apps.update`:
   how long an app may take to start, and its release command to run. `null` goes back to the usual time. A change deploys nothing: the
   next deploy has it.

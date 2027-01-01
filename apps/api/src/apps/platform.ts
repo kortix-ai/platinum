@@ -27,6 +27,7 @@ import { LAST_START_KEY } from '../startRestore';
 import { ASK, programEnded } from './askToEnd';
 import { readListening } from './listening';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
+import type { KeepApart } from '../scheduler';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
 import { chargedTo } from './charges';
@@ -219,7 +220,7 @@ export async function appOfVm(s: { id: string; orgId: string; templateId: string
  * that has ended or been given back, or where `record` says the VM is not wanted.
  */
 async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
-  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner;
+  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner;
 }): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
   const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
@@ -233,6 +234,7 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
       appMarks: chargedTo(app),
       // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
       noRoomAuditId: `aud_${vm.key}`,
+      keepApart: vm.keepApart,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);
@@ -419,8 +421,8 @@ export const platform = {
    * Boot the VM of row `v` for its release, or find the one already booted.
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
-  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow, keepApart?: KeepApart): Promise<string> {
+    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart, record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
