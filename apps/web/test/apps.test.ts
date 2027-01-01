@@ -333,6 +333,21 @@ describe('the dev tools mock', () => {
     const none = patch({ access_mode: 'none' });
     assert.deepEqual([none.access_mode, none.has_access_secret, none.url], ['none', false, '']);
   });
+  test('a rollback brings back how its release is asked whether it is well, and how long it may take', () => {
+    const real = Date.now; let now = real(); Date.now = () => now;
+    try {
+      const limits = { start_timeout_minutes: 10, release_timeout_minutes: 20 };
+      const { id } = (mockAppsWrite('POST', '/v1/apps', { slug: 'asked', source: { kind: 'image', image: 'a/b:1' }, port: 80, health_path: '/up', ...limits }) as MockReply).body, path = `/v1/apps/${id}`;
+      const asked = () => { const a = get(path); return [a.healthPath, a.health_cmd, a.health_allow_auth, a.start_timeout_minutes, a.release_timeout_minutes]; };
+      assert.deepEqual(asked(), ['/up', null, false, 10, 20]);
+      now += 600_000; get(path);
+      assert.equal(mockAppsWrite('PATCH', path, { start_timeout_minutes: 12 }).redeploy_queued, false);
+      mockAppsWrite('PATCH', path, { health_cmd: ['ready'], health_path: null, health_allow_auth: true, release_timeout_minutes: null });
+      now += 600_000; assert.deepEqual(asked(), [null, ['ready'], true, 12, null]);
+      mockAppsWrite('POST', `${path}/rollback`, { to_release: 1 });
+      assert.deepEqual(asked(), ['/up', null, false, 10, 20]);
+    } finally { Date.now = real; }
+  });
   test('a release command runs before the start, stops a deploy that it fails, and a cancel says it may have run', () => {
     const real = Date.now; let now = real(); Date.now = () => now;
     try {

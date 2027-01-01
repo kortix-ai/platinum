@@ -436,6 +436,8 @@ export const TIME_LIMITS = [
 ] as const;
 export type TimeLimit = (typeof TIME_LIMITS)[number];
 /** Held as typed; empty is the usual one. */
+export type LimitForm = Record<TimeLimit['field'], string>;
+export const limitForm = (a: Pick<App, TimeLimit['field']> = {}): LimitForm => ({ start_timeout_minutes: String(a.start_timeout_minutes ?? ''), release_timeout_minutes: String(a.release_timeout_minutes ?? '') });
 export const limitProblem = (v: string, { usual, max }: TimeLimit): string | null => (v === '' || (/^\d+$/.test(v) && +v >= 1 && +v <= max) ? null : `Enter whole minutes from 1 to ${max}, or nothing for ${usual}.`);
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
 export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';

@@ -844,6 +844,30 @@ test('time limits are saved from Settings, empty as the usual one, with no redep
   await mount({ get: reads(() => APP) }, page('settings'), async ({ text }) => assert.doesNotMatch(text(), /Time limits/));
 });
 
+test('what the save bar says of a time limit: alone, with the login of an image, with what applies at once, and with what redeploys', async () => {
+  const app: App = { ...APP, access_mode: 'public', replicas: 1, start_timeout_minutes: null, release_timeout_minutes: null, deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  await mount({ get: reads(() => app), patch: async () => app }, page('settings'), async ({ press, type, text, button, settle }) => {
+    await settle(); await type('Minutes to start', '10');
+    assert.match(text(), /A new time limit counts from the next deploy\./); assert.doesNotMatch(text(), /applies at once/); assert.ok(button(/^Save$/));
+    await press(/^No address$/); assert.match(text(), /A new time limit counts from the next deploy\. The rest applies at once\./);
+    await press(/^Discard$/); await press(/^Private image$/); await type('User name', 'robot'); await type('Password or access token', 'open sesame');
+    assert.match(text(), /does not redeploy the app\. The login is used from the next deploy\./);
+    await type('Minutes for the release command', '20'); assert.match(text(), /The login and the time limits count from the next deploy\./); assert.ok(button(/^Save$/));
+    await type('Port', '81'); assert.match(text(), /Saving redeploys the app/); assert.doesNotMatch(text(), /count from the next deploy/); assert.ok(button(/^Save and redeploy$/));
+  });
+});
+
+test('New app: how long it may take to start, and its release command to run, are sent when they are typed', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await deploy();
+    await type('Minutes to start', '20'); await deploy(); assert.match(text(), /Minutes to start: Enter whole minutes from 1 to 15/);
+    await type('Minutes to start', '10'); await type('Minutes for the release command', '20'); await deploy();
+  });
+  assert.deepEqual(sent.map((b) => [b.start_timeout_minutes, b.release_timeout_minutes]), [[undefined, undefined], [10, 20]]);
+});
+
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
   let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, start_timeout_minutes: null, release_timeout_minutes: null, ports: {}, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
