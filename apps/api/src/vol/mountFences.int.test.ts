@@ -211,6 +211,32 @@ dbTest('a save that lands during a detach leaves the mount to the detach', async
   expect((await row(kept.id)).state).toBe('mounted');
 });
 
+dbTest('a mount still unmounting two minutes after its own detach was done is ended, not given back', async () => {
+  const { runReapers } = await import('./gc');
+  const { onVolCommandComplete } = await import('./hostApi');
+  const stuck = async (op: string, o: { state?: string; status?: string; host?: string } = {}) => {
+    const cmd = await makeHostCommand(pg, { hostId: o.host ?? hostA }, { op, status: o.status ?? 'done' });
+    const m = await mountOn(o.state ?? 'unmounting', { commandId: cmd });
+    await pg`UPDATE volume_mounts SET dirty_bytes = 5, error = 'why it waits', updated_at = now() - interval '3 minutes' WHERE id = ${m.id}`;
+    return { ...m, cmd };
+  };
+  // The control plane went away between the completion and the write that follows it.
+  const disk = await stuck('volume.unmount'), drive = await stuck('volume.share.detach');
+  // A detach that failed, one on a host the mount has left, and a pull beside an old detach took nothing out.
+  const kept = [await stuck('volume.unmount', { status: 'failed' }), await stuck('volume.unmount', { host: hostB }), await stuck('volume.unmount', { state: 'pulling' })];
+  await runReapers();
+  for (const m of [disk, drive]) {
+    const r = await row(m.id);
+    expect(r).toMatchObject({ state: 'unmounted', dirty_bytes: 0, error: null });
+    expect(r.unmounted_at).not.toBeNull();
+  }
+  for (const m of kept) expect(await row(m.id)).toMatchObject({ state: 'mounted', unmounted_at: null, dirty_bytes: 5 });
+  // That write comes after all, and changes nothing.
+  const ended = await row(disk.id);
+  await onVolCommandComplete(unmountCmd(disk.cmd, disk), { status: 'done', result: {} }, null);
+  expect(await row(disk.id)).toEqual(ended);
+});
+
 const pullCmd = (m: { id: string; sandboxId: string }) =>
   ({ id: `cmd_pull_${m.id}`, op: 'volume.pull', hostId: hostA, sandboxId: m.sandboxId, payload: { sandboxId: m.sandboxId, mountId: m.id } });
 
