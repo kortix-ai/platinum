@@ -17,7 +17,7 @@ func volGuardSh(t *testing.T, script string, args ...string) string {
 	if err != nil {
 		t.Fatalf("sh: %v: %s", err, out)
 	}
-	return strings.TrimRight(string(out), "\n")
+	return strings.TrimRight(string(out), "\n\x00")
 }
 
 // The guarded steps on a real filesystem, with the batched stat they decide

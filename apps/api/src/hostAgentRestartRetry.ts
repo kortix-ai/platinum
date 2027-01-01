@@ -98,10 +98,12 @@
 // exit code, which is exactly what the verb is documented to do.
 
 /** Bun's code for "the TCP connection was never established" (also raised for a
- *  DNS failure — likewise before any byte is sent, likewise safe). Matched as a
- *  code, never as a message: the message is user-facing prose. */
+ *  DNS failure — likewise before any byte is sent, likewise safe). It is
+ *  'ConnectionRefused' up to Bun 1.4.2 and 'ECONNREFUSED' in 1.5.0. Matched as
+ *  a code, never as a message: the message is user-facing prose. */
 export function isConnectionRefused(e: unknown): boolean {
-  return (e as { code?: unknown } | null | undefined)?.code === 'ConnectionRefused';
+  const code = (e as { code?: unknown } | null | undefined)?.code;
+  return code === 'ConnectionRefused' || code === 'ECONNREFUSED';
 }
 
 /** A connection the host agent cut mid-request ("The socket connection was

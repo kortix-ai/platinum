@@ -3,6 +3,7 @@ package volimg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -287,7 +288,7 @@ type PlanOpts struct {
 	// away (or emptied it), the database itself being B's still. It reports
 	// whether that is shown to have committed a transaction: B's journal is
 	// in use and undoes something in the database (SQLiteUndoes), and a sync
-	// did not bring the version. Whatever cannot be told is not shown. nil:
+	// did not bring the version. ErrSQLiteUnknown: it cannot be told. nil:
 	// never.
 	SQLiteCommit func(ctx context.Context, b, m SQLiteEntries) (bool, error)
 	// SameBytes (drive mode) reports whether two regular files of the same
@@ -1072,6 +1073,9 @@ func sameVersion(a, b *Entry) bool {
 	return a.Type == b.Type && a.Vid == b.Vid
 }
 
+// ErrSQLiteUnknown is PlanOpts.SQLiteCommit's answer when it cannot tell.
+var ErrSQLiteUnknown = errors.New("volimg: not known whether that was a commit")
+
 // noLog: a -wal or -journal that is not there, or is empty, holds nothing.
 func noLog(e *Entry) bool { return e == nil || e.Size == 0 }
 
@@ -1191,7 +1195,8 @@ next:
 //     checkpoint or rollback of the one it was given (o.SameSQLite), made no
 //     transaction: dropped. Only taking the journal away (or emptying it) is
 //     how SQLite commits, so that is a write where it is shown to have been
-//     a commit (o.SQLiteCommit).
+//     a commit (o.SQLiteCommit), or where that cannot be told and head is
+//     still the job's base.
 //   - Deleting the database loses to a newer remote change (R8).
 //   - Otherwise, when head changed it since the job's base (its committed
 //     content, o.SameSQLiteHead, not only its files), the later
@@ -1233,7 +1238,12 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 	// goes. With rows in a -wal the journal says nothing.
 	commit := bs[0] != nil && sameVersion(bs[0], ms[0]) && noLog(bs[1]) && noLog(ms[1]) && !noLog(bs[2]) && noLog(ms[2])
 	if commit && o.SQLiteCommit != nil {
-		if own, err = o.SQLiteCommit(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{k, ms[0], ms[1], ms[2]}); err != nil {
+		if own, err = o.SQLiteCommit(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{k, ms[0], ms[1], ms[2]}); errors.Is(err, ErrSQLiteUnknown) {
+			// Where head still is what the job started from, it takes the
+			// job's version: nobody else's is at stake.
+			own, err = bs.same(hs), nil
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -1263,6 +1273,13 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 			return nil, err
 		}
 		remote = !same
+	}
+	if remote && !o.KeepBoth && own && ms[0] == nil && hs[0] != nil {
+		// A program goes on writing the log of a database file that is gone.
+		// Nobody can read that log, and head has a database that somebody else
+		// wrote: git mode would keep nothing of it.
+		plan.skip(abs[0], ReasonDeleteLost)
+		return nil, nil
 	}
 	if deleted {
 		if remote && !hs.empty() {

@@ -842,8 +842,10 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		}
 		return sqliteSame(oneImage(gc.img), oneImage(side), ge, me)
 	}
-	// Whatever keeps it from being shown (a size, a file that is no database,
-	// a read that fails) leaves the job what it is without this: no write.
+	// A size, or a file that is no database or is not read by its extents,
+	// keeps it from being known. A read that fails says nothing about the
+	// files: the job fails with it, as in the other comparisons. Taken for "no
+	// commit" it would lose the transaction.
 	sqliteCommit := func(ctx context.Context, be, me volimg.SQLiteEntries) (bool, error) {
 		shown, err := func() (bool, error) {
 			bImg, err := baseImgs(be)
@@ -859,9 +861,9 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			}
 			return sqliteDiffers(oneImage(gc.img), oneImage(side), ge, me)
 		}()
-		if err != nil && ctx.Err() == nil {
+		if errors.Is(err, errSQLiteTooLarge) || errors.Is(err, volimg.ErrNotSQLite) || volimg.Refused(err) {
 			g.cfg.Logf("[volgw] merge job %s: the journal of %s is gone, and it is not known whether that was a commit: %v", job.JobID, me.Path, err)
-			return false, nil
+			return false, volimg.ErrSQLiteUnknown
 		}
 		return shown, err
 	}

@@ -204,6 +204,32 @@ func TestMergeFoldKeepsSQLiteDatabases(t *testing.T) {
 	}
 }
 
+// In git mode the last save wins and nothing is kept beside it. A program that
+// goes on writing the log of a database file that is gone has nothing that
+// anyone can read, so its saves do not take the rows that another sandbox has
+// added. Where nobody has, the volume follows the program.
+func TestMergeGitModeLogAloneTakesNoDatabase(t *testing.T) {
+	const program = "c = connect('x.db')\nadd(1); checkpoint(); add(2, 3); save()\n"
+	for _, tc := range []struct{ name, run, theirs, want string }{
+		{"another sandbox wrote it", program + "theirs(9); os.remove('x.db'); add(4); save(); add(5); save()", "head", "1 2 3 9"},
+		{"another sandbox wrote it, merged at once", program + "theirs(9); os.remove('x.db'); add(4); save(); add(5); save()", "batch", "1 2 3 9"},
+		{"then the program makes a new one", program + "theirs(9); os.remove('x.db'); add(4); save(); killed(); os.remove('x.db-wal')\n" +
+			"c = connect('x.db'); add(7); save()", "head", "7"},
+		{"nobody else wrote it", program + "os.remove('x.db'); add(4); save(); add(5); save()", "", "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newSQLiteVolume(t, tc.run, tc.theirs)
+			for i := range v.jobs {
+				v.jobs[i].KeepBoth = false
+			}
+			tree := mergeBoth(t, v.mergeRig, foldCase{head: v.head, jobs: v.jobs})
+			if got := v.rows(tree); got != tc.want {
+				t.Errorf("the volume has the rows %q, want %q, in\n%s", got, tc.want, tree)
+			}
+		})
+	}
+}
+
 // What a sync brought is no write of the program, and neither is a file it
 // brought and the program removed before a save had it (MergeJob.Removed).
 func TestMergeFoldStopsAtADatabaseThatASyncTouched(t *testing.T) {

@@ -360,7 +360,7 @@ export function storedHolds(stored: Uint8Array, sha: string): boolean {
   try { return sha256(decodeEnvelope(stored)) === sha; } catch { return false; }
 }
 
-export type HeldCheck = { checked: number; passed: number; lost: number; healed: number; dropped: number; retried: number; pruned: number };
+export type HeldCheck = { checked: number; passed: number; lost: number; healed: number; dropped: number; retried: number; pruned: number; pruneStatements: number };
 
 type DueRow = {
   commit_id: string; volume_id: string; org_id: string; kind: MetaKind; sha: string; checks: number; flushed_at: Date | string;
@@ -386,8 +386,8 @@ type DueRow = {
  * names (a redaction or an index repair moved it on: writing it back would
  * undo them).
  */
-export async function verifyHeldMeta(o: { limit?: number; parallel?: number; maxBytes?: number } = {}): Promise<HeldCheck> {
-  const out: HeldCheck = { checked: 0, passed: 0, lost: 0, healed: 0, dropped: 0, retried: 0, pruned: 0 };
+export async function verifyHeldMeta(o: { limit?: number; parallel?: number; maxBytes?: number; pruneBatch?: number; prunePauseMs?: number } = {}): Promise<HeldCheck> {
+  const out: HeldCheck = { checked: 0, passed: 0, lost: 0, healed: 0, dropped: 0, retried: 0, pruned: 0, pruneStatements: 0 };
   const s3 = volS3();
   if (!s3) return out;
   const rows = await db.execute(sql`
@@ -470,13 +470,42 @@ export async function verifyHeldMeta(o: { limit?: number; parallel?: number; max
       objects: lostRows.slice(0, 20).map((x) => `${x.r.org_id}/${x.r.kind}/${x.r.sha}${x.healed ? '' : ' (NOT restored)'}`),
     });
   }
-  out.pruned += await pruneHeldMetaOverCap(o.maxBytes ?? META_HOLD_MAX_BYTES, o.maxBytes !== undefined);
+  const prune = await pruneHeldMetaOverCap(o.maxBytes ?? META_HOLD_MAX_BYTES, o.maxBytes !== undefined, o.pruneBatch, o.prunePauseMs);
+  out.pruned += prune.dropped;
+  out.pruneStatements += prune.statements;
   return out;
 }
 
 /** When the held bytes were last measured (pruneHeldMetaOverCap). */
 let lastSizeCheck = 0;
 const SIZE_CHECK_MS = 10 * 60_000;
+/** The most rows one pass past the ceiling drops. */
+const PRUNE_MAX_ROWS = 20_000;
+/**
+ * Rows one delete drops, and the pause between deletes. Each row's body is
+ * TOAST, and a delete writes WAL for every chunk of it: prod 2026-12-30 held
+ * ~38 kB a row, so one 20,000-row statement was about 750 MB of WAL at once.
+ * On the global database (1 vCPU) that held WALWrite and data-file reads for
+ * over 7 s, every other query waited behind it, and a control plane's
+ * global-DB breaker opened (07:29:28Z: two template builds answered 503).
+ * 500 rows is ~19 MB a statement.
+ */
+const PRUNE_BATCH = 500;
+const PRUNE_PAUSE_MS = 200;
+/**
+ * The pause after a delete is at least as long as that delete took (up to
+ * PRUNE_PAUSE_MAX_MS), so while deletes take 5 s or less the deletes hold
+ * the database at most half the time (past that, D/(D+5); the size sum and
+ * the key read before them are not paced). A fixed 200 ms after a 1 s delete
+ * is 83 % of the single vCPU and its disk for the whole pass: prod 2026-12-30 at 18-19Z took
+ * in ~2.7 GiB an hour of bodies, about 13,000 rows past the ceiling every
+ * 10 minutes, 26 deletes in a row.
+ */
+export const PRUNE_PAUSE_MAX_MS = 5_000;
+export function prunePauseMs(pauseMs: number, lastDeleteMs: number): number {
+  if (pauseMs <= 0) return 0;
+  return Math.max(pauseMs, Math.min(Math.max(0, lastDeleteMs), PRUNE_PAUSE_MAX_MS));
+}
 
 /**
  * Past the ceiling, drop the oldest bodies that passed at least one check,
@@ -485,20 +514,41 @@ const SIZE_CHECK_MS = 10 * 60_000;
  * size of each body, read from the row without its TOAST data), not the
  * table's file size: a delete never shrinks the file, so measured that way
  * the prune would go on until no checked row was left. Every 10 minutes.
+ *
+ * The oldest PRUNE_MAX_ROWS keys are read in one pass (flushed_at has no
+ * index: one scan, as before), then deleted by primary key PRUNE_BATCH at a
+ * time with a pause between, each delete checking again that its row still
+ * qualifies (a check may have found it lost meanwhile).
  */
-async function pruneHeldMetaOverCap(maxBytes: number, force = false): Promise<number> {
-  if (!force && Date.now() - lastSizeCheck < SIZE_CHECK_MS) return 0;
+async function pruneHeldMetaOverCap(maxBytes: number, force = false, batch = PRUNE_BATCH, pauseMs = PRUNE_PAUSE_MS): Promise<{ dropped: number; statements: number }> {
+  if (!force && Date.now() - lastSizeCheck < SIZE_CHECK_MS) return { dropped: 0, statements: 0 };
   lastSizeCheck = Date.now();
   const [size] = await db.execute(sql`SELECT COALESCE(sum(pg_column_size(body)), 0)::bigint AS b FROM volume_commit_meta`) as unknown as Array<{ b: string | number }>;
   const bytes = Number(size?.b ?? 0);
-  if (bytes <= maxBytes) return 0;
-  const gone = await db.execute(sql`
-    DELETE FROM volume_commit_meta m USING (
-      SELECT commit_id, kind, sha FROM volume_commit_meta
-       WHERE flushed_at IS NOT NULL AND checks >= 1 AND lost_at IS NULL
-       ORDER BY flushed_at LIMIT 20000) d
-     WHERE m.commit_id = d.commit_id AND m.kind = d.kind AND m.sha = d.sha
-    RETURNING 1`) as unknown as unknown[];
-  captureMessage('volume held metadata past its ceiling', 'warning', { alertKey: 'vol_meta_hold_over_cap', bytes, maxBytes, dropped: gone.length });
-  return gone.length;
+  if (bytes <= maxBytes) return { dropped: 0, statements: 0 };
+  const keys = await db.execute(sql`
+    SELECT commit_id, kind, sha FROM volume_commit_meta
+     WHERE flushed_at IS NOT NULL AND checks >= 1 AND lost_at IS NULL
+     ORDER BY flushed_at LIMIT ${PRUNE_MAX_ROWS}`) as unknown as Array<{ commit_id: string; kind: string; sha: string }>;
+  const step = Math.max(1, batch);
+  let dropped = 0;
+  let statements = 0;
+  let lastMs = 0;
+  let slowestMs = 0;
+  for (let i = 0; i < keys.length; i += step) {
+    if (statements++ && pauseMs > 0) await new Promise((r) => setTimeout(r, prunePauseMs(pauseMs, lastMs)));
+    const part = keys.slice(i, i + step);
+    const t0 = Date.now();
+    const gone = await db.execute(sql`
+      DELETE FROM volume_commit_meta m
+       USING unnest(${sql.param(part.map((k) => k.commit_id))}::text[], ${sql.param(part.map((k) => k.kind))}::text[], ${sql.param(part.map((k) => k.sha))}::text[]) AS d(commit_id, kind, sha)
+       WHERE m.commit_id = d.commit_id AND m.kind = d.kind AND m.sha = d.sha
+         AND m.flushed_at IS NOT NULL AND m.checks >= 1 AND m.lost_at IS NULL
+      RETURNING 1`) as unknown as unknown[];
+    lastMs = Date.now() - t0;
+    slowestMs = Math.max(slowestMs, lastMs);
+    dropped += gone.length;
+  }
+  captureMessage('volume held metadata past its ceiling', 'warning', { alertKey: 'vol_meta_hold_over_cap', bytes, maxBytes, dropped, statements, slowestMs });
+  return { dropped, statements };
 }

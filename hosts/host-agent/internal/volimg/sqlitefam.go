@@ -146,6 +146,12 @@ func SQLiteCompare(a, b SQLiteFiles) (bool, error) {
 	if va.pageSize != vb.pageSize || va.nPages != vb.nPages {
 		return false, nil
 	}
+	// A log can hold every page, and still b is another version when it brings
+	// the database file that a lacks: without the file SQLite reads none of
+	// them. It makes an empty database, and deletes the log.
+	if (a.DB == nil || a.DB.Size() == 0) && b.DB != nil && b.DB.Size() > 0 {
+		return false, nil
+	}
 	pa, pb := make([]byte, va.pageSize), make([]byte, vb.pageSize)
 	// An int64 counter: a uint32 one compared with an nPages of 0xFFFFFFFF
 	// wraps to 0 and never ends (sqliteView bounds nPages as well).

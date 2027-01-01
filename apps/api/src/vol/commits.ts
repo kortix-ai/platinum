@@ -878,7 +878,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
             lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(a.volumeId, next, pending.length > 0),
           }).where(eq(volumes.id, a.volumeId)),
           ...commitMetaQueries(tx, { commitId: a.commitId, volumeId: a.volumeId, orgId: hint.orgId }, meta),
-          ...(pending.length ? pendingBlockQueries(tx, { commitId: a.commitId, volumeId: a.volumeId, orgId: hint.orgId, hostId: a.hostId!, l2Node: a.l2Node ?? null }, pending, a.pendingNodes) : []),
+          ...(pending.length ? pendingBlockQueries(tx, { commitId: a.commitId, volumeId: a.volumeId, orgId: hint.orgId, hostId: a.hostId!, l2Node: a.l2Node ?? null, settles: a.stats?.settles_behind === true }, pending, a.pendingNodes) : []),
           ...(a.intentId ? [finishIntentQuery(tx, a.intentId, 'done')] : []),
           sql`
             UPDATE volume_merge_jobs j SET superseded_at = now()
@@ -1161,7 +1161,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // exists without the metadata and pending-block records it depends on.
     writes.push(...commitMetaQueries(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId }, meta));
     if (pending.length) {
-      writes.push(...pendingBlockQueries(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending, args.pendingNodes));
+      writes.push(...pendingBlockQueries(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null, settles: args.stats?.settles_behind === true }, pending, args.pendingNodes));
     }
     if (args.intentId) writes.push(finishIntentQuery(tx, args.intentId, 'done'));
     // A mount whose job was parked rebases onto that side commit's own base

@@ -2,12 +2,15 @@ package volgw
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -202,11 +205,12 @@ func TestMergeOfAJournalsRemoval(t *testing.T) {
 			{name: "another journal mode", first: "1", saves: []string{"mode written", "mode set"}, other: "9", want: "9", ways: all},
 			{name: "a journal that was ended", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all},
 			{name: "a journal that was ended, too large to compare", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all, limit: 1},
-			{name: "too large to tell", first: "1", saves: []string{"2 written", "2"}, want: "2 written", ways: []way{{true, false}, {false, false}}, limit: 1},
-			{name: "too large to tell, saves merged at once", first: "1", saves: []string{"2 written", "2"}, want: "2", ways: []way{{true, true}}, limit: 1},
+			{name: "too large to tell", first: "1", saves: []string{"2 written", "2"}, want: "2", ways: all, limit: 1},
+			{name: "too large to tell, another writer in between", first: "1", saves: []string{"2 written", "2"}, other: "9", at: 1, want: "9", ways: git, limit: 1},
 			{name: "rows in a -wal that goes with it", first: "wal", saves: []string{"wal, both gone"}, want: "wal", ways: all},
 			{name: "rows in a -wal that is emptied with it", first: "wal", saves: []string{"wal, both empty"}, want: "wal", ways: all},
 			{name: "rows in a -wal, another writer", first: "wal", saves: []string{"wal, journal gone"}, other: "wal, 9", want: "wal, 9", ways: all},
+			{name: "no database, nobody else wrote it", first: "no database", saves: []string{"no database, gone"}, want: "no database, gone", ways: all},
 			{name: "no database", first: "no database", saves: []string{"no database, gone"}, other: "no database, 9", want: "no database, 9", ways: all},
 		} {
 			for _, w := range c.ways {
@@ -361,5 +365,82 @@ func TestMergeLeavesAJournalsRemovalThatASyncBrought(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// failingStore cannot read one block while bad names it.
+type failingStore struct {
+	*slowStore
+	mu   sync.Mutex
+	bad  string
+	err  error
+	read map[string]bool
+}
+
+func (s *failingStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.read[sha] = true; sha == s.bad {
+		return nil, s.err
+	}
+	return s.slowStore.Get(ctx, org, sha)
+}
+
+// A block that cannot be read while a journal's removal is looked at says
+// nothing about the transaction. The merge fails and can be tried again: it
+// never ends well with the transaction left out.
+func TestMergeOfAJournalsRemovalFailsWithTheStore(t *testing.T) {
+	r := newMergeRig(t, 0)
+	fixture := func(name string) []byte {
+		b, err := os.ReadFile("../volimg/testdata/sqlite/" + name)
+		r.must(err)
+		return b
+	}
+	committed := fixture("rb.db")
+	copy(committed[24:28], "next") // the commit counts itself
+	head := foldHead(r)
+	written := r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "a/x.db", committed)
+		writeBench(r, fs, img, "a/x.db-journal", fixture("rb.db-journal"))
+	})
+	gone := r.side(written, func(fs *volimg.Volfs, img *volimg.Layered) { r.must(fs.Remove("a/x.db-journal", false)) })
+	merge := func(st *failingStore) (string, error) {
+		st.slowStore, st.read = r.st, map[string]bool{}
+		g, err := New(Config{Store: st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
+		r.must(err)
+		defer g.WaitAudits()
+		out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(), Jobs: []MergeJob{driveJob("a2", "mA", gone, written, true)}})
+		if err != nil {
+			return "", err
+		}
+		return lineOf(headTree(r, out), "a/x.db"), nil
+	}
+	well := &failingStore{}
+	got, err := merge(well)
+	r.must(err)
+	if !strings.HasSuffix(got, sumOf(committed)) {
+		t.Fatalf("with every block there the volume has %q", got)
+	}
+	again := 0
+	for sha := range well.read {
+		for _, c := range []struct {
+			name string
+			err  error
+		}{
+			{"an outage", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}},
+			{"a block that is not there", errors.New("no such key")},
+		} {
+			got, err := merge(&failingStore{bad: sha, err: c.err})
+			if err == nil && !strings.HasSuffix(got, sumOf(committed)) {
+				t.Errorf("%s, block %s: the merge ended well, and the volume has %q", c.name, sha, got)
+			}
+			var ae *Error
+			if errors.As(err, &ae) && ae.Status == 503 && ae.Extra["retryable"] == true {
+				again++
+			}
+		}
+	}
+	if again == 0 {
+		t.Error("no outage gave a failure that can be tried again")
 	}
 }
