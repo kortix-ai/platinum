@@ -68,8 +68,10 @@ import { diffCommits, filePieces, mutateFiles, readFile, statFile, type MutateOp
 import { classFor } from './grow';
 import { GatewayError } from './gateway';
 import { hostVolV } from './fastack';
-import { assertMountedImagesCurrent, mountedImages, prepareMountSet, volMountPayload, type MountRow } from './mounts';
+import { assertMountedImagesCurrent, heldRowValues, holdFor, mountedImages, prepareMountSet, volMountPayload, type MountRow, type MountSpec } from './mounts';
+import { emitMountState } from './optionalMounts';
 import { newMountId } from './paths';
+import { assertAttachBeside } from './rootVolume';
 import { volumeFormat, type Author } from './service';
 import { admitSharedfsWriter, fleetMovesAgents, GUEST_SHARE_CAP, GUEST_UPGRADE_CAP, hostSharedfsV, SHAREDFS_V_MOVES_AGENT, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
 import { sfsConversionFence, call as callSharedFiles, sfsAdopt, sfsFiles, sfsMeter, sharedfsFilesConfigured, type SfsEntry, type SfsFiles } from './sharedfsFiles';
@@ -742,6 +744,8 @@ async function reconcileMove(volumeId: string, lease: MoveLease) {
       const live = (await liveRows(volumeId)).find(r => r.sandbox_id === s.sandboxId && r.mount_path === s.mountPath);
       if (live) {
         if (live.state === 'parked' && PARKED_STATES.has(sb.state)) continue;
+        // It waits for the volume (holdSlot): the retry loop attaches it, and a detach of it meanwhile stands.
+        if (live.retry_at != null) continue;
         if (live.state !== 'mounted' || live.host_id !== s.hostId || (live.share_effective === 'node') !== (vol.fsType === 'sharedfs')) {
           throw new Error(`mount ${live.id} is ${live.state}, waiting for host reconciliation`);
         }
@@ -754,7 +758,7 @@ async function reconcileMove(volumeId: string, lease: MoveLease) {
         const c = await waitForCommand(cmd, COMMAND_WAIT_MS);
         if (c?.status !== 'done') throw new Error(c?.errorMessage ?? 'mount not answered');
       } else {
-        failures.push(...await reattachBlock(volumeId, [s], lease));
+        failures.push(...(await reattachBlock(volumeId, [s], lease)).failed);
       }
     } catch (e: any) {
       failures.push(`${s.sandboxId}:${s.mountPath}: ${e.message}`);
@@ -827,16 +831,29 @@ async function detach(r: LiveRow, volumeId: string, lease: MoveLease): Promise<{
 
 const PARKED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
-/** Insert a mount row for `s` and send its attach, in `tx`. Shared: a node share; block: the device at the head. */
-async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 'block', prepared?: any, lease?: MoveLease): Promise<string | null> {
+/** The sandbox of `s` under its row lock, while this run holds the move: null when it is gone, thrown when it is between states or on another host. */
+async function lockSlot(tx: any, volumeId: string, s: Slot, lease?: MoveLease): Promise<{ parked: boolean; hostId: string | null } | null> {
   if (lease) {
-    const [held] = await tx.execute(sql`SELECT 1 FROM leader_lease WHERE scope = ${moveScope(vol.id)}
+    const [held] = await tx.execute(sql`SELECT 1 FROM leader_lease WHERE scope = ${moveScope(volumeId)}
       AND holder = ${lease.holder} AND expires_at > now() FOR UPDATE`);
     if (!held) throw new Error('lost move lease before attach');
   }
   const [sbx] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
     .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1).for('update');
   if (!sbx || sbx.deletedAt || sbx.state === 'deleted') return null;
+  const parked = PARKED_STATES.has(sbx.state);
+  if (!parked && (sbx.state !== 'running' || sbx.hostId !== s.hostId)) throw new Error('sandbox moved or changed state during reattach');
+  return { parked, hostId: sbx.hostId };
+}
+
+/** Insert a mount row for `s` and send its attach, in `tx`. Shared: a node share; block: the device at the head. */
+async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 'block', prepared?: any, lease?: MoveLease): Promise<string | null> {
+  const sbx = await lockSlot(tx, vol.id, s, lease);
+  if (!sbx) return null;
+  // The volume had no mount since the detach: another sandbox may have taken
+  // it for itself, before the prepare or after it. Asked under the lock such a
+  // create takes, for a stopped sandbox's row too: its next start opens it.
+  if (kind === 'block') await assertAttachBeside(tx, vol);
   const base = {
     id: newMountId(), volumeId: vol.id, orgId: vol.orgId, sandboxId: s.sandboxId, hostId: s.hostId, mountPath: s.mountPath,
     subPath: s.subPath, readOnly: s.readOnly, generation: 1, pinnedCommitId: null, state: 'pending',
@@ -844,12 +861,11 @@ async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 
   };
   // Detach ended the old row. Boot only considers unended mounts, so a
   // sandbox that stopped in the gap still needs a replacement under its lock.
-  if (PARKED_STATES.has(sbx.state)) {
+  if (sbx.parked) {
     await tx.insert(volumeMounts).values({ ...base, state: 'parked', hostId: sbx.hostId,
       ...(kind === 'sharedfs' ? SHAREDFS_SHARE_COLUMNS : { baseCommitId: vol.headCommitId, mountedCommitId: vol.headCommitId }) });
     return null;
   }
-  if (sbx.state !== 'running' || sbx.hostId !== s.hostId) throw new Error('sandbox moved or changed state during reattach');
   if (kind === 'sharedfs') {
     await admitSharedfsWriter(tx, vol.id, s.readOnly);
     const [row] = await tx.insert(volumeMounts).values({ ...base, baseCommitId: null, mountedCommitId: null, ...SHAREDFS_SHARE_COLUMNS }).returning();
@@ -858,9 +874,9 @@ async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 
     return cmd;
   }
   // The image it was prepared with is still its version's: a redaction may
-  // have scrubbed the head since (mounts.ts mountedImages). This transaction
-  // takes no volume row lock of its own (the row's foreign key takes KEY
-  // SHARE), so the version is read first.
+  // have scrubbed the head since (mounts.ts mountedImages). Behind the one
+  // volume row lock this transaction can take (assertAttachBeside's ownership
+  // release), as a redaction takes them.
   await assertMountedImagesCurrent(tx, mountedImages([prepared]));
   const [row] = await tx.insert(volumeMounts).values({ ...base, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId }).returning() as MountRow[];
   const cmd = await enqueue(s.hostId, s.sandboxId, 'volume.mount', {
@@ -873,14 +889,40 @@ async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 
 /** attachTx, for the redaction race test (api/volumes.redact.int.test.ts). */
 export const __attachTxForTests = attachTx;
 
-/** Put block mounts back (a fence that could not finish, or a rollback). Best effort, each on its own. */
-async function reattachBlock(volumeId: string, slots: Slot[], lease: MoveLease): Promise<string[]> {
+/** Refusals of a mount because another sandbox has the volume to itself (rootVolume.ts assertAttachBeside, mounts.ts assertMountableBeside). */
+const ONE_WRITER = new Set(['volume_in_use', 'root_volume_in_use']);
+
+/**
+ * A mount that cannot go back because another sandbox has the volume to
+ * itself: put in its sandbox's list as one that waits, with the refusal as its
+ * reason (optionalMounts.ts). It has no device; the retry loop attaches it once
+ * the volume is free and the sandbox runs. False when the sandbox is gone.
+ */
+async function holdSlot(vol: VolumeRecord, s: Slot, spec: MountSpec, refusal: VolConflict, lease: MoveLease): Promise<boolean> {
+  const held = heldRowValues(await holdFor(vol.orgId, spec, refusal, false), s.sandboxId, vol.orgId, s.hostId);
+  const waits = await db.transaction(async (tx: any) => {
+    const sbx = await lockSlot(tx, vol.id, s, lease);
+    if (sbx) await tx.insert(volumeMounts).values({ ...held, hostId: sbx.hostId, ...(sbx.parked ? { state: 'parked' } : {}) });
+    return !!sbx;
+  });
+  if (waits) emitMountState(vol.orgId, s.sandboxId, held.id);
+  return waits;
+}
+
+/**
+ * Put block mounts back (a fence that could not finish, or a rollback). Best
+ * effort, each on its own. `failed`: not back, and only the journal knows
+ * them; `waiting`: in their sandbox's list, waiting for the volume (holdSlot).
+ */
+async function reattachBlock(volumeId: string, slots: Slot[], lease: MoveLease): Promise<{ failed: string[]; waiting: string[] }> {
   const failed: string[] = [];
+  const waiting: string[] = [];
   for (const s of slots) {
+    const spec: MountSpec = { mountPath: s.mountPath, volume: volumeId, readOnly: s.readOnly, subdir: s.subPath, ...(s.required === false ? { required: false } : {}) };
+    let vol: VolumeRecord | undefined;
     try {
-      const [vol] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
-      const set = await prepareMountSet(vol!.orgId, [{ mountPath: s.mountPath, volume: volumeId, readOnly: s.readOnly, subdir: s.subPath, ...(s.required === false ? { required: false } : {}) }],
-        { subimageWaitMs: 30_000, mayCreateSubdirs: false });
+      [vol] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+      const set = await prepareMountSet(vol!.orgId, [spec], { subimageWaitMs: 30_000, mayCreateSubdirs: false });
       const p = set.prepared[0];
       if (!p) throw set.held[0]?.cause ?? new Error('not prepared');
       const cmd = await db.transaction((tx: any) => attachTx(tx, vol!, s, 'block', p, lease));
@@ -889,10 +931,14 @@ async function reattachBlock(volumeId: string, slots: Slot[], lease: MoveLease):
       const c = await waitForCommand(cmd, COMMAND_WAIT_MS);
       if (!c || c.status !== 'done') throw new Error(c?.errorMessage ?? 'mount not answered');
     } catch (e: any) {
-      failed.push(`${s.sandboxId}:${s.mountPath}: ${e?.message ?? e}`);
+      const why = `${s.sandboxId}:${s.mountPath}: ${e?.message ?? e}`;
+      const waits = !!vol && e instanceof VolConflict && ONE_WRITER.has(e.code) && await holdSlot(vol, s, spec, e, lease)
+        .catch((h: any) => { console.warn(`[drive-to-shared] ${volumeId}: ${why}; not held: ${h?.message ?? h}`); return false; });
+      if (waits) waiting.push(`${why}; it waits for the volume`);
+      else failed.push(why);
     }
   }
-  return failed;
+  return { failed, waiting };
 }
 
 /** Wait until nothing can still move the drive's head: no merge to land, no commit in flight. */
@@ -1170,8 +1216,9 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
     else refusals.push(`${r.sandbox_id}:${r.mount_path}: ${d.code} ${d.detail}`);
   }
   const putBack = async (result: D2sOutcome['result'], step: string, detail: string) => {
-    const failed = await reattachBlock(volumeId, detached, lease);
-    return leave(result, step, `${detail}${failed.length ? `; NOT put back: ${failed.join('; ')}` : ''}`);
+    const { failed, waiting } = await reattachBlock(volumeId, detached, lease);
+    const away = [...failed, ...waiting];
+    return leave(result, step, `${detail}${away.length ? `; NOT put back: ${away.join('; ')}` : ''}`);
   };
   if (lostAt) return putBack('failed', 'fence', leaseLost(lostAt).message);
   if (refusals.length) return putBack('busy', 'fence', `a mount could not be detached (it converts once its sandbox stops): ${refusals.join('; ')}`);
@@ -1749,11 +1796,12 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   } catch (e: any) {
     return stop('failed', 'flip', e?.message ?? String(e));
   }
-  const failed = await reattachBlock(volumeId, detached, lease);
-  out.liveMounts = detached.length - failed.length;
+  const { failed, waiting } = await reattachBlock(volumeId, detached, lease);
+  const away = [...failed, ...waiting];
+  out.liveMounts = detached.length - away.length;
   out.pauseMs = detached.length ? Date.now() - tFence : 0;
   out.totalMs = Date.now() - t0;
-  if (failed.length) return stop('failed', 'reattach', `moved back to block, but NOT put back: ${failed.join('; ')}`);
+  if (away.length) return stop('failed', 'reattach', `moved back to block, but NOT put back: ${away.join('; ')}`);
   log(`[drive-to-shared] rollback ${volumeId}: done (${out.liveMounts} live mounts, pause ${out.pauseMs} ms)`);
   return out;
 }
