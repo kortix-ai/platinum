@@ -56,7 +56,7 @@ A webhook gets every event (`["*"]`) unless you name events. Name them exactly: 
 | `sandbox.created` | A sandbox create succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` or `"cold-boot"`) |
 | `sandbox.state_updated` | A sandbox changes state | `sandbox_id, state, internal_ip`. A stop the host confirms adds `memory_saved`. See [Sandboxes](sandboxes.md). |
 | `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
-| `sandbox.volume_mount_updated` | A mount with `required: false` is held, fails, attaches again, or mounts | `sandbox_id, mount` |
+| `sandbox.volume_mount_updated` | A mount with `required: false` is held, fails, attaches again, or mounts. Also a required one that waits after a [conversion](volumes.md#convert-between-a-disk-and-a-drive) because another sandbox took the volume for itself. | `sandbox_id, mount` |
 | `snapshot.created` | A snapshot you take, or a fork's snapshot, is recorded. Once per snapshot. | `snapshot_id, sandbox_id, size_bytes, via` (`"api"` or `"fork"`) |
 | `snapshot.removed` | A snapshot is deleted, alone or with its sandbox. Once per snapshot. | `snapshot_id, sandbox_id, reason` (`"deleted"` or `"sandbox_deleted"`) |
 | `template.state_updated` | An async template build ends | `template_id, state` (`ready` or `failed`), `image` |

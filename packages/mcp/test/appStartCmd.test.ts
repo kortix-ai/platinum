@@ -1,4 +1,4 @@
-// App tools for the command an app starts with, over the real
+// App tools for the commands of an app, over the real
 // MCP protocol against a route-table fetch.
 import { describe, expect, it } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
@@ -61,5 +61,35 @@ describe('app tools: the start command', () => {
     const r = await callTool(dropped.client, 'app_deploy', { ...NEW, start_cmd });
     expect([r.isError ?? false, (r.structuredContent as any).note, r.text.includes(`[${says}]`)]).toEqual([false, says, true]);
     await dropped.close();
+  });
+});
+
+describe('app tools: how an app is asked whether it is well', () => {
+  const words = ['pg_isready', '-q', ' a  b '];
+
+  it('app_deploy sends a command, no path and no port as given; app_get says which it is, with credentials masked', async () => {
+    const { client, sent, close } = await connect({ health_cmd: ['ask', 'postgres://u:hunter2pw@db/x'], start_cmd: null });
+    for (const edit of [{ health_cmd: words }, { health_cmd: null }, { health_path: null }]) expect((await callTool(client, 'app_deploy', { app_id: AID, ...edit })).isError).toBeFalsy();
+    const bot = { slug: 'bot', access_mode: 'none', source: NEW.source };
+    expect((await callTool(client, 'app_deploy', { ...bot, health_cmd: words })).isError).toBeFalsy();
+    expect((await callTool(client, 'app_deploy', { ...bot, access_mode: 'public' })).isError).toBe(true);
+    expect(sent()).toEqual([{ health_cmd: words }, { health_cmd: null }, { health_path: null }, { ...bot, health_cmd: words }]);
+    const r = await callTool(client, 'app_get', { app_id: AID });
+    expect(r.text).toContain('health_cmd: ["ask","postgres://[redacted]@db/x"]');
+    expect(r.text + JSON.stringify(r.structuredContent)).not.toContain('hunter2pw');
+    await close();
+    const runs = await connect({ health_cmd: null, start_cmd: null, healthPath: null, access_mode: 'none', url: '' });
+    const seen = await callTool(runs.client, 'app_get', { app_id: AID });
+    expect([seen.text.includes('health_path=none'), seen.text.includes('none: well while its program runs'), (seen.structuredContent as any).health_path]).toEqual([true, true, null]);
+    await runs.close();
+  });
+
+  it('an API that cannot set it yet: an edit sends nothing, a create says why it made nothing', async () => {
+    const says = 'health_cmd is not available yet on this API: the app is asked for its health_path';
+    const { client, sent, close } = await connect({ start_cmd: null }, { status: 400, json: { error: 'health_cmd: not available yet; the app is asked for its health path', code: 'bad_request' } });
+    const edit = await callTool(client, 'app_deploy', { app_id: AID, health_cmd: words, port: 80 });
+    expect([edit.isError, edit.text.includes(`${says}. Nothing was changed`), sent()]).toEqual([true, true, []]);
+    expect((await callTool(client, 'app_deploy', { ...NEW, health_cmd: words })).text).toContain(`${says}. Nothing was created`);
+    await close();
   });
 });

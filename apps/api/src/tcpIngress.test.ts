@@ -4,12 +4,15 @@
 // and reach a TCP echo server standing in for the guest. Only the route lookup
 // is injected; every hop below it is the production code.
 import { test, expect, afterEach, spyOn } from 'bun:test';
-import { promises as files, readFileSync } from 'node:fs';
+import { promises as files, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server, Socket, TCPSocketListener } from 'bun';
+import { edgeLegDiagnostics } from './edgeTls';
 import { createTcpIngress, TCP_EXPOSURE_JSONPATH, type TcpBinding } from './tcpIngress';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState } from './tcpExpose';
+import { CP_TLS_NAME, loadOrMakeIdentity } from '../../edge/src/cpTls';
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
 import { createWsBudget, type WsBudget } from '../../edge/src/wsBudget';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
@@ -57,7 +60,7 @@ function edge(guestPort: number, opts: { opening?: () => Promise<void>; budget?:
       const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guestPort }, { proxyLine, budget: opts.budget }).catch(() => null);
       if (!prepared) return new Response('guest down', { status: 502 });
       await opts.opening?.();
-      s.upgrade(req, { data: { upstreamUrl: 'tcp://guest', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } });
+      if (!s.upgrade(req, { data: { upstreamUrl: 'tcp://guest', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } })) prepared.close(1011, 'client upgrade failed');
       return undefined as any;
     },
     websocket: makeWsProxyHandlers({ pendingBufferBytes: 4 << 20, log: () => {} }) as any,
@@ -209,6 +212,32 @@ test('a player that stops reading pauses the chain back to the guest: the CP hol
   expect({ got, closed }).toEqual({ got: total, closed: false });
   player.end();
 }, 70_000);
+
+test('what waits here for a player holds no more than twice its size, however large the message was that it came in. The edge is read again once nothing waits', async () => {
+  const size = 8 << 20, e = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(r, s) { s.upgrade(r); return undefined as any; }, websocket: { open(ws) { ws.send(new Uint8Array(size)); ws.send(new Uint8Array(100)); }, message() {} } });
+  cleanups.push(() => e.stop(true));
+  const publicPort = await freePort(), listen = spyOn(Bun, 'listen');
+  cleanups.push(() => listen.mockRestore());
+  await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`).refresh();
+  const { open, drain } = listen.mock.calls[0]![0].socket as any;
+  let room = 0;
+  const player = {
+    remoteAddress: '127.0.0.1', remotePort: 54321, localAddress: '127.0.0.1', localPort: publicPort, data: undefined as any,
+    pause() {}, resume() {}, end() {}, terminate() {}, write(b: Uint8Array) { const n = Math.min(b.byteLength, room); room -= n; return n; },
+  };
+  open(player);
+  await until('all of it waits', () => player.data?.queued === size);
+  room = size - 10;
+  drain(player);
+  const buffers = new Set(player.data.queue.map((b: Uint8Array) => b.buffer)) as Set<ArrayBuffer>;
+  expect(player.data.queued).toBe(10);
+  expect([...buffers].reduce((n, b) => n + b.byteLength, 0)).toBeLessThanOrEqual(20);
+  await Bun.sleep(100);
+  expect(player.data.queued).toBe(10);
+  room = 10;
+  drain(player);
+  await until('the next message is here', () => player.data.queued === 100);
+});
 
 test('a refused route closes the client without a byte', async () => {
   const publicPort = await freePort();
@@ -382,7 +411,7 @@ test.skipIf(process.platform !== 'linux')('players on two ports of a sandbox sha
 
 for (const [who, reads, wait, then] of [
   ['takes its answer', true, 3_000, 'reset as soon as it has that'],
-  ['does not take its answer', false, 14_000, 'not read at full speed, and let go after the wait'],
+  ['does not take its answer', false, 24_000, 'not read at full speed, and let go after the wait'],
 ] as const) test(`a client that sends for ever and ${who} holds no place on the port, and is ${then}`, async () => {
   const flood = new Uint8Array(1 << 20), publicPort = await freePort();
   // A stub that sends all of its answer. A guest that closes is reset by the flood, now and then with a part of that not sent yet.
@@ -397,7 +426,7 @@ for (const [who, reads, wait, then] of [
   const t0 = performance.now(), before = sent;
   await until('the client is let go', () => gone, wait);
   if (!reads) expect((sent - before) / (performance.now() - t0)).toBeLessThan(100_000);   // bytes per ms
-}, 20_000);
+}, 30_000);
 
 test('the player sees a normal end only when the guest closed; an edge that lost bytes, or died, is a reset behind all that had come', async () => {
   const seen: unknown[] = [];
@@ -412,12 +441,59 @@ test('the player sees a normal end only when the guest closed; an edge that lost
     }));
   }
   expect(seen).toEqual([[3, 'normal end'], [3, 'ECONNRESET'], [3, 'ECONNRESET']]);
-}, 20_000);   // where the kernel has no table of what is left, each reset takes 5 s
+}, 40_000);   // where the kernel has no table of what is left, each reset takes 15 s
 
-test('a client that writes 8 MiB and closes at once: the guest still receives every byte', async () => {
-  const body = pattern(8 << 20);
+// A deploy replaces the control plane, and the kernel closes what it still has open. That must not look like a complete stream.
+test.skipIf(process.platform !== 'linux')('the control plane is replaced: a download that still runs ends in a reset, and so do a quiet connection and an upload that nobody takes any more. A download that is over and only not read yet arrives whole', async () => {
+  const body = pattern(1 << 20), publicPort = await freePort(), told: Record<string, number> = {};
+  const more = (ws: any) => { while (ws.data.what === 'runs' && ws.send(body) > 0); };   // until it is held back
+  const e = Bun.serve<{ what: string }>({ hostname: '127.0.0.1', port: 0, fetch(r, s) { s.upgrade(r, { data: { what: '' } }); return undefined as any; }, websocket: {
+    message(ws, m) { ws.data.what ||= String(m); ws.send(new Uint8Array(3)); more(ws); if (/over|uploads/.test(ws.data.what)) { ws.send(body); ws.close(1000, 'guest closed'); } },
+    drain: more, close(ws, code) { told[ws.data.what] = code; },
+  } });
+  cleanups.push(() => e.stop(true));
+  const cp = Bun.spawn([process.execPath, '-e', `
+    import { startTcpIngress } from './tcpIngress';
+    process.on('SIGTERM', () => process.exit(0));
+    startTcpIngress({ hostname: '127.0.0.1', reserve: undefined, listBindings: async () => [{ sbxId: 'sbx_a', port: 80, publicPort: ${publicPort} }],
+      resolve: async (sbxId) => ({ ok: true, url: 'ws://127.0.0.1:${e.port}/', headers: { 'x-pt-tcp': '1' }, sbxId, orgId: 'org_t', userId: null, internalOrg: false }) });
+  `], { cwd: import.meta.dir, stdout: 'pipe', stderr: 'inherit' });
+  cleanups.push(() => cp.kill(9));
+  const out = cp.stdout.getReader();
+  for (let log = ''; !log.includes(`listening :${publicPort}`);) { const { value, done } = await out.read(); if (done) throw new Error(`it has not started: ${log}`); log += Buffer.from(value); }
+  let gone = false;   // until then each player stops after its first bytes
+  const players = await Promise.all(['runs', 'is quiet', 'is over', 'uploads'].map(async (what) => {
+    const cs: Uint8Array[] = [], saw = { what, end: '', cs };
+    const socket = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+      open(s) { ciReceiveBuffer(s); s.write(what); }, data(s, b) { cs.push(b.slice()); if (!gone) s.pause(); }, close(_s, err: any) { saw.end = err ? err.code : 'normal end'; },
+    } });
+    return Object.assign(saw, { socket });
+  }));
+  /** Its connection in the control plane. State 4: its end is with the kernel, behind what the player has no room for. */
+  const there = ({ socket }: (typeof players)[number]) => {
+    const row = ['tcp', 'tcp6'].flatMap((t) => readFileSync(`/proc/net/${t}`, 'latin1').split('\n')).find((r) => { const [, at, from] = /:(\w+) \w+:(\w+) /.exec(r) ?? []; return parseInt(at!, 16) === publicPort && parseInt(from!, 16) === socket.localPort; });
+    const [, state, unread] = /:\w+ \w+:\w+ (\w+) \w+:(\w+) /.exec(row ?? '') ?? [];
+    return { state: Number(state), unread: parseInt(unread!, 16) };
+  };
+  await until('all have begun and one is over', () => players.every((p) => p.cs.length) && there(players[2]!).state === 4);
+  let left = 1 << 20;
+  await until('the control plane has read an upload for nobody', () => { if (left) left -= Math.max(0, players[3]!.socket.write(new Uint8Array(left))); return !left && !there(players[3]!).unread; });
+  await Bun.sleep(100);
+  cp.kill('SIGTERM');
+  expect(await cp.exited).toBe(0);
+  gone = true;
+  for (const { socket } of players) socket.resume();
+  await until('every player sees an end', () => players.every((p) => p.end !== ''));
+  expect(players.map((p) => p.end)).toEqual(['ECONNRESET', 'ECONNRESET', 'normal end', 'ECONNRESET']);
+  expect(Bun.hash(concat(players[2]!.cs))).toBe(Bun.hash(concat([new Uint8Array(3), body])));
+  await until('the edge has heard of all', () => Object.keys(told).length === 4);
+  expect(told).toEqual({ runs: 1011, 'is quiet': 1011, 'is over': 1000, uploads: 1000 });
+}, 30_000);
+
+for (const [size, lateMs] of [[8 << 20, 0], [8 << 20, 1500], [3, 1500]] as const) test(`a client that writes ${size} bytes and closes at once: the guest still receives every byte${lateMs ? ', also when the edge took its time to answer' : ''}`, async () => {
+  const body = pattern(size);
   const { g, got } = sinkGuest(1000);
-  const e = edge(g.port);
+  const e = edge(g.port, { opening: () => Bun.sleep(lateMs) });
   const publicPort = await freePort();
   const ing = ingress([{ sbxId: 'sbx_a', port: 5432, publicPort }], `ws://127.0.0.1:${e.port}/`);
   await ing.refresh();
@@ -472,6 +548,75 @@ test('an upload that is cut off reaches the guest as a reset; only one the playe
     exposureRemoved: { queued: true, guest: 'ECONNRESET', player: 'ECONNRESET' },
   });
 }, 20_000);
+
+test('while the edge does not answer: a player that leaves is forgotten; what another has said is charged, and when it cannot be delivered that player sees a reset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-ingress-')), { certPem: ca } = await loadOrMakeIdentity(dir);
+  let dials = 0;
+  const silent = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { open() { dials++; }, close() { dials--; }, data() {} } });
+  const budget = createWsBudget({ maxBytes: 1 << 20, maxPerSandboxBytes: 5 }), held = () => budget.diagnostics().heldBytes, failed = edgeLegDiagnostics().tlsFailed;
+  const publicPort = await freePort();
+  const ing = createTcpIngress({
+    hostname: '127.0.0.1', budget, log: () => {},
+    listBindings: async () => [{ sbxId: 'sbx_a', port: 25565, publicPort }],
+    resolve: async (sbxId) => ({ ok: true, url: `wss://127.0.0.1:${silent.port}/`, tls: { ca, serverName: CP_TLS_NAME }, headers: {}, sbxId, orgId: 'org_t', userId: null, internalOrg: false }),
+  });
+  cleanups.push(() => silent.stop(true), () => ing.stop(), () => rmSync(dir, { recursive: true }));
+  await ing.refresh();
+  const player = async (says: string, leaves = false) => {
+    const me = { end: '' };
+    await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+      open(s) { s.write(says); if (leaves) s.end(); }, data() {}, close(_s, e: any) { me.end = e ? e.code : 'normal end'; },
+    } });
+    return me;
+  };
+  const quiet = await player(''), said = await player('abc');
+  await until('what the second player said is charged', () => held() === 3);
+  const tooMuch = await player('abc');
+  await player('', true);
+  await until('the third and the fourth are gone', () => ing.stats().connections === 2 && dials === 2);
+  expect([quiet.end, said.end, tooMuch.end, held()]).toEqual(['', '', 'ECONNRESET', 3]);
+  silent.stop(true);
+  await until('both others see an end', () => !!quiet.end && !!said.end);
+  expect([quiet.end, said.end, ing.stats().connections, held()]).toEqual(['normal end', 'ECONNRESET', 0, 0]);
+  expect(edgeLegDiagnostics().tlsFailed - failed).toBe(2);   // only the dials that the edge itself has ended
+}, 20_000);
+
+test('a player that has sent a lot and is reset while the edge does not answer: nothing of it stays charged', async () => {
+  const silent = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } }), publicPort = await freePort();
+  const budget = createWsBudget({ maxBytes: 1 << 30, maxPerSandboxBytes: 1 << 30 }), charged: number[] = [];
+  const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${silent.port}/`, undefined, undefined, undefined, { budget: { ...budget, take(key, bytes) { charged.push(bytes); return budget.take(key, bytes); } } });
+  cleanups.push(() => silent.stop(true));
+  await ing.refresh();
+  const block = new Uint8Array(1 << 20), pour = (s: Socket<any>) => { while (s.write(block) > 0); };
+  const player = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { open: pour, drain: pour, data() {} } });
+  await until('some of it is charged', () => charged.length === 1);
+  await Bun.sleep(100);   // more has come since
+  player.terminate();
+  await until('it is gone', () => ing.stats().connections === 0);
+  expect([charged.length > 1, budget.diagnostics().heldBytes]).toEqual([true, 0]);   // Bun reads what is left although the socket is paused
+});
+
+test('an edge that has answered and reads nothing: the control plane goes on holding the player back', async () => {
+  const deaf = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data(s, b) {
+    s.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(/sec-websocket-key: (\S+)/i.exec(b.toString())![1]!)}\r\n\r\n`);
+    s.pause();
+  } } });
+  const budget = createWsBudget({ maxBytes: 1 << 30, maxPerSandboxBytes: 1 << 30 }), publicPort = await freePort();
+  const ing = createTcpIngress({
+    hostname: '127.0.0.1', budget, log: () => {},
+    listBindings: async () => [{ sbxId: 'sbx_a', port: 25565, publicPort }],
+    resolve: async (sbxId) => ({ ok: true, url: `ws://127.0.0.1:${deaf.port}/`, headers: {}, sbxId, orgId: 'org_t', userId: null, internalOrg: false }),
+  });
+  const block = new Uint8Array(1 << 20), pour = (s: Socket<any>) => { while (s.write(block) > 0); };
+  cleanups.push(() => deaf.stop(true), () => ing.stop());
+  await ing.refresh();
+  const player = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: { open: pour, drain: pour, data() {} } });
+  cleanups.push(() => player.terminate());
+  await Bun.sleep(2000);
+  const { heldBytes } = budget.diagnostics();
+  expect(heldBytes).toBeGreaterThan(1 << 20);
+  expect(heldBytes).toBeLessThan(4 << 20);
+});
 
 // The kernel tells a reset once, to whoever comes first: to close(), or to our write of what the guest says.
 test.skipIf(process.platform !== 'linux')('a player that is reset while its guest talks is a reset for the guest too. One that has finished and closed is not, also if it was still told something', async () => {
@@ -739,18 +884,22 @@ test('a client that still sends when the guest has answered and closed gets the 
   expect(seen.map(({ heard, end }) => [heard.byteLength, Bun.hash(heard) === Bun.hash(answer), end])).toEqual([[4 << 20, true, 'normal end'], [4 << 20, true, 'reset']]);
 }, 20_000);
 
-test('the answer of the edge, the words of the guest and its end arrive together, and the client has already sent something', async () => {
-  if (process.platform === 'linux') lateTable(500);   // what the kernel says is not needed to see that a client uploads
-  const cases = [];
-  // As much as the guest has said can be an answer to it, and 10 KiB in any case.
-  for (const [says, size, end] of [['welcome', 10, 'normal end'], ['welcome', 10 << 10, 'normal end'], ['welcome', (10 << 10) + 1, 'reset'], ['welcome', 1 << 20, 'reset'], [PAGE, 20 << 10, 'normal end'], [PAGE, (20 << 10) + 1, 'reset'], ['', 10, 'reset']] as const) {
-    const publicPort = await freePort();
-    await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(Buffer.from(says), 200).url).refresh();
-    cases.push({ publicPort, says, size, end });
-  }
-  const seen = await Promise.all(cases.map(async ({ publicPort, says, size }) => { const { heard, end } = await uploads(publicPort, size); return [new TextDecoder().decode(heard) === says, end]; }));
-  expect(seen).toEqual(cases.map(({ end }) => [true, end]));
-}, 20_000);
+for (const [when, after] of [['', 200], [' that was read before that', 1_200]] as const) {
+  test(`the answer of the edge, the words of the guest and its end arrive together, and the client has already sent something${when}`, async () => {
+    if (process.platform === 'linux') lateTable(500);   // what the kernel says is not needed to see that a client uploads
+    const budget = createWsBudget({ maxBytes: 1 << 30, maxPerSandboxBytes: 1 << 30 }), lots = pattern(1 << 20), cases = [];
+    // As much as the guest has said can be an answer to it, and 10 KiB in any case. Of `lots` most still wait in the control plane then.
+    for (const [says, size, end] of [['welcome', 10, 'normal end'], ['welcome', 10 << 10, 'normal end'], ['welcome', (10 << 10) + 1, 'reset'], ['welcome', 1 << 20, 'reset'], [PAGE, 20 << 10, 'normal end'], [PAGE, (20 << 10) + 1, 'reset'], ['', 10, 'reset'], [lots, 10, 'normal end']] as const) {
+      const words = Buffer.from(says as string), publicPort = await freePort();
+      await ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], abruptEdge(words, after).url, undefined, undefined, undefined, { budget }).refresh();
+      slowLinkSendBuffer(publicPort);
+      cases.push({ publicPort, words, size, end });
+    }
+    const seen = await Promise.all(cases.map(async ({ publicPort, words, size }) => { const { heard, end } = await uploads(publicPort, size); return [Bun.hash(heard) === Bun.hash(words), end]; }));
+    expect(seen).toEqual(cases.map(({ end }) => [true, end]));
+    expect(budget.diagnostics().heldBytes).toBe(0);
+  }, 20_000);
+}
 
 for (const [who, uploading, end] of [['', false, 'normal end'], [' in the middle of an upload', true, 'reset']] as const) {
   test(`a client that ends its side${who} when its guest has closed still gets all that the guest had sent, and a ${end}`, async () => {

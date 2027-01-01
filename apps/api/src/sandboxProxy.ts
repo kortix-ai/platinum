@@ -1719,7 +1719,7 @@ const edgeLegOpts = (data: SandboxProxyWSData) => ({
   budget: cpWsBudget, sandboxKey: data.sbxId, relayClose: (code: number, reason: string) => relayedClose(code, reason),
   log: (l: string) => console.log(l.replace('[edge-ws]', `[sbx-proxy-ws] ${data.sbxId}:`)),
 });
-const edgeLegLimits = () => ({ maxMessageBytes: SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES });
+const edgeLegLimits = () => ({ maxMessageBytes: SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES, answerMs: PROXY_RESPONSE_HEAD_TIMEOUT_S * 1000 });
 
 /**
  * Dial the edge BEFORE the browser's 101 (server.ts), as the edge dials its

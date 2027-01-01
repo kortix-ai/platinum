@@ -8,7 +8,7 @@
 /* ── types ────────────────────────────────────────────────────────────────── */
 
 export type AppSource =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token?: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   /** An uploaded folder served as it is, with no VM: there is nowhere to run a release command. */
@@ -36,7 +36,7 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
-  port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  port: number; healthPath?: string | null; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
   /** How many VMs it is to run on, each of that size. */
   replicas?: number;
   /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
@@ -61,6 +61,8 @@ export type App = {
   release_cmd?: string[] | null;
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
+  /** Run in the app to see whether it is well, in place of `healthPath`. null: none. With neither it is well while its program runs. An API that cannot set it leaves it out. */
+  health_cmd?: string[] | null;
   /** Its ports beside `port`, by name, at most one, and the address of each. An API that cannot set one leaves them out. */
   ports?: Record<string, number>; port_urls?: Record<string, string>;
   /** The VMs that serve it now. `detail`: why one is unhealthy, which can be what the app printed. An older API leaves either out. */
@@ -413,7 +415,17 @@ export function cmdWords(line: string): string[] | null {
   if (!text) return null;
   return words.length <= 64 && !words[0].includes('=') && words.every((w) => PLAIN_WORD.test(w)) ? words : ['sh', '-c', text];
 }
-export const cmdProblem = (what: string, line: string): string | null => (line.trim().length > 4096 ? `Keep the ${what} command under 4,096 characters.` : null);
+/** What says that the app is well, in a word or two, and what is wrong when it does not. */
+export function healthOf(a: Pick<App, 'port' | 'healthPath' | 'health_cmd'>): { by: 'cmd' | 'program' | 'http'; ask: string; fails: string } {
+  if (a.health_cmd?.length) return { by: 'cmd', ask: cmdLine(a.health_cmd), fails: 'does not exit 0.' };
+  if (a.healthPath === null) return { by: 'program', ask: 'Its program runs', fails: 'The program ended. It is started again, with longer waits in between.' };
+  return { by: 'http', ask: `:${a.port}${a.healthPath || '/'}`, fails: 'does not answer 2xx or 3xx.' };
+}
+/** What the API refuses in a command that is sent: an argument over 4,096 characters, and over 16 KiB in all. */
+export function cmdProblem(what: string, cmd?: string[] | null): string | null {
+  if (cmd?.some((w) => w.length > 4096)) return `Keep ${cmd[0] === 'sh' && cmd[1] === '-c' ? '' : 'each word of '}the ${what} command under 4,096 characters.`;
+  return new TextEncoder().encode(cmd?.join('')).length > 16 * 1024 ? `Keep the ${what} command under 16 KiB in all.` : null;
+}
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
 export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
 
@@ -534,6 +546,14 @@ export function imageProblem(image: string): string | null {
   const tag = v.split('/').pop()!.split(':')[1];
   if (!tag) return 'Add a version, like :1.2.3.';
   return tag === 'latest' ? 'Use a fixed version instead of :latest, so every deploy runs the same image.' : null;
+}
+
+/** The repository an image is in, written the one way all its spellings share, as the API compares them. */
+export function imageRepository(image: string): string {
+  const name = image.trim().replace(/@.*$/, '').replace(/:[^/:]*$/, ''), slash = name.indexOf('/'), first = name.slice(0, Math.max(slash, 0));
+  const own = /[.:]|^localhost$/i.test(first), path = own ? name.slice(slash + 1) : name;
+  const registry = own ? first.toLowerCase().replace(/^index\.docker\.io$/, 'docker.io') : 'docker.io';
+  return `${registry}/${registry === 'docker.io' && !path.includes('/') ? 'library/' : ''}${path}`;
 }
 
 /* ── variables ────────────────────────────────────────────────────────────── */

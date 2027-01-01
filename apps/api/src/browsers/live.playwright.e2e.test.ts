@@ -67,7 +67,7 @@ const cp = Bun.serve<any>({
     _test.markFresh();
     await tagCdpSocket(data);
     data.prepared = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: guestPort, pathAndQs: '/', headers: {} },
-      { maxMessageBytes: 64 << 20 }, { log: () => {} });
+      { maxMessageBytes: 64 << 20, answerMs: 10_000 }, { log: () => {} });
     return srv.upgrade(req, { data }) ? undefined : new Response('no upgrade', { status: 400 });
   },
   websocket: {

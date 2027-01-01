@@ -62,13 +62,20 @@ lists the shared commits made since the flip and then the drive's block commits,
    come off are put back as block mounts and the volume answers `busy`.
 5. **Settle and final pass** from the head after the final commits (no merge or intent left), from
    the commit diff.
-6. **Flip**, one transaction: the head is still the one copied, no row holds a device;
+6. **Flip**, one transaction: the head is still the one copied, no row holds a device and no
+   sandbox with a mount of it is coming up (its row is held first, so a start goes before the flip
+   and is seen here, or waits for it and mounts the new type);
    `fs_type = 'sharedfs'`; every live row (parked by a stopped sandbox, held optional) gets the
-   node-share columns, so its next boot mounts the shared volume; each detached sandbox gets a
+   node-share columns, so its next boot mounts the shared volume (one parked in a running sandbox,
+   which had no room for the disk, names no host until that boot); each detached sandbox gets a
    new shared attachment row at the same path, sub path, read-only and `required` flags, with its
    `volume.share.attach`.
 7. **Attach.** If any attach fails, the volume is rolled back at once (§5): a sandbox without its
    drive is worse than a drive not moved.
+
+While a mount is off, a detach of it answers 503 `volume_converting` (retryable): ended there, it
+would come back. Once it is back, the detach also takes it off the journal (`leaveMove`), so no
+later pass of the same move puts it back again.
 
 The writers' pause is step 4 to step 7's answer. During it a write fails (`EPERM`, retried by a
 well-behaved writer); none is silently lost.

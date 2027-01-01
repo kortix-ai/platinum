@@ -13,7 +13,7 @@ import { createWsBudget } from './wsBudget';
 
 const DAY = 86400_000;
 const tmp = () => mkdtempSync(join(tmpdir(), 'pt-cptls-'));
-const LIMITS = { maxMessageBytes: 1024 * 1024 };
+const LIMITS = { maxMessageBytes: 1024 * 1024, answerMs: 10_000 };
 
 test('a new key (0600) and a self-signed CA:TRUE certificate for the one name, which openssl verifies', () => {
   const dir = tmp();
