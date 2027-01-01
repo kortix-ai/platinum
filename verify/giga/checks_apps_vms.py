@@ -73,7 +73,7 @@ def _apart(ctx, app, room, when):
     free = sorted((room & _with_room(ctx) & alike) - set(on))
     if not free:
         raise Skip(f"{when} its {len(on)} VMs were on {len(used)} host(s), and no other surely had room for one")
-    # One that did not come up where it was sent was made once more, where any sandbox goes.
+    # In place of one of a live app that did not come up, the next try goes where any sandbox does.
     failed = _sql(ctx, "SELECT s.host_id, regexp_replace(left(COALESCE(s.error_message, 'no word why'), 160), '[|[:space:]]+', ' ', 'g') "
                        "FROM apps a JOIN sandboxes s ON s.org_id = a.org_id AND s.created_at >= a.created_at "
                        f"WHERE a.id = '{app}' AND s.metadata->>'platinum_app_id' = a.id AND s.started_at IS NULL AND s.deleted_at IS NOT NULL")

@@ -34,7 +34,7 @@
 //
 // Who holds more than one of these takes them in this order: the app's lock,
 // its row, a release's row, app_vms.
-import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt, ne, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -330,18 +330,25 @@ export const orphansOf = (d: string) => sql`${appVms.deploymentId} <> ${d}
 export const drainsOf = (d: string) => sql`${appVms.state} = 'draining' AND (${appVms.deploymentId} = ${d} OR (${orphansOf(d)}))`;
 
 /**
- * What the VM made for row `v` of release `d` is kept apart from: the release's others. It goes to the host with the
- * fewest of them, one with none if that has room (scheduler.ts KEPT APART). Only this release's: another's are deleted
- * once this one serves, and until then would take the free hosts away from it, so that two of its own share one. Those
- * that drain do not count either.
+ * What the VM made for row `v` of release `d`, one of the `of` that it has, is kept apart from: the release's others. It
+ * goes to the host with the fewest of them, one with none if that has room (scheduler.ts KEPT APART). Only this release's:
+ * another's are deleted once this one serves, and until then would take the free hosts away from it, so that two of its
+ * own share one. Those that drain do not count either.
  *
- * Undefined: it goes where any sandbox would. So does an app's only VM, and one in place of a VM that did not come up
- * (worker.ts again, which marks the row): that may have been for its host, as one that cannot fetch the image. So does
- * the last of the `maxTries` a row has, for the same reason.
+ * Undefined: it goes where any sandbox would, which is to the host that has the image. So does the only VM of a release.
+ * And so does one where a host may be there that cannot start it, as one that cannot fetch the image:
+ * - of a release on its way, if one since the live release failed as it started its VMs: that one may have met such a
+ *   host, and this one would again. Deploying again is then what it was without any of this, until a release is live;
+ * - of the live release, in place of a VM that did not come up (worker.ts again marks the row), and at the last of the
+ *   `maxTries` a row has.
  */
-export function keptApart(app: AppRow, d: DeploymentRow, v: VmRow, maxTries: number): KeepApart | undefined {
-  // The rows decide for a live app that was given its second VM since `app` was read.
-  if (!(v.perVm || replicasOf(app, d) > 1) || v.health === 'unhealthy' || v.restarts >= maxTries - 1) return undefined;
+export async function keptApart(app: AppRow, d: DeploymentRow, v: VmRow, of: number, maxTries: number): Promise<KeepApart | undefined> {
+  if (of < 2 || v.health === 'unhealthy' || v.restarts >= maxTries - 1) return undefined;
+  if (d.status !== 'live') {
+    const [failed] = await db.select({ id: appDeployments.id }).from(appDeployments).where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'failed'),
+      gt(appDeployments.seq, app.currentSeq ?? 0), lt(appDeployments.seq, d.seq), sql`${appDeployments.error}->>'code' = 'boot_failed'`)).limit(1);
+    if (failed) return undefined;
+  }
   return { group: d.id, hosts: sql`SELECT s.host_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE v.deployment_id = ${d.id} AND v.state <> 'draining'` };
 }
 

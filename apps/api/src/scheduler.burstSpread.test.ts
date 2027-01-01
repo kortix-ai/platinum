@@ -259,6 +259,16 @@ describe('creates kept apart from each other', () => {
     expect((await run(1, ['a', 'b', 'c', 'd'].map(group))).filter((h) => h === null)).toHaveLength(1);  // one host each, and no more
     expect((await run(1000, Array.from({ length: 4 }, () => newBurstSpread()))).filter((h) => h === null)).toHaveLength(3);
   });
+
+  test('where no host is a candidate it asks no more than any create that spreads', async () => {
+    const asked = async (spread: BurstSpread) => {
+      const fleet = new FakeFleet(3, built(0));
+      expect(await reserveHost({ ...REQ, pool: 'fast', ...spreadOn(spread) }, fleet)).toBeNull();
+      settleBurstSpread(spread, null);
+      return fleet.sent.length;
+    };
+    expect(await asked(group('a'))).toBe(await asked(newBurstSpread()));
+  });
 });
 
 describe('pickSpread ranks as allocationStatement does', () => {

@@ -2420,6 +2420,8 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
   for (const pool of poolTiers(req)) {
     const sentAt = performance.now();
     const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool, spread.apart)) as any[]).map(spreadCandidate);
+    // No host of this tier can take it, so the ordinary statement has none to place it on either.
+    if (!left.length) continue;
     while (left.length) {
       // From the pick to its note nothing awaits, so no other pick of this process runs in between.
       const pick = pickSpread(left, uncommittedSpawns(sentAt), spread.apart ? uncommittedSpawns(sentAt, undefined, spread.apart.group) : undefined)!;
