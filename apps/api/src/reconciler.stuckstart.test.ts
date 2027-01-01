@@ -84,6 +84,6 @@ test('host-unreachable backstop: fail-closed unless host_fresh AND cmd_settled',
   expect(/host_fresh\s*!==\s*true\s*\|\|\s*row\.cmd_settled\s*!==\s*true\)\s*continue/.test(block),
     'must continue (fail-closed) unless host_fresh && cmd_settled').toBe(true);
   // A stuck stopping with a fresh host re-drives the stop (host-agent force-kills a wedged guest).
-  expect(/state === 'stopping'[\s\S]*op: 'sandbox\.stop'/.test(block),
+  expect(/state === 'stopping'[\s\S]*redriveStop\(/.test(block) && /const redriveStop = [\s\S]{0,200}op: 'sandbox\.stop'/.test(seg),
     'stopping + host-fresh re-enqueues sandbox.stop').toBe(true);
 });

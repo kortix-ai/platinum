@@ -270,7 +270,10 @@ dbTest('a boot written off frees its GPU once its host says it failed, or once t
 
 /** What the reconciler reads of a start claim older than its grace with no boot command yet. */
 const staleRow = async (id: string) => ({ id, state: 'starting', cmd_op: 'sandbox.stop', cmd_status: 'done', claim_fresh: false,
-  claim: (await pg`SELECT extract(epoch from lifecycle_claimed_at)::text AS claim FROM sandboxes WHERE id = ${id}`)[0]!.claim });
+  ...(await pg`SELECT host_id, extract(epoch from lifecycle_claimed_at)::text AS claim,
+                      (SELECT c.id FROM host_commands c WHERE c.sandbox_id = s.id AND op IN ('sandbox.stop', 'sandbox.start', 'sandbox.resize_boot')
+                        ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS cmd_id
+                 FROM sandboxes s WHERE s.id = ${id}`)[0] as { host_id: string; claim: string; cmd_id?: string } });
 const revert = async (id: string) => revertStaleStartWithoutCommand(await staleRow(id));
 const held = () => orgGpusHeld(db, ORG);
 
