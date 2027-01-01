@@ -49,6 +49,35 @@ func TestSQLiteSame(t *testing.T) {
 	}
 }
 
+func TestSQLiteOpens(t *testing.T) {
+	f := func(name string, cut int) SQLiteFile {
+		b, err := os.ReadFile("testdata/sqlite/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &BytesFile{Data: b[:len(b)-cut]}
+	}
+	for _, tc := range []struct {
+		name string
+		f    SQLiteFiles
+		want bool
+	}{
+		{"a database", SQLiteFiles{DB: f("wal-ckpt.db", 0)}, true},
+		{"with a log", SQLiteFiles{DB: f("wal.db", 0), WAL: f("wal.db-wal", 0)}, true},
+		{"with a hot journal", SQLiteFiles{DB: f("rb.db", 0), Journal: f("rb.db-journal", 0)}, true},
+		{"no database file", SQLiteFiles{WAL: f("wal.db-wal", 0)}, false},
+		{"an empty one", SQLiteFiles{DB: &BytesFile{}}, false},
+		{"an empty one and a log", SQLiteFiles{DB: &BytesFile{}, WAL: f("wal.db-wal", 0)}, false},
+		{"without its last page", SQLiteFiles{DB: f("wal-ckpt.db", 1024)}, false},
+		{"cut inside a page", SQLiteFiles{DB: f("wal-ckpt.db", 100)}, false},
+		{"another kind of file", SQLiteFiles{DB: &BytesFile{Data: make([]byte, 4096)}}, false},
+	} {
+		if got, err := SQLiteOpens(tc.f); err != nil || got != tc.want {
+			t.Errorf("%s: SQLiteOpens = %v, %v, want %v", tc.name, got, err, tc.want)
+		}
+	}
+}
+
 // A version's committed image is what a connection's checkpoint or rollback
 // leaves in the database file, byte for byte, and Alone only when the
 // sidecars add nothing.

@@ -157,6 +157,32 @@ func SQLiteSame(a, b SQLiteFiles) (bool, error) {
 	return true, nil
 }
 
+// SQLiteOpens reports whether the files read as one whole database: a database
+// file with something in it, and every page that its first one or its log counts.
+func SQLiteOpens(f SQLiteFiles) (bool, error) {
+	if f.DB == nil || f.DB.Size() == 0 {
+		return false, nil // SQLite does not read a log without it
+	}
+	v, err := sqliteView(f)
+	if errors.Is(err, ErrNotSQLite) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	for pg := f.DB.Size()/int64(v.pageSize) + 1; pg <= v.nPages; pg++ {
+		if _, ok := v.over[uint32(pg)]; !ok && (pg-1)*int64(v.pageSize) != sqliteLockByte {
+			return false, nil
+		}
+	}
+	p := make([]byte, v.pageSize)
+	if err := v.page(1, p); err != nil {
+		return false, err
+	}
+	// The count in the header holds only when its writer counted itself there.
+	pages := int64(binary.BigEndian.Uint32(p[28:32]))
+	return string(p[:16]) == sqliteMagic && (!bytes.Equal(p[24:28], p[92:96]) || pages <= v.nPages), nil
+}
+
 // SQLiteImage is a database's committed content as one self-contained
 // database file: its WAL's committed frames applied, or its hot journal
 // rolled back, cut to the size that left it. It is what a connection's full
@@ -313,6 +339,9 @@ func sqliteView(f SQLiteFiles) (*sqlView, error) {
 // maxSQLitePages is SQLite's own largest page count (SQLITE_MAX_PAGE_COUNT
 // since 3.45; smaller before). It keeps every page number a uint32.
 const maxSQLitePages = 0xfffffffe
+
+// sqliteLockByte is the offset of the page that SQLite never writes.
+const sqliteLockByte = 1 << 30
 
 // pagesInFiles is the most pages f's files can hold between them: each
 // member's size in pages, plus the lock-byte page.
