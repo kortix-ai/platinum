@@ -1599,8 +1599,8 @@ function statNum(stats: unknown, k: string): number {
  * a merged one too: against the origin's base they are the side's changes again.
  * The copies removed before a commit held them come from the own commits alone:
  * a merge has taken the others from head, and a restore may have brought them back.
- * The names of thousands of commits are not read under the lock: the statement
- * stops at a few times what one job may name, and says "/" from there on.
+ * The names of thousands of commits are not sent over under the lock: past a few
+ * times what one job may name, the statement says "/".
  */
 export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord[]): Promise<Map<string, OwnCommits>> {
   const out = new Map<string, OwnCommits>();
