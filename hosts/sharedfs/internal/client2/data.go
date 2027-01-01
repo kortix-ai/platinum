@@ -127,10 +127,13 @@ type fileData struct {
 	path     string
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
 	// onto the newer version on ESTALE, so concurrent appenders never lose lines.
-	// Other dirty data has its place in the file, so the two are never pending
-	// together (ready; turning: one kind is being published, all writers wait).
+	// Other dirty data has its place in the file. The two are pending together
+	// only where neither depends on the other, and the appended bytes are in tail
+	// then, not in the cache file (together.go; turning: what does not go together
+	// with a write to come is being published, all writers wait).
 	appendOnly bool
 	appendBuf  []byte
+	tail       []byte
 	turning    bool
 	dropped    bool // removed from c.files with its cache file: never use, look it up again
 	// an append publish whose response never came (timeout): it may have
@@ -279,7 +282,7 @@ func (c *Client) liveFD(ino uint64, fd *fileData, prep func(*fileData) syscall.E
 	}
 }
 
-func (fd *fileData) isDirty() bool { return len(fd.dirty) > 0 || fd.sizeDirty || fd.doubt != nil }
+func (fd *fileData) isDirty() bool { return fd.placed() || len(fd.tail) > 0 }
 
 // addOpen and dropOpen count an open of the file (fd.mu held), and keep
 // the mount's set of open files (lockScope).
@@ -385,7 +388,7 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 	fd.mu.Lock()
 	switch {
 	case fd.have && fd.isDirty():
-		in.Size = fd.size
+		in.Size = fd.length()
 		if fd.mtime > 0 {
 			in.Mtime = fd.mtime
 			if fd.mtime > in.Ctime { // a write changes the ctime too
@@ -477,12 +480,12 @@ func (fd *fileData) ensureCurrent() error {
 		t = r.Inode
 	}
 	if t == nil || (fd.have && t.Ver <= fd.ver) {
-		if fd.have && !fd.shasKnown && !fd.isDirty() {
+		if fd.have && !fd.shasKnown && !fd.placed() {
 			return fd.ensureShas()
 		}
 		return nil
 	}
-	if fd.have && fd.isDirty() {
+	if fd.have && fd.placed() {
 		fd.c.vlogf("ino %d: remote ver %d while dirty on ver %d (local publish will win)", fd.ino, t.Ver, fd.ver)
 		fd.observe(t) // unless ours was done before it, and we hear of that late
 		return nil
@@ -500,16 +503,25 @@ func (fd *fileData) ensureCurrent() error {
 // up. All that says what is unsaved goes together: a part of it that stays, like
 // an upload made ahead or a length asked for, gets into a later save. fd.mu held.
 func (fd *fileData) nothingUnsaved() {
+	fd.tail = nil
+	fd.nothingPlaced()
+}
+
+// nothingPlaced is the same, but for the appended bytes that are not in the cache
+// file (together.go).
+func (fd *fileData) nothingPlaced() {
 	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
 	fd.unfilled, fd.wlast, fd.pre = nil, nil, nil
 	fd.sizeDirty, fd.cut, fd.grown, fd.fullNext = false, 0, 0, false
 	fd.appendOnly, fd.appendBuf = false, nil
-	fd.locked, fd.mtime = nil, 0
+	if fd.locked = nil; len(fd.tail) == 0 {
+		fd.mtime = 0
+	}
 }
 
-// adopt makes the file version in, with nothing unsaved. fd.mu held.
+// adopt makes the file version in, with nothing unsaved in it. fd.mu held.
 func (fd *fileData) adopt(in *wire2.Inode) error {
-	fd.nothingUnsaved()
+	fd.nothingPlaced()
 	fd.known = nil
 	if fd.f == nil && !fd.onDisk && in.Size > 0 && in.Size <= wire2.InlineMax {
 		fd.smallRead = true // its bytes never touch the local disk (memfile.go)
@@ -805,7 +817,7 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 			}
 		}
 		if off >= fd.size {
-			return 0, nil
+			return fd.readTail(dest, off, 0), nil
 		}
 		end = off + int64(len(dest))
 		if end > fd.size {
@@ -889,6 +901,9 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 		err = nil
 	}
 	fd.lastEnd = end
+	if err == nil && int64(n) == fd.size-off {
+		n = fd.readTail(dest, off, n)
+	}
 	return n, err
 }
 
@@ -901,12 +916,14 @@ func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
 	w := fd.c.writeLock(h)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(false, false, w); errno != 0 {
-		return 0, errno
-	}
-	if !fd.isDirty() || !fd.have {
-		if err := fd.ensureCurrent(); err != nil {
-			return 0, err
+	for again := true; again; again = !fd.beside(false, false, off, int64(len(data))) {
+		if errno := fd.ready(false, false, w, off, int64(len(data))); errno != 0 {
+			return 0, errno
+		}
+		if !fd.placed() || !fd.have {
+			if err := fd.ensureCurrent(); err != nil {
+				return 0, err
+			}
 		}
 	}
 	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
@@ -919,18 +936,15 @@ func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
 	return n, err
 }
 
-// ready waits until a write may be made: appends, an O_APPEND one, else one
-// with a place of its own (alone: a truncate), under w. What is pending of the
-// other kind is published first, and so is what does not go together with regard
-// to locks (mixes). An append goes behind whatever other mounts appended
-// meanwhile, bytes with a place do not: pending together, the append had to take
-// a place as well, the end this mount knew, and lay over what another mount had
-// appended there. While that publish runs no writer adds to the file, else it
-// might never end.
+// ready waits until a write may be made: appends, an O_APPEND one of n bytes, else
+// one with a place of its own, [off, off+n) (alone: a truncate), under w. What is
+// pending is published first if the two do not go together, one with a place and
+// one without (beside), or with regard to locks (mixes). While that publish runs
+// no writer adds to the file, else it might never end.
 //
 // Each wait lets other programs at the file, so everything is looked at again
 // after it. When ready returns, fd.mu was held since the last look.
-func (fd *fileData) ready(appends, alone bool, w *writeLock) syscall.Errno {
+func (fd *fileData) ready(appends, alone bool, w *writeLock, off, n int64) syscall.Errno {
 	if fd.pubCond == nil {
 		fd.pubCond = sync.NewCond(&fd.mu)
 	}
@@ -948,11 +962,15 @@ func (fd *fileData) ready(appends, alone bool, w *writeLock) syscall.Errno {
 			fd.pubCond.Wait()
 		case fd.unk != nil && !appends, fd.doubt != nil && (alone || !appends && fd.mixes(w, false)):
 			errno = fd.resolveUnknown()
-		case fd.isDirty() && (fd.appendOnly != appends || !appends && fd.mixes(w, alone)):
+		case fd.tailOut():
+			errno = fd.mergeWait()
+		case fd.isDirty() && (!fd.beside(appends, alone, off, n) || !appends && fd.mixes(w, alone)):
 			fd.turning, turn = true, true
 			errno = fd.publishOne()
 		case len(fd.flights) > 0 && (appends || alone):
 			errno = fd.mergeWait()
+		case fd.isDirty() && fd.appendOnly && !appends:
+			errno = fd.lift()
 		default:
 			return 0
 		}
@@ -967,8 +985,14 @@ func (fd *fileData) ready(appends, alone bool, w *writeLock) syscall.Errno {
 func (fd *fileData) appendWrite(data []byte) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(true, false, nil); errno != 0 {
+	if errno := fd.ready(true, false, nil, 0, int64(len(data))); errno != 0 {
 		return 0, errno
+	}
+	if fd.placed() && !fd.appendOnly {
+		return fd.addTail(data)
+	}
+	if len(fd.tail) > 0 {
+		fd.layTail()
 	}
 	if !fd.isDirty() {
 		// metad places the bytes (OAppend) and the round adopts its
@@ -1116,7 +1140,7 @@ func (fd *fileData) truncateBy(h *handle, n int64) error {
 	}
 	if n > maxFileSize {
 		fd.mu.Lock()
-		grows := n > fd.size
+		grows := n > fd.length()
 		fd.mu.Unlock()
 		if grows {
 			return syscall.EFBIG
@@ -1125,7 +1149,7 @@ func (fd *fileData) truncateBy(h *handle, n int64) error {
 	w := fd.c.writeLock(h)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(false, true, w); errno != 0 {
+	if errno := fd.ready(false, true, w, 0, 0); errno != 0 {
 		return errno
 	}
 	if !fd.isDirty() || !fd.have {
@@ -1278,6 +1302,9 @@ func (fd *fileData) publish() syscall.Errno {
 }
 
 func (fd *fileData) publishOne() syscall.Errno {
+	if len(fd.tail) > 0 && !fd.placed() {
+		fd.layTail()
+	}
 	if fd.appendOnly || fd.pubRunning {
 		if fd.c.serverAppend(fd.ino) {
 			return fd.appendRounds()
@@ -1522,8 +1549,7 @@ func (fd *fileData) keepPending(rest []byte) {
 	}
 }
 
-// publishLocked: publish with fd.mu held: conditional publish + rebase for
-// O_APPEND data, last publish wins otherwise.
+// publishLocked: publish with fd.mu held.
 func (fd *fileData) publishLocked() syscall.Errno {
 	if errno := fd.waitOut(); errno != 0 {
 		return errno
@@ -1531,7 +1557,16 @@ func (fd *fileData) publishLocked() syscall.Errno {
 	if errno := fd.resolveUnknown(); errno != 0 {
 		return errno
 	}
-	if fd.isDirty() && fd.mergeOK() {
+	if len(fd.tail) > 0 {
+		return fd.publishTail()
+	}
+	return fd.publishPlaced()
+}
+
+// publishPlaced publishes what is unsaved in the cache file: conditional publish +
+// rebase for O_APPEND data, last publish wins otherwise. Nothing is out. fd.mu held.
+func (fd *fileData) publishPlaced() syscall.Errno {
+	if fd.placed() && fd.mergeOK() {
 		errno := fd.publishMerge()
 		if errno == syscall.ENOLCK && fd.refused != nil {
 			if errno = fd.dropLocked(); errno == 0 {
@@ -1719,8 +1754,8 @@ func (fd *fileData) rebase(in *wire2.Inode) error {
 	fd.nbase, fd.ver, fd.baseInline = in.NChunks, in.Ver, in.NChunks == 0
 	fd.shas, fd.leaves, fd.shasKnown = shas, leaves, true
 	fd.oldShas, fd.oldLeaves, fd.known = nil, nil, nil
-	if !fd.isDirty() { // its version has all that we asked for, zeros and a length
-		fd.nothingUnsaved()
+	if !fd.placed() { // its version has all that we asked for, zeros and a length
+		fd.nothingPlaced()
 	}
 	cp := *in
 	fd.last = &cp
@@ -1835,6 +1870,7 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 func (fd *fileData) dropGone(r *wire2.Resp) syscall.Errno {
 	fd.c.vlogf("publish ino=%d: gone at metad: %s (unpublished data dropped)", fd.ino, detail(r))
 	fd.gone = true
+	fd.layTail() // who has it open reads them still
 	fd.nothingUnsaved()
 	fd.noDoubt()
 	fd.c.unholdCreate(fd.ino)
@@ -1852,6 +1888,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		return 0
 	}
 	if fd.gone {
+		fd.layTail() // who has it open reads them still
 		fd.nothingUnsaved()
 		if !fd.unheld {
 			fd.c.unholdCreate(fd.ino)

@@ -194,7 +194,7 @@ func (fd *fileData) saved(s *sentSave, r *wire2.Resp) {
 		fd.mixed = true
 		c.notif.content(fd.ino) // the kernel's pages may be older than what others saved since
 	} else {
-		fd.nothingUnsaved()
+		fd.nothingPlaced()
 	}
 	fd.growPresent()
 	if !fd.isDirty() {

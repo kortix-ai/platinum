@@ -278,6 +278,7 @@ type Client struct {
 	noAppendOp      atomic.Bool                       // metad answered OAppend "unknown op": publish O_APPEND data instead
 	noChunkAppend   atomic.Bool                       // metad places appends only in inline files: publish O_APPEND data to a file with chunks
 	noMerge         atomic.Bool                       // metad refused a merge publish (EINVAL): classic publishes only (merge.go)
+	noTails         atomic.Bool                       // metad refused appended bytes in a merge publish (EINVAL): by themselves (together.go)
 	noChunkWait     atomic.Bool                       // tests: never name in-flight chunks in a batch (wait for uploads first)
 	noDelta         atomic.Bool                       // metad answered a delta PUT 400 (it predates them): whole chunks only
 	noCreateData    atomic.Bool                       // metad took no content on a create: create, then publish (ops.go createEntryWith)

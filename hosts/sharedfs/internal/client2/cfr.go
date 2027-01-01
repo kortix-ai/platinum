@@ -32,7 +32,7 @@ func srcSize(fh fs.FileHandle) int64 {
 	case *handle:
 		h.fd.mu.Lock()
 		defer h.fd.mu.Unlock()
-		return h.fd.size
+		return h.fd.length()
 	case fs.FileGetattrer:
 		var a fuse.AttrOut
 		if h.Getattr(context.Background(), &a) == 0 {

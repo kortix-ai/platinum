@@ -16,6 +16,8 @@ package metad
 // each delta chunk is the current chunk (at the length the new size gives
 // it) with the ranges laid over it, stored like any chunk before the commit.
 // There is no base to be stale against, so no retry round trip.
+// Bytes the client appended go along (Tail): behind the current version, as
+// those of an OAppend.
 //
 // The merged chunks are computed before the transaction (premerge, in
 // DoAt) against a snapshot read, so publishes of one file from many hosts
@@ -40,6 +42,7 @@ type mergeKey struct {
 	i   int
 	cur string
 	ln  int64
+	at  int64 // where the appended bytes go that it has a part of; 0: it has none
 }
 
 // mergeMemo: the merged chunk names of one request (shared by its premerge
@@ -96,49 +99,53 @@ type pendKey struct {
 }
 
 // deltaSlices validates a merge publish's entries and cuts Data into each
-// delta entry's bytes. Entries ascending by chunk and inside Size, ranges
-// inside a chunk ascending and disjoint.
-func deltaSlices(r *wire2.Req) ([][]byte, error) {
+// delta entry's bytes, and the appended ones (tail). Entries ascending by chunk
+// and inside Size, ranges inside a chunk ascending and disjoint.
+func deltaSlices(r *wire2.Req) (ds [][]byte, tail []byte, err error) {
 	if r.BaseRoot != "" || r.BaseVer != 0 || len(r.Chunks) > 0 || r.Size < 0 || len(r.Patch) == 0 {
-		return nil, fail(wire2.EINVAL, "merge publish: needs a patch, no base")
+		return nil, nil, fail(wire2.EINVAL, "merge publish: needs a patch, no base")
 	}
+	if r.Tail < 0 || r.Tail > min(appendChunkMax, int64(len(r.Data))) {
+		return nil, nil, fail(wire2.EINVAL, "merge publish: %d appended bytes of %d (max %d)", r.Tail, len(r.Data), appendChunkMax)
+	}
+	data := r.Data[:len(r.Data)-int(r.Tail)]
 	out := make([][]byte, len(r.Patch))
 	off := 0
 	prev := -1
 	for k, e := range r.Patch {
 		if e.I <= prev || e.I >= maxListChunks || int64(e.I)*wire2.ChunkSize >= r.Size {
-			return nil, fail(wire2.EINVAL, "merge publish: chunk %d out of order or past size %d", e.I, r.Size)
+			return nil, nil, fail(wire2.EINVAL, "merge publish: chunk %d out of order or past size %d", e.I, r.Size)
 		}
 		prev = e.I
 		if !e.M {
-			if !validSha(e.S) || len(e.R) > 0 {
-				return nil, fail(wire2.EINVAL, "merge publish: bad whole chunk %d", e.I)
+			if !validSha(e.S) || len(e.R) > 0 || r.Tail > 0 && int64(e.I+1)*wire2.ChunkSize > r.Size {
+				return nil, nil, fail(wire2.EINVAL, "merge publish: bad whole chunk %d", e.I)
 			}
 			continue
 		}
 		if e.S != "" || len(e.R)%2 != 0 {
-			return nil, fail(wire2.EINVAL, "merge publish: bad delta entry %d", e.I)
+			return nil, nil, fail(wire2.EINVAL, "merge publish: bad delta entry %d", e.I)
 		}
 		n := 0
 		last := int64(-1)
 		for j := 0; j < len(e.R); j += 2 {
 			a, b := e.R[j], e.R[j+1]
 			if a <= last || a < 0 || b <= a || b > wire2.ChunkSize || int64(e.I)*wire2.ChunkSize+b > r.Size {
-				return nil, fail(wire2.EINVAL, "merge publish: bad range [%d, %d) in chunk %d", a, b, e.I)
+				return nil, nil, fail(wire2.EINVAL, "merge publish: bad range [%d, %d) in chunk %d", a, b, e.I)
 			}
 			last = b
 			n += int(b - a)
 		}
-		if off+n > len(r.Data) {
-			return nil, fail(wire2.EINVAL, "merge publish: %d data bytes, ranges need more", len(r.Data))
+		if off+n > len(data) {
+			return nil, nil, fail(wire2.EINVAL, "merge publish: %d data bytes, ranges need more", len(data))
 		}
-		out[k] = r.Data[off : off+n]
+		out[k] = data[off : off+n]
 		off += n
 	}
-	if off != len(r.Data) {
-		return nil, fail(wire2.EINVAL, "merge publish: %d data bytes, ranges take %d", len(r.Data), off)
+	if off != len(data) {
+		return nil, nil, fail(wire2.EINVAL, "merge publish: %d data bytes, ranges take %d", len(data), off)
 	}
-	return out, nil
+	return out, r.Data[len(data):], nil
 }
 
 // mergeBytes: cur at length ln with rs laid over from data.
@@ -198,24 +205,26 @@ func (s *Server) runMerges(cs *ChunkStore, org string, jobs []*mergeJob) {
 }
 
 // mergePlan: the list entries of applying merge publish r (ds: its delta
-// bytes) to in at size. Chunks found in the memo are resolved; the others
+// bytes, tail: its appended ones) to in, the size it has then, and where the
+// appended bytes go. Chunks found in the memo are resolved; the others
 // come back as jobs (their entries named once the jobs ran). Also re-cuts
 // the current last chunk when the file grows past it (a short chunk inside
 // a file would read as its old tail), gives the chunks between the current
 // end and the new one that r does not name a zero chunk (never a list
 // hole), and turns an inline version's bytes into chunk 0.
-func (s *Server) mergePlan(c *txc, in *wire2.Inode, size int64, r *wire2.Req, ds [][]byte, mm *mergeMemo) ([]*mergeJob, []clist.Ent, error) {
+func (s *Server) mergePlan(c *txc, in *wire2.Inode, r *wire2.Req, ds [][]byte, tail []byte, mm *mergeMemo) (jobs []*mergeJob, ents []clist.Ent, size, at int64, err error) {
 	cs := int64(wire2.ChunkSize)
+	at = max(in.Size, r.Size)
+	size = at + int64(len(tail))
 	n := nchunks(size)
 	if n > maxListChunks {
-		return nil, nil, fail(wire2.EFBIG, "%d chunks (max %d)", n, maxListChunks)
+		return nil, nil, 0, 0, fail(wire2.EFBIG, "%d chunks (max %d)", n, maxListChunks)
 	}
 	type delta struct {
 		rs   []int64
 		data []byte
 	}
 	want := map[int]delta{} // delta chunks (no ranges: re-cut or zero)
-	var ents []clist.Ent
 	named := map[int]bool{}
 	lo, hi := n, -1
 	for k, e := range r.Patch {
@@ -244,20 +253,29 @@ func (s *Server) mergePlan(c *txc, in *wire2.Inode, size int64, r *wire2.Req, ds
 			}
 		}
 	}
+	for p := at; p < size; { // behind what else the publish has there
+		i := int(p / cs)
+		e := min(int64(i+1)*cs, size)
+		d := want[i]
+		want[i] = delta{append(d.rs[:len(d.rs):len(d.rs)], p-int64(i)*cs, e-int64(i)*cs), append(d.data[:len(d.data):len(d.data)], tail[p-at:e-at]...)}
+		p = e
+	}
 	var cur []string
 	if !inline && in.NChunks > 0 && lo < in.NChunks {
 		l, err := c.listRange(in, lo, hi+1)
 		if err != nil {
-			return nil, nil, fail(wire2.EIO, "merge: list: %v", err)
+			return nil, nil, 0, 0, fail(wire2.EIO, "merge: list: %v", err)
 		}
 		cur = l
 	}
-	var jobs []*mergeJob
 	// zero chunks this plan stored, by length: claimed once a plan, not once
 	// a chunk (a file grown by 1 TiB names one chunk of zeros 262144 times)
 	zeros := map[int64]string{}
 	for i, d := range want {
 		j := &mergeJob{k: mergeKey{i: i, ln: min(cs, size-int64(i)*cs)}, rs: d.rs, data: d.data}
+		if len(tail) > 0 && int64(i) >= at/cs {
+			j.k.at = at
+		}
 		if inline && i == 0 {
 			j.curB = in.Inline
 		} else if i < in.NChunks && i-lo < len(cur) {
@@ -273,10 +291,10 @@ func (s *Server) mergePlan(c *txc, in *wire2.Inode, size int64, r *wire2.Req, ds
 			if !ok {
 				zs, err := c.v.chunks()
 				if err != nil {
-					return nil, nil, fail(wire2.EIO, "merge: zero chunk: %v", err)
+					return nil, nil, 0, 0, fail(wire2.EIO, "merge: zero chunk: %v", err)
 				}
 				if sha, err = s.zeroChunk(zs, j.k.ln); err != nil {
-					return nil, nil, fail(wire2.EIO, "merge: zero chunk: %v", err)
+					return nil, nil, 0, 0, fail(wire2.EIO, "merge: zero chunk: %v", err)
 				}
 				zeros[j.k.ln] = sha
 			}
@@ -287,14 +305,14 @@ func (s *Server) mergePlan(c *txc, in *wire2.Inode, size int64, r *wire2.Req, ds
 		jobs = append(jobs, j)
 		ents = append(ents, clist.Ent{I: i}) // named by its job
 	}
-	return jobs, ents, nil
+	return jobs, ents, size, at, nil
 }
 
 // mergeOne applies merge publish c.req to the current version as a new
 // version (called by publish).
 func (c *txc) mergeOne() (*wire2.Resp, error) {
 	r := c.req
-	ds, err := deltaSlices(r)
+	ds, tail, err := deltaSlices(r)
 	if err != nil {
 		return nil, err
 	}
@@ -313,9 +331,8 @@ func (c *txc) mergeOne() (*wire2.Resp, error) {
 	if m, ok := c.v.merges.Load(r); ok {
 		mm = m.(*mergeMemo)
 	}
-	size := max(in.Size, r.Size)
 	s := c.v.srv
-	jobs, ents, err := s.mergePlan(c, in, size, r, ds, mm)
+	jobs, ents, size, at, err := s.mergePlan(c, in, r, ds, tail, mm)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +379,11 @@ func (c *txc) mergeOne() (*wire2.Resp, error) {
 	in.Writer = c.cid
 	c.putInode(in)
 	c.logEvent(&wire2.Event{Kind: wire2.EvPublish, Ino: in.Ino, Inode: in, Prev: prev})
-	return &wire2.Resp{Inode: in}, nil
+	resp := &wire2.Resp{Inode: in}
+	if len(tail) > 0 {
+		resp.Off = at
+	}
+	return resp, nil
 }
 
 func cmpErr(a, b error) error {
@@ -377,11 +398,12 @@ func cmpErr(a, b error) error {
 // commit slot it holds) does not wait on chunk stores. Best effort: what
 // fails is left to the transaction. A chunk another publish is still
 // merging from the same current chunk is merged on top of that one's
-// result (pendMerge). The returned func ends the request's claims (after
-// its transaction).
+// result (pendMerge). Not one with appended bytes: they go behind the other
+// publish then, so it is merged again there in any case. The returned func
+// ends the request's claims (after its transaction).
 func (v *Volume) premerge(cid, ep string, req *wire2.Req) (*mergeMemo, func()) {
 	mm := newMergeMemo()
-	ds, err := deltaSlices(req)
+	ds, tail, err := deltaSlices(req)
 	if err != nil {
 		return mm, func() {}
 	}
@@ -392,7 +414,7 @@ func (v *Volume) premerge(cid, ep string, req *wire2.Req) (*mergeMemo, func()) {
 		if in == nil || in.Type != "f" {
 			return nil, nil
 		}
-		jobs, _, _ = v.srv.mergePlan(c, in, max(in.Size, req.Size), req, ds, mm)
+		jobs, _, _, _, _ = v.srv.mergePlan(c, in, req, ds, tail, mm)
 		return nil, nil
 	})
 	if len(jobs) == 0 {
@@ -417,7 +439,7 @@ func (v *Volume) premerge(cid, ep string, req *wire2.Req) (*mergeMemo, func()) {
 		}
 		pk := pendKey{req.Ino, j.k.i}
 		e := &pendMerge{root: j.k.cur, ln: j.k.ln, done: make(chan struct{})}
-		if p := v.pend[pk]; p != nil && p.ln == j.k.ln {
+		if p := v.pend[pk]; p != nil && p.ln == j.k.ln && j.k.at == 0 {
 			if r := p.result(); p.root == j.k.cur || (r != "" && r == j.k.cur) {
 				j.after, e.root = p, p.root
 			}

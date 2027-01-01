@@ -503,8 +503,10 @@ func (fd *fileData) dropLocked() syscall.Errno {
 		c.logf("publish ino=%d: rebase: %v", fd.ino, err)
 		return syscall.EIO
 	}
-	if !fd.isDirty() {
-		fd.mixed, fd.mtime = false, 0
+	if !fd.placed() {
+		if fd.mixed = false; len(fd.tail) == 0 {
+			fd.mtime = 0
+		}
 		if kn := c.knode(fd.ino); kn != nil {
 			kn.pageVer.Store(0)
 		}

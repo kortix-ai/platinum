@@ -31,15 +31,16 @@ package client2
 //     holds mergeKick dirty chunks, a batch of the chunks not written for
 //     mergeCold, so a close finds little left and no publish is huge.
 //
-// Files under this mount's lease, O_APPEND data, truncating rewrites and small
-// (inline) files keep the classic publish (with every unfilled chunk filled
-// first). An older metad refuses a merge publish with EINVAL: the mount then
-// uses the classic publish for good.
+// Files under this mount's lease, O_APPEND data by itself (beside other changes:
+// together.go), truncating rewrites and small (inline) files keep the classic
+// publish (with every unfilled chunk filled first). An older metad refuses a merge
+// publish with EINVAL: the mount then uses the classic publish for good.
 
 import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -59,9 +60,14 @@ const (
 // mergeOK: the next publish of fd may be a merge publish. fd.mu held.
 func (fd *fileData) mergeOK() bool {
 	c := fd.c
-	return fd.unk == nil && fd.doubt == nil && !fd.appendOnly && !fd.pubRunning && !fd.sizeDirty && !fd.fullNext && fd.have && fd.ver > 0 &&
-		!fd.baseInline && fd.size > wire2.InlineMax && !fd.gone && !fd.lost && !c.noMerge.Load() &&
-		c.leaseFor(c.parentOf(fd.ino)) == nil
+	return !fd.appendOnly && fd.mergeable(fd.size) && c.leaseFor(c.parentOf(fd.ino)) == nil
+}
+
+// mergeable: metad can lay what is unsaved of fd, which is size long, over the
+// version it has. fd.mu held.
+func (fd *fileData) mergeable(size int64) bool {
+	return fd.unk == nil && fd.doubt == nil && !fd.pubRunning && !fd.sizeDirty && !fd.fullNext && fd.have && fd.ver > 0 &&
+		!fd.baseInline && size > wire2.InlineMax && !fd.gone && !fd.lost && !fd.c.noMerge.Load()
 }
 
 // lazyOK: a partial write into an uncached chunk may skip fetching the rest
@@ -392,16 +398,23 @@ func (fd *fileData) kickMerge() {
 }
 
 // mergeOnce sends one merge publish of (a prefix of) the dirty chunks idx
-// (ascending). Unless hold, fd.mu is released while it is out (whole chunks
-// upload from copies, at most mergeMaxChunks of them). fd.mu held.
+// (ascending). Appended bytes that wait beside them (together.go) go along, and
+// every dirty chunk with them. Unless hold, fd.mu is released while it is out
+// (whole chunks upload from copies, at most mergeMaxChunks of them). fd.mu held.
 func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
-	for len(fd.flights) >= mergeDepth || (hold && len(fd.flights) > 0) {
+	for len(fd.flights) >= mergeDepth || (hold || len(fd.tail) > 0) && len(fd.flights) > 0 {
 		if errno := fd.mergeWait(); errno != 0 {
 			return errno
 		}
 	}
-	if !fd.mergeOK() {
+	tail := fd.tail
+	switch {
+	case len(tail) > 0 && fd.tailOK(fd.size):
+		idx = slices.Sorted(maps.Keys(fd.dirty))
+	case !fd.mergeOK():
 		return 0 // something else is pending since the wait: the caller looks again
+	default:
+		tail = nil
 	}
 	defer track("c:merge_publish").done()
 	t0 := time.Now()
@@ -424,7 +437,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			delete(fd.dirty, i) // past the end (cannot be: no truncating rewrite here)
 			continue
 		}
-		if len(data) >= mergeMaxData || nfull >= mergeMaxChunks {
+		if (len(data) >= mergeMaxData || nfull >= mergeMaxChunks) && len(tail) == 0 {
 			break
 		}
 		if !fd.holes[i] && l == cs && fd.spanFull(i) { // a short last chunk goes as a delta: the file may be longer at metad
@@ -500,7 +513,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		}
 	}
 	fl := &mflight{spans: pub, first: map[int]uint64{}, locked: fd.takeLocked(pub), full: full, grown: fd.grown, snap: snap, t0: t0,
-		req: wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: data}}
+		req: wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: append(data, tail...), Tail: int64(len(tail))}}
 	fd.grown = 0 // asked for once: with the next publish as well it would undo a cut that comes between
 	if fd.wlast == nil {
 		fd.wlast = map[int]wmark{}
@@ -587,6 +600,11 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 			fd.refused = &refusal{r.Inode, fl.req.HeldGen, r.Detail}
 			return errno
 		}
+		if errno == syscall.EINVAL && fl.req.Tail > 0 && !c.noTails.Load() {
+			c.noTails.Store(true)
+			c.logf("publish ino=%d: metad refused a publish with appended bytes (%s): these go by themselves from now on", fd.ino, detail(r))
+			return fd.publishLocked()
+		}
 		if errno == syscall.EINVAL && !c.noMerge.Load() {
 			c.noMerge.Store(true)
 			c.logf("publish ino=%d: metad refused a merge publish (%s): classic publishes from now on", fd.ino, detail(r))
@@ -632,6 +650,16 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 			fd.unfill(i) // written again meanwhile: only the new ranges are ours
 		}
 	}
+	var tail []byte
+	if fl.req.Tail > 0 { // they are where metad says, and ours no more
+		tail, fd.tail = fd.tail, nil
+		for i := int(r.Off / cs); int64(i)*cs < r.Off+fl.req.Tail; i++ {
+			if i < len(fd.present) {
+				fd.present[i] = false
+			}
+			delete(fd.known, i)
+		}
+	}
 	c.stats.publishes.Add(1)
 	c.stats.merges.Add(1)
 	c.stats.publishLat.add(time.Since(fl.t0))
@@ -657,14 +685,17 @@ func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
 	fd.ver, fd.have, fd.nbase = in.Ver, true, in.NChunks
 	lcp := *in
 	fd.last = &lcp
-	if !fd.isDirty() {
+	if !fd.placed() {
 		if in.Size != fd.size {
 			if err := fd.fhFor(in.Size).Truncate(in.Size); err != nil {
 				return syscall.EIO
 			}
 			fd.size = in.Size
 		}
-		fd.nothingUnsaved()
+		if len(tail) > 0 && r.Off+int64(len(tail)) <= fd.size {
+			fd.fhFor(fd.size).WriteAt(tail, r.Off) // so that the piece may be the version's (c1Keep)
+		}
+		fd.nothingPlaced()
 		defer func() {
 			if err := fd.ensureShas(); err != nil { // as a classic publish knows its list
 				c.vlogf("publish ino=%d: list: %v", fd.ino, err)

@@ -290,7 +290,7 @@ func TestAppendsBesideOtherUnsavedChanges(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if do != "append" { // it saved the append before it
+						if do == "truncate" || do == "write" && size < wire2.InlineMax { // it saved the append before it
 							want, last = append(want, last...), nil
 						}
 					}
