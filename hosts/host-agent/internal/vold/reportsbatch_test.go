@@ -28,7 +28,7 @@ func (c *batchCP) BlocksFlushedBatch(ctx context.Context, reports []FlushedRepor
 	defer c.bmu.Unlock()
 	cp := make([]FlushedReport, len(reports))
 	for i, r := range reports {
-		cp[i] = FlushedReport{CommitID: r.CommitID, Shas: slices.Clone(r.Shas)}
+		cp[i] = FlushedReport{CommitID: r.CommitID, Shas: slices.Clone(r.Shas), StoredBytes: r.StoredBytes}
 	}
 	c.batches = append(c.batches, cp)
 	if c.fail != nil {

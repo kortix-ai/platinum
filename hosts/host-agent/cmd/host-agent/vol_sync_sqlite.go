@@ -624,16 +624,12 @@ func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vol
 		return nil, err
 	}
 	var out []vold.AdoptEntry
-	for _, line := range strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n") {
-		f := strings.SplitN(line, "|", 5)
-		a, ok := byAbs[f[len(f)-1]]
-		if len(f) != 5 || !ok {
-			continue // not staged after all: its set stops before it
-		}
-		id := strings.Join(f[:4], "|")
+	ids := volNamedStats(r.Stdout, abs)
+	for _, p := range abs {
+		a, id := byAbs[p], ids[p]
 		size, mtimeMs, ino, ok := volParseStatLine(id)
 		if !ok {
-			continue
+			continue // not staged after all: its set stops before it
 		}
 		if a.id = id; a.vid != ([16]byte{}) {
 			out = append(out, vold.AdoptEntry{Path: a.path, Vid: volimg.VidString(a.vid), Size: size, MtimeMs: mtimeMs, Ino: ino})

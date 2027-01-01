@@ -1089,18 +1089,7 @@ func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volSta
 	if r.ExitCode != 0 {
 		return nil, fmt.Errorf("guest sync prep: exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
 	}
-	want := make(map[string]bool, len(abs))
-	for _, a := range abs {
-		want[a] = true
-	}
-	out := make(map[string]string, len(abs))
-	for _, line := range strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n") {
-		f := strings.SplitN(line, "|", 5)
-		if len(f) != 5 || !want[f[4]] {
-			continue // a path with a newline in it: that file is kept back
-		}
-		out[f[4]] = strings.Join(f[:4], "|")
-	}
+	out := volNamedStats(r.Stdout, abs)
 	if metaDone {
 		for i, it := range items {
 			raw, ok := out[abs[i]]
@@ -1118,6 +1107,24 @@ func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volSta
 		}
 	}
 	return out, nil
+}
+
+// volNamedStats reads what stat -c '%s|%i|%F|%y|%n' says of names, in their
+// order: the line of each, without its name. One that is not there has none. A
+// name can hold a line break, and one that is no text comes back as the guest
+// got it (JSON).
+func volNamedStats(out string, names []string) map[string]string {
+	lines := make(map[string]string, len(names))
+	for _, name := range names {
+		f := strings.SplitN(out, "|", 5)
+		if len(f) != 5 {
+			break
+		}
+		if rest, ok := strings.CutPrefix(f[4], string([]rune(name))+"\n"); ok {
+			lines[name], out = strings.Join(f[:4], "|"), rest
+		}
+	}
+	return lines
 }
 
 // volTouchTimes renders an mtime for touch -d: with nanoseconds, and whole

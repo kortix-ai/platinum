@@ -38,7 +38,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -78,16 +77,10 @@ func chLogHasPrefaultDone(jailDir string) bool {
 	return err == nil && strings.Contains(string(data), "UFFD handler: prefault done")
 }
 
-// uffdPrefaultPending: ondemand session, prefault not confirmed yet.
-func uffdPrefaultPending(jailDir string) bool {
-	return hasUFFDRestoreMarker(jailDir) && !chLogHasPrefaultDone(jailDir)
-}
-
 // chKillPrefaultWaitMax bounds the operator knob. sandbox.delete's visibility
-// timeout is 120 s (apps/api/src/hostCommandPolicy.ts) and killCHAndWait can
-// already spend 2 s TERM grace + 60 s reap + 10 s flock poll after this, plus
-// the 5 s pause call: 45 + 5 + 72 = 122 s is the worst case at the cap and
-// 107 s at the default.
+// timeout is 120 s (apps/api/src/hostCommandPolicy.ts) and endVM can spend 2 s
+// TERM grace + 60 s after this, plus the 5 s pause call: 45 + 5 + 62 = 112 s is
+// the worst case at the cap and 97 s at the default.
 const chKillPrefaultWaitMax = 45 * time.Second
 
 // chKillPrefaultWait is how long a kill waits for the prefault.
@@ -188,46 +181,9 @@ func awaitUFFDPrefaultBeforeKill(jailDir string, alive func() bool) prefaultKill
 			return prefaultNotRunning
 		}
 		if time.Since(t0) >= budget {
-			log.Printf("[host-agent] ch-kill %s: UFFD prefault NOT finished after %s; killing anyway. If this process wedges (threads in exit_mm, uffd-handler in userfaultfd_release), killCHAndWait reports it as a survivor and only a reboot clears it", jailDir, budget)
+			log.Printf("[host-agent] ch-kill %s: UFFD prefault NOT finished after %s; killing anyway. If this process wedges (threads in exit_mm, uffd-handler in userfaultfd_release), it is reported as a stuck exit and only a reboot clears it", jailDir, budget)
 			return prefaultTimedOut
 		}
 		time.Sleep(chKillPrefaultPoll)
 	}
-}
-
-// chPidAlive: the process exists and is not exiting, from kill(0) and
-// /proc/<pid>/stat only (procread.go). Never reads cmdline.
-func chPidAlive(pid int) bool {
-	if pid <= 0 || syscall.Kill(pid, 0) != nil {
-		return false
-	}
-	return !procExiting(strconv.Itoa(pid))
-}
-
-// orphanPrefaultSeen: untracked hypervisors sweepOrphanCH held back because
-// their prefault was still running, and when it first did. The sweep never
-// blocks on one; it skips it until the budget has passed since the first
-// sighting, which on the 60 s sweep tick is at most one extra round.
-var orphanPrefaultSeen sync.Map // pid int -> time.Time
-
-// deferOrphanKill reports whether sweepOrphanCH should skip killing pid this
-// round. The first deferral also pauses the vCPUs.
-func deferOrphanKill(pid int, jailDir string, now time.Time) bool {
-	if !uffdPrefaultPending(jailDir) || !chKillPrefaultCapable() || chKillPrefaultWait() <= 0 {
-		orphanPrefaultSeen.Delete(pid)
-		return false
-	}
-	first, seen := orphanPrefaultSeen.LoadOrStore(pid, now)
-	if !seen {
-		perr := chKillPauseVM(filepath.Join(jailDir, "api.sock"))
-		prefaultSchedNormalBeforeWait(jailDir, pid, "an orphan's deferred kill")
-		log.Printf("[host-agent] sweepOrphanCH: pid=%d (%s) is mid UFFD prefault; deferring its kill up to %s (pause err=%v)", pid, jailDir, chKillPrefaultWait(), perr)
-		return true
-	}
-	if now.Sub(first.(time.Time)) < chKillPrefaultWait() {
-		return true
-	}
-	orphanPrefaultSeen.Delete(pid)
-	log.Printf("[host-agent] sweepOrphanCH: pid=%d (%s) prefault still unfinished after %s; killing anyway (may wedge)", pid, jailDir, now.Sub(first.(time.Time)).Round(time.Second))
-	return false
 }

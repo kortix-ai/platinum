@@ -28,11 +28,11 @@ import (
 // The read runs on its own goroutine. On timeout that goroutine, and the OS
 // thread under it, is abandoned in the kernel; the pid is remembered so later
 // scans skip it at once instead of parking one more thread each. The entry goes
-// when the pid does, which for a wedged process means at reboot.
+// when the pid does, which for a wedged process means at reboot, or when the read
+// comes back after all: the process was only slow.
 //
-// Callers treat errProcWedged as "not a live process": the process is inside
-// its own exit and runs no vCPU, so it can serve no guest and hold no address a
-// guest could still use.
+// errProcWedged says nothing about a VM. Whose hypervisor such a process is, its
+// cgroup still tells (chOf).
 var errProcWedged = errors.New("process did not answer a /proc read: it is wedged in uninterruptible sleep")
 
 // A var only so tests need not wait it out.
@@ -41,14 +41,14 @@ var procReadTimeout = 2 * time.Second
 // Injected so tests can stand in a read that never returns.
 var (
 	procReadFile = os.ReadFile
-	procExists   = func(pid string) bool { _, err := os.Stat(filepath.Join("/proc", pid)); return err == nil }
+	procExists   = func(pid string) bool { _, err := os.Stat(filepath.Join(chProcRoot, pid)); return err == nil }
 )
 
 var wedgedPIDs sync.Map // pid string -> time.Time the read first missed its deadline
 
 // errProcExiting: /proc/<pid>/stat says the process is a zombie, dead, or its
 // main thread has started exiting (PF_EXITING). Its cmdline is not read at all.
-// Callers treat it like errProcWedged: not a live process.
+// Other threads of it can still be running.
 var errProcExiting = errors.New("process is exiting (per /proc/<pid>/stat); its cmdline is not read")
 
 // pfExiting is PF_EXITING from include/linux/sched.h: set by exit_signals()
@@ -63,7 +63,7 @@ const pfExiting = 0x4
 //
 // A var only so tests can describe a process that is not really there.
 var procStatusOf = func(pid string) (state byte, flags uint64, ok bool) {
-	b, err := os.ReadFile(filepath.Join("/proc", pid, "stat"))
+	b, err := os.ReadFile(filepath.Join(chProcRoot, pid, "stat"))
 	if err != nil {
 		return 0, 0, false
 	}
@@ -96,10 +96,22 @@ func parseProcStat(line string) (state byte, flags uint64, ok bool) {
 // bounded read.
 func procExiting(pid string) bool {
 	state, flags, ok := procStatusOf(pid)
-	if !ok {
-		return false
-	}
+	return ok && statExiting(state, flags)
+}
+
+func statExiting(state byte, flags uint64) bool {
 	return state == 'Z' || state == 'X' || state == 'x' || flags&pfExiting != 0
+}
+
+// procExitCode is exit_code (field 52) of a /proc/<pid>/stat line, 0 when it cannot
+// be read: what the process will leave with once it has been ended.
+func procExitCode(line string) int {
+	f := strings.Fields(line[strings.LastIndexByte(line, ')')+1:])
+	if len(f) < 50 {
+		return 0
+	}
+	code, _ := strconv.Atoi(f[49])
+	return code
 }
 
 // One read per pid at a time. Without this, every scan that reaches a wedged
@@ -146,6 +158,7 @@ func procCmdline(pid string) ([]byte, error) {
 			cmdlineInflightMu.Lock()
 			r.b, r.err = b, err
 			delete(cmdlineInflight, pid)
+			wedgedPIDs.Delete(pid)
 			cmdlineInflightMu.Unlock()
 			close(r.done)
 		}()
@@ -157,10 +170,15 @@ func procCmdline(pid string) ([]byte, error) {
 	case <-r.done:
 		return r.b, r.err
 	case <-timer.C:
+		cmdlineInflightMu.Lock()
+		defer cmdlineInflightMu.Unlock()
+		if cmdlineInflight[pid] != r {
+			return r.b, r.err // it came back at this very moment
+		}
 		if _, seen := wedgedPIDs.LoadOrStore(pid, time.Now()); !seen {
 			log.Printf("[host-agent] WEDGED PROCESS pid=%s comm=%q: /proc/%s/cmdline did not answer in %s — "+
-				"a task holds its mmap_lock in uninterruptible sleep. Treating it as not live and skipping it from now on; "+
-				"it leaves only at reboot (host-diagnostics prints its kernel stack under uninterruptible_tasks).",
+				"a task holds its mmap_lock in uninterruptible sleep. Not asking again until that read comes back; "+
+				"one that never does leaves only at reboot (host-diagnostics prints its kernel stack under uninterruptible_tasks).",
 				pid, procComm(pid), pid, procReadTimeout)
 		}
 		return nil, errProcWedged
@@ -178,13 +196,13 @@ func procComm(pid string) string {
 }
 
 // procReadFileBounded is procCmdline for code that takes a readFile func and a
-// full path, such as scanCHProcsWith. Anything that is not a /proc/<pid>/cmdline
+// full path. Anything that is not a /proc/<pid>/cmdline
 // path is read directly.
 func procReadFileBounded(path string) ([]byte, error) {
 	dir, file := filepath.Split(path)
 	parent, pid := filepath.Split(strings.TrimSuffix(dir, "/"))
 	if file != "cmdline" || filepath.Clean(parent) != "/proc" {
-		return os.ReadFile(path)
+		return procReadFile(path)
 	}
 	return procCmdline(pid)
 }

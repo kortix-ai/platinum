@@ -1,0 +1,80 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-memory-alert",
+  "pr": 5492,
+  "commit": "0defc2b6213839501510c69d07a91716cf1f4ae8",
+  "claim": "An app's owner is told when its programs take the memory: with a limit of 40 % for 1 minute the alert fired at 68 %, and not while only file cache filled a real VM.",
+  "metrics": [
+    {
+      "name": "alerts an owner gets when an app's programs hold 68 % of its memory",
+      "unit": "alerts",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "source": "apps.alert_memory on a single-machine install with real VMs; before: main on the same install, where the alert cannot be turned on (HTTP 404)",
+      "where": "local"
+    },
+    {
+      "name": "memory not free while only a file of 900 MB was cached, limit 40 %, no alert in 100 s",
+      "unit": "%",
+      "after": 58.7,
+      "n": 1,
+      "source": "apps.alert_memory on a single-machine install with real VMs whose guest agent reports its memory",
+      "where": "local"
+    },
+    {
+      "name": "time from the app's programs taking 600 MB to the alert, 1 minute asked for",
+      "unit": "s",
+      "after": 97.9,
+      "n": 1,
+      "source": "the same run; it fired at 68 % and ended as recovered after the memory was given back",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_alerts.py::apps.alert_memory",
+      "without_change": "PUT /v1/apps/:id/alerts/memory -> HTTP 404, no such alert",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.alert_memory",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "apps/api/src/apps/alerts.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://... bun test src/apps/alerts.int.test.ts",
+      "without_change": "2 of 28 fail: there is no memory alert in the list, and none fires",
+      "result": "pass",
+      "fails_without_change": true
+    },
+    {
+      "id": "apps/api/src/api/observe/alerts.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://... bun test src/api/observe/alerts.int.test.ts",
+      "without_change": "1 of 9 fails: an untouched app lists four alerts, not five",
+      "result": "pass",
+      "fails_without_change": true
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0defc2b6213839501510c69d07a91716cf1f4ae8",
+      "result": "pass",
+      "detail": "Passed in 445.7 s on a single-machine install with real VMs, with this change and the report of the VM's memory in place. On an install without that report it skips and says so.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.alert_memory"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the live check on an install whose VMs do not report their memory yet",
+      "why": "the report is a change of its own that goes first; until then the alert says no_data and the check skips"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit: memory is no alert any more, and a setting saved for it is not read."
+}

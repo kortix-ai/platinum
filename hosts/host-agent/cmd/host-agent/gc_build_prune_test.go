@@ -118,15 +118,12 @@ func TestStaleBuildContainerArgs(t *testing.T) {
 	if staleBuildContainerAge < buildWallCeiling {
 		t.Fatalf("staleBuildContainerAge %s is under buildWallCeiling %s: a live build's container could be reaped", staleBuildContainerAge, buildWallCeiling)
 	}
-	list := strings.Join(staleBuildContainerArgs(true), " ")
+	list := strings.Join(staleBuildContainerArgs([]string{"podman"}), " ")
 	if want := "podman ps -a --external -q --filter until=" + staleBuildContainerAge.String(); list != want {
 		t.Fatalf("list = %q, want %q", list, want)
 	}
-	rm := strings.Join(staleBuildContainerRmArgs(true, []string{"a1", "b2"}), " ")
-	if rm != "podman rm --storage --force a1 b2" {
+	rm := strings.Join(staleBuildContainerRmArgs([]string{"bash", "/x/pt-builder-podman.sh"}, []string{"a1", "b2"}), " ")
+	if rm != "bash /x/pt-builder-podman.sh rm --storage --force a1 b2" {
 		t.Fatalf("rm = %q", rm)
-	}
-	if got := staleBuildContainerArgs(false)[0]; got != "sudo" {
-		t.Fatalf("non-root list must sudo, got %q", got)
 	}
 }

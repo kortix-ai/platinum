@@ -91,7 +91,8 @@ func trimAllGuests() {
 	vmsMu.Lock()
 	ids := make([]string, 0, len(vms))
 	for id := range vms {
-		if isWarmBuilder(id) { // snapshot_warm.go: frozen for its capture
+		// snapshot_warm.go: frozen for its capture. build_vm.go: its disks go with it.
+		if isWarmBuilder(id) || isBuildVM(id) {
 			continue
 		}
 		ids = append(ids, id)

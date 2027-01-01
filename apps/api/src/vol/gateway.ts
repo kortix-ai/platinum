@@ -1,3 +1,4 @@
+import { operationStart, noteOperationStage } from '../reliabilityMetrics';
 // The volume gateway: file access without a sandbox. Every vol_v>=1 host-agent
 // serves it on the existing vsock-rpc HTTPS listener (:18048) under
 // /v1/vol-gw/. The CP picks one gateway host per volume (volumes.gateway_host_id)
@@ -13,16 +14,34 @@ import { signPurposeGrant } from '../cacheGrant';
 import { hostDialIp, vsockProxyTLSOpts, VSOCK_PROXY_TOKEN_EXPORT, VSOCK_PROXY_PORT_EXPORT } from '../invmAgent';
 import { myDatacenters } from '../regions';
 import type { CommitRef } from './format';
+import { ownerError } from './ownerError';
 
 export const VOL_GRANT_PURPOSE = 'platinum.vol.gateway.v1';
 const GRANT_TTL_S = 60;
 
-/** A gateway answered with an error envelope, or could not be reached. Carries the code to pass through. */
+/**
+ * A gateway answered with an error envelope, or could not be reached. Carries
+ * the code to pass through. `message` goes out to whoever called the API; `raw`
+ * is the host's own text, for the rows and logs that operators read.
+ */
 export class GatewayError extends Error {
-  constructor(public status: number, public code: string, message: string, public extra: Record<string, unknown> = {}) {
+  constructor(public status: number, public code: string, message: string, public extra: Record<string, unknown> = {}, public raw = message) {
     super(message);
     this.name = 'GatewayError';
   }
+}
+
+/** What a gateway says with a 5xx in words of its own (volgw apiErr). Any other text is that of the part that failed. */
+const GATEWAY_SAYS = [
+  /^the volume gateway is at its limit of uploads in progress\b/, /^the volume is busy merging other writers' commits\b/,
+  /^the request ended while it waited for the volume$/, /^the empty image for this size class is not built yet$/,
+];
+
+/** A gateway's failure, with a message its caller can read. A 4xx is written for the caller already. */
+function gatewayFailed(volumeId: string, hostId: string, status: number, code: string, raw: string, extra?: Record<string, unknown>, says?: string): GatewayError {
+  if (status < 500 || GATEWAY_SAYS.some((re) => re.test(raw))) return new GatewayError(status, code, raw, extra);
+  console.warn(`[vol] gateway host ${hostId} failed a call for ${volumeId}: ${status} ${code}: ${raw.slice(0, 500)}`);
+  return new GatewayError(status, code, says ?? ownerError(raw, `the volume's host could not do it${status === 503 ? '; retry shortly' : ''}`) ?? code, extra, raw);
 }
 
 type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null; volFormat?: number | null };
@@ -183,22 +202,28 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
   const replayable = !(body instanceof ReadableStream);
   const started = Date.now();
   for (;;) {
+    let metric: ReturnType<typeof operationStart> = null;
     try {
+      const tls = await vsockProxyTLSOpts();
+      metric = operationStart();
       res = await fetch(url, {
         method, headers, body, signal: ctl.signal,
         // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
-        tls: await vsockProxyTLSOpts(),
+        tls,
         // A streamed request body needs half-duplex.
         ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as any);
+      noteOperationStage(metric, 'storage_gateway_round_trip', res.ok ? 'ok' : 'error');
       break;
     } catch (e: any) {
+      noteOperationStage(metric, 'storage_gateway_round_trip', e?.name === 'AbortError' ? 'deadline' : 'error');
       if (replayable && e?.name !== 'AbortError' && isConnectRefused(e) && Date.now() - started < CONNECT_RETRY_MS) {
         await Bun.sleep(250);
         continue;
       }
       clearTimeout(timer);
-      throw new GatewayError(503, 'unavailable', `volume gateway unreachable: ${e?.name === 'AbortError' ? 'timed out' : e?.message ?? e}`);
+      throw gatewayFailed(vol.id, gw.id, 503, 'unavailable', `volume gateway unreachable: ${e?.name === 'AbortError' ? 'timed out' : e?.message ?? e}`,
+        {}, 'the storage of the volume did not answer; retry shortly');
     }
   }
   if (!opts.raw) clearTimeout(timer);
@@ -215,11 +240,12 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
     try { parsed = JSON.parse(text); } catch { /* not JSON */ }
     if (parsed && typeof parsed === 'object' && typeof parsed.code === 'string') {
       const { code, error, ...extra } = parsed;
-      throw new GatewayError(res.status, code, String(error ?? code), extra);
+      throw gatewayFailed(vol.id, gw.id, res.status, code, String(error ?? code), extra);
     }
     // A gateway that predates a path (404 with no envelope) or a proxy failure.
-    throw new GatewayError(res.status >= 500 ? 503 : res.status, res.status >= 500 ? 'unavailable' : 'bad_request',
-      `volume gateway ${res.status}: ${text.slice(0, 200)}`);
+    const raw = `volume gateway ${res.status}: ${text.slice(0, 200)}`;
+    if (res.status >= 500) throw gatewayFailed(vol.id, gw.id, 503, 'unavailable', raw);
+    throw new GatewayError(res.status, 'bad_request', `the volume's host does not take this request (status ${res.status})`, {}, raw);
   }
   if (opts.raw) {
     // The body is the caller's now; its lifetime is bounded by the stream, not the timer.
