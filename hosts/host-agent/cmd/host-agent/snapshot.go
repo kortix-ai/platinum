@@ -257,7 +257,7 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //     recorded the guest's burst RAM, and a cold boot's kernel initialises all of
 //     it. A memory image's RAM is fixed in it, so it restores as it was.
 func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, diskRamMb int, egress *egresspolicy.Wire) (string, error) {
-	if err := stopVM(sandboxID); err != nil { // safe even if not running
+	if err := endVMForRestart(sandboxID, false, "restore"); err != nil { // safe even if not running
 		return "", fmt.Errorf("restore: %w", err)
 	}
 
@@ -960,11 +960,8 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 	// capture wakes up holding it (template_ip_claims.go).
 	claimTemplateIP(v.ip)
 
-	// Source no longer needed — kill it so its IP/TAP get released. The capture
-	// does not depend on it: the source is paused and all of it is copied. One
-	// that outlives the kill keeps its IP/TAP until the host has ended it
-	// (endLater).
-	_ = stopVM(sandboxID)
+	// Source no longer needed — kill it so its IP/TAP get released.
+	stopVM(sandboxID)
 
 	// Pull the just-written memory image into page cache so the FIRST fork
 	// doesn't fault its working set from disk (see warmSnapshotPageCache).

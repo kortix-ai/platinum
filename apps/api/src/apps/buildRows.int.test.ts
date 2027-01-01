@@ -261,7 +261,7 @@ dbTest('only a template of the app is taken for a release\'s build', async () =>
   await pg`DELETE FROM templates WHERE id = ${t}`;
 });
 
-dbTest('a template that is no app\'s keeps every byte', async () => {
+dbTest('a template that is no app\'s keeps every byte that was said, and only drops its token', async () => {
   const t = await makeTemplate(pg as any, { state: 'building' });
   await pg`UPDATE templates SET org_id = ${rig.org} WHERE id = ${t}`;
   const id = await makeHostCommand(pg as any, { hostId: rig.host, templateId: t }, { op: 'template.build_from_context', status: 'done' });
@@ -269,7 +269,9 @@ dbTest('a template that is no app\'s keeps every byte', async () => {
   const result = { templateId: t, buildLogs: LOGS };
   await complete(id, { status: 'failed', errorMessage: WHY, result });
   expect((await template(t)).build_logs).toBe(`${LOGS.trimEnd()}\n\n[build failed] ${WHY}`);
-  expect((await commands(t))[0]).toMatchObject({ error_message: WHY, result, payload: { token: SECRET } });
+  const [ended] = await commands(t);
+  expect(ended).toMatchObject({ error_message: WHY, result });
+  expect(ended.payload).toEqual({ templateId: t });
   const failed = (await events(id)).find((e) => e.kind.startsWith('cmd_failed'))!;
   expect(failed.message).toBe(`template.build_from_context: ${WHY}`);
   expect(failed.context.errorMessage).toBe(WHY);

@@ -200,4 +200,4 @@ func noteStopOutcomeIfUnset(sandboxID, path string) {
 }
 
 // hungStopKillKeepDisk kills a VM for a disk-only stop; a test swaps it.
-var hungStopKillKeepDisk = func(sandboxID string) error { return stopVMKeepDisk(sandboxID) }
+var hungStopKillKeepDisk = func(sandboxID string) { stopVMKeepDisk(sandboxID) }

@@ -77,6 +77,8 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   access_secret_required: "access_mode 'password' or 'token' needs an access_secret",
   access_secret_unused: "an access_secret goes with access_mode 'password' or 'token'",
   access_secret_invalid: 'a token must be printable ASCII with no space at either end',
+  app_has_no_address: "the app has no address (access_mode 'none'): give it another access_mode first",
+  previews_need_address: "an app with previews needs an address: turn its previews off first, or give it another access_mode than 'none'",
   slug_taken: 'that slug is in use: pick another',
   org_app_quota_exceeded: "the organization's app quota is reached: delete an app first",
   region_unsupported: 'apps cannot run in that region yet: leave region out',
@@ -112,6 +114,8 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   organization_suspended: 'the organization is suspended',
   organization_deleted: 'the organization has been deleted',
   quota_exceeded: 'a quota is reached',
+  several_vms_unsupported: 'this platform cannot run an app on several VMs',
+  update_in_progress: 'the platform is being updated: try again in a few minutes',
   unavailable: 'the platform is briefly unavailable: check app_status before trying again',
   overloaded: 'the platform is busy: wait, and check app_status before trying again',
   auth_unavailable: 'the sign-in could not be checked just now: try again shortly',
@@ -467,19 +471,31 @@ const volumesSchema = firstIssue(z.record(
 const releaseCmdSchema = firstIssue(z.array(z.string().min(1).max(4096)).min(1).max(64).nullable());
 const startCmdSchema = firstIssue(z.array(z.string().max(4096)).min(1).max(64)
   .refine((cmd) => !/^(-|$)/.test(cmd[0] ?? ''), 'the first word is the program to run; it must not be empty or start with "-"').nullable());
-/** Only an API that can set it shows it in an app. One from before either refuses it or drops it without a word. */
-const NO_START_CMD = "start_cmd is not available yet on this API: the app starts with its image's own command";
-const refusesStartCmd = (e: unknown) => e instanceof PlatinumError && e.status === 400 && /^start_cmd: not available yet/.test(String((e.body as { error?: unknown } | null)?.error));
+const portsSchema = firstIssue(z.record(z.string(), z.number().int().min(1).max(65535)).refine((o) => Object.keys(o).length <= 1, 'at most one port beside the main one').nullable());
+/** Settings that only an API that can set them shows in an app. One from before either refuses one or drops it without a word. */
+const NOT_YET = {
+  start_cmd: "start_cmd is not available yet on this API: the app starts with its image's own command",
+  ports: 'ports is not available yet on this API: the app answers on its main port',
+} as const;
+type NotYet = keyof typeof NOT_YET;
+const LATER = Object.keys(NOT_YET) as NotYet[];
+const refusedYet = (e: unknown): NotYet | undefined => (e instanceof PlatinumError && e.status === 400
+  ? LATER.find((k) => String((e.body as { error?: unknown } | null)?.error).startsWith(`${k}: not available yet`)) : undefined);
+/** One from before watch paths takes them without a word, and goes on to deploy every push. */
+const NO_WATCH_PATHS = 'watch_paths is not available yet on this API: every push still deploys';
+const dropsWatchPaths = (asked: string[] | undefined, app: AppInfo) => !!asked?.length && app.watch_paths === undefined;
+
+const HOOK_NOTE = 'the key is a secret, shown this once: whoever has it can deploy this app. Do not repeat it, log it or save it in a file';
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
 
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
-  'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
-  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd',
+  'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths', 'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes',
+  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'ports',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
-const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret']);
 
 const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
@@ -530,22 +546,35 @@ function waitedNotLive(d: AppDeploymentRef | undefined | null, waited: boolean):
 
 const mountNames = (a: AppInfo) => Object.entries(a.volumes ?? {}).map(([p, v]) => `${p}=${v.volume}${v.subdir ?? ''}${v.read_only ? ' (read-only)' : ''}`);
 
+/** One part of its size: what its owner set, or what it gets as they set none; an API that does not say gives neither. */
+const sizeWord = (set: number | null, gets: number | undefined) => set ?? (gets === undefined ? 'default' : `${gets} (default)`);
+
+/** The push that was left out, without its message and author: those are whoever pushed's own words. */
+const skippedPush = ({ skipped_push: p }: AppDetail) => (p ? { sha: p.sha, files: p.files, at: p.at } : null);
+
+const urlLine = (a: Pick<AppInfo, 'url' | 'access_mode'>): string => a.url || (a.access_mode === 'none' ? '(none: the app has no address)' : '(no apps domain)');
+
 /** The app's settings as tool text: env as key names only, no webhook secret, no URL credential. */
 function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   const lines = [
     `${a.id}  ${a.slug}${a.name ? ` (${a.name})` : ''}  state=${a.state} health=${a.health}`,
-    `url: ${a.url || '(no apps domain)'}`,
+    `url: ${urlLine(a)}`,
     `source: ${sourceLine(a.source)}  port=${a.port} health_path=${a.healthPath}`,
-    `size: cpu=${a.cpu ?? 'default'} ram_mb=${a.ramMb ?? 'default'} disk_gb=${a.diskGb ?? 'default'}${a.region ? ` region=${a.region}` : ''}`,
+    `size: ${a.size === null ? 'none: a static site has no VM' : `cpu=${sizeWord(a.cpu, a.size?.cpu)} ram_mb=${sizeWord(a.ramMb, a.size?.ram_mb)} disk_gb=${sizeWord(a.diskGb, a.size?.disk_gb)} replicas=${a.replicas ?? 1}`}${a.region ? ` region=${a.region}` : ''}`,
   ];
   lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
   lines.push(`access: ${a.access_mode}${a.has_access_secret ? ' (its secret is stored)' : ''}`);
   lines.push(`volumes: ${namesLine(mountNames(a))}`);
   lines.push(`release_cmd: ${a.release_cmd ? JSON.stringify(a.release_cmd) : 'none'}`);
   lines.push(`start_cmd: ${a.start_cmd ? JSON.stringify(a.start_cmd) : "the image's own"}`);
+  lines.push(`ports: ${namesLine(Object.entries(a.ports ?? {}).map(([name, port]) => `${name}=${port}${a.port_urls?.[name] ? ` at ${a.port_urls[name]}` : ''}`))}`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
+  if (a.watch_paths?.length) lines.push(`watch_paths: ${namesLine(a.watch_paths)}`);
+  const left = skippedPush(a);
+  if (left) lines.push(`last push not deployed: ${left.sha.slice(0, 7)} at ${left.at}, none of its ${left.files} files is in watch_paths`);
+  if (a.deploy_hook) lines.push(`deploy hook: made ${a.deploy_hook.created_at} (its address is not shown again)`);
   if (a.git_webhook) lines.push(`push webhook: ${a.git_webhook.path} (its secret is shown in the dashboard)`);
   return lines;
 }
@@ -576,13 +605,13 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       return answer((shown) => [
         ...(shown.apps.length ? shown.apps.map((a) => `${a.app_id}  ${a.slug}  ${a.state}/${a.health}  ${a.url}`) : ['(no apps)']),
         ...(shown.truncated ? [`[… only the first ${shown.apps.length} apps shown]`] : []),
-      ], { apps: (await client.apps.list()).slice(0, 200).map(appSummary) }, ['apps']);
+      ], { apps: (await client.apps.list()).map(appSummary) }, ['apps']);
     } catch (e) { return errResult(e); }
   });
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command and its latest releases.",
+    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command, other ports and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
@@ -598,10 +627,10 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         const n = Object.keys(shown.volumes).length, cut = n < mounts.length || namesLine(mounts) !== (mounts.join(', ') || 'none');
         return cut ? [`[NOT all volumes are shown: the app has ${mounts.length} mounts. app_deploy replaces every mount, so do not send this list back]`, ...lines] : lines;
       }, {
-        ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
+        ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath, size: a.size ?? null, replicas: a.replicas ?? 1,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
-        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
-        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, runtime_env: rt, build_env: bt, deployments,
+        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by, watch_paths: a.watch_paths ?? [], skipped_push: skippedPush(a), deploy_hook: a.deploy_hook ?? null,
+        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, ports: a.ports ?? {}, port_urls: a.port_urls ?? {}, runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
       return data?.volumes && Object.keys(data.volumes).length < mounts.length ? { ...r, structuredContent: { ...data, volumes_cut: true } } : r;
@@ -817,9 +846,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
   if (can('manage')) server.registerTool('app_deploy', {
     title: 'Create or deploy app',
     description:
-      'Without app_id: CREATE an app (slug and port required) and deploy its source; it bills while it runs. '
-      + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, "
-      + 'sleep_after_minutes, access_mode, access_secret or auto_deploy it is an EDIT: nothing is deployed or started. A '
+      'Without app_id: CREATE an app (slug required, and port unless its source is a git repository) and deploy its source; it bills while it runs. '
+      + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, replicas, "
+      + 'sleep_after_minutes, access_mode, access_secret, auto_deploy or watch_paths it is an EDIT: nothing is deployed or started. A '
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
       + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
@@ -831,19 +860,24 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         .describe('New app only: its URL is <slug>.<apps domain>.'),
       name: z.string().max(128).optional(),
       source: sourceSchema.optional(),
-      port: z.number().int().min(1).max(65535).optional().describe('The port the app serves HTTP on (required for a new app).'),
+      port: z.number().int().min(1).max(65535).optional().describe('The port the app serves HTTP on. A new app from a git repository can leave it out: the one its Dockerfile exposes, else 3000.'),
       health_path: z.string().min(1).max(512).optional(),
       health_allow_auth: z.boolean().optional().describe('Let the health path answer 401 or 403 too.'),
       auto_deploy: z.boolean().optional().describe("Deploy on a push to the source's branch (default true)."),
+      watch_paths: z.array(z.string().min(1).max(200)).max(20).optional()
+        .describe('Only for an app built from a git repository: the folders and files, from its top, that a push has to change to be deployed '
+          + '(["apps/web", "go.mod"]; no patterns). Replaces the list. [] or left out on a new app: every push deploys.'),
       env: envSet.optional().describe('Runtime variables to set.'),
       build_env: envSet.optional().describe('Build variables to set.'),
       cpu: z.number().int().min(1).max(16).optional(),
       ram_mb: z.number().int().min(384).max(32768).optional(),
       disk_gb: z.number().int().min(2).max(100).optional(),
+      replicas: z.number().int().min(1).max(10).optional().describe('How many VMs run the app, each of its whole size and billed as one. A new app has 1.'),
       region: z.string().min(1).max(64).optional().describe('New app only.'),
       sleep_after_minutes: sleepSchema,
       access_mode: z.enum(APP_ACCESS_MODES).optional()
-        .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it.'),
+        .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it. '
+          + 'none: nobody. The app has no address, for a worker, a bot or a database.'),
       access_secret: z.string().min(8).max(512).optional().describe('The password or token. Never shown again.'),
       volumes: volumesSchema.nullable().optional()
         .describe('Path in the app → volume, by name or id, or { volume, read_only?, subdir? }. Without read_only it must be a shared volume (a Drive). '
@@ -854,6 +888,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       start_cmd: startCmdSchema.optional().describe("What the app starts with in place of its image's command: the program and its arguments, "
         + 'word for word, not a shell line. Left out, an app keeps the one it has: app_get masks credentials in it, so do not send that back. '
         + "null: the image's own."),
+      ports: portsSchema.optional().describe('A port beside the main one, by name: { "admin": 9000 }. The app answers on it at an address of its own '
+        + '(app_get has it in port_urls), to whom it lets in on the main one. At most one. Left out, an app keeps the one it has. null: none.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
@@ -862,23 +898,24 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     try {
       const wait = { waitForLive: a.wait };
       if (!a.app_id) {
-        if (!a.slug || a.port === undefined) throw refuse('a new app needs slug and port (or pass app_id to deploy an existing one)');
-        const spec: AppCreateOptions = { slug: a.slug, port: a.port };
+        if (!a.slug || (a.port === undefined && a.source?.kind !== 'git')) throw refuse('a new app needs slug and port; only one from a git repository can leave port out (or pass app_id to deploy an existing one)');
+        const spec: AppCreateOptions = { slug: a.slug, ...(a.port === undefined ? {} : { port: a.port }) };
         for (const k of ['region', 'build_env', ...SETTINGS] as const) {
           if (a[k] !== undefined) (spec as unknown as Record<string, unknown>)[k] = a[k];
         }
         if (a.env) spec.runtime_env = a.env;
-        const r = await client.apps.create(spec, wait).catch((e) => { throw refusesStartCmd(e) ? refuse(`${NO_START_CMD}. Nothing was created: leave start_cmd out`) : e; });
+        const r = await client.apps.create(spec, wait).catch((e) => { const k = refusedYet(e); throw k ? refuse(`${NOT_YET[k]}. Nothing was created: leave ${k} out`) : e; });
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
         const deployment = refOf(r.deployment);
-        const ignored = !!a.start_cmd && r.start_cmd === undefined;
-        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...(ignored ? [`[${NO_START_CMD}]`] : [])],
-          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored ? { note: NO_START_CMD } : {}) }, ['env_keys']);
+        const ignored: string[] = [...LATER.filter((k) => Object.keys(a[k] ?? {}).length && r[k] === undefined).map((k) => NOT_YET[k]), ...(dropsWatchPaths(a.watch_paths, r) ? [NO_WATCH_PATHS] : [])];
+        return answer([`created ${r.id} (${r.slug}) at ${urlLine(r)}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...ignored.map((note) => `[${note}]`)],
+          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored.length ? { note: ignored.join('; ') } : {}) }, ['env_keys']);
       }
       const app_id = a.app_id;
       if (a.slug !== undefined || a.region !== undefined) throw refuse('slug and region are set when an app is created; leave them out with app_id');
-      if (a.start_cmd !== undefined && (await client.apps.get(app_id)).start_cmd === undefined) throw refuse(`${NO_START_CMD}. Nothing was changed: leave start_cmd out`);
+      const later = LATER.filter((k) => a[k] !== undefined), now = later.length ? await client.apps.get(app_id) : null;
+      for (const k of later) if (now?.[k] === undefined) throw refuse(`${NOT_YET[k]}. Nothing was changed: leave ${k} out`);
       const patch: AppUpdateOptions = {};
       for (const k of ['port', ...SETTINGS] as const) {
         if (a[k] !== undefined) (patch as Record<string, unknown>)[k] = a[k];
@@ -913,12 +950,36 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         return answer([`deploying ${app_id}: ${refLine(deployment)}`, `[${note}]`],
           { app_id, slug: '', name: null, state: 'unknown', health: 'unknown', url: '', created: false, deployment, env_keys: [] as string[], note }, ['env_keys']);
       }
-      const note = app.auto_deploy_paused_by
+      const note = dropsWatchPaths(a.watch_paths, app) ? NO_WATCH_PATHS : app.auto_deploy_paused_by
         ? 'deploy-on-push is still paused since a rollback; app_deploy with auto_deploy: true resumes it' : undefined;
-      const at = `${app_id} (${app.slug}) at ${app.url || '(no apps domain)'}`;
+      const at = `${app_id} (${app.slug}) at ${urlLine(app)}`;
       return answer([deployment ? `deploying ${at}: ${refLine(deployment)}` : `saved ${given.join(', ')} of ${at}; nothing was deployed`, ...(note ? [`[${note}]`] : [])],
         { ...appSummary(app), created: false, deployment, env_keys: Object.keys(app.runtime_env ?? {}), ...(note ? { note } : {}) }, ['env_keys']);
     } catch (e) { return errResult(e, a.app_id); }
+  });
+
+  if (can('manage')) server.registerTool('app_deploy_hook', {
+    title: 'App deploy hook',
+    description: 'A secret address that deploys the app as it is set up, for a tool without an API key (a CMS, a CI job). create: makes it and '
+      + 'answers its url and key, THIS ONCE. replace: the same, and the one the app has stops working at once. remove: ends it. The key is a '
+      + 'SECRET: whoever has it can deploy the app. Hand it to the person or the tool that needs it, and write it nowhere else.',
+    inputSchema: { app_id: appIdSchema, action: z.enum(['create', 'replace', 'remove']) },
+    outputSchema: { app_id: z.string(), action: z.string(), url: z.string().optional(), key: z.string().optional(), created_at: z.string().optional(), note: z.string().optional() },
+    annotations: { destructiveHint: true, idempotentHint: false },
+  }, async ({ app_id, action }) => {
+    try {
+      if (action === 'remove') {
+        await client.apps.deployHook.remove(app_id);
+        return answer([`${app_id} has no deploy hook now`], { app_id, action });
+      }
+      if (action === 'create') {
+        const { deploy_hook: has } = await client.apps.get(app_id);
+        if (has) throw refuse(`the app has a deploy hook, made ${has.created_at}. Nothing was changed: replace makes another and ends that one`);
+      }
+      const { url, key, created_at } = await client.apps.deployHook.create(app_id);
+      return answer([`curl -X POST -H "Authorization: Bearer ${key}" ${url}`, `for a tool that can only call an address: ${url}?key=${key}`, `[${HOOK_NOTE}]`],
+        { app_id, action, url, key, created_at, note: HOOK_NOTE });
+    } catch (e) { return errResult(e, app_id); }
   });
 
   if (can('manage')) server.registerTool('app_delete', {

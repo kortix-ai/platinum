@@ -682,42 +682,6 @@ func TestHotPauseVMGoneLeavesADiskOnlyStop(t *testing.T) {
 	}
 }
 
-// The stop that ends a hot pause has killed the VM, and it has not ended yet.
-func TestHotPauseEndsOnlyOnceItsVMHas(t *testing.T) {
-	const id = "sbx_hot7"
-	r := newHotRig(t)
-	r.vm(id)
-	hotStop = func(string, string, bool) error {
-		vmsMu.Lock()
-		delete(vms, id)
-		vmsMu.Unlock()
-		addPending(id, &pendingVM{jailDir: jailDirFor(id)})
-		return errors.New("survived SIGKILL")
-	}
-	t.Cleanup(func() { dropPending(id) })
-	if err := hotPauseVM(id, "cmd_p7", 30*time.Second, false, noRefusal); err != nil {
-		t.Fatal(err)
-	}
-	for try, needsItStopped := range []func() error{
-		func() error { return hotSpill(id, "a command arrived") },
-		func() error { return hotSpill(id, "a command arrived again") },
-		func() error { _, _, err := hotResume(id, nil); return err },
-	} {
-		if err := needsItStopped(); !errors.Is(err, errHotVMNotEnded) || !isHotPaused(id) {
-			t.Fatalf("try %d: %v, hot-paused=%v", try, err, isHotPaused(id))
-		}
-	}
-	if _, _, reports := r.snapshot(); len(reports) != 0 {
-		t.Fatalf("reported %v while the VM may still run", reports)
-	}
-	dropPending(id) // it has ended
-	r.timers[id]()
-	r.waitReports(1)
-	if isHotPaused(id) {
-		t.Fatal("still hot-paused")
-	}
-}
-
 // An agent restart: a VM recovery adopted keeps what is left of its window; a
 // VM whose window ran out meanwhile spills at once; a VM that is gone is a
 // disk-only stop.
@@ -762,6 +726,27 @@ func TestHotPauseAdoptedAfterAnAgentRestart(t *testing.T) {
 	if rep[0].sandbox != "sbx_hotG" || rep[0].saved {
 		t.Fatalf("report = %+v; the gone VM's pause ends disk-only", rep[0])
 	}
+}
+
+// Nor is the pause of a VM that is being ended here a disk-only stop before that VM has
+// stopped running.
+func TestHotPauseAdoptWaitsForAVMThatIsBeingEnded(t *testing.T) {
+	r := newHotRig(t)
+	v := newUntrackedVM(t, "sbx_hotEnding", true)
+	heal := withDeafKill(t)
+	v.failedEnd(t)
+	if err := writeHotMarker(v.jail, hotMarker{Token: "cmd_ending", DeadlineMs: time.Now().Add(time.Minute).UnixMilli(), IP: untrackedIP, Cpu: 2, RamMb: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	hotPauseAdoptAtStartup()
+	time.Sleep(100 * time.Millisecond) // for a report that must not come
+	if _, _, got := r.snapshot(); len(got) != 0 {
+		t.Errorf("reported %v while its VM may run", got)
+	}
+	heal()
+	followToItsEnd(t, v.id)
+	soon(t, "its end is reported", func() bool { _, _, got := r.snapshot(); return len(got) == 1 })
+	hotSendersWG.Wait()
 }
 
 // isHotPausedUnlocked reads the registry from inside hotAfterFunc, which
@@ -1340,7 +1325,7 @@ func TestVMScopesStopAfterTheAgent(t *testing.T) {
 	if !strings.Contains(args, "--property=Before=platinum-host-agent.service") {
 		t.Fatalf("scope args %q order nothing after the agent", args)
 	}
-	props, err := nativeVMScopeProperties(1, 2, 2, 1024)
+	props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 1, 2, 2, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}

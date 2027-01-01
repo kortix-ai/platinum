@@ -15,14 +15,14 @@ func TestRollBackStopTearsDownAVMThatWillNotResume(t *testing.T) {
 
 	t.Run("resumed", func(t *testing.T) {
 		tornDown := false
-		err := rollBackStop("sbx_ok", cause, func() error { return nil }, func() error { tornDown = true; return nil })
+		err := rollBackStop("sbx_ok", cause, func() error { return nil }, func() { tornDown = true })
 		if !errors.Is(err, cause) || tornDown {
 			t.Fatalf("a resumed VM must fail the stop with its cause and stay up: err=%v tornDown=%v", err, tornDown)
 		}
 	})
 	t.Run("wedged paused", func(t *testing.T) {
 		tornDown := false
-		err := rollBackStop("sbx_wedged", cause, func() error { return errors.New("resume timed out") }, func() error { tornDown = true; return nil })
+		err := rollBackStop("sbx_wedged", cause, func() error { return errors.New("resume timed out") }, func() { tornDown = true })
 		if err != nil || !tornDown {
 			t.Fatalf("a VM that will not resume must be torn down and the stop reported done: err=%v tornDown=%v", err, tornDown)
 		}

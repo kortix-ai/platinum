@@ -54,6 +54,8 @@ func headTree(r *mergeRig, out *MergeComplete) string {
 func mergeBoth(t *testing.T, r *mergeRig, c foldCase) string {
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
 	r.must(err)
+	// A merge's index check goes on after the merge, and logs to this test.
+	t.Cleanup(g.WaitAudits)
 	batch, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: c.head, NewCommitID: r.commitID(), Jobs: c.jobs})
 	r.must(err)
 	if got := batch.Stats["folded"]; got != c.folded {
@@ -184,6 +186,7 @@ func TestMergeFoldNeverAppliesCopies(t *testing.T) {
 	})
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
 	r.must(err)
+	t.Cleanup(g.WaitAudits)
 	zm, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: h0, NewCommitID: r.commitID(),
 		Jobs: []MergeJob{driveJob("z", "mZ", z, h0, false)}})
 	r.must(err)

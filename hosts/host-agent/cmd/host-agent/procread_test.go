@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// withWedgedPID makes every /proc/<pid>/cmdline read of `pid` block for good,
+// withWedgedPID makes every read of /proc/<pid>/cmdline of `pid` block for good,
 // the way a process deadlocked on its own mmap_lock does, and passes every other
 // read through. It restores the readers and forgets the pid afterwards.
 func withWedgedPID(t *testing.T, pid string) {
@@ -21,13 +21,15 @@ func withWedgedPID(t *testing.T, pid string) {
 	never := make(chan struct{})
 	var once sync.Once
 	procReadFile = func(path string) ([]byte, error) {
-		if strings.HasPrefix(path, "/proc/"+pid+"/") {
+		if path == "/proc/"+pid+"/cmdline" {
 			<-never
 		}
 		return os.ReadFile(path)
 	}
 	procReadTimeout = 100 * time.Millisecond
+	chProcRoot = "/proc"
 	t.Cleanup(func() {
+		chProcRoot = ownProcs
 		once.Do(func() { close(never) })
 		procReadFile, procExists, procReadTimeout = prevRead, prevExists, prevTimeout
 		wedgedPIDs.Delete(pid)
@@ -65,6 +67,27 @@ func TestProcCmdlineGivesUpOnAWedgedProcess(t *testing.T) {
 	}
 }
 
+// One that answers after all was only slow: it is asked again.
+func TestProcCmdlineAsksASlowProcessAgain(t *testing.T) {
+	pid := strconv.Itoa(startJailCH(t, t.TempDir()))
+	withWedgedPID(t, pid)
+	answer := make(chan struct{})
+	procReadFile = func(path string) ([]byte, error) { <-answer; return os.ReadFile(path) }
+	if _, err := procCmdline(pid); !errors.Is(err, errProcWedged) {
+		t.Fatalf("got %v, want errProcWedged", err)
+	}
+	close(answer)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		b, err := procCmdline(pid)
+		if err == nil && strings.Contains(string(b), "--api-socket") {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("still %q, %v", b, err)
+		}
+	}
+}
+
 func TestProcCmdlineReadsAHealthyProcess(t *testing.T) {
 	b, err := procCmdline(strconv.Itoa(os.Getpid()))
 	if err != nil || len(b) == 0 {
@@ -88,12 +111,11 @@ func TestProcReadFileBoundedRoutesOnlyCmdline(t *testing.T) {
 // wedged. Before procread.go this read blocked for good, and with it the
 // stop/delete teardown and the heartbeat.
 func TestScansFinishWithAWedgedProcessOnTheHost(t *testing.T) {
-	withWedgedPID(t, strconv.Itoa(os.Getpid()))
+	withWedgedPID(t, strconv.Itoa(startJailCH(t, t.TempDir())))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = liveCHPidsForJail("/nonexistent/jail")
-		_, _ = scanCHProcs()
+		_, _ = vmPids("sbx_nonexistent")
 	}()
 	select {
 	case <-done:
@@ -221,8 +243,7 @@ func TestInventoriesDoNotReadCmdlineOfOtherProcesses(t *testing.T) {
 	}
 	mu.Unlock()
 
-	_, _ = liveCHPidsForJail("/nonexistent/jail")
-	_, _ = scanCHProcs()
+	_, _ = vmPids("sbx_nonexistent")
 	reserveIPsFromLiveCH()
 	_ = voldPids()
 	mu.Lock()

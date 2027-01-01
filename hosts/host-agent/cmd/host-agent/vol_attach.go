@@ -1614,12 +1614,6 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 // sends the detach again instead (vol/hostApi.ts).
 var errDetachDaemonUnavailable = &vold.CodedError{Code: "volume_unavailable", Msg: "volume daemon unavailable on this host; the detach changed nothing", Retryable: true}
 
-// errDetachVMNotTracked: the VM may run and this agent has not adopted it
-// (recovery_pending.go), so its disk cannot be taken out. Taken for stopped, the
-// final commit missed what the guest had not written back, and its programs lost
-// the disk under them. The control plane sends the detach again.
-var errDetachVMNotTracked = &vold.CodedError{Code: errDetachDaemonUnavailable.Code, Msg: "this host cannot reach the sandbox's VM yet; the detach changed nothing", Retryable: true}
-
 func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err error) {
 	var p struct {
 		SandboxID string `json:"sandboxId"`
@@ -1676,16 +1670,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 	}
 	commit := !mi.ReadOnly && (p.Commit == nil || *p.Commit)
 	discard := p.Commit != nil && !*p.Commit
-	if isAdoptable(p.SandboxID) {
-		// Picked up on the spot if its hypervisor answers by now, as for a stop.
-		if _, err := adoptHeldNow(p.SandboxID, "detach"); err != nil {
-			log.Printf("[host-agent] sandbox %s: detach of %s arrived while recovery is still holding it: %v", p.SandboxID, p.MountID, err)
-		}
-	}
 	apiSock, err := volChAPISock(p.SandboxID)
-	if err != nil && vmMayRun(p.SandboxID) {
-		return nil, errDetachVMNotTracked
-	}
 	running := err == nil && !mi.Closed
 	g := volGuest{}
 	// A discarding detach holds the mount's commits first. The guest unmount
@@ -2440,13 +2425,9 @@ type volPauseState struct {
 }
 
 // volSandboxMounts lists the sandbox's open mounts. A sandbox this agent
-// never opened a device for is answered without asking the daemon. A daemon that
-// cannot say is not a sandbox without mounts: its files are read instead.
+// never opened a device for is answered without asking the daemon.
 func volSandboxMounts(sandboxID string) []vold.MountInfo {
-	ms, err := volSandboxMountsErr(sandboxID)
-	if err != nil {
-		return volMountsOnDisk(sandboxID)
-	}
+	ms, _ := volSandboxMountsErr(sandboxID)
 	return ms
 }
 
@@ -2516,14 +2497,14 @@ func volSandboxMountsErr(sandboxID string) ([]vold.MountInfo, error) {
 // writes it took after that were in the memory image and in no commit.
 func volQuiesceForPause(sandboxID string) *volPauseState {
 	ms, err := volSandboxMountsErr(sandboxID)
-	c := volClient()
-	if err != nil {
-		// No daemon to freeze them, or one that does not answer: the memory
-		// image cannot be paired with any commit of them (notFrozen, below), and
-		// they are reported unflushed, never left out as if the sandbox had none.
-		ms, c = volMountsOnDisk(sandboxID), nil
+	if errors.Is(err, errVolUnavailable) {
+		// No daemon to freeze them: the memory image cannot be paired with
+		// any commit of them (notFrozen, below), and they are reported
+		// unflushed, never left out as if the sandbox had none.
+		ms = volMountsOnDisk(sandboxID)
 	}
 	s := &volPauseState{sandboxID: sandboxID, mounts: ms, notFrozen: map[string]bool{}}
+	c := volClient()
 	var ready []int
 	for i := range s.mounts {
 		m := s.mounts[i]
@@ -2855,15 +2836,9 @@ func volFinalCommitWithin(sandboxID string, guestAlive bool, budget, daemonWait 
 		return failed
 	}
 	c := volClientWait(context.Background(), sandboxID, daemonWait)
-	var ms []vold.MountInfo
-	var err error = errVolUnavailable
-	if c != nil {
-		ms, err = volSandboxMountsErr(sandboxID)
-	}
-	if err != nil {
-		// No daemon to commit them, or one that does not answer: every
-		// read/write mount it holds on disk keeps its overlay and is failed,
-		// never read as committed.
+	if c == nil {
+		// No daemon to commit them: every read/write mount it holds on disk
+		// keeps its overlay and is failed, never read as committed.
 		for _, m := range volMountsOnDisk(sandboxID) {
 			if !m.ReadOnly {
 				failed[m.MountID] = true
@@ -2874,7 +2849,7 @@ func volFinalCommitWithin(sandboxID string, guestAlive bool, budget, daemonWait 
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	var mu sync.Mutex
-	volEachMount(ms, func(_ int, m vold.MountInfo) {
+	volEachMount(volSandboxMounts(sandboxID), func(_ int, m vold.MountInfo) {
 		if m.ReadOnly {
 			return
 		}
@@ -2907,8 +2882,7 @@ func volHoldForTeardown(sandboxID string) {
 	if c == nil {
 		return
 	}
-	ms, _ := volSandboxMountsErr(sandboxID) // one that does not list them starts no commit either
-	volEachMount(ms, func(_ int, m vold.MountInfo) {
+	volEachMount(volSandboxMounts(sandboxID), func(_ int, m vold.MountInfo) {
 		if m.ReadOnly {
 			return
 		}
@@ -3041,8 +3015,12 @@ func volFinalCommitAndClose(sandboxID string, guestAlive, orphan bool) {
 	volCloseAll(sandboxID, orphan)
 }
 
-// volReaping holds the sandboxes whose stale reap is running.
-var volReaping sync.Map
+// volReaping holds the sandboxes whose stale reap is running, staleReapSlots
+// how many run at once.
+var (
+	volReaping     sync.Map
+	staleReapSlots = make(chan struct{}, 16)
+)
 
 // volReapStaleVM is reapStaleVM for the heartbeat's stale list, with what every
 // other path that stops a guest runs first: the final commit of its volumes,
@@ -3051,31 +3029,37 @@ var volReaping sync.Map
 // work) or moved to another host (restore_from_backup), and one with GPUs may
 // only be stopped, its disk kept for the next start: killed bare, its guest's
 // last writes died with it, and its devices stayed open with nothing left to
-// close them. Both wait on the guest, so they run off the heartbeat, once per
-// sandbox however often the list repeats it.
+// close them.
+//
+// It runs off the heartbeat, once per sandbox however often the list repeats
+// it. The guest, the volume daemon and the kill each take their time, and a VM
+// whose disk does not answer takes a minute (chReapTimeout): five of those in a
+// row on the beat are five silent minutes, and then the control plane gives the
+// host up with every sandbox on it. One that finds no slot free is left for the
+// next beat, which names it again.
 func volReapStaleVM(sandboxID string, reported reportedVM) {
 	if _, running := volReaping.LoadOrStore(sandboxID, true); running {
 		return
 	}
-	mounts := len(volSandboxMounts(sandboxID)) > 0
-	// A VM held for re-adoption does not say whether it has GPUs.
-	syncGuest := reported.pending != nil || reported.vm != nil && reported.vm.gpus > 0
-	reap := func() {
-		defer volReaping.Delete(sandboxID)
-		volReapFenced(sandboxID, reported, mounts, syncGuest)
-	}
-	if mounts || syncGuest {
-		go reap()
+	select {
+	case staleReapSlots <- struct{}{}:
+	default:
+		volReaping.Delete(sandboxID)
 		return
 	}
-	reap()
+	go func() {
+		defer guard("staleReap")
+		defer volReaping.Delete(sandboxID)
+		defer func() { <-staleReapSlots }()
+		volReapFenced(sandboxID, reported)
+	}()
 }
 
 // volReapFenced does the reap under the sandbox's lifecycle fence, to the last
 // volume closed. A command that came before the kill has the sandbox: its VM
 // is left alone with its volumes open. One that comes later waits for the fence
 // and finds no VM.
-func volReapFenced(sandboxID string, reported reportedVM, mounts, syncGuest bool) {
+func volReapFenced(sandboxID string, reported reportedVM) {
 	unlock, ok := staleReapFence(sandboxID)
 	if !ok {
 		return
@@ -3085,8 +3069,10 @@ func volReapFenced(sandboxID string, reported reportedVM, mounts, syncGuest bool
 		log.Printf("[host-agent] %s: booted or torn down before its stale reap; left as it is", sandboxID)
 		return
 	}
+	mounts := len(volSandboxMounts(sandboxID)) > 0
 	alive := reported.vm != nil || reported.pending != nil
-	if syncGuest {
+	// A VM held for re-adoption does not say whether it has GPUs.
+	if reported.pending != nil || alive && reported.vm.gpus > 0 {
 		// A hung guest cannot sync or freeze: what reached its disk is kept. It
 		// is asked now: the probe's record (guestHung) can be of a hang it is
 		// over.

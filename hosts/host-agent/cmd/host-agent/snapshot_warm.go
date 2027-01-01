@@ -1199,7 +1199,7 @@ func sweepWarmLeftovers() {
 		vmsMu.Lock()
 		_, tracked := vms[filepath.Base(p)]
 		vmsMu.Unlock()
-		if tracked {
+		if tracked || vmEnding(filepath.Base(p)) {
 			continue
 		}
 		if err := os.RemoveAll(p); err != nil {
@@ -1221,13 +1221,13 @@ func sweepWarmLeftovers() {
 	idx := warmBuilderIPIdx()
 	ip := encodeIP(idx)
 	vmsMu.Lock()
-	held := false
+	held := len(endingVMs) > 0
 	for _, v := range vms {
 		held = held || (v != nil && v.ip == ip)
 	}
 	vmsMu.Unlock()
 	if held || len(pendingIDs()) > 0 {
-		log.Printf("[snapshot-warm] builder address %s kept reserved (a VM holds it or awaits re-adoption): captures wait for the next start", ip)
+		log.Printf("[snapshot-warm] builder address %s kept reserved (a VM holds it, awaits re-adoption or is ending): captures wait for the next start", ip)
 		return
 	}
 	releaseIP(idx)
