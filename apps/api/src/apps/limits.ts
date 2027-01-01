@@ -13,7 +13,10 @@ export const moreTime = (what: 'start' | 'release', cfg: ReleaseConfig): string 
   return had < LIMITS[what].max ? ` It had ${had} minute${had === 1 ? '' : 's'}: if it needs more, set ${field} on the app, to ${LIMITS[what].max} at most, and deploy again.` : '';
 };
 
-/** The start limit that this release sets, or `usualMs`. */
-export const startMs = (cfg: ReleaseConfig, usualMs: number): number => (cfg.start_timeout_minutes ? cfg.start_timeout_minutes * 60_000 : usualMs);
+/** How long its app may take to start, or `usualMs`. */
+export const startMs = (cfg: ReleaseConfig, usualMs = LIMITS.start.usual * 60_000): number => (cfg.start_timeout_minutes ? cfg.start_timeout_minutes * 60_000 : usualMs);
 /** The limit of its release command, or `usualMs`. */
 export const releaseCmdMs = (cfg: ReleaseConfig, usualMs = LIMITS.release.usual * 60_000): number => (cfg.release_timeout_minutes ? cfg.release_timeout_minutes * 60_000 : usualMs);
+/** How long a request waits for a release to end: 20 minutes, and as much more as this one may take longer than usual. */
+export const waitMs = (cfg: ReleaseConfig | null): number =>
+  20 * 60_000 + Math.max(0, startMs(cfg ?? {}) - LIMITS.start.usual * 60_000) + Math.max(0, releaseCmdMs(cfg ?? {}) - LIMITS.release.usual * 60_000);

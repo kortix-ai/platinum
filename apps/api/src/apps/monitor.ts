@@ -5,6 +5,7 @@
 // records the answer (apps/vms.ts says where). What it does about a bad one:
 //
 //   the app answers wrong or not at all for UNHEALTHY_MS  → cold restart that VM
+//   (while it starts: for the time it has to, limits.ts)
 //   its program ended, for one that is asked no more       → the same, at once
 //   than that it runs (apps/health.ts)
 //   the VM is stopped                                     → start it
@@ -236,11 +237,12 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     const answer: Answer = said.ok && lost ? { ok: false, wrong: 'told_to_end', detail: 'its program was told to end' } : said;
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
     if (!answer.ok && (await on.vmState(id)).state !== 'running') return;
-    // A release that says how long its VMs take to start is given that at every start, not only at its first: until the
-    // first good answer of that start. What was written tells of one: `good`, or that it was well, or sick, since then.
-    const limitMs = startMs(releaseConfig(d, app), 0), started = limitMs ? vm.started ?? null : null;
-    const sinceStart = (at: Date | null) => !!at && (started === null || at.getTime() >= started);
-    const good = sinceStart(rt.healthySince) || rt.health === 'sleeping'
+    // It has the time to start that a deploy gives it at every start, not only at its first: until the first good answer
+    // of that start. What was written tells of one: `good`, or that it was well, or sick, since then. Woken with its
+    // memory it goes on as it was, which is no start; without, it is one. Not known which: as with it.
+    const limitMs = startMs(releaseConfig(d, app)), started = vm.started ?? null;
+    const sinceStart = (at: Date | null) => !!at && (started === null || vm.remembers === true || at.getTime() >= started);
+    const good = sinceStart(rt.healthySince) || (rt.health === 'sleeping' && vm.remembers !== false)
       || (sinceStart(rt.unhealthySince) && (rt.health === 'healthy' || (rt.health === 'unhealthy' && rt.detail !== HOST_LOST)));
     if (answer.ok === null) {
       await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });

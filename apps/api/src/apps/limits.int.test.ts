@@ -57,13 +57,13 @@ dbTest('a release command is given its own time, and its VM lives past that; wit
   await remove(a.id);
 });
 
-dbTest('a VM that starts again has that time as well: until then it is not taken for sick', async () => {
-  const { HEALTH, monitorPass } = await import('./monitor');
+dbTest('a VM that starts again has that time as well, the usual one where the app says none: until then it is not taken for sick', async () => {
+  const { monitorPass } = await import('./monitor');
   const a = await rig.create('web:again', 'again');
   await rig.ended(a.d);
   const restarts = async () => (await pg`SELECT restarts FROM app_runtime WHERE app_id = ${a.id}`)[0]!.restarts;
   const look = (ms: number) => monitorPass(new Date(Date.now() + ms));
-  for (const [minutes, sickAt] of [[4, 4 * 60_000], [null, HEALTH.unhealthyMs]] as const) {
+  for (const [minutes, sickAt] of [[4, 4 * 60_000], [null, LIMITS.start.usual * 60_000]] as const) {
     rig.answers.clear();
     await limit(a.id, minutes, null);
     const d = await rig.ended(await rig.deploy(a.id, 'web:again'));
@@ -114,15 +114,20 @@ dbTest('that time ends with its first good answer: an app that crashes after tha
   const { HEALTH, monitorPass } = await import('./monitor');
   const a = await rig.create('web:crash', 'crash');
   await rig.ended(a.d);
-  await limit(a.id, LIMITS.start.max, null);
-  const d = await rig.ended(await rig.deploy(a.id, 'web:crash'));
-  await rig.settled(a.id);
+  let d: any;
   const now = async () => (await pg`SELECT restarts, health FROM app_runtime WHERE app_id = ${a.id}`)[0]!;
   let at = 0;
   const look = (ms: number) => monitorPass(new Date(Date.now() + (at += ms)));
   const running = () => rig.until('its VM to run again', async () => { await look(1); return (await pg`SELECT 1 FROM sandboxes WHERE id = ${d.sandbox_id} AND state = 'running'`).length; });
   // Its first start went live, so it answered. Then a start that answers once, and one that never does.
-  for (const [n, start] of ['first', 'answers', 'never'].entries()) {
+  for (const minutes of [LIMITS.start.max, null]) for (const [n, start] of ['first', 'answers', 'never'].entries()) {
+    if (!n) {
+      rig.answers.clear();
+      await limit(a.id, minutes, null);
+      d = await rig.ended(await rig.deploy(a.id, 'web:crash'));
+      await rig.settled(a.id);
+      at = 0;
+    }
     if (n) {
       rig.answers.clear();
       await running();
@@ -134,13 +139,43 @@ dbTest('that time ends with its first good answer: an app that crashes after tha
     rig.answers.set('crash', { status: 503 });
     await look(10);
     await look(HEALTH.unhealthyMs / 2);
-    expect([start, (await now()).restarts - had]).toEqual([start, 0]);
+    expect([minutes, start, (await now()).restarts - had]).toEqual([minutes, start, 0]);
     await look(HEALTH.unhealthyMs);
-    expect([start, (await now()).restarts - had]).toEqual([start, start === 'never' ? 0 : 1]);
+    expect([minutes, start, (await now()).restarts - had]).toEqual([minutes, start, start === 'never' ? 0 : 1]);
     // The wait before the next recovery is not what this is about.
     await pg`UPDATE app_runtime SET next_restart_at = NULL WHERE app_id = ${a.id}`;
   }
   expect((await now()).health).toBe('unknown');
+  await remove(a.id);
+});
+
+dbTest('a VM that wakes without its memory starts its app from nothing; with it, or not known which, the app goes on as it was', async () => {
+  const { monitorPass } = await import('./monitor');
+  const a = await rig.create('web:woken', 'woken', { sleep_after_minutes: 5 });
+  const vm = (await rig.ended(a.d)).sandbox_id as string;
+  await rig.settled(a.id);
+  const was = { health: 'healthy', healthy_since: -3_600_000, unhealthy_since: null };
+  const asleep = { health: 'sleeping', healthy_since: null, unhealthy_since: null };
+  for (const [what, minutes, remembers, before, sick] of [
+    ['asleep, without', LIMITS.start.max, false, asleep, 0], ['asleep, without, the usual time', null, false, asleep, 0],
+    ['asleep, with', LIMITS.start.max, true, asleep, 1], ['asleep, not known', LIMITS.start.max, undefined, asleep, 1],
+    ['between two looks, without', null, false, was, 0], ['between two looks, with', null, true, was, 1],
+    // A bad answer since its start, as a control plane from before this writes it for an app that says no time.
+    ['seen sick by an older one', null, undefined, { ...was, healthy_since: null, unhealthy_since: 5_000 }, 1],
+  ] as const) {
+    await limit(a.id, minutes, null);
+    await pg`UPDATE app_deployments SET config = config || ${pg.json({ start_timeout_minutes: minutes ?? undefined })}::jsonb WHERE id = ${a.d}`;
+    if (minutes === null) await pg`UPDATE app_deployments SET config = config - 'start_timeout_minutes' WHERE id = ${a.d}`;
+    const start = new Date(), at = (ms: number | null) => (ms === null ? null : new Date(start.getTime() + ms));
+    await pg`UPDATE sandboxes SET started_at = ${start}, metadata = COALESCE(metadata, '{}'::jsonb) - 'last_start' WHERE id = ${vm}`;
+    if (remembers !== undefined) await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ last_start: { restore: remembers ? 'memory' : 'disk_only', ram_restored: remembers, at: start.toISOString() } })}::jsonb WHERE id = ${vm}`;
+    await pg`UPDATE app_runtime SET health = ${before.health}, healthy_since = ${at(before.healthy_since)}, unhealthy_since = ${at(before.unhealthy_since)}, detail = NULL, restarts = 0, next_restart_at = NULL WHERE app_id = ${a.id}`;
+    rig.answers.set('woken', { status: 503 });
+    for (const ms of [10_000, 75_000]) await monitorPass(at(ms)!);
+    expect([what, (await pg`SELECT restarts FROM app_runtime WHERE app_id = ${a.id}`)[0]!.restarts]).toEqual([what, sick]);
+    rig.answers.clear();
+    await rig.until('it to run and be well', async () => { await monitorPass(at(76_000)!); return (await pg`SELECT 1 FROM app_runtime r, sandboxes s WHERE r.app_id = ${a.id} AND s.id = ${vm} AND s.state = 'running' AND r.health = 'healthy'`).length; });
+  }
   await remove(a.id);
 });
 

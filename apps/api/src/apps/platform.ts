@@ -248,8 +248,8 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
 /** autoStopMinutes and autoResume: as they are set on the VM now. `hostLost`: the platform has given its host up (reconciler.ts). */
-/** `started`: when it last started, in ms; `upS`: seconds since. `askedMs`: how long ago its program was asked to end (askToEnd); since then what runs there is no longer the app. */
-export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean; started?: number | null; upS?: number; askedMs?: number };
+/** `started`: when it last started, in ms; `upS`: seconds since. `askedMs`: how long ago its program was asked to end (askToEnd); since then what runs there is no longer the app. `remembers`: whether that start brought its memory back, and with it the program that ran before; undefined: its host did not say. */
+export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean; started?: number | null; upS?: number; askedMs?: number; remembers?: boolean };
 
 /** On the row of an app's VM, in its metadata: when its program was asked to end, in ms. */
 export const ASKED_KEY = 'app_asked';
@@ -531,7 +531,7 @@ export const platform = {
       await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - ${ASKED_KEY}::text` }).where(and(eq(sandboxes.id, sandboxId), sql`${sandboxes.metadata}->>${ASKED_KEY} = ${s.asked}`));
       askedMs = undefined;
     }
-    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost, started: s.startedAt?.getTime() ?? null, upS: Math.max(0, Math.floor((now - started) / 1000)), askedMs };
+    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost, started: s.startedAt?.getTime() ?? null, upS: Math.max(0, Math.floor((now - started) / 1000)), askedMs, remembers: said };
   },
   /** Whether a VM that sleeps can wake on another host than its own, from the copy of it that was stored (api/sandboxes.ts /start). */
   async wakesElsewhere(sandboxId: string): Promise<boolean> {
