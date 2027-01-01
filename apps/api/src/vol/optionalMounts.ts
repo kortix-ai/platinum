@@ -217,6 +217,9 @@ async function retryHeld(mountId: string): Promise<boolean> {
     const sent = await db.transaction(async (tx: Tx) => {
       const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, m.sandboxId)).limit(1).for('update');
       if (!locked || locked.deletedAt || locked.state !== 'running' || locked.hostId !== hostId) return false;
+      // The volume before its mount row, as whatever locks both takes them
+      // (a move that changes its type, a rewind); assertAttachBeside reads it.
+      await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${prepared.vol.id} FOR KEY SHARE`);
       const [cur] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1).for('update') as MountRow[];
       if (!cur || cur.unmountedAt || !isHeld(cur) || (cur.state !== 'pending' && cur.state !== 'failed')) return false;
       // The one-writer checks a hot attach makes, under the same lock.

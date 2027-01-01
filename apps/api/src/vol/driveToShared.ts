@@ -637,6 +637,21 @@ async function liveRows(volumeId: string, ex: any = db): Promise<LiveRow[]> {
      ORDER BY m.id`) as LiveRow[];
 }
 
+/**
+ * Taken before the volume's row by a transaction that changes its type: the
+ * sandboxes it writes mount rows of, by id. Those are the ones where a mount
+ * of the volume waits, and the ones it puts a mount back in (`slots`). An
+ * attach there holds the sandbox when it asks for the volume (its mount row's
+ * foreign key): with the volume taken first here, each waited for the other
+ * until the database ended one.
+ */
+async function lockItsSandboxes(tx: any, volumeId: string, slots: Slot[] = []): Promise<void> {
+  await tx.execute(sql`SELECT 1 FROM sandboxes WHERE id IN (
+      SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND retry_at IS NOT NULL
+      UNION SELECT s->>'sandboxId' FROM jsonb_array_elements(${JSON.stringify(slots)}::jsonb) s)
+    ORDER BY id FOR UPDATE`);
+}
+
 // A parked sandbox still owns its root or pinned version on the next boot.
 // Neither can be reconstructed as a regular mount of the current head.
 function incompatibleSlot(rows: LiveRow[]): DriveCheck | null {
@@ -1208,6 +1223,7 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
       }
     }
     attaches = await db.transaction(async (tx: any) => {
+      await lockItsSandboxes(tx, volumeId, detached);
       const [v] = await tx.execute(sql`SELECT fs_type, sync_mode, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');
       if (v.fs_type !== 'block') throw new Error(`fs_type is ${v.fs_type}`);
@@ -1711,10 +1727,12 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
       const [l] = await tx.execute(sql`SELECT 1 AS held FROM leader_lease
         WHERE scope = ${moveScope(volumeId)} AND holder = ${lease.holder} AND expires_at > now() FOR UPDATE`) as any[];
       if (!l) throw new Error('this run no longer holds the move lease');
+      await lockItsSandboxes(tx, volumeId);
       const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');
       if (v.fs_type !== 'sharedfs') throw new Error(`fs_type is ${v.fs_type}`);
       if (v.head_commit_id !== headNow) throw new Error('the block head moved after the final pass');
+      if (hooks.inFlip) await hooks.inFlip();
       const nowRows = await liveRows(volumeId, tx);
       const conflict = incompatibleSlot(nowRows);
       if (conflict) throw new Error(conflict.detail);
