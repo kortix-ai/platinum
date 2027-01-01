@@ -91,11 +91,24 @@ dbTest('a login is removed from the image the app has by then: a deploy of anoth
   expect([await source(), await held(id), await images()]).toEqual([two, [null, null], [IMAGE, two.image]]);
   await rig.settled(id);
 
-  // Nor does it ship what the app says and no release has yet; a port sent with it is deployed, as ever.
+  // Nor does it ship what the app says and no release has yet.
   await patch(id, src({ username: 'robot', token: 'two' }, two.image));
   await pg`UPDATE apps SET source = jsonb_set(source, '{image}', '"r.example.com/acme/web:3"') WHERE id = ${id}`;
   expect((await patch(id, gone)).body).toMatchObject({ redeploy_queued: false, source: src({}, 'r.example.com/acme/web:3') });
   expect(await images()).toEqual([IMAGE, two.image]);
+
+  // The same for a new login, one changed or sent back with the image the app has.
+  const three = src({}, 'r.example.com/acme/web:3');
+  for (const more of [{ username: 'robot', token: 'three' }, { username: 'robot', token: 'four' }, { username: 'robot' }, {}, { token: null }]) {
+    const r = await patch(id, { ...three, ...more });
+    expect([r.status, r.body.redeploy_queued, r.body.deployment ?? null], JSON.stringify(more)).toEqual([200, false, null]);
+  }
+  expect(await images()).toEqual([IMAGE, two.image]);
+  // With a setting that a release has, it is deployed, with what waited.
+  const port = await rig.call('PATCH', `/${id}`, { source: { ...three, username: 'robot', token: 'five' }, port: 8081 });
+  expect([port.status, port.body.redeploy_queued]).toEqual([200, true]);
+  expect(await images()).toEqual([IMAGE, two.image, three.image]);
+  await rig.settled(id);
 
   // An app without a login, of any kind, is refused, with the whole edit. Only an edit can leave the image out, and only so.
   const none = [400, 'no_image_login', 'this app has no image login, so nothing was changed'];
@@ -109,7 +122,7 @@ dbTest('a login is removed from the image the app has by then: a deploy of anoth
     expect([r.status, r.body.error]).toEqual([400, expect.stringMatching(/^source\.image: /)]);
   }
   await pg`UPDATE apps SET source = ${pg.json(two)} WHERE id = ${id}`;
-  expect(await images()).toEqual([IMAGE, two.image]);
+  expect(await images()).toEqual([IMAGE, two.image, three.image]);
   await remove(id);
 });
 

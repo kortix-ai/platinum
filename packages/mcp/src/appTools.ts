@@ -907,6 +907,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, async (a) => {
+    let app: AppInfo | null = null;
     try {
       const wait = { waitForLive: a.wait };
       if (!a.app_id) {
@@ -941,16 +942,15 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       const onlyLogin = a.source?.kind === 'image' && a.source.image === undefined;
       const editOnly = given.length > 0 && given.every((k) => NOT_IN_RELEASE.has(k) || (k === 'source' && onlyLogin));
       let deployment: ReturnType<typeof refOf> = null;
-      let app: AppInfo | null = null;
       if (Object.keys(patch).length) {
         const r = await client.apps.update(app_id, patch, wait).catch((e) => {
           // An API from before asks for the image, and refuses the whole edit.
           const old = onlyLogin && e instanceof PlatinumError && e.status === 400 && String((e.body as { error?: unknown } | null)?.error).startsWith('source.image:');
           throw old ? refuse('this API cannot remove an image login without its image yet. Nothing was changed') : e;
         });
+        app = r;
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
-        app = r;
         deployment = refOf(r.deployment);
       }
       if (!deployment && !editOnly) {
@@ -972,7 +972,11 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       const at = `${app_id} (${app.slug}) at ${urlLine(app)}`;
       return answer([deployment ? `deploying ${at}: ${refLine(deployment)}` : `saved ${given.join(', ')} of ${at}; nothing was deployed`, ...(note ? [`[${note}]`] : [])],
         { ...appSummary(app), created: false, deployment, env_keys: Object.keys(app.runtime_env ?? {}), ...(note ? { note } : {}) }, ['env_keys']);
-    } catch (e) { return errResult(e, a.app_id); }
+    } catch (e) {
+      // A release that was waited for and failed: the error has the app as the API answered it.
+      const seen = e instanceof AppDeploymentNotLiveError ? app ?? e.body as AppInfo | null : null;
+      return errResult(e, a.app_id, seen && dropsLogin(a.source, seen) ? ` [${NO_IMAGE_LOGIN}]` : '');
+    }
   });
 
   if (can('manage')) server.registerTool('app_deploy_hook', {

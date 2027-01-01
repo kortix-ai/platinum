@@ -181,7 +181,9 @@ def mcp_image_login(ctx):
             raise Fail("app_get does not say who the app signs in as")
         if not ask("app_deploy", app_id=a["app_id"], source={**image, "token": token})[0]:
             raise Fail("a password without a user name was taken")
-        if ask("app_deploy", app_id=a["app_id"], source={**image, "token": None})[0] or "signs in as" in ask("app_get", app_id=a["app_id"])[1]:
+        # Without the image: the one the app has is kept, and nothing is deployed.
+        err, text, gone = ask("app_deploy", app_id=a["app_id"], source={"kind": "image", "token": None})
+        if err or gone.get("deployment") or "signs in as" in ask("app_get", app_id=a["app_id"])[1]:
             raise Fail("token: null did not remove the login")
         ctx.metric("apps_mcp_image_login_steps", 4)
     if any(token in s for s in said):

@@ -624,6 +624,42 @@ test('a password typed before its user name stays, the bar says a login alone de
   });
 });
 
+test('saving a login does not bring back an image that the app had when the page was opened, and keeps what was typed', async () => {
+  const one = 'r.example.com/acme/web:1', two = 'r.example.com/acme/web:2', sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'image', image: one, username: 'robot', has_token: true } };
+  const patch = async (_: string, body: any) => { sent.push(body); return app; };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, field, text }) => {
+    await type('Password or access token', 'open sesame'); await type('Display name', 'Shop');
+    app = { ...app, source: { kind: 'image', image: two, username: 'robot', has_token: true } };
+    await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /was given another image while this page was open/);
+    assert.deepEqual([field('Image').value, field('User name').value, field('Password or access token').value, field('Display name').value], [two, 'robot', 'open sesame', 'Shop']);
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ source: { kind: 'image', image: two, username: 'robot', token: 'open sesame' }, name: 'Shop' }]);
+  // An image that was typed here is meant, and a repository by now takes no login of an image.
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Image', one); app = { ...app, source: { kind: 'image', image: 'nginx:1.27' } }; await press(/^Save/);
+    assert.deepEqual(sent.splice(0).slice(1), [{ source: { kind: 'image', image: one, username: 'robot' } }]);
+    assert.doesNotMatch(text(), /another image while/);
+  });
+  app = { ...app, source: { kind: 'image', image: one, username: 'robot', has_token: true } };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Password or access token', 'open sesame'); app = { ...app, source: { kind: 'git', repo: 'https://github.com/acme/shop' } }; await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /another image while/);
+  });
+});
+
+test('a password without its user name is asked about, also when another change is saved with it', async () => {
+  const sent: any[] = [];
+  await mount({ get: reads(() => APP), patch: async (_: string, body: any) => { sent.push(body); return APP; } }, page('settings'), async ({ press, type, text }) => {
+    await press(/^Private image$/); await type('Password or access token', 'open sesame'); await type('Display name', 'Shop'); await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /Enter the user name/);
+    await type('Password or access token', ''); await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ name: 'Shop' }]);
+});
+
 for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {
   let app: App = { ...APP, [field]: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };

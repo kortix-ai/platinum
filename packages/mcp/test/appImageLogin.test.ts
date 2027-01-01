@@ -62,7 +62,8 @@ it('app_deploy removes the login without naming an image, deploys nothing, and s
 
 it('app_deploy says when an API from before drops the login', async () => {
   let kept: object = { kind: 'image', image };
-  const answer = () => ({ status: 200, json: { ...app, source: kept, redeploy_queued: true, deployment: { id: 'dpl_3', seq: 3, status: 'queued' } } });
+  let failed = false;
+  const answer = () => ({ status: failed ? 502 : 200, json: { ...app, source: kept, redeploy_queued: true, deployment: { id: 'dpl_3', seq: 3, status: failed ? 'failed' : 'queued' } } });
   const m = routeMock([{ method: 'PATCH', path: '/v1/apps/app_1', respond: answer }, { method: 'POST', path: '/v1/apps', respond: answer }]);
   const { client, close } = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }), { permissions: [...ALL_PERMISSIONS], toolsets: ['apps'] });
   const login = { kind: 'image', image, username: 'robot', token };
@@ -70,7 +71,14 @@ it('app_deploy says when an API from before drops the login', async () => {
   const said = expect.stringContaining('image logins are not available yet on this API');
   expect(await note(login)).toEqual([said, said]);
   expect(await note({ kind: 'image', image })).toEqual([undefined, undefined]);
+  // Waited for, the release fails for want of it: the error says why.
+  failed = true;
+  const errors = async () => Promise.all([{ app_id: 'app_1' }, { slug: 'web', port: 3000 }].map(async (args) => (await callTool(client, 'app_deploy', { ...args, source: login, wait: true } as any)).text));
+  const why = [expect.stringMatching(/did not go live.*image logins are not available yet on this API/), expect.stringMatching(/did not go live.*image logins are not available yet on this API/)];
+  expect(await errors()).toEqual(why);
   kept = app.source;
+  for (const text of await errors()) expect(text).not.toContain('image logins');
+  failed = false;
   expect(await note(login)).toEqual([undefined, undefined]);
   await close();
 });

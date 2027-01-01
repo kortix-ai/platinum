@@ -644,8 +644,10 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
   test('a registry that wants a login is theirs, terminal and told as that, in each way podman writes it', () => {
     for (const log of WANTS) {
       expect([isTenantBuildFault('podman build: exit status 125', log), isTerminalBuildFailure('podman build: exit status 125', log), LOGIN_WANTED.test(log)], log).toEqual([true, true, true]);
-      const echoed = `STEP 2/3: RUN echo '${log.replaceAll('\n', ' ')}'\nsome real output\n`;
-      expect([isTenantBuildFault('podman build: exit status 125', echoed), isTerminalBuildFailure('podman build: exit status 125', echoed)], echoed).toEqual([false, false]);
+      for (const step of ['STEP 2/3:', '[1/2] STEP 2/3:']) {
+        const echoed = `${step} RUN echo '${log.replaceAll('\n', ' ')}'\nsome real output\n`;
+        expect([isTenantBuildFault('podman build: exit status 125', echoed), isTerminalBuildFailure('podman build: exit status 125', echoed)], echoed).toEqual([false, false]);
+      }
     }
   });
   test('words like those that podman did not say of a registry decide nothing', () => {
@@ -690,6 +692,7 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     // excluded, and a test that cannot tell code from prose would forbid saying so.
     const q = alert.slice(i, i + 2600).split('\n').filter((l: string) => !l.trim().startsWith('--')).join('\n');
     expect(q).toContain('!~* ${WANTS_LOGIN}');
+    expect(q).toContain('${ECHOED_STEP}');
     // The one that must still page.
     expect(q, 'a host missing unqualified-search-registries is OURS — it must not be filtered')
       .not.toContain('did not resolve to an alias');

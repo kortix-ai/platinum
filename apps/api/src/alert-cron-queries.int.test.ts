@@ -379,7 +379,10 @@ dbTest('a registry that wants a login does not page, however podman writes it; o
     'Error: reading manifest 1 in r.io/a: errors:\ndenied: denied', 'Error: reading manifest 1 in r.io/a: received unexpected HTTP status: 403 Forbidden', 'Error: requested access to the resource is denied']) {
     expect(await countedWith(error, `${theirs}\n`), theirs).toBe(0);
   }
-  for (const ours of ['Requesting bearer token: invalid status code from registry 503 (Service Unavailable)', 'denied: no']) expect(await countedWith(error, `${ours}\n`), ours).toBe(1);
+  for (const ours of ['Requesting bearer token: invalid status code from registry 503 (Service Unavailable)', 'denied: no',
+    // The owner's own words in an instruction, echoed before it ran, decide nothing; what came after it does.
+    'STEP 3/9: RUN login || echo "unauthorized: authentication required"', 'FROM a\n  [1/2] STEP 3/9: RUN echo "requested access to the resource is denied"\nok']) expect(await countedWith(error, `${ours}\n`), ours).toBe(1);
+  expect(await countedWith(error, 'STEP 1/2: FROM r.io/a:1\nError: reading manifest 1 in r.io/a: authentication required\nSTEP 2/2: RUN true\n')).toBe(0);
 });
 
 dbTest('a build that was cancelled does not page', async () => {

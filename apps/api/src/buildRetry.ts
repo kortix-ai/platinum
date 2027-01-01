@@ -68,11 +68,14 @@ export function isBuildOp(op?: string | null): boolean {
  * the text of a command that was about to run.
  */
 function stripEchoedDockerfile(logs: string): string {
+  const echoed = new RegExp(ECHOED_STEP, 'i');
   return logs
     .split('\n')
-    .filter((line) => !/^STEP\s+\d+\/\d+:/i.test(line.trimStart()))
+    .filter((line) => !echoed.test(line))
     .join('\n');
 }
+/** How such a line begins, in a build of several stages too, in the syntax JavaScript and Postgres share: scripts/alert-cron.ts leaves the same lines out. */
+export const ECHOED_STEP = '^[ \\t]*(?:\\[\\d+/\\d+\\][ \\t]+)?STEP[ \\t]+\\d+/\\d+:';
 
 // A build context that is not a .tar.gz: tar -xzf fails before podman runs
 // (host-agent templates.go). Terminal (bad_build_context) and the tenant's

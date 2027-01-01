@@ -1215,8 +1215,6 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const held = await portNameTaken(found.slug, body.ports, auth.orgId);
     if (held) return c.json(held, 409);
     const merge = body.env_mode === 'merge';
-    // Its login alone is taken away: no release has that, so it ships nothing, nor what else waits to be.
-    const onlyLogin = body.source?.kind === 'image' && body.source.image === undefined;
     const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
     const size = { ...(body.cpu !== undefined ? { cpu: body.cpu } : {}), ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}), ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}) };
     // Previews can be turned off in any region. GitHub is asked before the app is held, and not for one that is a preview itself: act() refuses that.
@@ -1231,6 +1229,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (bad) return c.json(bad, 400);
       if (body.watch_paths?.length && (source ?? app.source).kind !== 'git') return c.json({ error: 'watch_paths: only an app from a git repository is deployed by a push', code: 'bad_request' }, 400);
       const moved = !!source && !sameSource(source, app.source);
+      // At most another login for the image it has: no release has that, so it ships nothing, nor what else waits to be.
+      const onlyLogin = source?.kind === 'image' && !moved;
       if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const noPort = body.ports === undefined && body.port === undefined && !source ? null
         : portsRefusal({ slug: app.slug, source: source ?? app.source, port: body.port ?? app.port, ports: body.ports !== undefined ? portsIn(body.ports) : app.ports });
