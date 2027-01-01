@@ -244,6 +244,10 @@ dbTest('drizzle over an overflowed pool keeps transparent jsonb/timestamp codecs
     // 4. Timestamp parser stays transparent (string, not Date) as Drizzle expects.
     const [r4] = await db.execute(dsql`SELECT now() AS ts`) as any[];
     expect(typeof r4.ts).toBe('string');
+
+    // 5. sql.array still goes out as a list: the primary pool has connected, and knows the array types by now.
+    const [r5] = await wrapped`SELECT pg_typeof(${wrapped.array(['a', 'b'])})::text AS t, 'b' = ANY(${wrapped.array(['a', 'b'])}) AS found, ${[1, 2]}::int[] AS list`;
+    expect(r5).toEqual({ t: 'text[]', found: true, list: [1, 2] });
   });
 
   const primaryPid = await hold;

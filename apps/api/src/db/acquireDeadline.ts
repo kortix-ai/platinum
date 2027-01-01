@@ -167,8 +167,12 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
     const src = (client as any)?.options;
     const dst = o.options;
     if (!src || !dst) return;
-    if (src.parsers && dst.parsers) Object.assign(dst.parsers, src.parsers);
-    if (src.serializers && dst.serializers) Object.assign(dst.serializers, src.serializers);
+    // Not the array types, which the driver adds by itself when a pool first connects: one it finds
+    // there already it does not note down, and then sql.array sends the list as its element type.
+    const own = (type: string) => !src.parsers?.[type]?.array;
+    for (const k of ['parsers', 'serializers'] as const) {
+      if (src[k] && dst[k]) for (const type of Object.keys(src[k])) if (own(type)) dst[k][type] = src[k][type];
+    }
   };
   // A request statement while this pool is stalled: the overflow client when one is on, else null (refused below).
   const overflowFor = (args?: unknown[]): any | null => {
