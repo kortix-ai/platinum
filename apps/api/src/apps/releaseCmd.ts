@@ -25,7 +25,7 @@
 
 /** The command is "$@": nothing of it is ever read as shell. */
 export const RELEASE_SH = String.raw`unset PT_APP_CMD
-_pt_rel_refuse() { echo "pt-release: $1; the release command was not run" >&2; exit 126; }
+_pt_rel_refuse() { echo "pt-release: $1; the command was not run" >&2; exit 126; }
 _pt_rel_dir=
 if [ -f /etc/pt-app-workdir ]; then
   IFS= read -r _pt_rel_dir < /etc/pt-app-workdir

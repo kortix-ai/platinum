@@ -27,6 +27,8 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost } from './test/factories';
 import { hostHealthGate } from './scheduler';
+import { PLACEABLE_HOST } from './status';
+import { __setConfigValueForTest } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const H = 'host_statusplaceable';
@@ -217,4 +219,32 @@ dbTest('a cordoned host still counts as READY — degraded, not invisible', asyn
      WHERE id = ${H} AND state = 'ready' AND last_heartbeat > now() - interval '60 seconds'`;
   expect(Number((rows[0] as any).n)).toBe(1);
   expect(await placeableCount()).toBe(0);
+});
+
+/** /status's own placeable predicate (status.ts PLACEABLE_HOST), rendered and run for this host. */
+async function statusAdmits(): Promise<boolean> {
+  const q = new PgDialect().sqlToQuery(PLACEABLE_HOST());
+  const rows = await pg!.unsafe(
+    `SELECT count(*) AS n FROM hosts WHERE id = $${q.params.length + 1} AND (${q.sql})`,
+    [...q.params, H] as any[],
+  );
+  return Number((rows[0] as any).n) === 1;
+}
+
+dbTest('a host past 1:1 vCPU is placeable while cpu_alloc_ratio leaves room', async () => {
+  // Prod us-east 2026-12-20, cpu_alloc_ratio 1.5: hosts at 160/160 and 107/80 vCPU allocated, with
+  // 80 and 13 vCPU still placeable. The scheduler kept placing; /status counted raw
+  // cpu_total - cpu_allocated and alerted "at capacity" (507 times since 2026-11-19).
+  try {
+    __setConfigValueForTest('overcommit.cpu_alloc_ratio', 1.5);
+    await pg!`UPDATE hosts SET cpu_allocated = 240 WHERE id = ${H}`;   // 1:1 full, 120 left at 1.5x
+    expect(await statusAdmits()).toBe(true);
+    await pg!`UPDATE hosts SET cpu_allocated = 360 WHERE id = ${H}`;   // full at 1.5x
+    expect(await statusAdmits()).toBe(false);
+    __setConfigValueForTest('overcommit.cpu_alloc_ratio', 1);
+    await pg!`UPDATE hosts SET cpu_allocated = 240 WHERE id = ${H}`;   // full at 1:1
+    expect(await statusAdmits()).toBe(false);
+  } finally {
+    __setConfigValueForTest('overcommit.cpu_alloc_ratio', 1);
+  }
 });

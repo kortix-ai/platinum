@@ -13,7 +13,7 @@ import { createWsBudget } from './wsBudget';
 
 const DAY = 86400_000;
 const tmp = () => mkdtempSync(join(tmpdir(), 'pt-cptls-'));
-const LIMITS = { maxMessageBytes: 1024 * 1024, pendingBufferBytes: 1024 * 1024 };
+const LIMITS = { maxMessageBytes: 1024 * 1024 };
 
 test('a new key (0600) and a self-signed CA:TRUE certificate for the one name, which openssl verifies', () => {
   const dir = tmp();
@@ -132,10 +132,10 @@ test('a refused publish is said once and answered as such', async () => {
 const hostDir = tmp(), otherDir = tmp();
 const host = loadOrMakeIdentity(hostDir), other = loadOrMakeIdentity(otherDir);
 let upgrades = 0;
-const wsEdge = Bun.serve<{}>({
+const wsEdge = Bun.serve<{ bye: boolean }>({
   hostname: '127.0.0.1', port: 0, tls: { cert: host.certPem, key: host.keyPem },
-  fetch(req, srv) { upgrades++; return srv.upgrade(req, { data: {} }) ? undefined : new Response('no', { status: 400 }); },
-  websocket: { message(ws, m) { ws.send(`echo:${m}`); } },
+  fetch(req, srv) { upgrades++; return srv.upgrade(req, { data: { bye: req.url.endsWith('/bye') } }) ? undefined : new Response('no', { status: 400 }); },
+  websocket: { open(ws) { if (ws.data.bye) { ws.send('last words'); ws.close(1000, 'bye'); } }, message(ws, m) { if (m === 'flood') for (let i = 0; i < 40; i++) ws.send(new Uint8Array(100_000)); else ws.send(`echo:${m}`); } },
 });
 afterAll(() => wsEdge.stop(true));
 
@@ -155,6 +155,43 @@ test('the control plane\'s WebSocket leg: wss to the pinned certificate opens an
   for (let i = 0; i < 200 && !got.length; i++) await Bun.sleep(10);
   expect(got).toEqual(['echo:hello']);
   prepared.close(1000, 'done');
+});
+
+test('a client that is backed up and leaves: the TLS leg behind it closes and gives its memory back', async () => {
+  const budget = createWsBudget({ maxBytes: 64 * 1024 * 1024, maxPerSandboxBytes: 16 * 1024 * 1024 });
+  let gone = false;
+  const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({
+    ...o, socket: { ...o.socket, close(s, e) { gone = true; o.socket.close!(s, e); } },
+  })) as typeof Bun.connect;
+  const prepared = await prepareGuestWebSocket(
+    { hostname: '127.0.0.1', port: wsEdge.port!, pathAndQs: '/ws', headers: {}, tls: { ca: host.certPem, serverName: CP_TLS_NAME } },
+    LIMITS, { budget, sandboxKey: 's', connect, log: () => {} },
+  );
+  const { got, c } = client();
+  const send = c.send;
+  c.send = (d: any) => { send(d); return -1; };   // queued under backpressure: the leg stops reading the edge
+  prepared.attach(c as any);
+  (c.data.upstream as WebSocket).send('flood');
+  for (let i = 0; i < 200 && !got.length; i++) await Bun.sleep(10);
+  expect(got).toEqual(['bytes:100000']);
+  expect(budget.diagnostics().heldBytes).toBeGreaterThan(0);
+  prepared.close(1001, 'client left');
+  for (let i = 0; i < 200 && !gone; i++) await Bun.sleep(10);
+  expect({ gone, held: budget.diagnostics().heldBytes }).toEqual({ gone: true, held: 0 });
+});
+
+test('a message and a close sent with the 101 arrive over TLS too, however late the client is attached', async () => {
+  for (const late of [0, 50]) {
+    const prepared = await prepareGuestWebSocket(
+      { hostname: '127.0.0.1', port: wsEdge.port!, pathAndQs: '/bye', headers: {}, tls: { ca: host.certPem, serverName: CP_TLS_NAME } },
+      LIMITS, { log: () => {} },
+    );
+    if (late) await Bun.sleep(late);
+    const { got, c } = client();
+    prepared.attach({ ...c, close(code: number, reason: string) { got.push(`${code} ${reason}`); } } as any);
+    for (let i = 0; i < 200 && got.length < 2; i++) await Bun.sleep(10);
+    expect(got).toEqual(['last words', '1000 bye']);
+  }
 });
 
 test('a certificate that is not the pin: refused before the WebSocket handshake is written', async () => {

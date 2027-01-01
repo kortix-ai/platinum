@@ -120,7 +120,7 @@ func (client *nativeScopeClient) admit(ctx context.Context, unit string, pid, cp
 			client.bus = nil
 		}
 	}()
-	props, err := nativeVMScopeProperties(pid, cpu, cpuMax, ramMb)
+	props, err := nativeVMScopeProperties(unit, pid, cpu, cpuMax, ramMb)
 	if err != nil {
 		return err
 	}
@@ -206,10 +206,10 @@ func awaitNativeScopeJob(ctx context.Context, signals <-chan *dbus.Signal, job d
 
 // vmScopeArgsCap is the shared source of limits; unknown properties fail closed.
 // cpuMax is a burst VM's threads (cpu_burst.go), cpu for every other VM.
-func nativeVMScopeProperties(pid, cpu, cpuMax, ramMb int) ([]nativeScopeProperty, error) {
+func nativeVMScopeProperties(unit string, pid, cpu, cpuMax, ramMb int) ([]nativeScopeProperty, error) {
 	prop := func(name string, v any) nativeScopeProperty { return nativeScopeProperty{name, dbus.MakeVariant(v)} }
 	p := []nativeScopeProperty{prop("PIDs", []uint32{uint32(pid)}), prop("CollectMode", "inactive-or-failed")}
-	for _, arg := range vmScopeArgsCap("native", cpu, cpuMax, ramMb) {
+	for _, arg := range vmScopeArgsCap(unit, cpu, cpuMax, ramMb) {
 		if strings.HasPrefix(arg, "--slice=") {
 			p = append(p, prop("Slice", strings.TrimPrefix(arg, "--slice=")))
 			continue
@@ -254,7 +254,7 @@ func verifyNativeScopePID(pid int, unit string) error {
 		return err
 	}
 	for _, line := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(line, "0::/") && strings.HasSuffix(line, "/pt-vms.slice/"+unit) {
+		if strings.HasPrefix(line, "0::/") && strings.HasSuffix(line, "/"+vmSliceOfUnit(unit)+"/"+unit) {
 			return nil
 		}
 	}

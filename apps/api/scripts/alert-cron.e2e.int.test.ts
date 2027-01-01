@@ -60,6 +60,10 @@ describe('alert-cron, the whole run, on the real schema', () => {
     expect(Number(hb.age)).toBeLessThan(60);
     expect(typeof hb.value.ms).toBe('number');
     expect(String(hb.value.release)).toStartWith('alert-cron+');
+    // The database capacity check ran on this database and kept its window (src/dbCapacityAlert.ts).
+    expect(r.out).toMatch(/\[alert-cron\] db capacity global: \d+\/\d+ connections, on CPU \d+\.\d\d/);
+    const [cap] = await pg!`SELECT value FROM region_state WHERE key = 'alert.db_capacity'`;
+    expect(cap?.value?.global?.busy?.length, 'the run saved its samples').toBeGreaterThanOrEqual(1);
   }, 120_000);
 
   dbTest("the dead-man's switch reads that heartbeat: fresh, then stale past the limit", async () => {

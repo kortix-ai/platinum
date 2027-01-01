@@ -59,10 +59,10 @@ func TestRenameOverLeaseRootMissingFromCompleteListing(t *testing.T) {
 	if errno := a.flushFor(T); errno != 0 {
 		t.Fatal(errno)
 	}
+	entered, release := holdBatches(t, T) // before the unlink: its batch leaves by itself soon
 	if handled, errno := a.leasedUnlink(T, "x"); !handled || errno != 0 {
 		t.Fatalf("leased unlink: %v %v", handled, errno)
 	}
-	entered, release := holdBatches(t, T)
 	go a.flushFor(T)
 	waitClosed(t, entered, "batch parked")
 	go func() { time.Sleep(500 * time.Millisecond); release() }()

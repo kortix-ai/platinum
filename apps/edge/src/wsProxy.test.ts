@@ -102,7 +102,7 @@ test('a refused upgrade closes the client with 1011 and bills nothing here (the 
 test('prepared guest acceptance opens exactly one guest socket and buffers its early message until the client is attached', async () => {
   const before = seen.open;
   const data: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}/immediate`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
-  const prepared = await prepareWsProxy(data, { pendingBufferBytes: 64, log: () => {} });
+  const prepared = await prepareWsProxy(data, { log: () => {} });
   const ws = client('/unused'); ws.data = data;
   prepared.attach(ws);
   await settle();
@@ -113,7 +113,7 @@ test('prepared guest acceptance opens exactly one guest socket and buffers its e
 
 test('a guest that closes immediately after acceptance still relays its close when the downstream socket attaches', async () => {
   const data: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}/close-immediate`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
-  const prepared = await prepareWsProxy(data, { pendingBufferBytes: 64, log: () => {} });
+  const prepared = await prepareWsProxy(data, { log: () => {} });
   await settle();
   const ws = client('/unused'); ws.data = data;
   prepared.attach(ws);
@@ -122,10 +122,10 @@ test('a guest that closes immediately after acceptance still relays its close wh
 
 test('guest rejection or pre-accept client abort rejects before any client WebSocket can be upgraded', async () => {
   const refused: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}/refuse`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
-  await expect(prepareWsProxy(refused, { pendingBufferBytes: 64, log: () => {} })).rejects.toThrow('guest WebSocket');
+  await expect(prepareWsProxy(refused, { log: () => {} })).rejects.toThrow('guest WebSocket');
   const ac = new AbortController(); ac.abort();
   const aborted: WsProxyData = { upstreamUrl: `ws://127.0.0.1:${upstream.port}/ok`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
-  await expect(prepareWsProxy(aborted, { pendingBufferBytes: 64, log: () => {} }, ac.signal)).rejects.toThrow('client aborted');
+  await expect(prepareWsProxy(aborted, { log: () => {} }, ac.signal)).rejects.toThrow('client aborted');
 });
 
 test('a client that floods before the upstream opens is closed with 1009 and its upstream is closed too', async () => {

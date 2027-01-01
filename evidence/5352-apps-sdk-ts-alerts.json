@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-sdk-ts-alerts",
+  "pr": 5352,
+  "commit": "636230c849b18a2e566bc71b6c6ed720aea10441",
+  "claim": "The TypeScript SDK lists an app's alerts, changes one and puts it back to its default: 6 of 6 live steps, and 0 with main's SDK.",
+  "metrics": [
+    {
+      "name": "live steps with the TypeScript SDK: alerts listed, changed, turned off, reset and refused",
+      "unit": "steps",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "apps_sdk_ts_alerts_steps of apps.sdk_ts_alerts on a control plane of this commit on a build machine, with Postgres; before: the same check with main's apps.ts and index.ts (699567c22)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_alerts_sdk.py::apps.sdk_ts_alerts",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_alerts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's SDK the script stops after the app is made, at pt.apps.alerts.list: 0 of 6 steps"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-alerts.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-alerts.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's SDK has no apps.alerts"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "636230c849b18a2e566bc71b6c6ed720aea10441",
+      "result": "pass",
+      "detail": "apps.sdk_ts_alerts passed: 4 alerts at their defaults, one changed a field at a time with the rest kept, turned off, and put back; a threshold on deploy_failed is a 400 and an unknown alert a 404.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_alerts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an alert that goes off and reaches a person, read back through events",
+      "why": "the check's app has no source, so nothing runs that could go off; the API's own tests cover the sending"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
