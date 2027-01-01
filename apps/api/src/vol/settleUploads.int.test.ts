@@ -171,21 +171,58 @@ dbTest('only the report that ends the commit settles it, once, and bytes stored 
   expect(await counted(c)).toBe(STORED + 7_000);
 });
 
-dbTest('concurrent reports through two control planes settle a commit at most once', async () => {
+dbTest('concurrent reports through two control planes settle a commit exactly once, split ones included', async () => {
+  const { settledUploads } = await import('./fastack');
   const v = await volume();
-  let base = v.head, settled = 0;
-  for (let i = 0; i < 12; i++) {
+  let base = v.head;
+  const at = { ...settledUploads };
+  const rounds: Array<(b: string[]) => string[][]> = [
+    (b) => [b, b, [...b].reverse()],
+    (b) => [b, b.slice(0, 5), b, [...b].reverse()],
+    (b) => [b.slice(0, 5), b.slice(3)],
+    (b) => [b.slice(0, 4), b.slice(4), b.slice(2, 6)],
+  ];
+  for (let i = 0; i < 24; i++) {
     const blocks = shas(8);
     const c = base = await commit(v, blocks, { base });
-    // Every other round all reports are whole, and one of them must settle it.
-    const all = i % 2 === 0;
-    await Promise.all([report(c, blocks, 500), report(c, blocks, 500), ...(all ? [] : [report(c, blocks.slice(0, 5), 500)]), report(c, [...blocks].reverse(), 500)]);
-    expect((await pg`SELECT 1 FROM volume_pending_commits WHERE commit_id = ${c} AND cardinality(shas) > 0`).length).toBe(0);
-    // A report that only shrank the row leaves the whole count (safe); none subtracts twice.
-    expect(all ? [500] : [500, 8 * MIB]).toContain(await counted(c));
-    if (all) settled++;
+    await Promise.all(rounds[i % 4]!(blocks).map((part) => report(c, part, 500)));
+    expect((await pg`SELECT 1 FROM volume_pending_commits WHERE commit_id = ${c}`).length).toBe(0);
+    expect(await counted(c)).toBe(500);
   }
-  expect(settled).toBe(6);
+  expect({ settled: settledUploads.settled - at.settled, kept: settledUploads.keptWhole - at.keptWhole, freed: settledUploads.freedBytes - at.freedBytes })
+    .toEqual({ settled: 24, kept: 0, freed: 24 * (8 * MIB - 500) });
+});
+
+// Two reports that each name a part, neither seeing the other: the second
+// waits on the row, shrinks what is left of it to nothing, and the row goes in
+// a statement of its own. That statement ends the commit as the usual one does.
+dbTest('two halves reported at the same moment settle the commit, and without a certain figure keep it whole', async () => {
+  const { settledUploads } = await import('./fastack');
+  const v = await volume();
+  let base = v.head;
+  for (const figure of [500, undefined]) {
+    const blocks = shas(8);
+    const c = base = await commit(v, blocks, { base });
+    const at = { ...settledUploads };
+    const hold = intPg();
+    let halves: Promise<void[]> | undefined;
+    try {
+      await hold.begin(async (tx) => {
+        await tx`SELECT 1 FROM volume_pending_commits WHERE commit_id = ${c} FOR UPDATE`;
+        halves = Promise.all([report(c, blocks.slice(0, 4), figure), report(c, blocks.slice(4), figure)]);
+        for (let i = 0; ; i++) { // both have read the full row and wait for it
+          const [w] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'WITH before AS%'`;
+          if (w!.n === 2) break;
+          if (i > 200) throw new Error(`${w!.n} of 2 reports waiting`);
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      });
+    } finally { await hold.end(); }
+    await halves;
+    expect((await pg`SELECT 1 FROM volume_pending_commits WHERE commit_id = ${c}`).length).toBe(0);
+    expect(await counted(c)).toBe(figure ?? 8 * MIB);
+    expect([settledUploads.settled - at.settled, settledUploads.keptWhole - at.keptWhole]).toEqual(figure ? [1, 0] : [0, 1]);
+  }
 });
 
 dbTest('anything not proven keeps the whole count', async () => {

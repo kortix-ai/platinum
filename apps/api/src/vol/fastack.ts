@@ -294,15 +294,23 @@ export async function blocksFlushed(hostId: string, shas: string[], commitId?: s
   for (let i = 0; i < shas.length; i += 5000) {
     const part = [...new Set(shas.slice(i, i + 5000))];
     const emptied: Array<{ commit_id: string; host_id: string }> = [];
-    for (const r of await db.execute(flushedSql(owner, part, commitId ?? null, scope ?? null, storedBytes ?? null)) as Array<{ volume_id: string; n: number; commit_id: string | null; host_id: string | null; remaining: number | null }>) {
+    for (const r of await db.execute(flushedSql(owner, part, commitId ?? null, scope ?? null, storedBytes ?? null)) as Array<{ volume_id: string; n: number; commit_id: string | null; host_id: string | null; remaining: number | null } & Ended>) {
       vols.add(r.volume_id);
       n += Number(r.n);
+      countSettled(r);
       if (r.remaining === 0 && r.commit_id && r.host_id) emptied.push({ commit_id: r.commit_id, host_id: r.host_id });
     }
     // A row a concurrent report had already shrunk when this one took the
-    // rest is left empty (readers skip it, see volume_pending_rows): it goes now.
+    // rest is left empty (readers skip it, see volume_pending_rows): it goes
+    // now, and as the commit's last row it settles the commit as `done` does.
     for (const e of emptied) {
-      await db.execute(sql`DELETE FROM volume_pending_commits WHERE commit_id = ${e.commit_id} AND host_id = ${e.host_id} AND cardinality(shas) = 0`);
+      const settles = e.commit_id === commitId && storedBytes !== undefined;
+      const [r] = await db.execute(sql`WITH done AS (
+          DELETE FROM volume_pending_commits WHERE commit_id = ${e.commit_id} AND host_id = ${e.host_id} AND cardinality(shas) = 0
+          RETURNING commit_id, provisional_bytes
+        )${settles ? settledSql(e.commit_id, storedBytes) : sql``}
+        SELECT ${endedSql(settles)} FROM done`) as Ended[];
+      if (r) countSettled(r);
     }
   }
   if (settle) for (const v of vols) settle.add(v);
@@ -319,9 +327,27 @@ export async function settleFlushed(vols: Iterable<string>): Promise<void> {
   }
 }
 
+/** Of a deleted pending row: whether its commit could settle, and the bytes its count gave back (null: it kept the whole count). */
+type Ended = { could_settle: boolean | null; freed: number | string | null };
+const endedSql = (settles: boolean) => sql`done.provisional_bytes IS NOT NULL AS could_settle,
+      ${settles ? sql`(SELECT s.freed FROM settled s WHERE s.commit_id = done.commit_id)` : sql`NULL::bigint`} AS freed`;
+
+/**
+ * Commits recorded as able to settle whose last block was reported, and how
+ * they ended (this process, for /metrics). One an L2 copy took over is in
+ * neither: it stopped being able to settle before that.
+ */
+export const settledUploads = { settled: 0, keptWhole: 0, freedBytes: 0 };
+function countSettled(r: Ended): void {
+  if (!r.could_settle) return;
+  if (r.freed === null) { settledUploads.keptWhole++; return; }
+  settledUploads.settled++;
+  settledUploads.freedBytes += Number(r.freed);
+}
+
 /**
  * The commit's uploads, counted whole when it was recorded, become what its
- * write uploaded: for the row that flushedSql's `done` deletes, in the same
+ * write uploaded: for the row the statement's `done` deletes, in the same
  * statement. Deleting the commit's last pending row is what proves every one
  * of its blocks is in S3, and it happens once, so a repeated, late or
  * concurrent report finds no row and changes nothing.
@@ -335,6 +361,7 @@ const settledSql = (commitId: string, storedBytes: number) => sql`, settled AS (
       UPDATE volume_commit_uploads u SET uploaded_bytes = u.uploaded_bytes - done.provisional_bytes + ${storedBytes}::bigint
         FROM done WHERE done.commit_id = ${commitId} AND u.commit_id = done.commit_id
          AND done.provisional_bytes <= u.uploaded_bytes AND done.provisional_bytes > ${storedBytes}::bigint
+      RETURNING u.commit_id, done.provisional_bytes - ${storedBytes}::bigint AS freed
     )`;
 
 /**
@@ -344,7 +371,8 @@ const settledSql = (commitId: string, storedBytes: number) => sql`, settled AS (
  * from the row as it is when a concurrent report changed it first, so two
  * reports of one commit never bring back each other's blocks; such a row can
  * end empty (remaining = 0), and the caller deletes it. Answers (volume_id, blocks
- * cleared, and for a shrunk row its key and what is left) per row touched.
+ * cleared, for a shrunk row its key and what is left, for a deleted one how
+ * its count ended) per row touched.
  */
 function flushedSql(owner: string, part: string[], commitId: string | null, scope: { volumeId: string; orgId: string } | null, storedBytes: number | null): SQL {
   const arr = sql`${pgTextArray(part)}::text[]`;
@@ -374,10 +402,10 @@ function flushedSql(owner: string, part: string[], commitId: string | null, scop
        WHERE ${which('volume_pending_commits')} AND volume_pending_commits.shas && ${arr}
          AND (volume_pending_commits.commit_id, volume_pending_commits.host_id) NOT IN (SELECT commit_id, host_id FROM done)
       RETURNING commit_id, host_id, volume_id, cardinality(shas) AS n
-    )${commitId && storedBytes !== null ? settledSql(commitId, storedBytes) : sql``}
-    SELECT volume_id, 1 AS n, NULL::text AS commit_id, NULL::text AS host_id, NULL::int AS remaining FROM legacy
-    UNION ALL SELECT volume_id, n, NULL, NULL, NULL FROM done
-    UNION ALL SELECT part.volume_id, GREATEST(COALESCE(before.n, 0) - part.n, 0), part.commit_id, part.host_id, part.n FROM part
+    )${commitId !== null && storedBytes !== null ? settledSql(commitId, storedBytes) : sql``}
+    SELECT volume_id, 1 AS n, NULL::text AS commit_id, NULL::text AS host_id, NULL::int AS remaining, NULL::boolean AS could_settle, NULL::bigint AS freed FROM legacy
+    UNION ALL SELECT volume_id, n, NULL, NULL, NULL, ${endedSql(commitId !== null && storedBytes !== null)} FROM done
+    UNION ALL SELECT part.volume_id, GREATEST(COALESCE(before.n, 0) - part.n, 0), part.commit_id, part.host_id, part.n, NULL, NULL FROM part
       LEFT JOIN before ON before.commit_id = part.commit_id AND before.host_id = part.host_id`;
 }
 

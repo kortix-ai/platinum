@@ -3,76 +3,110 @@ from __future__ import annotations
 
 import time
 
-import gutil as g
 from checks_browsers_captcha_click import _granted
-from checks_deep_volumes import _VOL, Vols, get, mount_of, sandbox_commit, wait_mounted
+from checks_deep_volumes import _VOL, Vols, get, gsha, mount_of, sandbox_commit, sha, wait_mounted
 from core import Fail, Skip, check, clock
 
 MIB = 1024 * 1024
-SIZE = 16 * MIB
-#: A grant reaches every control-plane node within a config refresh; a settled save within a few seconds.
-GRANT_S, SETTLE_S = 60, 30
+#: One save: random bytes no volume of the org can hold yet and no codec shrinks, then text that stores as almost
+#: nothing. So what it really stores is known from both sides, and neither dedup nor compression explains a figure below NEW.
+NEW, SIZE = 1 * MIB, 16 * MIB
+#: A grant reaches every control-plane node within a config refresh; a save settles within a few seconds.
+GRANT_S, SETTLE_S = 60, 20
 
 
-def line(n: int) -> bytes:
-    return f"giga settle round {n} ".encode() + b"platinum" * 8 + b"\n"
+def judge(before, now, whole):
+    """What a volume's (stored bytes, measured bytes) did across a save recorded with `whole` uploaded bytes:
+    "swept" (the sweep measured the volume meanwhile, so the difference says nothing), "low" (it counts less than the
+    save certainly stored), "settled", or "whole"."""
+    if now[1] != before[1]:
+        return "swept"
+    grew = now[0] - before[0]
+    if grew < NEW:
+        return "low"
+    return "settled" if grew < whole // 4 else "whole"
 
 
 def _usage(ctx, v):
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}")
-    stored = ((b or {}).get("usage") or {}).get("stored_bytes")
-    if code != 200 or not isinstance(stored, int):
+    b = b if isinstance(b, dict) else {}
+    out = (b.get("usage") or {}).get("stored_bytes"), b.get("unique_bytes")
+    if code != 200 or not all(isinstance(x, int) for x in out):
         raise Fail(f"GET /v1/volumes/{v} -> {code}: {str(b)[:160]}")
-    return stored
+    return out
 
 
-def _round(ctx, v, sid, mid, n, within_s):
-    """Save 16 MiB of text. (bytes the save was recorded with, bytes the volume's usage grew by once it settled or
-    `within_s` passed)."""
-    before = _usage(ctx, v)
-    ctx.exec(sid, f"yes '{line(n).decode().rstrip()}' | head -c {SIZE} > /data/round-{n}.txt && sync")
-    commit = sandbox_commit(ctx, sid, mid)["commit_id"]
-    code, hist, _ = ctx.req("GET", f"/v1/volumes/{v}/commits?limit=20")
-    mine = next((c for c in (hist or {}).get("commits") or [] if c.get("id") == commit), None)
-    if code != 200 or mine is None:
-        raise Fail(f"commit {commit} is not in the volume's history -> {code}")
-    whole = int((mine.get("stats") or {}).get("uploaded_bytes") or 0)
-    end = clock() + within_s
+def _uploaded(ctx, v):
+    """Each recent commit's recorded upload. A mount saves by itself too, so a round counts every commit it made."""
+    code, hist, _ = ctx.req("GET", f"/v1/volumes/{v}/commits?limit=50")
+    if code != 200 or not isinstance((hist or {}).get("commits"), list):
+        raise Fail(f"GET /v1/volumes/{v}/commits -> {code}: {str(hist)[:160]}")
+    return {c["id"]: int((c.get("stats") or {}).get("uploaded_bytes") or 0) for c in hist["commits"]}
+
+
+def _round(ctx, v, sid, mid, n, settles):
+    """One save and how its count ends: (judge's word, recorded bytes, bytes the usage grew by). Ends at once when it
+    settles or reads low, and after SETTLE_S otherwise. Its file must read back from object storage."""
+    seen, before = _uploaded(ctx, v), _usage(ctx, v)
+    path = f"/round-{n}.bin"
+    ctx.exec(sid, f"{{ head -c {NEW} /dev/urandom; yes 'giga settle platinum' | head -c {SIZE - NEW}; }} > /data{path} && sync")
+    sandbox_commit(ctx, sid, mid)
+    end = clock() + SETTLE_S
     while True:
-        grew = _usage(ctx, v) - before
-        if grew < whole // 4 or clock() > end:
-            return whole, grew
+        whole = sum(b for c, b in _uploaded(ctx, v).items() if c not in seen)
+        now = _usage(ctx, v)
+        word = judge(before, now, whole)
+        if word != "whole" or clock() > end:
+            break
         time.sleep(1)
+    grew = now[0] - before[0]
+    if word == "low":
+        raise Fail(f"round {n}: a save that stored at least {NEW} new bytes counts {grew} (recorded {whole}): the budget reads too low")
+    if word == "settled" and not settles:
+        return word, whole, grew  # the caller decides: the grant may still be on its way out
+    code, got, _ = get(ctx, v, path)
+    if code != 200 or len(got or b"") != SIZE or sha(got) != gsha(ctx, sid, f"/data{path}"):
+        raise Fail(f"{path} reads back -> {code}, {len(got or b'')} bytes, not what was saved")
+    return word, whole, grew
+
+
+def _until(ctx, v, sid, mid, n, want):
+    """Rounds until one ends as `want`: a grant takes up to GRANT_S to arrive, and a save the host was not certain of
+    keeps its whole count. (next round number, recorded bytes, bytes grown)."""
+    end = clock() + GRANT_S
+    while True:
+        n += 1
+        word, whole, grew = _round(ctx, v, sid, mid, n, want == "settled")
+        if word == want and whole >= SIZE:
+            return n, whole, grew
+        if clock() > end:
+            if word == "swept":
+                raise Skip("the daily sweep measured the volume in every round")
+            if whole < SIZE:
+                raise Skip(f"this target stores a save before it answers: {whole} bytes counted for {SIZE} written, nothing to settle")
+            if want == "settled":
+                raise Fail(f"{SETTLE_S} s after a save recorded with {whole} bytes the volume still counts {grew} of them "
+                           "(a host-agent without settlement does this too)")
+            raise Fail(f"with volSettleUploads off a save recorded with {whole} bytes counts {grew} before any sweep")
 
 
 @check("volume.settle_uploads", "volume", kind="correctness", cost="heavy")
 def settle_uploads(ctx):
-    """With volSettleUploads a 16 MiB save of text stops counting 16 MiB in the volume's stored bytes once its chunks are in object storage, without waiting for the sweep; its files read back."""
-    with _VOL, _granted(ctx, {"volSettleUploads": True}):
+    """A 16 MiB save with 1 MiB of new random bytes counts every changed block whole with volSettleUploads off. With it on,
+    it counts at least those new bytes and under a quarter of the blocks within seconds, no sweep between; files read back."""
+    with _VOL:
         vols = Vols(ctx)
         try:
             v, _ = vols.make("settle")
             sid, _ = ctx.create(volumes={"/data": {"volume": v}})
             mid = mount_of(ctx, sid, "/data")["id"]
             wait_mounted(ctx, sid, mid)
-            # A save taken before the grant arrived keeps its whole count, and so does one the host was not
-            # certain of: another round is made until one settles.
-            end, n = clock() + GRANT_S + SETTLE_S, 0
-            while True:
-                n += 1
-                whole, grew = _round(ctx, v, sid, mid, n, SETTLE_S)
-                if whole >= SIZE and grew < whole // 4:
-                    break
-                if clock() > end:
-                    if whole < SIZE:
-                        raise Skip(f"this target stores a save before it answers: {whole} bytes counted for {SIZE} written, nothing to settle")
-                    raise Fail(f"{SETTLE_S} s after a {whole}-byte save of text the volume still counts {grew} bytes of it "
-                               "(a host-agent without settlement does this too)")
+            with _granted(ctx, {"volSettleUploads": False}):
+                n, _, kept = _until(ctx, v, sid, mid, 0, "whole")
+            with _granted(ctx, {"volSettleUploads": True}):
+                _, whole, grew = _until(ctx, v, sid, mid, n, "settled")
+            ctx.metric("save_counted_without_grant_bytes", kept)
             ctx.metric("save_counted_whole_bytes", whole)
             ctx.metric("save_counted_settled_bytes", grew)
-            want = (line(n) * (SIZE // len(line(n)) + 1))[:SIZE]
-            code, got, _ = get(ctx, v, f"/round-{n}.txt")
-            if code != 200 or got != want:
-                raise Fail(f"round-{n}.txt reads back -> {code}, {len(got or b'')} bytes, not what was saved")
         finally:
             vols.cleanup()
