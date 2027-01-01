@@ -1,7 +1,9 @@
 """Browser cost guardrails in the Python SDK, offline: ``browsers.limits()`` on both clients, and
-``browsers.get()`` returning the API's ``usage`` and ``expires_at`` as they are."""
+``browsers.get()`` returning the API's ``usage`` and ``expires_at`` as they are, and
+``browsers.create(max_duration_minutes=..., on_expire=...)`` sending the lifetime cap."""
 
 import asyncio
+import json
 
 import httpx
 
@@ -46,3 +48,31 @@ def test_limits_async():
 
     assert asyncio.run(scenario()) == LIMITS
     assert seen == ["GET /v1/browsers/limits"]
+
+
+def _creates(seen):
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(201, json={**BROWSER, "cdp_url": "wss://u/?t=k", "cdp_url_expires_at": "z"})
+    return answer
+
+
+def test_create_sends_max_duration_minutes_and_on_expire_only_when_given():
+    seen: list = []
+    dn = Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_creates(seen)))
+    assert dn.browsers.create(max_duration_minutes=60, on_expire="delete")["expires_at"] == "2026-12-03T12:00:00Z"
+    dn.browsers.create(max_duration_minutes=5)
+    dn.browsers.create()
+    assert seen == [{"max_duration_minutes": 60, "on_expire": "delete"}, {"max_duration_minutes": 5}, {}]
+
+
+def test_async_create_sends_max_duration_minutes_and_on_expire():
+    seen: list = []
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_creates(seen))) as adn:
+            await adn.browsers.create(max_duration_minutes=60, on_expire="pause")
+            await adn.browsers.create()
+
+    asyncio.run(scenario())
+    assert seen == [{"max_duration_minutes": 60, "on_expire": "pause"}, {}]

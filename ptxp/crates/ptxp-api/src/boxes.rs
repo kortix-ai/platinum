@@ -63,6 +63,11 @@ pub struct DevBox {
     /// boxRestart.ts). None from an API without the fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<Health>,
+    /// Its idle timer as the API reports it (`autoStopMinutes`): idle this
+    /// long, Platinum stops it; 0 never (spend caps still do). None when
+    /// the API does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop_minutes: Option<u32>,
 }
 
 /// A box's guest as the platform sees it: answering or not (the host probes
@@ -280,6 +285,9 @@ impl DevBox {
             supersedes: s(&md, &[spec::META_SUPERSEDES]),
             live: LiveRange::parse(v),
             health: Health::parse(v),
+            // A timer written outside the create can be negative: the
+            // reconciler acts on > 0 only, so that is 0 (never).
+            auto_stop_minutes: ["auto_stop_minutes", "autoStopMinutes"].iter().find_map(|k| v.get(*k)).and_then(Value::as_i64).map(|m| m.clamp(0, i64::from(u32::MAX)) as u32),
             id,
         })
     }
@@ -722,13 +730,46 @@ impl Kind {
     }
 }
 
-/// The idle window before a machine sleeps (R28 "Pay for use"): 60 min for
-/// the primary line, 30 for an extra machine (its role, not its name).
+/// The idle window before a machine sleeps (R28 "Pay for use"), by its
+/// role, not its name: 30 min for an extra machine; 0 (never) for the
+/// primary line and a rescue that takes it over. Founder, 2026-12-12: "why
+/// does the machine ever shut down just keep it on 24/7" (CONTEXT.md
+/// "Idle"): the primary runs until `ptxp stop`. Spend caps still stop it.
 pub fn auto_stop_minutes(kind: &Kind) -> u32 {
     if *kind == Kind::Extra {
         30
     } else {
-        60
+        0
+    }
+}
+
+/// `b` is the user's primary machine made before the primary stayed on
+/// (CONTEXT.md "Idle", 2026-12-12): not an extra by role or by name, and
+/// the API reports an idle timer that would still stop it. `all` is the
+/// listing it came from (a machine made before roles is an extra by name).
+pub fn wants_always_on(b: &DevBox, all: &[DevBox]) -> bool {
+    Kind::of(b) != Kind::Extra && !super::primary::is_extra(b, all) && b.auto_stop_minutes.is_some_and(|m| m != 0)
+}
+
+/// Turns `b`'s idle timer off (`PATCH /v1/sandboxes/:id {auto_stop_minutes: 0}`),
+/// once, for every user, with nothing to do on their side. Ok(true) when the
+/// API now reports 0. An API without the field is never an error the user
+/// sees: a 4xx, or a 200 that ignored the field, is Ok(false) and the next
+/// prepare asks again. Network trouble and 5xx are errors, for the log.
+pub async fn keep_on(ctx: &Ctx, b: &DevBox) -> Result<bool> {
+    let r: Result<Value> = ctx
+        .client
+        .for_origin(b.api_url.as_deref())
+        .patch(format!("/v1/sandboxes/{}", seg(&b.id)?))
+        .json(&serde_json::json!({ "auto_stop_minutes": 0 }))
+        .timeout(Duration::from_secs(20))
+        .no_retry()
+        .send()
+        .await;
+    match r {
+        Ok(v) => Ok(DevBox::parse(&v).and_then(|nb| nb.auto_stop_minutes) == Some(0)),
+        Err(e) if e.status().is_some_and(|s| (400..500).contains(&s)) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -745,8 +786,9 @@ pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>, kin
         // No env vars: a root-volume box with env fails to boot on hosts before
         // fix/root-volume-boot-env ("inject boot environment … not a regular
         // file"). The name reaches its shells through /etc/pt-experience/box.
-        // A box sleeps when left (stop = a final commit of its root volume) and
-        // is never archived or deleted for it.
+        // The primary never sleeps by itself (it runs until `ptxp stop`); an
+        // extra machine sleeps when left (stop = a final commit of its root
+        // volume). Neither is ever archived or deleted for it.
         "auto_stop_minutes": auto_stop_minutes(kind),
         "auto_archive_days": 0,
         "auto_delete_days": 0,
@@ -759,8 +801,9 @@ pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>, kin
 }
 
 /// A new box: template `pt-experience`, `root_volume: true`, the home at
-/// `/home/dev` with `share: "node"`, the three metadata keys, auto-stop
-/// 60 min for `main` and 30 for extra boxes, never archived or deleted. No env (Known issues).
+/// `/home/dev` with `share: "node"`, the three metadata keys, no auto-stop
+/// for the primary and 30 min for extra boxes ([`auto_stop_minutes`]),
+/// never archived or deleted. No env (Known issues).
 pub async fn create(ctx: &Ctx, name: &str, size: Size) -> anyhow::Result<DevBox> {
     create_as(ctx, name, size, &Kind::Line).await
 }
@@ -833,7 +876,7 @@ async fn create_within(ctx: &Ctx, name: &str, size: Size, kind: &Kind, refused: 
         // v2 (PTXP_LAYOUT=v2): a work volume of its own and a scratch disk,
         // never the shared workspace.
         let work = if spec::layout_v2() {
-            let v = volumes::Volume::open(&ctx.client, &spec::new_work_volume_name()).await?;
+            let v = volumes::Volume::open_block(&ctx.client, &spec::new_work_volume_name()).await?;
             with_layout_v2(&mut body, v.name());
             span.attr("layout", "v2");
             Work::Local { reason: WorkLocal::Disabled }
@@ -1758,17 +1801,43 @@ mod tests {
         assert_eq!(b["metadata"], json!({"pt.experience":"box","pt.box":"main","pt.home":"home-e2e-1"}));
         assert_eq!(b["region"], "eu-west");
         assert_eq!(b["auto_archive_days"], 0);
-        assert_eq!(b["auto_stop_minutes"], 60, "the primary line sleeps after an hour");
+        assert_eq!(b["auto_stop_minutes"], 0, "the primary line never sleeps by itself (founder, 2026-12-12)");
         let extra = create_body("main-2", Size::default(), "h", None, &Kind::Extra);
         assert_eq!(extra["auto_stop_minutes"], 30, "an extra machine after half an hour");
         assert_eq!(extra["metadata"]["pt.role"], "extra");
         let rescue = create_body("main2", Size::default(), "h", None, &Kind::Replaces("sbx_old".into()));
-        assert_eq!((rescue["auto_stop_minutes"].as_u64(), rescue["metadata"]["pt.supersedes"].as_str()), (Some(60), Some("sbx_old")));
+        assert_eq!((rescue["auto_stop_minutes"].as_u64(), rescue["metadata"]["pt.supersedes"].as_str()), (Some(0), Some("sbx_old")), "a rescue is the primary: on");
         let parsed = DevBox::from_sandbox(&json!({"id": "sbx_n", "name": "box-main2", "state": "running", "metadata": rescue["metadata"]})).unwrap();
         assert_eq!(Kind::of(&parsed), Kind::Replaces("sbx_old".into()), "a save boots it again as what it was");
         // Known issue: env on a root-volume box breaks its boot.
         assert!(b.get("env").is_none() && b.get("envVars").is_none() && b.get("env_vars").is_none());
         assert!(create_body("x", Size::default(), "h", None, &Kind::Line).get("region").is_none());
+    }
+
+    #[test]
+    fn only_a_primary_that_still_sleeps_is_kept_on() {
+        let mk = |id: &str, name: &str, md: Value, stop: Value| {
+            DevBox::from_sandbox(&json!({"id": id, "name": format!("box-{name}"), "state": "running", "metadata": md, "autoStopMinutes": stop})).unwrap()
+        };
+        let main = mk("sbx_m", "main2", json!({"pt.experience": "box"}), json!(60));
+        let extra = mk("sbx_e", "main2-1", json!({"pt.experience": "box", "pt.role": "extra"}), json!(30));
+        let legacy_extra = mk("sbx_l", "main2-2", json!({"pt.experience": "box"}), json!(30));
+        let rescue = mk("sbx_r", "main3", json!({"pt.experience": "box", "pt.supersedes": "sbx_m"}), json!(60));
+        let all = vec![main.clone(), extra.clone(), legacy_extra.clone(), rescue.clone()];
+        assert!(wants_always_on(&main, &all), "a primary made before 2026-12-12 sleeps after an hour: kept on");
+        assert!(wants_always_on(&rescue, &all), "a rescue is the primary line too");
+        assert!(!wants_always_on(&extra, &all), "an extra keeps sleeping (pt.role)");
+        assert!(!wants_always_on(&legacy_extra, &all), "an extra made before roles keeps sleeping (its name)");
+        let on = mk("sbx_m", "main2", json!({"pt.experience": "box"}), json!(0));
+        assert_eq!(on.auto_stop_minutes, Some(0));
+        assert!(!wants_always_on(&on, std::slice::from_ref(&on)), "already on: no call");
+        let silent = DevBox::from_sandbox(&json!({"id": "sbx_m", "name": "box-main", "state": "running"})).unwrap();
+        assert_eq!(silent.auto_stop_minutes, None);
+        assert!(!wants_always_on(&silent, std::slice::from_ref(&silent)), "an API that does not report the timer: nothing to fix");
+        let negative = mk("sbx_n", "main", json!({"pt.experience": "box"}), json!(-1));
+        assert_eq!(negative.auto_stop_minutes, Some(0), "a negative timer is off to the reconciler");
+        let snake = DevBox::from_sandbox(&json!({"id": "sbx_s", "name": "box-main", "state": "running", "auto_stop_minutes": 60})).unwrap();
+        assert_eq!(snake.auto_stop_minutes, Some(60));
     }
 
     #[test]

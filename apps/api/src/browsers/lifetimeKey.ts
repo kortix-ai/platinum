@@ -80,7 +80,7 @@ export async function browserDeleting(ex: { execute: (q: SQL) => Promise<unknown
 
 /** The 409 a start or resume answers while the sweep deletes the browser. */
 export const SANDBOX_DELETING = {
-  error: 'this browser sandbox is being deleted at its max_duration_minutes (on_expire "delete")',
+  error: 'this browser sandbox is being deleted: at its max_duration_minutes (on_expire "delete"), or at the end of an idle Kernel or Anchor session',
   code: 'sandbox_deleting',
 } as const;
 

@@ -6,6 +6,7 @@
 //
 // Motion: 220 ms in, 140 ms out, opacity and at most 4 px of travel; with reduced motion the
 // panels appear and go without it (site.css).
+import { COMING } from '@/lib/coming';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { START_HERE, STATUS_PATH, type NavLink, type ProductLink } from '@/lib/site-nav';
 
@@ -124,6 +125,16 @@ export function ProductsMenu({ products, art, current }: {
             <ul className="pt-site-prods" aria-label="Products">
               {products.map((p) => <ProductRow key={p.id} p={p} art={art[p.id]} onPick={pick} />)}
             </ul>
+            <div className="pt-site-coming">
+              <span className="pt-site-coming-h">Coming next</span>
+              <ul aria-label="Coming next">
+                {COMING.map((c) => (
+                  <li key={c.t} title={c.d}>
+                    {c.t}<span className="pt-site-coming-tag" data-stage={c.stage}>{c.stage === 'Early access' ? 'Early access' : 'Planned'}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
           </div>
           <div className="pt-site-mega-group">
             <ul className="pt-site-mega-links" aria-label="Start here">

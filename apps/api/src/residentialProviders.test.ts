@@ -512,5 +512,7 @@ describe('the provider record', () => {
 
   test('vendor APIs do not echo it as the caller\'s metadata', () => {
     expect(callerMetadata({ team: 'growth', residentialProvider: 'iproyal', residentialProviderMovedAt: '2026-12-03T00:00:00.000Z' })).toEqual({ team: 'growth' });
+    // Nor which exit of its session the sandbox has (browsers/exitSession.ts).
+    expect(callerMetadata({ team: 'growth', residentialSession: 2 })).toEqual({ team: 'growth' });
   });
 });

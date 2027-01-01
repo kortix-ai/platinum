@@ -4,7 +4,7 @@
 // go to the fast ones (a random one per connection); anything in between is
 // left alone. The job-started hook waits for the probe and logs its decision.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -165,6 +165,26 @@ describe('archive steering: at boot and at job start', () => {
     expect(r.exitCode).toBe(0);
     expect(r.stdout.toString()).toContain('Ubuntu archive: probe not finished after 1s; nothing steered yet');
   });
+
+  test('the hook is woken through done.fifo when the probe ends, not by looking for done on a timer', async () => {
+    const root = tempRoot();
+    // A probe that is still running for the whole test (curl takes 20 s).
+    const bin = stubs(root, { '10.0.0.1': [FULL, 0.1] }, 20);
+    mkdirSync(join(root, 'home/runner/actions-runner'), { recursive: true });
+    const env = { PATH: `${bin}:${process.env.PATH}`, RUN_JOB_ROOT: root, CI_ARCHIVE_WAIT_S: '30' };
+    const hook = Bun.spawn(['bash', '-c', `. "${SCRIPT}"; bash "$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' "$RUN_JOB_ROOT/home/runner/actions-runner/.env")"`], { env, stdout: 'pipe' });
+    await Bun.sleep(500);
+    const fifo = join(root, 'var/lib/ci/archive/done.fifo');
+    expect(statSync(fifo).isFIFO()).toBe(true);
+    // The wake alone (no done written): a hook that looked for done on a
+    // timer would sit out its 30 s.
+    const t0 = Date.now();
+    Bun.spawnSync(['bash', '-c', `printf 'done\\n' 3<>"$1" >&3`, '_', fifo]);
+    const out = await new Response(hook.stdout).text();
+    await hook.exited;
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(out).toContain('Ubuntu archive: probe not finished');
+  }, 20_000);
 
   test('CI_ARCHIVE_STEER=0 starts nothing and installs no hook', () => {
     const root = tempRoot();

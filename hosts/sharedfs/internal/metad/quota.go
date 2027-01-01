@@ -72,14 +72,24 @@ var (
 	grantCap    int64 = 1 << 30 // the most a generous grant gives (client2's maxGrant)
 )
 
-func quotaKey(prefix, vol string) []byte           { return pack(prefix+"-quota", vol) }
+func quotaKey(prefix, vol string) []byte { return pack(prefix+"-quota", vol) }
+
+// quotaOf reads a quota row: -1 when there is none (no limit), else the
+// byte quota, 0 included: an org with no storage left gives its empty
+// volume a quota of 0, which refuses all growth (it never means no limit).
+func quotaOf(b []byte) int64 {
+	if b == nil {
+		return -1
+	}
+	return leInt(b)
+}
 func (k *keys) qhold(cid string) []byte            { return cat(k.p, pack("qh", cid)) }
 func (k *keys) qapplied(cid string) []byte         { return cat(k.p, pack("qa", cid)) }
 func (k *keys) qrange(tag string) ([]byte, []byte) { return prefixRange(cat(k.p, pack(tag))) }
 
 // quotaState: one volume's cached quota (statAdd) and stored-bytes scan.
 type quotaState struct {
-	max     atomic.Int64
+	max     atomic.Int64 // the quota + 1 (0: none, or not read yet): quotaMax, setMax
 	at      atomic.Int64 // unix ns of the last read of max
 	loading atomic.Bool
 
@@ -92,12 +102,13 @@ type quotaState struct {
 	exact    bool
 	storedAt time.Time
 	storedHd string // the volume head the scan started at
+	paid     int    // the chain layers the scan counted (forkusage.go; 1 for a volume that is no fork)
 	scanning bool
 	scanDone chan struct{}
 }
 
-// quotaMax: the volume's quota as this metad last read it (0 = none),
-// refreshed in the background once older than quotaRefresh. A stale 0 only
+// quotaMax: the volume's quota as this metad last read it (-1 = none),
+// refreshed in the background once older than quotaRefresh. A stale -1 only
 // skips applied-growth adds: grants then count that growth as outstanding
 // for longer (never less room counted than there is).
 func (v *Volume) quotaMax() int64 {
@@ -106,15 +117,21 @@ func (v *Volume) quotaMax() int64 {
 		go func() {
 			defer v.q.loading.Store(false)
 			r, err := v.srv.kv.Read(func(tx Tx) (any, error) {
-				return leInt(must(tx.SnapGet(quotaKey(v.srv.cfg.Prefix, v.name)))), nil
+				return quotaOf(must(tx.SnapGet(quotaKey(v.srv.cfg.Prefix, v.name)))), nil
 			})
 			if err == nil {
-				v.q.max.Store(r.(int64))
+				v.q.max.Store(r.(int64) + 1)
 				v.q.at.Store(now)
 			}
 		}()
 	}
-	return v.q.max.Load()
+	return v.q.max.Load() - 1
+}
+
+// setMax caches the volume's quota as just read or set (-1 = none).
+func (q *quotaState) setMax(max int64) {
+	q.max.Store(max + 1)
+	q.at.Store(time.Now().UnixNano())
 }
 
 // addGrow records growth d of client cid (statAdd; batches sum per client).
@@ -129,7 +146,7 @@ func (c *txc) addGrow(cid string, d int64) {
 		c.grow[cid] += d
 		return
 	}
-	if c.v.quotaMax() > 0 {
+	if c.v.quotaMax() >= 0 {
 		c.tx.Add(c.k.qapplied(cid), d)
 	}
 }
@@ -146,7 +163,7 @@ func (c *txc) takeGrow(o *txc) {
 }
 
 func (c *txc) flushGrow() {
-	if len(c.grow) > 0 && c.v.quotaMax() > 0 {
+	if len(c.grow) > 0 && c.v.quotaMax() >= 0 {
 		for cid, d := range c.grow {
 			c.tx.Add(c.k.qapplied(cid), d)
 		}
@@ -196,15 +213,14 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 	// its TTL, as every grant already out is.
 	rd, err := v.srv.kv.Read(func(tx Tx) (any, error) {
 		qF, hF := tx.Get(quotaKey(v.srv.cfg.Prefix, v.name)), tx.Get(v.k.qhold(cid))
-		return [2]int64{leInt(must(qF)), int64(len(must(hF)))}, nil
+		return [2]int64{quotaOf(must(qF)), int64(len(must(hF)))}, nil
 	})
 	if err != nil {
 		return nil, 0, err
 	}
 	max, held := rd.([2]int64)[0], rd.([2]int64)[1] > 0
-	if max <= 0 && !held {
-		v.q.max.Store(0)
-		v.q.at.Store(time.Now().UnixNano())
+	if max < 0 && !held {
+		v.q.setMax(-1)
 		return &wire2.Resp{Quota: &wire2.Quota{}}, 0, nil
 	}
 	req := &grantReq{cid: cid, used: used, want: want, max: max, done: make(chan struct{})}
@@ -276,7 +292,7 @@ func (v *Volume) grantRun(batch []*grantReq) {
 		out := make([]*wire2.Resp, len(batch))
 		now := time.Now().UnixNano()
 		max := batch[len(batch)-1].max // the latest read
-		if max <= 0 {
+		if max < 0 {
 			for i, r := range batch {
 				if must(tx.SnapGet(v.k.qhold(r.cid))) != nil {
 					tx.Clear(v.k.qhold(r.cid))
@@ -356,7 +372,7 @@ func (v *Volume) grantRun(batch []*grantReq) {
 			tx.Set(nh.key, encHold(nh.g, nh.exp))
 			holds[r.cid] = nh
 			total, live = others+outOf(nh, r.cid), nOthers+1
-			out[i] = &wire2.Resp{Quota: &wire2.Quota{Max: max, Used: u, Grant: r.used + g, TTLMs: ttl.Milliseconds(), Held: max64(0, others)}}
+			out[i] = &wire2.Resp{Quota: &wire2.Quota{Max: max, NoRoom: max == 0, Used: u, Grant: r.used + g, TTLMs: ttl.Milliseconds(), Held: max64(0, others)}}
 		}
 		return out, nil
 	})
@@ -367,10 +383,11 @@ func (v *Volume) grantRun(batch []*grantReq) {
 		}
 	}
 	if err == nil && len(batch) > 0 {
-		if qq := r.([]*wire2.Resp)[0].Quota; qq != nil {
-			v.q.max.Store(qq.Max)
-			v.q.at.Store(time.Now().UnixNano())
+		max := batch[len(batch)-1].max
+		if max < 0 {
+			max = -1
 		}
+		v.q.setMax(max)
 	}
 }
 
@@ -400,10 +417,11 @@ func max64(a, b int64) int64 {
 	return b
 }
 
-// SetQuota sets volume vol's byte quota (0 = none). The volume need not exist.
+// SetQuota sets volume vol's byte quota (0 = no room, < 0 = none). The
+// volume need not exist.
 func SetQuota(kv KV, prefix, vol string, max int64) error {
 	_, _, _, err := kv.Update(func(tx Tx) (any, error) {
-		if max <= 0 {
+		if max < 0 {
 			tx.Clear(quotaKey(prefix, vol))
 		} else {
 			tx.Set(quotaKey(prefix, vol), leBytes(max))
@@ -418,9 +436,12 @@ type Usage struct {
 	Files       int64  `json:"files"`
 	Bytes       int64  `json:"bytes"`
 	Stored      int64  `json:"stored"`
-	StoredExact bool   `json:"stored_exact"` // false: stored is the logical bytes (never scanned, a fork, too many chunks)
+	StoredExact bool   `json:"stored_exact"`   // false: stored is the logical bytes (never scanned, too many chunks)
+	Fork        bool   `json:"fork,omitempty"` // stored leaves out what it shares with the volume it was forked from
 	StoredAt    int64  `json:"stored_at,omitempty"`
-	Max         int64  `json:"max,omitempty"`
+	Depth       int    `json:"depth"`         // how many volumes above it in its fork chain
+	MaxDepth    int    `json:"max_depth"`     // a volume this deep takes no fork
+	Max         *int64 `json:"max,omitempty"` // absent: no quota; 0: no room
 	Head        string `json:"head,omitempty"`
 	Exists      bool   `json:"exists"`
 }
@@ -444,7 +465,9 @@ func (s *Server) Usage(vol string, wait bool) (*Usage, error) {
 				out.Head = stampHex(h)
 			}
 		}
-		out.Max = leInt(must(qF))
+		if m := quotaOf(must(qF)); m >= 0 {
+			out.Max = &m
+		}
 		return nil, nil
 	})
 	if err != nil {
@@ -459,16 +482,24 @@ func (s *Server) Usage(vol string, wait bool) (*Usage, error) {
 	if err != nil {
 		return nil, err
 	}
+	paid := 1
+	out.MaxDepth = maxForkDepth - 1
+	if v.isFork() {
+		out.Fork, out.Depth = true, len(v.chain)-1
+		if paid, err = v.paidLayers(); err != nil {
+			return nil, err
+		}
+	}
 	q := &v.q
 	q.smu.Lock()
-	due := !q.scanning && q.storedHd != out.Head && time.Since(q.storedAt) >= storedEvery
+	due := !q.scanning && (q.storedHd != out.Head || q.paid != paid) && time.Since(q.storedAt) >= storedEvery
 	if q.storedAt.IsZero() && !q.scanning {
 		due = true
 	}
 	if due {
 		q.scanning = true
 		q.scanDone = make(chan struct{})
-		go v.runStoredScan(out.Head)
+		go v.runStoredScan(out.Head, paid)
 	}
 	done := q.scanDone
 	scanning := q.scanning
@@ -487,13 +518,13 @@ func (s *Server) Usage(vol string, wait bool) (*Usage, error) {
 	return out, nil
 }
 
-func (v *Volume) runStoredScan(head string) {
-	stored, exact, err := v.storedScan()
+func (v *Volume) runStoredScan(head string, paid int) {
+	stored, exact, err := v.storedScan(paid)
 	q := &v.q
 	q.smu.Lock()
 	defer q.smu.Unlock()
 	if err == nil {
-		q.stored, q.exact, q.storedAt, q.storedHd = stored, exact, time.Now(), head
+		q.stored, q.exact, q.storedAt, q.storedHd, q.paid = stored, exact, time.Now(), head, paid
 	} else {
 		q.storedAt = time.Now() // retried after storedEvery
 	}
@@ -506,11 +537,11 @@ func (v *Volume) runStoredScan(head string) {
 // counts once), plus inline file bytes and the inodes' xattrs (names and
 // values: rows in the store like any other). Pages of live rows, each in
 // its own read: a scan across concurrent writes is an approximation of one
-// instant. A fork (whose rows fall through to its parent) and a volume past
-// storedMax distinct chunks answer exact=false.
-func (v *Volume) storedScan() (int64, bool, error) {
-	if len(v.chain) > 1 {
-		return 0, false, nil
+// instant. A volume past storedMax distinct chunks answers exact=false. A
+// fork counts the first paid layers of its chain (forkusage.go).
+func (v *Volume) storedScan(paid int) (int64, bool, error) {
+	if v.isFork() {
+		return v.storedFork(paid)
 	}
 	xb, err := v.storedXattrs()
 	if err != nil {
@@ -678,8 +709,12 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("PUT /vol/{vol}/quota", loop(func(w http.ResponseWriter, r *http.Request) {
 		vol := r.PathValue("vol")
-		max, err := strconv.ParseInt(r.URL.Query().Get("max"), 10, 64)
-		if !validVolName(vol) || err != nil || max < 0 {
+		// max=N: N bytes (0: no room); max=none: no quota
+		max, err := int64(-1), error(nil)
+		if s := r.URL.Query().Get("max"); s != "none" {
+			max, err = strconv.ParseInt(s, 10, 64)
+		}
+		if !validVolName(vol) || err != nil || max < -1 {
 			http.Error(w, "bad volume name or max", 400)
 			return
 		}
@@ -689,8 +724,7 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 		}
 		s.mu.Lock()
 		if v := s.vols[vol]; v != nil {
-			v.q.max.Store(max)
-			v.q.at.Store(time.Now().UnixNano())
+			v.q.setMax(max)
 		}
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -714,10 +748,31 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"org": org})
 	}))
+	// an org's write budget (orgfair.go): ops/s and burst; ops=0 clears it
+	mux.HandleFunc("PUT /org/{org}/write-ops", loop(func(w http.ResponseWriter, r *http.Request) {
+		org := r.PathValue("org")
+		ops, e1 := strconv.ParseInt(r.URL.Query().Get("ops"), 10, 64)
+		burst, e2 := int64(0), error(nil)
+		if b := r.URL.Query().Get("burst"); b != "" {
+			burst, e2 = strconv.ParseInt(b, 10, 64)
+		}
+		if !validOrg(org) || e1 != nil || e2 != nil || ops < 0 || burst < 0 {
+			http.Error(w, "bad org, ops or burst", 400)
+			return
+		}
+		if err := s.SetOrgWriteOps(org, ops, burst); err != nil {
+			http.Error(w, err.Error(), 503)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]int64{"ops": ops, "burst": burst})
+	}))
 	// every chunk a volume can still read (retain.go Reach), one sha256 hex
 	// per line: what the block sweep keeps of the volume's org store
 	// (apps/api/src/vol/sweep.ts). An error ends the body without the last
 	// line "end", so a reader never takes a cut reach for the whole.
+	mux.HandleFunc("POST /vol/{vol}/conversion-fence", loop(s.conversionHTTP))
+	mux.HandleFunc("GET /vol/{vol}/conversion-fence", loop(s.conversionHTTP))
 	mux.HandleFunc("POST /vol/{vol}/adopt", loop(s.adoptHTTP)) // adopt.go
 	mux.HandleFunc("GET /vol/{vol}/reach", loop(func(w http.ResponseWriter, r *http.Request) {
 		vol := r.PathValue("vol")

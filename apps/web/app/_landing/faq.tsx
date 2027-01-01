@@ -8,7 +8,7 @@
 export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: string }[] }[] = [
   {
     q: 'What exactly is a Platinum sandbox?',
-    a: 'A full microVM with its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files. Anything you can do with a VM, you can do here. It is running in about 0.6 s (p50, production), driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
+    a: 'A full microVM with its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files. Anything you can do with a VM, you can do here. It is running in under a second, driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
   },
   {
     q: 'How does billing work?',
@@ -30,18 +30,18 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'How big can a sandbox be, and how many can I run?',
-    a: 'Up to 16 vCPU, 32 GB RAM, and 100 GB disk per sandbox. Limits rise automatically as your org verifies and pays: a new org runs 4 vCPU in total, $25 paid with a saved card lifts that to 128 vCPU, and the top tier runs 512. Stopped sandboxes do not count. Larger shapes and pools by arrangement.',
+    a: 'Up to 16 vCPU, 32 GB RAM, and 100 GB disk per sandbox. Limits rise automatically as your org verifies and pays: a new org runs 4 vCPU in total, $25 paid lifts that to 64 vCPU, $100 to 128, and the top tier runs 512. Stopped sandboxes do not count. Larger shapes and pools by arrangement.',
     links: [{ href: '/docs/billing#sandbox-limits', label: 'Limits by tier →' }],
   },
   {
     q: 'Do sandboxes keep their state?',
     a: 'Yes. Stop saves memory, CPU state and every running process, and start resumes them where they were. A stopped sandbox bills only its disk: $0.0526 per GB-month, about $1 a month for 20 GB. Each stop reports memory_saved and each start reports restore, and the docs list the cases that keep only the disk. Network connections open at the stop drop. Snapshots and forks copy the disk only. Long-stopped sandboxes are archived to durable storage and resume from there.',
-    links: [{ href: '/docs/sandboxes#what-a-stop-saved', label: 'What a stop saves →' }],
+    links: [{ href: '/docs/sandboxes-lifecycle#check-what-a-stop-kept', label: 'What a stop saves →' }],
   },
   {
     q: 'Can a sandbox grow while it runs?',
     a: 'Yes. Disk grows in place, and the guest sees it within a second. CPU and memory change in place on hosts that support it, up to the maximum the sandbox booted with. Processes keep running, and billing follows the new size from that moment.',
-    links: [{ href: '/docs/sandboxes#live-cpu-and-memory-resize', label: 'Resize docs →' }],
+    links: [{ href: '/docs/sandboxes-resize#change-vcpu-and-memory', label: 'Resize docs →' }],
   },
   {
     q: 'Can an agent use an API key it cannot read?',
@@ -50,8 +50,11 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'Can I run Platinum on-prem?',
-    a: 'Yes. Platinum is available as a licensed on-prem deployment: the full platform on your hardware, set up and supported by us. It is not self-serve; talk to us and we will scope it together.',
-    links: [{ href: '/contact', label: 'Ask about on-prem →' }],
+    a: 'Yes. The source is public under the Elastic License 2.0. The same API, SDKs and console run on KVM machines you control: one for an evaluation, a fleet for production. For an install that we set up and support, talk to us.',
+    links: [
+      { href: '/docs/self-hosting', label: 'Self-hosting docs →' },
+      { href: '/contact', label: 'Ask about a supported install →' },
+    ],
   },
 ];
 

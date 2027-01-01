@@ -22,7 +22,7 @@
 // under it answers 402 too. Each capped ancestor of a sandbox applies, nearest first.
 // Descendant rows the reconciler hard-deletes 30 days after their delete drop out of the sum.
 import { sql } from 'drizzle-orm';
-import { usageWindow } from './usageSource';
+import { usageMicros, usageWindow } from './usageSource';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { getSandboxUsage } from './billing';
@@ -57,8 +57,7 @@ export async function treeSpentMicros(orgId: string, rootId: string, since: Date
       UNION ALL
       SELECT s.id, t.depth + 1 FROM ${sandboxes} s JOIN tree t ON s.parent_id = t.id WHERE t.depth < ${TREE_DEPTH_MAX}
     )
-    SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                             ELSE quantity * unit_price_micros END), 0) AS micros
+    SELECT COALESCE(SUM(${usageMicros()}), 0) AS micros
       FROM ${usageWindow(Number.isFinite(from.getTime()) ? from : new Date(0))} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id IN (SELECT id FROM tree)
@@ -154,19 +153,30 @@ async function runningTree(rootId: string): Promise<{ id: string; hostId: string
 }
 
 /**
- * Stops the running members of every tree whose spend reached its cap. A capped sandbox is
- * looked at while it runs or has children (a stopped parent's running children still spend).
- * Returns how many stops it enqueued.
+ * The capped sandboxes the reap looks at: live, with a cap, and running or
+ * the parent of a live child. `deleted_at IS NULL AND max_cost_micros IS NOT
+ * NULL` is sandboxes_live_budget_idx's predicate, so the ORDER BY id walk reads
+ * that small index alone. Prod 2026-12-07, before the index: the walk went over
+ * sandboxes_live_state_idx and fetched every live row (~80k, of which a few
+ * dozen have a cap), 25 s every 30 s. Exported so the tests plan this exact
+ * statement.
  */
-export async function reapSandboxBudgets(): Promise<number> {
-  const rows = await db.execute(sql`
+export const budgetCandidatesSql = (limit: number) => sql`
     SELECT c.id, c.org_id, c.created_at, c.max_cost_micros
       FROM ${sandboxes} c
      WHERE c.deleted_at IS NULL AND c.max_cost_micros IS NOT NULL
        AND (c.state = 'running' OR EXISTS (SELECT 1 FROM ${sandboxes} k WHERE k.parent_id = c.id AND k.deleted_at IS NULL))
      ORDER BY c.id
-     LIMIT ${REAP_BATCH}
-  `) as any[];
+     LIMIT ${limit}
+  `;
+
+/**
+ * Stops the running members of every tree whose spend reached its cap. A capped sandbox is
+ * looked at while it runs or has children (a stopped parent's running children still spend).
+ * Returns how many stops it enqueued.
+ */
+export async function reapSandboxBudgets(): Promise<number> {
+  const rows = await db.execute(budgetCandidatesSql(REAP_BATCH)) as any[];
   let stopped = 0;
   for (const r of rows) {
     try {

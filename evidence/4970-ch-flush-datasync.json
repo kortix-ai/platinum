@@ -1,0 +1,178 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "ch-flush-datasync",
+ "pr": 4970,
+ "commit": "447e4ba01b0ef3fad92e52a4a4bba6b7a4446c52",
+ "claim": "PT_CH_FLUSH_DATASYNC=1 + CH 0018: a guest flush is an fdatasync of the image; on a 1 ms-flush host disk, 4K O_DIRECT+fdatasync 2.10 -> 1.05 ms, 64K+fsync 4.54 -> 1.35 ms.",
+ "metrics": [
+  {
+   "name": "ext4 host, 1 ms per device flush, 1 vCPU guest: 4 KiB O_DIRECT + fdatasync per op, off vs on",
+   "unit": "us",
+   "before": 2096.8,
+   "after": 1050.7,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "/var/tmp/ch-flush-datasync-f53b/h: sudo bash harness.sh setup ext4 1; bash matrix.sh results-ext4-flush1ms.txt 3 500 odirect odirect_fds buf_fsync (nested KVM, init.c wl=odirect_fds n=500, CH built from the 0018 tree): off 2096.8/2006.7/2180.9, on 1050.7/999.9/1096.4 (medians shown); main's CH fc4e245b 2006.6/2088.6/2077.3 (2026-12-25)"
+  },
+  {
+   "name": "Same guest and disk, ext4 host: 64 KiB buffered overwrite + fsync, mean per op, 0018 off vs on",
+   "unit": "us",
+   "before": 4544.6,
+   "after": 1350.7,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same matrix, wl=buf_fsync n=500: off 4406.8/4718.1/4544.6, on 1352.6/1338.5/1350.7; main 4496.8/4728.8/4568.7"
+  },
+  {
+   "name": "Device cache flushes per guest op, ext4 host, 64 KiB buffered + fsync",
+   "unit": "count",
+   "before": 4.0,
+   "after": 1.34,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same matrix, the top loop device's /sys/block stat field 16 (flushes) between the guest's READY and DONE, / 500: off 4.00/4.00/4.00, on 1.43/1.33/1.34; 4 KiB O_DIRECT + fdatasync off 2.00 x3, on 1.00 x3; main equal to off"
+  },
+  {
+   "name": "Host journal commits per guest op, ext4 host, 4 KiB O_DIRECT overwrite + fdatasync (jbd2 transactions)",
+   "unit": "count",
+   "before": 1.0,
+   "after": 0.0,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same matrix, the host fs's /proc/fs/jbd2 info transactions between READY and DONE, / 500: off 1.00 x3, on 0.00 x3; 64 KiB buffered + fsync off 2.00/2.00/2.00, on 0.00 x3"
+  },
+  {
+   "name": "XFS host, image an unshared copy (written blocks): 64 KiB buffered + fsync per op, off vs on",
+   "unit": "us",
+   "before": 4186.7,
+   "after": 1450.7,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "sudo bash harness2.sh setup xfs 1; CLONE=copy harness2.sh run per config, results-xfs-copy-flush1ms.txt: off 4186.7/4062.7/4214.9, on 1650.5/1362.6/1450.7; flushes per op 4.00 -> 1.34-1.36, XFS log writes per op 2.00 -> 0.00; 4 KiB O_DIRECT + fdatasync 2020.5/2000.6/2004.2 -> 1000.9/1000.6/1012.4"
+  },
+  {
+   "name": "XFS host, fresh reflink clone (a new root disk): 64 KiB buffered + fsync per op, off vs on",
+   "unit": "us",
+   "before": 4204.7,
+   "after": 4200.7,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "sudo bash harness.sh setup xfs 1 (cp --reflink=always per run); matrix.sh results-xfs-flush1ms.txt: off 4285.1/4204.7/4120.8, on 4260.6/4200.7/4118.7; flushes per op 4.00 both, log writes per op 2.00 both: no gain, each guest journal write lands on a block still shared with the template and fdatasync must commit its copy-on-write remap"
+  },
+  {
+   "name": "XFS host, fresh reflink clone: 4 KiB O_DIRECT + fdatasync of written blocks per op, off vs on",
+   "unit": "us",
+   "before": 2004.6,
+   "after": 1004.4,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same XFS reflink matrix, wl=odirect_fds: off 2008.5/2004.6/2000.5, on 1094.4/1004.4/1000.5; flushes per op 2.00 -> 1.00, log writes per op 1.00 -> 0.00"
+  },
+  {
+   "name": "4 KiB O_DIRECT overwrite with no flush, mean per op, ext4 host, 0018 off vs on (unchanged path)",
+   "unit": "us",
+   "before": 82.0,
+   "after": 83.6,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same ext4 matrix, wl=odirect: off 78.0/82.0/85.5, on 82.9/179.3/83.6 (one run's p99 1.8 ms), main 84.7/84.5/87.3; 0 device flushes either way"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/ch/patches/0018-block-flush-becomes-fdatasync.patch",
+   "kind": "unit",
+   "command": "build-patched-ch.sh's fork commit with 0001-0018 applied, cargo 1.99.1: cargo test --locked -p block --features io_uring --lib (217 pass, 13 new: flush_datasync 5, raw_async 4, raw_async_aio 2, raw_disk 2); without io_uring 187 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "/var/tmp/ch-flush-datasync-f53b/mutate.py reverted each of the 11 functional lines on its own, then all together: every one of the 12 runs failed a test. All reverted: 4 failed, e.g. the flush SQE (3, 17, 0, 42) instead of (3, 17, 1, 42), the iocb opcode 2 instead of 3, and the system calls seen through the seccomp trap fsync where fdatasync was asked."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/flush_datasync_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go vet ./cmd/host-agent/ && go test -count=1 -run 'FlushDatasync|TestCHChildEnv|TestBuildRefuses' ./cmd/host-agent/ (8 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without PT_CH_FLUSH_DATASYNC in sandboxChildProcessEnv's allow-list: 'PT_CH_FLUSH_DATASYNC=1 missing'. With 0018's log line split by a {} format argument (an earlier probe's split-literal bug): 'patch 0018 has no added line whose string literal holds ... whole with no {} in it'."
+  },
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "shell",
+   "command": "cd infra && bash test/host-install-hardening-carry.test.sh (29 passed); ch-patches, ch-supply-pins, deploy-ch, deploy-hosts-ch-only pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without PT_CH_FLUSH_DATASYNC in host-install.sh's carry list: 'PT_CH_FLUSH_DATASYNC lost on reinstall: HOST<<>>' (28 passed, 1 failed)."
+  },
+  {
+   "id": "/var/tmp/ch-flush-datasync-f53b/h/harness.sh",
+   "kind": "integration",
+   "command": "slow-flush disk (tmpfs loop -> dm-delay, flush class 1 ms -> direct-I/O loop with a write cache and no FUA) under ext4 or XFS, the guest's raw image on it; matrix.sh boots a 1 vCPU guest per run (main's CH, 0018 off, 0018 on) and counts device flushes and journal work between READY and DONE: 72 runs, every guest read its 64 MiB back intact",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Main's CH (fc4e245b, 0001-0017) with the same key set: 2.00 device flushes and 1.00 jbd2 commit per 4 KiB O_DIRECT + fdatasync and 4.00 flushes + 2.00 commits per 64 KiB + fsync, the same as 0018 off; CH logged no fdatasync line."
+  },
+  {
+   "id": "verify/giga/checks_storage_flush_datasync.py::storage.flush_datasync",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_storage_flush_datasync (8 pass) test_benchmark_catalog test_giga_cli test_serial_pool: guest probes run here end to end; a flushed overwrite that did not land and a file lost across stop/start fail; with a host view, ch.log must hold 0018's line exactly when the VM's CH carries it and has the key",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the check does not exist. With 0018's literal split by a {}: 'AssertionError: 0018 logs the probe as one whole literal'."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "003a4b388657b8f26b69f204e20bfe99728145b4",
+   "detail": "Nested KVM slow-flush harness, 1 ms per device flush, 500 ops per run, 3 runs per cell: ext4 and XFS reflink (main's CH, 0018 off, 0018 on, 3 workloads) and XFS unshared copy (2 workloads): off counts equal main's, on drops every host journal commit except copy-on-write remaps on a fresh reflink clone; every run read its data back intact and CH logged its fdatasync line only with the key.",
+   "result": "pass",
+   "source": "/var/tmp/ch-flush-datasync-f53b/h (harness.sh, harness2.sh, matrix.sh, init.c, summarize.py, results-*.txt, logs/) on the PTXP box"
+  },
+  {
+   "kind": "ci",
+   "commit": "447e4ba01b0ef3fad92e52a4a4bba6b7a4446c52",
+   "detail": "CH block unit tests and the mutation sweep, host-agent tests and go vet, infra ch-patches/ch-supply-pins/deploy-ch/deploy-hosts-ch-only/host-install carry, the giga offline tests; build-patched-ch.sh with its pins (docker, rust 1.99.1 by digest) passed every 0018 gate and built sha256 3275628a582b3d52029602d3ec7fbd905db0c87beee06fddcc713099b9fccfb7, which holds the probe literal once.",
+   "result": "pass",
+   "source": "local runs on the PR head before push; /var/tmp/ch-flush-datasync-f53b/pinned-build.log, mutations.log"
+  },
+  {
+   "kind": "bench",
+   "commit": "447e4ba01b0ef3fad92e52a4a4bba6b7a4446c52",
+   "detail": "The pinned build of this head (sha256 3275628a582b, 0001-0018) in the ext4 slow-flush harness, 2 runs per cell: 4 KiB O_DIRECT + fdatasync 2.00 flushes and 1.00 jbd2 commit per op off vs 1.00 and 0 on (2000.6/2022.9 vs 1000.5/1222.3 us); 64 KiB + fsync 4.00 and 2.00 off vs 1.38-1.50 and 0 on (4906.7/4865.0 vs 2030.8/1552.6 us); data intact.",
+   "result": "pass",
+   "source": "/var/tmp/ch-flush-datasync-f53b/h/results-pinned-ext4.txt (harness2.sh with ch-0018-pinned) on the PTXP box"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test storage.flush_datasync with the setting on",
+   "why": "the lane's hosts run a CH without 0018 and without PT_CH_FLUSH_DATASYNC, so on the lane the check proves the off side and the data path; the on side is proven by the harness (CH's own log line, flush and journal counts) and the unit tests"
+  },
+  {
+   "what": "the effect on a bare-metal host (node1, the OVH host)",
+   "why": "it needs a release, deploy-hosts ch=patched with 0018 and PT_CH_FLUSH_DATASYNC=1 in that host's host.env, host changes for the operator; the harness emulates a 1 ms flush on nested KVM"
+  },
+  {
+   "what": "durability across a host power cut",
+   "why": "not simulated (it needs a write log replayed to each flush, e.g. dm-log-writes); the patch relies on fdatasync's guarantee, data plus the metadata needed to read it back, which QEMU relies on for raw files; the harness and the giga check prove the data path"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "not run by hand; the gate runs at release on the candidate"
+  }
+ ],
+ "rollback": "Remove PT_CH_FLUSH_DATASYNC from /etc/platinum/host.env and restart platinum-host-agent: VMs started or restored after that flush with fsync again; running VMs keep their mode. deploy-hosts ch=prev restores the previous CH; git revert removes the patch, the pass-through and the check.",
+ "links": [
+  "infra/ch/patches/0018-block-flush-becomes-fdatasync.patch",
+  "hosts/host-agent/cmd/host-agent/flush_datasync.go",
+  "verify/giga/checks_storage_flush_datasync.py"
+ ]
+}

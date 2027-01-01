@@ -17,8 +17,9 @@ Per eligible PR (ready-for-test, same repository, not a draft), on the head's cu
     pending + error (infra)       re-submit once the error is RESUBMIT_ERROR_MIN old; failure means the PR
     pending + none (queue lost)   submit again
     success|failure|error         settled: leave it
-Off unless PR_DYNAMIC_CONTROLLER is "on" (repo variable), so nothing double-runs a head before the worker
-replaces the Mac runner.
+Off unless PR_DYNAMIC_CONTROLLER is "on" (repo variable). Since 2026-12-06 it is off: the load lane gates
+prod, not main (owner), and test_lanes.py pr_verdict no longer reads `Benchmaxxer / dynamic`, so a PR's
+lane run is information only. The release gate and the release train below are switched separately.
 
 The same controller drives the bench's RELEASE gate on staging's head (RELEASE_GATE_CONTROLLER = "on"): bench
 verbs gate-submit <sha40> / gate-status <sha40>, status context `preprod-gate`, the prod-promotion authority

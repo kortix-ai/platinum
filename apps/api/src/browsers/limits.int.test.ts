@@ -1,6 +1,7 @@
 // Browser cost guardrails against real Postgres: usage and its estimated cost on
 // GET /v1/browsers/:id, max_duration_minutes and expires_at, the expiry sweep, the org default
-// idle timeout, and the running count and limit. The sandbox layer is faked at its one entry
+// idle timeout, the running count and limit, whose `available` is checked against the hosts
+// the scheduler would place on (capacity.ts), and the CDP URLs a pause keeps. The sandbox layer is faked at its one entry
 // point (internalRequest) and the in-guest CDP probe at execInvm, as api/browsers.int.test.ts
 // does; the browsers and sandboxes rows, billing_events, sandbox_egress_hourly, the stop claim
 // and the host command it enqueues are real.
@@ -25,7 +26,7 @@ const mySandboxes: string[] = [];
 
 // Each mock keeps the real module's other exports and replaces only what this file controls
 // (as browsers.regioncreate.test.ts does), so a new import elsewhere never breaks this file at load.
-const real = { dispatch: await import('../compat/core/dispatch'), invm: await import('../invmAgent'), billing: await import('../billing') };
+const real = { dispatch: await import('../compat/core/dispatch'), invm: await import('../invmAgent'), billing: await import('../billing'), capacity: await import('./capacity') };
 // Set to make the billing read behind a browser's usage fail. The real reader is kept before the
 // mock below replaces the module's export.
 let failUsage = false;
@@ -36,6 +37,8 @@ let duringDelete: (() => Promise<void>) | null = null;
 let refuseDeleteOnce: string | null = null;
 // How long the faked create takes before it answers.
 let createDelayMs = 0;
+// How long Chromium takes to answer its first CDP probe (a resume that is slow to be ready).
+let probeDelayMs = 0;
 
 // The sandbox layer: a create lands a running row of the browser's size on our host, with the
 // caller's metadata and the private port-3000 exposure the real create writes; delete tombstones it.
@@ -64,6 +67,16 @@ mock.module('../compat/core/dispatch', () => ({
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
     }
+    if (method === 'POST' && path.endsWith('/pause')) {
+      // The real route's stop claim (api/sandboxes.ts POST /:id/pause), then the host's stop landing.
+      const sid = path.slice(1, -'/pause'.length);
+      const [row] = await pg`SELECT host_id FROM sandboxes WHERE id = ${sid}`;
+      if (!await claimAndEnqueueSandboxStop(db, { sandboxId: sid, hostId: row.host_id })) {
+        return { status: 409, body: { error: 'sandbox is not running', code: 'sandbox_not_running' } };
+      }
+      await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${sid}`;
+      return { status: 200, body: { id: sid, state: 'stopped' } };
+    }
     if (method === 'POST' && path.endsWith('/resume')) {
       // The real route's claim carries the clock restart (api/sandboxes.ts, lifetimeKey.ts clockRestartSql).
       await claimStart(path.slice(1, -'/resume'.length));
@@ -80,10 +93,35 @@ mock.module('../billing', () => ({
     return realGetSandboxUsage(...a);
   },
 }));
+// The region a browser create places in is the browser template's, and int files share one
+// database whose other hosts come and go: the limits here count only this file's hosts, in a
+// datacenter of their own (TEST_DC), through the real host query and count.
+const GIB = 1024 ** 3;
+const TEST_DC = `brlim-dc-${process.pid}-${Date.now().toString(36)}`;
+const TEST_REGION = `brlim-${process.pid}`;
+// The rootfs a browser costs the over-provision guard here: the worst case charged at placement,
+// then the 10 GB disk its 2 GiB template grows to (scheduler.ts incomingRootfsCeiling).
+const TEST_ROOTFS = { incomingBytes: 40 * GIB, committedBytes: 10 * GIB };
+const realRegionRoom = real.capacity.regionBrowserRoom;
+const realBrowserScope = real.capacity.browserScope;
+// Set to make the region's room fail to read (a database blip); counts every read.
+let failRegionRoom = false;
+let regionRoomReads = 0;
+mock.module('./capacity', () => ({
+  ...real.capacity,
+  regionBrowserRoom: (ex?: Parameters<typeof realRegionRoom>[0]) => {
+    regionRoomReads++;
+    if (failRegionRoom) return Promise.reject(new Error('connection terminated unexpectedly'));
+    return realRegionRoom(ex, { datacenters: [TEST_DC], guestKernel: null, rootfs: TEST_ROOTFS });
+  },
+}));
 mock.module('../invmAgent', () => ({
   ...real.invm,
-  // Every exec is the CDP probe, and Chromium answers.
-  execInvm: async () => ({ ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }),
+  // Every exec is the CDP probe, and Chromium answers (after probeDelayMs).
+  execInvm: async () => {
+    if (probeDelayMs) await Bun.sleep(probeDelayMs);
+    return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
+  },
 }));
 
 const { browsersRoute } = await import('../api/browsers');
@@ -96,6 +134,13 @@ const { flushAudit } = await import('../audit');
 const { db } = await import('../db/client');
 const { sql } = await import('drizzle-orm');
 const { clockRestartSql, notDeletingSql, browserDeleting } = await import('./lifetimeKey');
+const { claimAndEnqueueSandboxStop } = await import('../sandboxStopAdmission');
+const { previewTokenSecret } = await import('../hmac');
+const { verifyPreviewToken } = await import('../../../edge/src/previewToken');
+const { resetRegionSupplyCache } = await import('../orgPool');
+const { resetRegionRoomCache } = await import('./limits');
+/** The hosts the real query reads for a browser create in this file's datacenter. */
+const realBrowserHostRooms = () => real.capacity.browserHostRooms(db, { datacenters: [TEST_DC], guestKernel: null, rootfs: TEST_ROOTFS });
 /** What the /start and /resume claims do to the row (api/sandboxes.ts), minus the state move. */
 async function claimStart(sandboxId: string) {
   await db.execute(sql`UPDATE sandboxes SET lifecycle_claimed_at = NOW(), ${clockRestartSql()} WHERE id = ${sandboxId}`);
@@ -123,19 +168,31 @@ const call = async (orgId: string, method: string, path: string, body?: unknown,
 };
 const sandboxOf = async (browserId: string) =>
   (await pg`SELECT s.* FROM sandboxes s JOIN browsers b ON b.sandbox_id = s.id WHERE b.id = ${browserId}`)[0];
+/** Whether a CDP URL still opens a connection, judged as the preview proxy judges one
+ *  (sandboxProxy.ts privatePortVerdict): port 3000 privately exposed, and the URL's token signed
+ *  for it at the exposure's current generation. */
+async function cdpUrlWorks(browserId: string, url: string): Promise<boolean> {
+  const sbx = await sandboxOf(browserId);
+  const e = sbx.metadata?.exposures?.['3000'];
+  if (!(sbx.exposed_ports ?? []).includes(3000) || e?.public !== false) return false;
+  return verifyPreviewToken(new URL(url).searchParams.get('t') ?? '', previewTokenSecret()!, sbx.id, 3000, e.generation);
+}
 
 const orgs: string[] = [];
 beforeAll(async () => {
   if (!DB_READY) return;
-  for (let i = 0; i < 7; i++) orgs.push(await makeOrg(pg));
+  for (let i = 0; i < 8; i++) orgs.push(await makeOrg(pg));
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL, state = 'ready' WHERE id = ${templateId}`;
   hostId = await makeHost(pg);
   __setConfigValueForTest(K.BROWSERS_ENABLED, true);
+  // A public region of this file's datacenter alone, so the scheduler can be asked to place there.
+  __setConfigValueForTest(K.REGIONS, { ...cfgJson<Record<string, unknown>>(K.REGIONS), [TEST_REGION]: { label: 'browser limits test', datacenters: [TEST_DC] } });
 });
 afterAll(async () => {
   if (!DB_READY) return;
-  for (const k of [K.BROWSERS_ENABLED, K.BROWSERS_DEFAULT_IDLE_TIMEOUT, K.ORG_OVERRIDES]) __setConfigValueForTest(k, undefined);
+  for (const k of [K.BROWSERS_ENABLED, K.BROWSERS_DEFAULT_IDLE_TIMEOUT, K.ORG_OVERRIDES, K.REGIONS]) __setConfigValueForTest(k, undefined);
+  await pg`DELETE FROM hosts WHERE region = ${TEST_DC}`;
   for (const org of orgs) {
     await pg`DELETE FROM browsers WHERE org_id = ${org}`;
     await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
@@ -151,8 +208,6 @@ afterAll(async () => {
   await pg`DELETE FROM hosts WHERE id = ${hostId}`.catch(() => {});
   await pg.end();
 });
-
-const GIB = 1024 ** 3;
 
 dbTest('usage on a get: billed running time and compute, egress and residential bytes, and their estimated cost', async () => {
   const org = orgs[0];
@@ -576,6 +631,56 @@ dbTest('the clock starts when the browser is ready, not when its create was call
   } finally { createDelayMs = 0; }
 }, 30_000);
 
+dbTest('a resume starts the clock again when the browser is ready, not when the resume was called', async () => {
+  const org = orgs[7];
+  const r = await call(org, 'POST', '/v1/browsers', { name: 'slow-resume', max_duration_minutes: 1 });
+  expect(r.status).toBe(201);
+  expect((await call(org, 'POST', `/v1/browsers/${r.body.id}/pause`)).body.status).toBe('paused');
+  // Chromium answers 1.5 s after the box runs again: that wait is not time the caller can use.
+  probeDelayMs = 1500;
+  const t0 = Date.now();
+  try {
+    const resumed = await call(org, 'POST', `/v1/browsers/${r.body.id}/resume`);
+    expect(resumed.status).toBe(200);
+    const started = (await sandboxOf(r.body.id)).metadata.browser_lifetime.started_ms as number;
+    console.log(`[metric] clock start after a resume that took 1.5 s to be ready: ${started - t0} ms after the resume call`);
+    expect(started).toBeGreaterThanOrEqual(t0 + 1400);
+    expect(resumed.body.expires_at).toBe(new Date(started + 60_000).toISOString());
+  } finally { probeDelayMs = 0; }
+}, 30_000);
+
+dbTest('a CDP URL minted before a pause, from the API or at max_duration, is still accepted while paused and after the resume', async () => {
+  const org = orgs[7];
+  const r = await call(org, 'POST', '/v1/browsers', { name: 'kept', max_duration_minutes: 30 });
+  expect(r.status).toBe(201);
+  const id = r.body.id as string;
+  const created = r.body.cdp_url as string;
+  const minted = (await call(org, 'POST', `/v1/browsers/${id}/cdp-url`, { ttl_seconds: 600 })).body.cdp_url as string;
+  const exposure = async () => {
+    const m = (await sandboxOf(id)).metadata;
+    return { exposures: m.exposures, revoked_generations: m.revoked_generations ?? null };
+  };
+  const before = await exposure();
+  for (const u of [created, minted]) expect(await cdpUrlWorks(id, u)).toBe(true);
+
+  // An API pause closes the open CDP sockets (sandboxProxy.unexposeevict.int.test.ts) and leaves
+  // the grant alone: connecting with either URL while paused wakes the browser.
+  const paused = await call(org, 'POST', `/v1/browsers/${id}/pause`);
+  expect(paused.body.status).toBe('paused');
+  expect(await exposure()).toEqual(before);
+  for (const u of [created, minted]) expect(await cdpUrlWorks(id, u)).toBe(true);
+  const resumed = await call(org, 'POST', `/v1/browsers/${id}/resume`);
+  expect(resumed.status).toBe(200);
+  for (const u of [created, minted, resumed.body.cdp_url]) expect(await cdpUrlWorks(id, u)).toBe(true);
+
+  // The expiry sweep's pause too.
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(${Date.now() - 31 * 60_000}::bigint))
+            WHERE id = ${(await sandboxOf(id)).id}`;
+  expect((await reapExpiredBrowsers()).paused).toContain(id);
+  expect(await exposure()).toEqual(before);
+  for (const u of [created, minted, resumed.body.cdp_url]) expect(await cdpUrlWorks(id, u)).toBe(true);
+}, 60_000);
+
 dbTest('a browser someone else deleted during the pass is neither counted nor audited as expired', async () => {
   const org = orgs[6];
   const r = await call(org, 'POST', '/v1/browsers', { name: 'raced', max_duration_minutes: 1, on_expire: 'delete' });
@@ -629,6 +734,71 @@ dbTest('the org default idle timeout applies when a create names none, and never
   }
 }, 60_000);
 
+// ── available: what the hosts take, one by one, under the org's pool ───────────
+
+// The allocation ratios the hosts below are sized for, set in this process only.
+const CPU_RATIO = 1;
+const RAM_RATIO = 0.8;
+type HostSpec = {
+  cpu?: number; ramMb?: number; diskGb?: number; state?: string; pool?: string; staleS?: number; dc?: string;
+  proxyReachable?: boolean; metadata?: Record<string, unknown>; fsTotalBytes?: number; volL1Bytes?: number;
+};
+/**
+ * A host in TEST_DC with exactly this much ROOM (vCPU and RAM after the ratios, disk), healthy unless
+ * told otherwise. The room is in the totals, with nothing allocated: another file's capacity
+ * reconcile zeroes the allocations of a host without sandboxes, which would undo room written there.
+ */
+async function roomHost(spec: HostSpec = {}): Promise<string> {
+  const id = await makeHost(pg, { region: spec.dc ?? TEST_DC, state: spec.state ?? 'ready', lastHeartbeat: new Date(Date.now() - (spec.staleS ?? 0) * 1000) });
+  const md = { cpu_used_pct: 5, mem_used_pct: 5, ...(spec.fsTotalBytes ? { diskUsage: { fsTotalBytes: spec.fsTotalBytes, fsAvailBytes: spec.fsTotalBytes * 0.9 } } : {}), ...spec.metadata };
+  await pg`UPDATE hosts SET cpu_total = ${(spec.cpu ?? 32) / CPU_RATIO}, ram_total_mb = ${Math.round((spec.ramMb ?? 32768) / RAM_RATIO)},
+             disk_total_gb = ${spec.diskGb ?? 500}, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
+             pool = ${spec.pool ?? 'general'}, proxy_reachable = ${spec.proxyReachable ?? true},
+             vol_l1_max_bytes = ${spec.volL1Bytes ?? null}, metadata = ${pg.json(md)}
+           WHERE id = ${id}`;
+  return id;
+}
+/** Hosts with plenty of room that a browser create must not count: each fails one gate. */
+async function excludedHosts(): Promise<void> {
+  await roomHost({ staleS: 60 });                                  // heartbeat older than 30 s
+  await roomHost({ metadata: { cpu_used_pct: 99 } });              // over the cpu-refuse gate
+  await roomHost({ metadata: { cpu_used_pct: null } });            // no cpu_used_pct: refused, as placement does
+  await roomHost({ metadata: { cordoned: 'true' } });              // cordoned
+  await roomHost({ proxyReachable: false });                       // the control plane cannot reach it
+  await roomHost({ pool: 'brlim-dedicated' });                     // a dedicated pool: a browser names none
+  await roomHost({ state: 'draining' });                           // not ready
+  await roomHost({ dc: `${TEST_DC}-elsewhere` });                  // outside the browser's region
+}
+const dropHosts = () => pg`DELETE FROM hosts WHERE region LIKE ${`${TEST_DC}%`}`;
+async function withHosts<T>(seed: () => Promise<unknown>, run: () => Promise<T>): Promise<T> {
+  __setConfigValueForTest(K.CPU_ALLOC_RATIO, CPU_RATIO);
+  __setConfigValueForTest(K.RAM_ALLOC_RATIO, RAM_RATIO);
+  try {
+    await seed();
+    resetRegionSupplyCache();
+    resetRegionRoomCache();
+    return await run();
+  } finally {
+    await dropHosts();
+    resetRegionSupplyCache();
+    resetRegionRoomCache();
+    __setConfigValueForTest(K.CPU_ALLOC_RATIO, undefined);
+    __setConfigValueForTest(K.RAM_ALLOC_RATIO, undefined);
+  }
+}
+/** An org of its own whose pool fits 32 browsers, so the hosts are what binds. */
+async function roomyOrg(): Promise<string> {
+  const org = await makeOrg(pg);
+  orgs.push(org);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { ...(cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {}), [org]: { maxTotalCpu: 64, maxTotalRamMb: 65536, maxTotalDiskGb: 640 } });
+  return org;
+}
+/** Browsers the limits' own pool numbers fit beside what the org holds. */
+const poolRoom = (pool: Record<'cpu' | 'ram_mb' | 'disk_gb', { used: number; cap: number }>) => Math.min(
+  Math.floor((pool.cpu.cap - pool.cpu.used) / BROWSER_SANDBOX.cpu),
+  Math.floor((pool.ram_mb.cap - pool.ram_mb.used) / BROWSER_SANDBOX.ram_mb),
+  Math.floor((pool.disk_gb.cap - pool.disk_gb.used) / BROWSER_SANDBOX.disk_gb));
+
 dbTest('X-Total-Running and GET /v1/browsers/limits count the running browsers, against what the org pool fits', async () => {
   const org = orgs[1];
   // Small enough that no region share ceiling is below it.
@@ -644,17 +814,140 @@ dbTest('X-Total-Running and GET /v1/browsers/limits count the running browsers, 
   const list = await call(org, 'GET', '/v1/browsers');
   expect(list.headers.get('x-total-running')).toBe('2');
   expect(list.body.rows.filter((r: any) => r.status === 'running')).toHaveLength(2);
-  const limits = await call(org, 'GET', '/v1/browsers/limits');
+  // The region has room for 16 more (one host), so the org's own pool is what binds.
+  const limits = await withHosts(() => roomHost(), () => call(org, 'GET', '/v1/browsers/limits'));
   expect(limits.status).toBe(200);
   // 8 vCPU / 2 = 4 browsers; two running hold 4 vCPU, 4096 MB and 20 GB, so two more fit.
   expect(limits.body).toMatchObject({
     running: 2, max_running: 4, available: 2,
     browser_size: { cpu: 2, ram_mb: 2048, disk_gb: 10 },
     pool: { cpu: { used: 4, cap: 8 }, ram_mb: { used: 4096, cap: 16384 }, disk_gb: { used: 20, cap: 100 } },
-    default_idle_timeout_minutes: 0, max_duration_minutes_max: 10080,
+    default_idle_timeout_minutes: 0, default_platform: 'linux', max_duration_minutes_max: 10080,
     prices: { residential_gib_usd: meterPrice(K.RESIDENTIAL_PRICE) / 1e6, egress_gib_usd: meterPrice(K.EGRESS_PRICE) / 1e6 },
   });
   // Another org sees its own: none.
   expect((await call(orgs[5], 'GET', '/v1/browsers/limits')).body.running).toBe(0);
+  // An org over its pool (a tier lowered under it) has none available, whatever the hosts hold.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { ...(cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {}), [org]: { maxTotalCpu: 2, maxTotalRamMb: 16384, maxTotalDiskGb: 100 } });
+  const over = await withHosts(() => roomHost(), () => call(org, 'GET', '/v1/browsers/limits'));
+  expect(over.body).toMatchObject({ max_running: 1, available: 0, pool: { cpu: { used: 4, cap: 2 } } });
   void a;
+}, 30_000);
+
+dbTest("free RAM spread across hosts that each hold less than one browser is no browser: available 0, though the org's pool has room", async () => {
+  const org = await roomyOrg();
+  const limits = await withHosts(async () => {
+    // 16 hosts with 1944.8 MB of room each: 31 GB free in all, and not one 2048 MB browser fits
+    // on any of them. Then the same in vCPU: 1 free on each of 8 hosts.
+    for (let i = 0; i < 16; i++) await roomHost({ ramMb: 1945 });
+    for (let i = 0; i < 8; i++) await roomHost({ cpu: 1 });
+    await excludedHosts();
+  }, async () => {
+    const rooms = await realBrowserHostRooms();
+    expect(rooms.length).toBe(24);
+    const short = rooms.filter((r) => r.ramMb < BROWSER_SANDBOX.ram_mb);
+    expect(short.length).toBe(16);
+    expect(short.reduce((sum, r) => sum + r.ramMb, 0)).toBeGreaterThan(30_000);
+    return call(org, 'GET', '/v1/browsers/limits');
+  });
+  expect(limits.status).toBe(200);
+  // Before, `available` was the pool's room alone (on Dev 2026-12-03: 14, while creates were refused).
+  expect(poolRoom(limits.body.pool)).toBeGreaterThanOrEqual(16);
+  expect(limits.body.available).toBe(0);
+  expect(limits.body.max_running).toBeGreaterThanOrEqual(16);
+}, 30_000);
+
+dbTest('mixed hosts report the browsers each takes on its own, and the scheduler places exactly that many', async () => {
+  const org = await roomyOrg();
+  const tpl = await makeTemplate(pg);
+  await pg`UPDATE templates SET total_size_bytes = ${2 * GIB} WHERE id = ${tpl}`;
+  try {
+    await withHosts(async () => {
+      await roomHost({ ramMb: 10240 });                                    // RAM: 5
+      await roomHost({ cpu: 7 });                                          // vCPU: 3
+      await roomHost({ ramMb: 1945 });                                     // none
+      await roomHost({ diskGb: 25 });                                      // disk: 2
+      // The over-provision guard: 85 GiB of a 100 GiB disk, 30 GiB of it the volume cache's.
+      // 55 GiB left takes a browser charged 40 GiB, then one more after its 10 GiB (45 GiB left).
+      await roomHost({ fsTotalBytes: 100 * GIB, volL1Bytes: 30 * GIB });  // rootfs: 2
+      await excludedHosts();
+    }, async () => {
+      const limits = await call(org, 'GET', '/v1/browsers/limits');
+      expect(limits.status).toBe(200);
+      expect(poolRoom(limits.body.pool)).toBeGreaterThanOrEqual(16);
+      expect(limits.body.available).toBe(5 + 3 + 0 + 2 + 2);
+      // The scheduler, asked for browsers in the same region until it refuses, places as many.
+      // Each placement lands a browser row on its host, as a create does, so the over-provision
+      // guard counts it; all of it is rolled back.
+      const { reserveHost, newCapacityReconcileDeferral } = await import('../scheduler');
+      let placed = 0;
+      const ROLLBACK = new Error('rollback');
+      await db.transaction(async (tx) => {
+        for (; placed <= 40;) {
+          const r = await reserveHost({ cpu: BROWSER_SANDBOX.cpu, ramMb: BROWSER_SANDBOX.ram_mb, diskGb: BROWSER_SANDBOX.disk_gb,
+            region: TEST_REGION, deferCapacityReconcile: newCapacityReconcileDeferral() }, tx);
+          if (!r) break;
+          placed++;
+          await tx.execute(sql`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at, runtime)
+                               VALUES (${`sbx_brlim_${process.pid}_${placed}`}, ${org}, ${tpl}, ${r.id}, 'running',
+                                       ${BROWSER_SANDBOX.cpu}, ${BROWSER_SANDBOX.ram_mb}, ${BROWSER_SANDBOX.disk_gb}, now(), 'microvm')`);
+        }
+        throw ROLLBACK;
+      }).catch((e) => { if (e !== ROLLBACK) throw e; });
+      expect(placed).toBe(limits.body.available);
+    });
+  } finally {
+    await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  }
+}, 60_000);
+
+dbTest("the scope is the browser template's: its region's datacenters, its guest kernel, what its rootfs commits", async () => {
+  // In a transaction that is rolled back: parallel browser files read the same global template name.
+  const ROLLBACK = new Error('rollback');
+  const seen: { scope?: Awaited<ReturnType<typeof realBrowserScope>>; zero?: Awaited<ReturnType<typeof realBrowserScope>> } = {};
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`UPDATE templates SET region = ${TEST_DC}, guest_kernel = 'brlim-kernel', total_size_bytes = ${12 * GIB},
+                                created_at = now() + interval '1 day' WHERE id = ${templateId}`);
+    seen.scope = await realBrowserScope(tx);
+    await tx.execute(sql`UPDATE templates SET total_size_bytes = 0 WHERE id = ${templateId}`);
+    seen.zero = await realBrowserScope(tx);
+    throw ROLLBACK;
+  }).catch((e) => { if (e !== ROLLBACK) throw e; });
+  // A 12 GiB template commits 12 GiB once placed (more than the 10 GB disk); the create is charged 40.
+  expect(seen.scope).toEqual({ datacenters: [TEST_DC], guestKernel: 'brlim-kernel', rootfs: { incomingBytes: 40 * GIB, committedBytes: 12 * GIB } });
+  // A recorded 0 commits the 10 GB disk, as the guard's GREATEST(COALESCE(size, 40 GiB), disk) reads it.
+  expect(seen.zero?.rootfs).toEqual({ incomingBytes: 40 * GIB, committedBytes: 10 * GIB });
+}, 30_000);
+
+dbTest("a region room that cannot be read leaves the limits answering with the pool's room, and the room is read at most every 30 s", async () => {
+  const org = await roomyOrg();
+  const warned: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { warned.push(a.map(String).join(' ')); };
+  try {
+    await withHosts(() => roomHost({ ramMb: 4096 }), async () => {   // the hosts take 2
+      failRegionRoom = true;
+      regionRoomReads = 0;
+      const blip = await call(org, 'GET', '/v1/browsers/limits');
+      expect(blip.status).toBe(200);
+      expect(regionRoomReads).toBe(1);
+      // The pool's room alone, as before the hosts bounded it, never a 500.
+      expect(blip.body.available).toBe(poolRoom(blip.body.pool));
+      expect(blip.body.available).toBeGreaterThanOrEqual(16);
+      expect(warned.some((w) => w.includes('[browsers] region room unavailable') && w.includes('connection terminated unexpectedly'))).toBe(true);
+      // The failure is remembered like a read: the next 30 s ask again for nothing.
+      failRegionRoom = false;
+      expect((await call(org, 'GET', '/v1/browsers/limits')).body.available).toBe(blip.body.available);
+      expect(regionRoomReads).toBe(1);
+      // Past it, the room is read again and binds; then it is cached in its turn.
+      resetRegionRoomCache();
+      expect((await call(org, 'GET', '/v1/browsers/limits')).body.available).toBe(2);
+      await roomHost({ ramMb: 32768 });
+      expect((await call(org, 'GET', '/v1/browsers/limits')).body.available).toBe(2);
+      expect(regionRoomReads).toBe(2);
+    });
+  } finally {
+    console.warn = warn;
+    failRegionRoom = false;
+  }
 }, 30_000);

@@ -15,6 +15,7 @@ import { sandboxesRoute } from './sandboxes';
 import { K, setConfig } from '../config';
 import { sql } from 'drizzle-orm';
 import * as commandWake from '../commandWake';
+import { apiOnError } from '../apiOnError';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '';
@@ -190,3 +191,101 @@ dbTest('terminal batch server serialization error rolls back, retries and commit
     expect(wake.mock.calls.filter(([host]) => host === HOST)).toHaveLength(1);
   } finally { spy.mockRestore(); wake.mockRestore(); }
 }));
+
+// THE CALLER'S SIDE: the SDK against this handler and the API's own error handler.
+// After withRetry's own attempts, a drop that came before COMMIT answers 503
+// `retryable: true` (createCommit.ts), and the SDK sends the create again and gets
+// its sandbox. A drop on COMMIT's acknowledgement answers the unmarked 503, and the
+// SDK sends nothing more: the sandbox it may have made is the only one.
+const errorApp = new Hono<{ Variables: { auth: any } }>();
+errorApp.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: null, userId: 'u_droprt', scopes: undefined }); await next(); });
+errorApp.route('/v1/sandboxes', sandboxesRoute);
+errorApp.onError(apiOnError);
+
+async function sdkCreate(spec: Record<string, unknown> = { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }) {
+  // By path, not by a literal specifier: the SDK is checked by its own tsconfig (its DOM types are not the API's).
+  const sdk = '../../../../packages/sdk-ts/src';
+  const { Platinum } = await import(`${sdk}/index`);
+  const { retryRuntime } = await import(`${sdk}/retry`);
+  const sleep = retryRuntime.sleep;
+  retryRuntime.sleep = async () => true;
+  let posts = 0;
+  const fetch = (async (url: any, init?: any) => {
+    const u = new URL(String(url));
+    if ((init?.method ?? 'GET') === 'POST') posts++;
+    return errorApp.request(u.pathname + u.search, init);
+  }) as typeof globalThis.fetch;
+  try {
+    const out = await new Platinum({ token: 'pt_live_test', apiUrl: 'http://local.test', fetch })
+      .sandboxes.create(spec as any).then((s: any) => s, (e: any) => e);
+    return { out, posts };
+  } finally { retryRuntime.sleep = sleep; }
+}
+
+dbTest('SDK: a drop before COMMIT on every server attempt answers 503 retryable; the SDK sends it again and gets one sandbox', () => uncollapsed(async () => {
+  const before = await countSandboxes();
+  const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+  let calls = 0;
+  // The server's own withRetry runs the transaction 3 times; all 3 drop before COMMIT.
+  const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (...args) => {
+    if (++calls <= 3) throw Object.assign(new Error('before terminal dispatch'), { code: 'CONNECTION_CLOSED' });
+    return orig(...args);
+  });
+  const wake = spyOn(commandWake, 'wakeHost').mockImplementation(() => {});
+  let r: Awaited<ReturnType<typeof sdkCreate>>;
+  try { r = await sdkCreate(); } finally { spy.mockRestore(); wake.mockRestore(); }
+  expect(r.out?.id, String(r.out)).toMatch(/^sbx_/);
+  expect(r.posts).toBe(2);          // the 503 retryable, then the create that worked
+  expect(calls).toBe(4);
+  expect(await countSandboxes()).toBe(before + 1);
+}));
+
+for (const landed of [true, false]) {
+  dbTest(`SDK: COMMIT dispatched, its answer dropped (landed=${landed}): 503 unmarked, the SDK sends it once`, () => uncollapsed(async () => {
+    const before = await countSandboxes();
+    const orig = hostCommandPolicy.enqueueSpawnAndCommit;
+    const spy = spyOn(hostCommandPolicy, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatched) => {
+      const send = tx.send.bind(tx);
+      tx.send = async (queries, opts) => {
+        if (landed) await send(queries, opts);
+        throw dropped();
+      };
+      return orig(args, tx, dispatched);
+    });
+    const wake = spyOn(commandWake, 'wakeHost').mockImplementation(() => {});
+    let r: Awaited<ReturnType<typeof sdkCreate>>;
+    try { r = await sdkCreate(); } finally { spy.mockRestore(); wake.mockRestore(); }
+    expect(r.out?.status).toBe(503);
+    expect(r.out?.code).toBe('unavailable');
+    expect(r.out?.body?.retryable).toBeUndefined();
+    expect(r.posts).toBe(1);
+    expect(await countSandboxes()).toBe(before + (landed ? 1 : 0));
+  }));
+}
+
+// `root_volume: true` makes and commits a volume before the spawn transaction (vol/rootVolume.ts
+// createRootVolume). A database failure after it must not answer retryable: a re-send made another volume.
+dbTest('SDK: root_volume: true, a database drop once its volume exists: 503 unmarked, one volume made', async () => {
+  const rootVolume = await import('../vol/rootVolume');
+  const s3 = ['PT_S3_BUCKET', 'PT_S3_ENDPOINT', 'PT_S3_ACCESS_KEY', 'PT_S3_SECRET_KEY'] as const;
+  const savedEnv = s3.map((k) => process.env[k]);
+  for (const k of s3) process.env[k] ||= `test-${k.toLowerCase()}`;          // volumes "available": nothing reaches S3 below
+  const savedOverrides = (await pg!`SELECT value FROM app_config WHERE key = ${K.ORG_OVERRIDES}`)[0]?.value ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...(savedOverrides as object), [ORG]: { ...((savedOverrides as any)[ORG] ?? {}), rootVolume: true } }, 'root-volume-drop-test');
+  let made = 0;
+  const spy = spyOn(rootVolume, 'prepareRootMount').mockImplementation((async () => {
+    made++;                                                                   // the volume is committed here
+    throw dropped();                                                          // then the connection drops
+  }) as any);
+  let r: Awaited<ReturnType<typeof sdkCreate>>;
+  try { r = await sdkCreate({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, root_volume: true }); }
+  finally {
+    spy.mockRestore();
+    await setConfig(K.ORG_OVERRIDES, savedOverrides, 'root-volume-drop-test');
+    s3.forEach((k, i) => { if (savedEnv[i] === undefined) delete process.env[k]; else process.env[k] = savedEnv[i]; });
+  }
+  expect(made).toBe(1);
+  expect(r.posts).toBe(1);
+  expect(r.out?.status).toBe(503);
+  expect(r.out?.body?.retryable).toBeUndefined();
+});

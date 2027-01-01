@@ -203,6 +203,8 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // period accumulators above already caused once.
   await pg`DELETE FROM billing_usage_segments    WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_usage_period_org  WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_usage_region_reports WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_usage_invoices    WHERE org_id = ${orgId}`;
   // AGAIN, immediately before the org row. The first delete above runs before
   // fifteen others, and an in-process audit writer flushing a late event for
   // this org — the org-delete audit itself — can land in that window. Measured

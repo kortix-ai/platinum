@@ -5,6 +5,7 @@ cannot carry (e2e-deep's lesson)."""
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 
 import gutil as g
@@ -84,6 +85,33 @@ def dotdot(ctx):
     guest = ctx.exec(sid, "cat /etc/hostname", check_rc=False)[0].strip().encode()
     if c2 == 200 and b.strip() != guest:
         raise Fail("'..' read returned something other than the guest's own file")
+
+
+@check("files.stream_put_writes_while_uploading", "files")
+def stream_put(ctx):
+    """PUT /files?stream=true (the SDKs' parts of a large files.write): the guest writes the bytes while they
+    arrive, the answer says `streamed: true`, and the file is byte-identical; a plain PUT is not streamed."""
+    sid, _ = ctx.create()
+    data = os.urandom(8 * 1024 * 1024)
+    path = "/root/.pt-part-giga-0"
+    t0 = clock()
+    code, body = g.raw(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path={g.q(path)}&stream=true", data=data,
+                       headers={"Content-Type": "application/octet-stream"}, timeout=300)
+    ctx.time("put_stream_8mib", (clock() - t0) * 1000)
+    if code != 200:
+        raise Fail(f"PUT ?stream=true -> {code}: {body[:160]!r}")
+    out = json.loads(body or b"{}")
+    if out.get("streamed") is not True or out.get("size") != len(data):
+        raise Fail(f"PUT ?stream=true answered {out!r}, wanted streamed: true and size {len(data)}")
+    got = ctx.exec(sid, f"sha256sum {path} | cut -c1-64")[0].strip()
+    if got != hashlib.sha256(data).hexdigest():
+        raise Fail("the streamed file differs from what was uploaded")
+    t0 = clock()
+    code, body = g.raw(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path={g.q('/root/plain.bin')}", data=data,
+                       headers={"Content-Type": "application/octet-stream"}, timeout=300)
+    ctx.time("put_plain_8mib", (clock() - t0) * 1000)
+    if code != 200 or "streamed" in json.loads(body or b"{}"):
+        raise Fail(f"plain PUT -> {code}: {body[:160]!r} (a plain write is never streamed)")
 
 
 @check("files.atomic_replace", "files")

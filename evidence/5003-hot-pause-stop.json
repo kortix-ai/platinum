@@ -1,0 +1,97 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "hot-pause-stop",
+  "pr": 5003,
+  "commit": "85777e52a3d80b83f55031f6446be41e1c28ca5c",
+  "claim": "An org with the hot pause grant and hotPauseStop gets a hot pause from a client's own /stop: prod pause p50 390 to 256 ms (n=10), resume unchanged at 322 ms.",
+  "metrics": [
+    {
+      "name": "benchmark stop commands (SDK stop(), POST /stop {}) that asked for a hot pause, bench-lab with the grant",
+      "unit": "count",
+      "before": 0,
+      "n": 3,
+      "where": "prod",
+      "source": "select payload->>'hotPauseSec', result from host_commands c join sandboxes s on s.id=c.sandbox_id where s.org_id = the bench-lab org and c.op='sandbox.stop' and c.created_at between '2026-12-26 06:00' and '07:00' (us-east DB, read-only): the benchmark's 3 stops at 06:16Z had none (result stopPath normal, memorySaved true); the canary's /pause at 06:27, 06:42 and 06:57Z had hotPauseSec 60 and result hotPause"
+    },
+    {
+      "name": "pause as the benchmark times it (POST wait stopped, then GET), prod us-east, bench-lab",
+      "unit": "ms p50",
+      "before": 390,
+      "after": 256,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "prod",
+      "source": "node hp_http.mjs stop,pause 5 then pause,stop 5, from a 2 vCPU client VM in us-east (bench-lab key from a file), 2026-12-26 13:07-13:11Z; before = POST /stop today (memory image; node1 760-890 ms host time), after = POST /pause, the host command an opted-in /stop sends (hotPauseSec 60, host time 70-108 ms); every sandbox deleted"
+    },
+    {
+      "name": "resume as the benchmark times it (POST /resume?wait_for_state=running&wait_timeout_ms=120000, then exec true), same runs",
+      "unit": "ms p50",
+      "before": 322,
+      "after": 322,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "prod",
+      "source": "same runs, phases against the CP clock (/health ts, min of 3) and host_commands created/picked/finished: before 72 CP before host, 15 pickup, 183 host (memory restore), 26 CP after, 27 exec; after 191, 13, 25 (resume in place), 61, 27"
+    },
+    {
+      "name": "DB round trips of a hot-paused box's resume under flags.resume_via_start (pre-enqueue + completion) vs a resume not hot",
+      "unit": "round trips",
+      "before": 3,
+      "after": 20,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && CPRT_ONLY=resume CPRT_ITERATIONS=3 CPRT_APP_CONFIG='{\"flags.resume_via_start\": true, \"flags.hot_pause\": true}' bun scripts/cp-roundtrips.ts with stoppedSandbox's row given hot_paused_until = now()+60 s (CPRT_HOT=1, an uncommitted copy of the script): not hot 2+1, hot 14+6 (the hot row is handed back to /resume's own handler); this is the follow-up that would move resume"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.hot-pause.int.test.ts: a /stop that pauses in place (hotPauseStop)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32951/platinum_test bun test ./src/api/sandboxes.hot-pause.int.test.ts (postgres:16, bun run db:migrate + migrations/*.sql): 20 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sandboxes.ts and server.ts at the base: the new test fails (no hotPauseSec in the stop payload). With only the clientRequest gate removed it fails on the in-process /stop: Expected path: not \"hotPauseSec\""
+    },
+    {
+      "id": "apps/api/src/hotPause.test.ts: only /pause and a client's own /stop with the opt-in send the hint; the opt-in needs the grant and the flag; only server.ts marks a client request",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/hotPause.test.ts: 8 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at the base the source guard finds one sender (/pause) where it wants two, and hotPauseStopSecondsFor does not exist"
+    },
+    {
+      "id": "verify/giga/checks_hot_pause.py::lifecycle.hot_pause_stop",
+      "kind": "giga",
+      "command": "python3 -m unittest discover -s verify/giga -p test_hot_pause.py (28 pass: the check end to end against a fake control plane, a plain /stop in place then hot_resume, the flag and both fields put back with one PATCH, an API without the field skips with nothing changed, memory_saved false fails at once, a failed put-back fails). Live: the pre-prod gate on the lane.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane whose /stop is never kept in place the check fails after 3 tries (test_a_stop_never_in_place_fails); at the base the check does not exist"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "85777e52a3d80b83f55031f6446be41e1c28ca5c",
+      "result": "pass",
+      "detail": "On this commit (gh/main 675625494 merged in): apps/api tsc --noEmit exit 0 (bun 1.4.2, on d008104d5, the merge adds only verify/giga cp_runtime files); hot pause unit 8 pass and int 20 pass on postgres:16; verify/giga test_hot_pause 28 and test_serial_pool 30 pass; evidence unit tests 97 pass; two independent review rounds (round 1 BLOCK on in-process /stop callers, fixed; round 2 PASS, both should-fix applied)",
+      "source": "commands in tests[], local runs in .worktrees/hotpause-bench, 2026-12-26"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the benchmark's own /stop with hotPauseStop on prod",
+      "why": "the field is not in prod until this ships; measured instead through /pause, which sends the same host command (hotPauseSec) and answers the same fields; re-measure with the benchmark after the release with bench-lab opted in"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the gate runs on staging's head at release; the lane's operator key runs lifecycle.hot_pause_stop there"
+    }
+  ],
+  "rollback": "PATCH /internal/admin/org-overrides/ORG_ID {\"unset\":[\"hotPauseStop\"]} for that org: the next /stop is a full stop. Or flags.hot_pause off, or revert this PR. No migration, no host change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5003",
+    "https://github.com/kortix-ai/platinum/pull/4846",
+    "https://github.com/kortix-ai/platinum/pull/4972"
+  ]
+}

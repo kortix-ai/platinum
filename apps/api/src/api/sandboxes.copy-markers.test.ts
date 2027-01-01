@@ -26,6 +26,16 @@ test("a copy does not inherit the source's residential provider", () => {
   expect(carriedMetadata({ purpose: 'agent-run', residentialProvider: 'brightdata', residentialProviderMovedAt: '2026-12-03T00:00:00.000Z' })).toEqual({ purpose: 'agent-run' });
 });
 
+// Which exit of its session the source had; a copy's session starts at its own first exit.
+test("a copy does not inherit the source's residential exit", () => {
+  expect(carriedMetadata({ purpose: 'agent-run', residentialSession: 2 })).toEqual({ purpose: 'agent-run' });
+});
+
+// The app a VM's charges name (apps/charges.ts); a copy is its caller's own sandbox, and its charges are.
+test("a copy does not inherit the source's app", () => {
+  expect(carriedMetadata({ purpose: 'agent-run', app_id: 'app_SRC', platinum_app_id: 'app_SRC', platinum_app_pull_request: 12 })).toEqual({ purpose: 'agent-run', app_id: 'app_SRC' });
+});
+
 test("the caller's own keys are still carried", () => {
   expect(carriedMetadata({ team: 'a', nested: { k: 1 } })).toEqual({ team: 'a', nested: { k: 1 } });
 });

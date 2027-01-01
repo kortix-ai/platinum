@@ -1,0 +1,65 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "commit": "1c789e20a291ec152092b0da7c3e959cf99f2e0e",
+  "rollback": "Revert the commit. It changes only the CLI.",
+  "feature": "cli-login-exits",
+  "pr": 4904,
+  "claim": "pt login exits when the login is done: 2.2 s after it started against Dev, where it took 120.3 s before.",
+  "metrics": [
+    {
+      "name": "time from start to exit of pt login with a stand-in browser",
+      "unit": "s",
+      "before": 120.3,
+      "after": 2.2,
+      "n": 1,
+      "where": "dev",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.login_exits, run 20261223T130203-f12a52 after; before is the same check with its time limit raised to 170 s"
+    },
+    {
+      "name": "the same on Node 22.24, with a connection that the browser keeps open for 40 s",
+      "unit": "s",
+      "before": 40.4,
+      "after": 0.7,
+      "n": 1,
+      "where": "local",
+      "source": "node dist/pt.js login of the built CLI against a mock API; before has the timer cleared and nothing else"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_login.py::cli.login_exits",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --match cli.login_exits",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 0c0fa854c: pt login was still running after 60 s"
+    },
+    {
+      "id": "packages/cli/test/login-exit.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/login-exit.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 0c0fa854c: 1 fail, 0 pass; it was still running after 20 s"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "1c789e20a291ec152092b0da7c3e959cf99f2e0e",
+      "result": "pass",
+      "detail": "cli.login_exits passed: pt login took a key of api-dev.platinum.dev from a stand-in browser, saved it in a temporary home folder and exited by itself.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.login_exits, run 20261223T130203-f12a52"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real browser",
+      "why": "the tests ran on Linux with a stand-in that returns the key"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ]
+}

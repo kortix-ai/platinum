@@ -58,12 +58,35 @@ awk '/^\[/{s=$0} s=="[backup_agent]"' "$C" | grep -q '^tls-ca-file = /etc/ssl/ce
 grep -q '^locality-zoneid = ' "$C" && pass "each box is its own zone (double keeps copies on two boxes)" || fail "zoneid"
 [ "$(cat "$R/etc/foundationdb/fdb.cluster")" = "$line" ] && pass "the cluster file is installed as given" || fail "cluster file"
 N="$R/etc/platinum/fdb-firewall.nft"
-grep -q 'tcp dport { 4500-4509, 7600-7602 } ip saddr { 10.0.0.0/22,172.16.0.0/16 } accept' "$N" && grep -q 'tcp dport { 4500-4509, 7600-7602 } drop' "$N" \
+grep -q 'tcp dport 4500-4509 ip saddr { 10.0.0.1,10.0.0.2,10.0.0.3 } accept' "$N" && grep -q 'tcp dport 7600-7602 ip saddr { 10.0.0.0/22,172.16.0.0/16 } accept' "$N" \
+  && ! grep -q 'tcp dport { 4500-4509, 7600-7602 } ip saddr' "$N" && grep -q 'tcp dport { 4500-4509, 7600-7602 } drop' "$N" \
   && grep -q 'tcp dport 22 ip saddr != { 203.0.113.0/24, 10.0.0.0/22,172.16.0.0/16 } drop' "$N" && grep -q '^delete table inet platinum_fdb' "$N" \
-  && pass "firewall: FDB and metad ports from the private CIDRs only, SSH from --ssh-from, own table, reloadable" || fail "nft: $(cat "$N")"
+  && pass "firewall: FDB ports from the cluster's boxes only, metad ports from the private CIDRs, SSH from --ssh-from, own table, reloadable" || fail "nft: $(cat "$N")"
 if command -v nft >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then nft -c -f "$N" && pass "the firewall parses (nft -c)" || fail "nft -c"; fi
+R4="$T/render4"; bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --fdb-client 10.0.8.2 --render "$R4" >/dev/null 2>&1 \
+  && grep -q 'tcp dport 4500-4509 ip saddr { 10.0.0.1,10.0.0.2,10.0.0.3,10.0.8.2 } accept' "$R4/etc/platinum/fdb-firewall.nft" \
+  && pass "--fdb-client adds a metad off the FDB boxes to the FDB ports" || fail "--fdb-client: $(cat "$R4/etc/platinum/fdb-firewall.nft" 2>/dev/null)"
+bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --fdb-client 10.0.0.0/22 --render "$T/render5" >/dev/null 2>&1 \
+  && fail "--fdb-client accepted a CIDR" || pass "--fdb-client takes one address, not a network"
+B="$R/etc/platinum/base-firewall.nft"
+grep -q 'type filter hook input priority filter; policy drop;' "$B" && grep -q '^    tcp dport 22 ip saddr { 203.0.113.0/24 } accept$' "$B" \
+  && grep -q '^    ip saddr { 10.0.0.0/22,172.16.0.0/16 } tcp dport { 4500-4509, 7600-7602 } accept$' "$B" && grep -q '^    ct state established,related accept$' "$B" \
+  && grep -q '^delete table inet platinum_base' "$B" \
+  && pass "base firewall: input policy drop; SSH from --ssh-from, FDB and metad ports from the private CIDRs; own table, reloadable" || fail "base nft: $(cat "$B")"
+if command -v nft >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then nft -c -f "$B" && pass "the base firewall parses (nft -c)" || fail "nft -c base"; fi
+R3="$T/render3"; bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --ssh-from 198.51.100.7/32 --ssh-from 203.0.113.9/32 --render "$R3" >/dev/null 2>&1 \
+  && grep -q 'tcp dport 22 ip saddr { 198.51.100.7/32,203.0.113.9/32 } accept' "$R3/etc/platinum/base-firewall.nft" && pass "--ssh-from repeats" || fail "--ssh-from twice"
+grep -q '^would run: systemctl restart platinum-.*firewall' "$R/commands.log" && fail "the installer restarts a firewall unit (that restarts fdbserver and metad)" \
+  || { grep -q 'reload-or-restart platinum-base-firewall.service' "$R/commands.log" && grep -q 'reload-or-restart platinum-fdb-firewall.service' "$R/commands.log" \
+       && pass "the installer reloads the firewalls, never restarts them" || fail "firewall commands: $(cat "$R/commands.log")"; }
+for u in base fdb; do
+  grep -q "^ExecReload=/usr/sbin/nft -f /etc/platinum/$u-firewall.nft$" "$HERE/systemd/platinum-$u-firewall.service" && grep -q '^Before=foundationdb.service platinum-sharedfs-metad-fdb.service' "$HERE/systemd/platinum-$u-firewall.service" \
+    && pass "platinum-$u-firewall.service loads its ruleset before the listeners and can reload it" || fail "platinum-$u-firewall.service"
+done
 D="$R/etc/systemd/system/foundationdb.service.d/platinum.conf"
 grep -q '^RequiresMountsFor=/var/platinum/fdblog /var/platinum/data$' "$D" && pass "fdbserver never starts without both disks" || fail "mount drop-in: $(cat "$D")"
+grep -q '^Requires=platinum-base-firewall.service platinum-fdb-firewall.service$' "$D" && grep -q '^After=platinum-base-firewall.service platinum-fdb-firewall.service$' "$D" \
+  && pass "fdbserver never starts when a firewall failed to load" || fail "firewall drop-in: $(cat "$D")"
 grep -q '^CPUAffinity=0-11 16-27$' "$D" && pass "fdbserver is pinned to cores 0-11 (and their SMT siblings) by default" || fail "fdb cpus: $(cat "$D")"
 R2="$T/render2"; bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --fdb-cpus "0-7,16-23" --render "$R2" >/dev/null 2>&1 \
   && grep -q '^CPUAffinity=0-7,16-23$' "$R2/etc/systemd/system/foundationdb.service.d/platinum.conf" && pass "--fdb-cpus sets the pin" || fail "--fdb-cpus"
@@ -91,7 +114,7 @@ SFS_PG_DSN=postgres://u:pw@db/x
 SFS_PG_CONNS=6
 SFS_FILES_TOKEN=tok-secret
 S3_ACCESS_KEY=AK
-S3_SECRET_KEY=SK
+S3_SECRET_KEY=fixture
 METAD_ARGS="-allow cred,10.0.0.0/8 -files 0.0.0.0:7602 -chunks /var/platinum/sharedfs/chunks -kv=pg -durability s3 -s3-endpoint https://s3.nl-ams.scw.cloud -s3-bucket b -s3-prefix p -vol-root p/vol -peer http://x:7601 -gc-keep 24h"
 EOF
 M="$T/mrender"
@@ -100,16 +123,49 @@ E="$M/etc/platinum/sharedfs-metad-fdb.env"
 [ $rc = 0 ] && [ -f "$E" ] && pass "install-metad --render writes the env" || fail "metad render rc=$rc: $out"
 want='METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster -listen 10.0.0.1:7600 -http 10.0.0.1:7601 -files 10.0.0.1:7602 -chunks /var/platinum/data/sharedfs/chunks -files-cache /var/platinum/data/sharedfs/files-cache -cache-max 200G -allow cred,10.0.0.0/8 -durability s3 -s3-endpoint https://s3.nl-ams.scw.cloud -s3-bucket b -s3-prefix p -vol-root p/vol -gc-keep 24h'
 [ "$(grep '^METAD_ARGS=' "$E")" = "$want" ] && pass "METAD_ARGS: fdb store and this box's addresses; every other flag carried; -peer, -kv=pg, old -chunks/-files dropped" || fail "args: $(grep '^METAD_ARGS=' "$E")"
-grep -q '^SFS_FILES_TOKEN=tok-secret$' "$E" && grep -q '^S3_SECRET_KEY=SK$' "$E" && ! grep -q '^SFS_PG' "$E" \
+grep -q '^SFS_FILES_TOKEN=tok-secret$' "$E" && grep -q '^S3_SECRET_KEY=fixture$' "$E" && ! grep -q '^SFS_PG' "$E" \
   && pass "the token and S3 keys are carried, the Postgres settings dropped" || fail "env vars: $(cut -d= -f1 "$E" | tr '\n' ' ')"
 [ "$(stat -c %a "$E" 2>/dev/null || stat -f %Lp "$E")" = 600 ] && pass "the env file is 0600" || fail "env mode"
-echo "$out" | grep -q 'tok-secret\|SK' && fail "a secret was printed" || pass "no secret is printed"
+# The secrets are distinctive values matched exactly: the old fixture "SK" matched any output
+# that happened to contain those two letters, e.g. a mktemp path (CI 2026-12-03, #3946).
+echo "$out" | grep -qF -e 'tok-secret' -e 'fixture' && fail "a secret was printed" || pass "no secret is printed"
+# A new installation starts from metad.env.example instead of a running metad's env.
+bash "$F/install-metad.sh" --fresh --private-ip 10.0.0.1 --from-env "$F/metad.env.example" --render "$T/mfresh" >/dev/null 2>&1
+grep -q -- '-kv fdb .* -allow cred,chunkcred -durability s3 .* -vol-root vol$' "$T/mfresh/etc/platinum/sharedfs-metad-fdb.env" \
+  && pass "--fresh renders the example env" || fail "fresh env: $(cat "$T/mfresh/etc/platinum/sharedfs-metad-fdb.env" 2>/dev/null)"
 MD="$M/etc/systemd/system/platinum-sharedfs-metad-fdb.service.d/platinum.conf"
 grep -q '^CPUAffinity=12-15 28-31$' "$MD" && pass "metad is pinned to cores 12-15 (and their SMT siblings), off fdbserver's" || fail "metad cpus: $(cat "$MD" 2>/dev/null)"
 bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" --cpus x --render "$T/mbad" >/dev/null 2>&1 && fail "--cpus x accepted" || pass "refused: --cpus x"
+# --peer: the pair. Rendered from the box's own env (how a running box is paired and
+# unpaired) the args come out the same but for -peer.
+MP="$T/mpeer"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --peer 10.0.0.2 --from-env "$T/old-metad.env" --render "$MP" >/dev/null 2>&1
+EP="$MP/etc/platinum/sharedfs-metad-fdb.env"
+wantp=${want/ -cache-max 200G / -cache-max 200G -peer http:\/\/10.0.0.2:7601 }
+[ "$(grep '^METAD_ARGS=' "$EP")" = "$wantp" ] && pass "--peer adds -peer http://<peer>:7601, nothing else changes" || fail "peer args: $(grep '^METAD_ARGS=' "$EP")"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --peer 10.0.0.2 --from-env "$EP" --render "$T/mpeer2" >/dev/null 2>&1
+[ "$(grep '^METAD_ARGS=' "$T/mpeer2/etc/platinum/sharedfs-metad-fdb.env")" = "$wantp" ] && pass "re-rendered from the paired env: unchanged (one -peer)" || fail "re-pair: $(grep '^METAD_ARGS=' "$T/mpeer2/etc/platinum/sharedfs-metad-fdb.env")"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$EP" --render "$T/munpair" >/dev/null 2>&1
+[ "$(grep '^METAD_ARGS=' "$T/munpair/etc/platinum/sharedfs-metad-fdb.env")" = "$want" ] && pass "re-rendered from the paired env without --peer: today's args (rollback)" || fail "unpair: $(grep '^METAD_ARGS=' "$T/munpair/etc/platinum/sharedfs-metad-fdb.env")"
+# with sharedfs TLS on (-tls-pins kept), the peer is reached over https and the TLS flags are kept
+sed 's|-gc-keep 24h"|-gc-keep 24h -tls prefer -tls-pins /etc/platinum/sharedfs-tls/pins.pem"|' "$T/old-metad.env" > "$T/tls-metad.env"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --peer 10.0.0.2 --from-env "$T/tls-metad.env" --render "$T/mtls" >/dev/null 2>&1
+wantt="${want/ -cache-max 200G / -cache-max 200G -peer https:\/\/10.0.0.2:7601 } -tls prefer -tls-pins /etc/platinum/sharedfs-tls/pins.pem"
+[ "$(grep '^METAD_ARGS=' "$T/mtls/etc/platinum/sharedfs-metad-fdb.env")" = "$wantt" ] && pass "--peer with -tls-pins: -peer https://<peer>:7601, the TLS flags kept" || fail "tls peer args: $(grep '^METAD_ARGS=' "$T/mtls/etc/platinum/sharedfs-metad-fdb.env")"
+# the pins named in the env file instead of the flags: the same https peer
+{ cat "$T/old-metad.env"; echo 'SFS_TLS_PINS=/etc/platinum/sharedfs-tls/pins.pem'; } > "$T/tlsenv-metad.env"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --peer 10.0.0.2 --from-env "$T/tlsenv-metad.env" --render "$T/mtlsenv" >/dev/null 2>&1
+grep -q -- '-peer https://10.0.0.2:7601' "$T/mtlsenv/etc/platinum/sharedfs-metad-fdb.env" && grep -q '^SFS_TLS_PINS=/etc/platinum/sharedfs-tls/pins.pem$' "$T/mtlsenv/etc/platinum/sharedfs-metad-fdb.env" \
+  && pass "--peer with SFS_TLS_PINS in the env: -peer https://<peer>:7601, the line kept" || fail "tls env peer: $(grep -E '^(METAD_ARGS|SFS_TLS)' "$T/mtlsenv/etc/platinum/sharedfs-metad-fdb.env")"
+for bad in "--peer x" "--peer 10.0.0.1"; do
+  # shellcheck disable=SC2086
+  bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" $bad --render "$T/mbad" >/dev/null 2>&1 && fail "accepted $bad" || pass "refused: $bad"
+done
 U="$HERE/systemd/platinum-sharedfs-metad-fdb.service"
 grep -q '^ExecStartPre=/usr/bin/test -f /etc/platinum/sharedfs-metad-fdb.copied$' "$U" && grep -q '^ExecStart=/usr/local/bin/pt-sharedfs metad \$METAD_ARGS$' "$U" \
   && pass "the metad unit refuses to start before the store is copied in" || fail "metad unit guard"
+grep -q '^Requires=platinum-base-firewall.service platinum-fdb-firewall.service$' "$U" && grep -q '^After=.*platinum-base-firewall.service platinum-fdb-firewall.service' "$U" \
+  && pass "metad never starts when a firewall failed to load" || fail "metad firewall deps"
 
 # --- reset ------------------------------------------------------------------------------
 # A fake ssh runs the remote script here; fdbcli and systemctl are fakes.
@@ -117,14 +173,17 @@ cat > "$T/bin/ssh" <<EOF
 #!/usr/bin/env bash
 box=\$1; shift; [ "\$1" = sudo ] && shift
 echo "\$box" >> "$T/ssh.boxes"
-PATH="$T/bin:\$PATH" PT_FDB_DATA_DIR="$T/data/\$box" PT_FDB_LOG_DIR="$T/log/\$box" "\$@"
+[ -f "$T/ssh_down.\$box" ] && { echo "ssh: connect to host \$box: Connection refused" >&2; exit 255; }
+PATH="$T/bin:\$PATH" PT_FDB_DATA_DIR="$T/data/\$box" PT_FDB_LOG_DIR="$T/log/\$box" PT_FDB_CLUSTER_FILE="$T/clusters/\$box" "\$@"
 EOF
 cat > "$T/bin/fdbcli" <<EOF
 #!/usr/bin/env bash
 a="\$*"; printf '%s\n' "\$a" >> "$T/fdbcli.calls"
 case "\$a" in
   *"status json"*) cat "$T/status" ;;
-  *getrangekeys*) cat "$T/keys" 2>/dev/null ;;
+  *getrangekeys*)
+    if [ -f "$T/fail-range" ] && [ "\$(grep -c getrangekeys "$T/fdbcli.calls")" = "\$(cat "$T/fail-range")" ]; then exit 42; fi
+    [ ! -f "$T/keys" ] || cat "$T/keys" ;;
   *"configure new double ssd"*) echo "Database created" ;;
   *getversion*) cat "$T/version" ;;
   *"get \"\\\\x01platinum/backup-canary\""*) printf "\\\`\\\\x01platinum/backup-canary' is \\\`%s'\n" "\$(cat "$T/canary")" ;;
@@ -135,13 +194,18 @@ EOF
 cat > "$T/bin/systemctl" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/systemctl.calls"
-[ "\$1" = is-active ] && { [ -f "$T/metad_active" ]; exit; }
+if [ "\$1" = is-active ]; then
+  [ -f "$T/systemctl_broken" ] && exit 1
+  if [ -f "$T/metad_active" ]; then echo active; exit 0; fi
+  echo inactive; exit 3
+fi
 exit 0
 EOF
 chmod +x "$T/bin/"*
 avail='{"client":{"database_status":{"available":true}},"cluster":{"configuration":{"redundancy_mode":"double"},"layers":{"backup":{"instances_running":3}}}}'
 reset_run() { PATH="$T/bin:$PATH" PT_FDB_SSH="$T/bin/ssh" bash "$F/fdb-reset.sh" --boxes a,b,c "$@" 2>&1; }
-prep_reset() { rm -f "$T/ssh.boxes" "$T/fdbcli.calls" "$T/systemctl.calls" "$T/metad_active" "$T/keys"; echo "$avail" > "$T/status"; echo 12345 > "$T/version"
+prep_reset() { rm -f "$T/ssh.boxes" "$T/fdbcli.calls" "$T/systemctl.calls" "$T/metad_active" "$T/systemctl_broken" "$T/keys" "$T"/ssh_down.*; echo "$avail" > "$T/status"; echo 12345 > "$T/version"
+  mkdir -p "$T/clusters"; for b in a b c; do cp "$T/fdb.cluster" "$T/clusters/$b"; done
   for b in a b c; do mkdir -p "$T/data/$b/foundationdb/4503" "$T/log/$b/foundationdb/4502"; echo x > "$T/data/$b/foundationdb/4503/storage.redwood"; echo x > "$T/log/$b/foundationdb/4502/log.fdq"; done; }
 prep_reset; out=$(reset_run); [ -d "$T/data/a/foundationdb/4503" ] && echo "$out" | grep -q 'yes-wipe-fdb-cluster' && pass "reset refuses without --yes-wipe-fdb-cluster" || fail "reset flag: $out"
 prep_reset; touch "$T/metad_active"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/a/foundationdb/4503" ] && echo "$out" | grep -q 'runs platinum-sharedfs-metad-fdb' && pass "reset refuses while a metad serves the cluster" || fail "reset metad: $out"
@@ -149,6 +213,16 @@ prep_reset; printf '\nRange limited to 1 keys\n`\\x02sfs\\x00\\x02v\\x00'"'"'\n'
 [ -d "$T/data/b/foundationdb/4503" ] && echo "$out" | grep -q 'holds sharedfs keys' && pass "reset refuses a cluster holding sharedfs keys" || fail "reset keys: $out"
 grep -q 'getrangekeys "\\x02" "\\x03" 1' "$T/fdbcli.calls" && pass "the key check reads the metad tuple-string range [\\x02, \\x03)" || fail "range: $(cat "$T/fdbcli.calls")"
 prep_reset; echo 'not json' > "$T/status"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/c/foundationdb/4503" ] && echo "$out" | grep -q 'cannot prove' && pass "reset refuses a cluster it cannot read" || fail "reset unreadable: $out"
+untouched() { for b in a b c; do [ -e "$T/data/$b/foundationdb/4503/storage.redwood" ] && [ -e "$T/log/$b/foundationdb/4502/log.fdq" ] || return 1; done
+  ! grep -q 'stop foundationdb' "$T/systemctl.calls" 2>/dev/null; }
+prep_reset; cp "$T/other.cluster" "$T/clusters/c"; out=$(reset_run --yes-wipe-fdb-cluster)
+untouched && echo "$out" | grep -q 'mixes clusters' && pass "reset refuses a box list that mixes clusters, and wipes no box" || fail "reset mixed: $out"
+prep_reset; rm -f "$T/clusters/b"; out=$(reset_run --yes-wipe-fdb-cluster)
+untouched && echo "$out" | grep -q 'b: no cluster file' && pass "reset refuses when a box has no cluster file, and wipes no box" || fail "reset no cluster file: $out"
+prep_reset; touch "$T/ssh_down.c"; out=$(reset_run --yes-wipe-fdb-cluster)
+untouched && echo "$out" | grep -q 'c: cannot read the box' && pass "reset refuses when a box cannot be reached, and wipes no box" || fail "reset unreachable: $out"
+prep_reset; touch "$T/systemctl_broken"; out=$(reset_run --yes-wipe-fdb-cluster)
+untouched && echo "$out" | grep -q 'cannot read the state of platinum-sharedfs-metad-fdb' && pass "reset counts an unreadable metad state as running" || fail "reset systemctl: $out"
 prep_reset; for b in a b c; do mkdir -p "$T/etc"; done; out=$(reset_run --yes-wipe-fdb-cluster); rc=$?
 [ $rc = 0 ] && [ ! -e "$T/data/a/foundationdb/4503" ] && [ ! -e "$T/data/c/foundationdb/4503" ] && [ ! -e "$T/log/b/foundationdb/4502" ] \
   && grep -q 'configure new double ssd-redwood-1 logs=3 commit_proxies=2 grv_proxies=1 resolvers=1' "$T/fdbcli.calls" \
@@ -167,13 +241,22 @@ cat > "$T/bin/fdbbackup" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/fdbbackup.calls"
 printf '%s\n' "\${FDB_TLS_CA_FILE:-unset}" > "$T/fdbbackup.ca"
+env | grep -c very-secret >> "$T/fdbbackup.envsecret"
 [ "\$1" = status ] && cat "$T/bstatus" 2>/dev/null
 # A started backup reads restorable when $T/restorable_after_start exists.
 [ "\$1" = start ] && [ -f "$T/restorable_after_start" ] && echo "The backup on tag \\\`default' is restorable but continuing to blobstore://..." > "$T/bstatus"
 exit 0
 EOF
-chmod +x "$T/bin/fdbbackup"
-bk() { PT_FDB_BACKUP_WAIT_S=0 PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_CONF="$T/fdb.conf" PT_FDBBACKUP="$T/bin/fdbbackup" \
+# jq logs its arguments and environment, then runs as itself.
+realjq=$(command -v jq)
+mkdir -p "$T/jqwrap"
+cat > "$T/jqwrap/jq" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/jq.args"; env >> "$T/jq.args"
+exec "$realjq" "\$@"
+EOF
+chmod +x "$T/bin/fdbbackup" "$T/jqwrap/jq"
+bk() { PATH="$T/jqwrap:$PATH" PT_FDB_BACKUP_WAIT_S=0 PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_CONF="$T/fdb.conf" PT_FDBBACKUP="$T/bin/fdbbackup" \
        PT_FDB_BACKUP_SKIP_MODE_CHECK=1 PT_FDB_BACKUP_SKIP_CHOWN=1 bash "$F/fdb-backup.sh" "$@" 2>&1; }
 [ "$(bk url)" = 'blobstore://SCWKEY123@s3.nl-ams.scw.cloud/platinum-sfs-eu?bucket=platinum-fdb-backup&region=nl-ams' ] \
   && pass "the backup URL: key@nl-ams endpoint, container, bucket, region; no secret" || fail "url: $(bk url)"
@@ -185,6 +268,7 @@ echo "$sect" | grep -q "^blob-credentials = $T/creds.json$" && echo "$sect" | gr
   && pass "setup points [backup_agent] at it and at the CA bundle the object storage TLS is verified against" || fail "conf: $(cat "$T/fdb.conf")"
 bk setup >/dev/null; [ "$(grep -c '^blob-credentials' "$T/fdb.conf")" = 1 ] && [ "$(grep -c '^tls-ca-file' "$T/fdb.conf")" = 1 ] && pass "setup twice adds them once" || fail "setup idempotent"
 echo "$out" | grep -q very-secret && fail "setup printed the secret" || pass "setup prints no secret"
+[ -s "$T/jq.args" ] && ! grep -q very-secret "$T/jq.args" && pass "setup hands the secret to jq on stdin: not in its arguments or environment" || fail "secret in jq argv/env"
 rm -f "$T/fdbbackup.calls"; echo "No previous backups found." > "$T/bstatus"; bk start >/dev/null
 grep -q -- "^start -C .* -t default -d blobstore://SCWKEY123@s3.nl-ams.scw.cloud/platinum-sfs-eu?bucket=platinum-fdb-backup&region=nl-ams -s 3600 -z --blob-credentials $T/creds.json$" "$T/fdbbackup.calls" \
   && ! grep -q '^modify' "$T/fdbbackup.calls" \
@@ -197,6 +281,7 @@ grep -q -- '^modify -C .* -t default -s 86400 --active-snapshot-interval 86400$'
 rm -f "$T/fdbbackup.calls"; echo "The backup on tag \`default' is restorable but continuing to blobstore://..." > "$T/bstatus"; bk start >/dev/null
 ! grep -q '^start' "$T/fdbbackup.calls" && pass "start leaves a running backup alone" || fail "start twice"
 rm -f "$T/fdbbackup.calls"; bk expire >/dev/null
+[ -s "$T/fdbbackup.envsecret" ] && ! grep -qv '^0$' "$T/fdbbackup.envsecret" && pass "fdbbackup never inherits the backup secret" || fail "fdbbackup env has the secret"
 grep -q '^modify .* -s 86400 ' "$T/fdbbackup.calls" && grep -q -- '--delete-before-days 14 --min-restorable-days 7$' "$T/fdbbackup.calls" && ! grep -q -- ' -f\b\|--force' "$T/fdbbackup.calls" \
   && pass "expire (daily) keeps snapshots daily, keeps 14 days and never forces below 7 restorable" || fail "expire: $(cat "$T/fdbbackup.calls")"
 chmod 644 "$T/backup.env"
@@ -207,36 +292,84 @@ chmod 600 "$T/backup.env"
 cat > "$T/bin/fdbrestore" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/fdbrestore.calls"
+case "\$*" in
+  *" --incremental "*) [ ! -e "$T/replay-error" ] || exit 1 ;;
+  *" -w") if [ -f "$T/next" ]; then cp "$T/next" "$T/restorable"; echo $((1794400000 + 1800 - 60)) > "$T/canary"; fi ;;
+esac
 case "\$*" in *" -n"*) echo "Backup can be used to restore to version \$(cat "$T/restorable")" ;; esac
 exit 0
 EOF
 cat > "$T/bin/pt-sharedfs" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/sfs.calls"
-echo "reach all: inodes=\$(cat "$T/inodes") list_blocks=3 chunks=40" >&2
+case "\$*" in
+  *" -verify "*)
+    [ "\$S3_ACCESS_KEY:\$S3_SECRET_KEY" = "AKX:SKX" ] && echo "keys in env" >> "$T/sfs.calls"
+    m=\$(cat "$T/missing")
+    [ "\$m" = 0 ] || echo "reach verify: unreadable: v1 abc: no recipe" >&2
+    echo "reach verify: inodes=\$(cat "$T/inodes") chunks=40 blobs=2 read=40 missing=\$m" >&2
+    [ "\$m" = 0 ] ;;
+  *) echo "reach all: inodes=\$(cat "$T/inodes") list_blocks=3 chunks=40" >&2 ;;
+esac
 EOF
 chmod +x "$T/bin/fdbrestore" "$T/bin/pt-sharedfs"
 NOWU=1794400000
+# Simulate a slow restore without sleeping. Only the blocking restore advances time.
+cat > "$T/bin/date" <<EOF
+#!/usr/bin/env bash
+if grep -q -- ' -w$' "$T/fdbrestore.calls" 2>/dev/null; then echo $((NOWU + 1800)); else echo $NOWU; fi
+EOF
+chmod +x "$T/bin/date"
 rs() { PATH="$T/bin:$PATH" PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_BACKUP_SKIP_MODE_CHECK=1 \
-       PT_FDBCLI="$T/bin/fdbcli" PT_FDBRESTORE="$T/bin/fdbrestore" PT_FDB_RESTORE_NOW=$NOWU \
-       bash "$F/fdb-restore.sh" --dest-cluster-file "$T/fdb.cluster" --sharedfs-bin "$T/bin/pt-sharedfs" "$@" 2>&1; }
-prep_rs() { rm -f "$T/fdbrestore.calls" "$T/sfs.calls" "$T/fdbcli.calls" "$T/keys"; echo "$avail" > "$T/status"; echo 5000000 > "$T/version"
-            echo 90000000000 > "$T/restorable"; echo $((NOWU - 120)) > "$T/canary"; echo 1500 > "$T/inodes"; }
+       PT_FDBCLI="$T/bin/fdbcli" PT_FDBRESTORE="$T/bin/fdbrestore" PT_FDB_RESTORE_NOW= \
+       bash "$F/fdb-restore.sh" --dest-cluster-file "$T/fdb.cluster" --sharedfs-bin "$T/bin/pt-sharedfs" --metad-env "$T/metad.env" "$@" 2>&1; }
+prep_rs() { rm -f "$T/next" "$T/replay-error" "$T/fdbrestore.calls" "$T/sfs.calls" "$T/fdbcli.calls" "$T/keys"; echo "$avail" > "$T/status"; echo 5000000 > "$T/version"
+            echo 90000000000 > "$T/restorable"; echo $((NOWU - 120)) > "$T/canary"; echo 1500 > "$T/inodes"; echo 0 > "$T/missing"
+            printf '%s\n' 'METAD_ARGS="-kv fdb -s3-endpoint https://s3.example -s3-region fr-par -s3-bucket bkt -s3-prefix t/ -vol-root=r/vol -durability s3"' \
+              'S3_ACCESS_KEY=AKX' 'S3_SECRET_KEY=SKX' > "$T/metad.env"; }
 prep_rs; out=$(rs --expect-min-inodes 1000); rc=$?
-[ $rc = 0 ] && echo "$out" | grep -q 'restored to version 90000000000 and verified' && pass "a restore into a fresh cluster verifies" || fail "restore: rc=$rc $out"
+[ $rc = 0 ] && echo "$out" | grep -q 'restored to version 90000000000 and verified' && pass "a 30-minute restore checks freshness at the resolved restore point" || fail "restore: rc=$rc $out"
 grep -q -- '-v 90000000000 -w$' "$T/fdbrestore.calls" && pass "it restores to exactly the version the dry run resolved, and waits" || fail "restore args: $(cat "$T/fdbrestore.calls")"
 grep -q 'advanceversion 90100000000' "$T/fdbcli.calls" && pass "then advances the version clock to V + 1e8" || fail "advance: $(cat "$T/fdbcli.calls")"
 grep -q 'writemode on; clear "\\x01platinum/backup-canary"' "$T/fdbcli.calls" && pass "it clears the destination's own canary before restoring" || fail "canary clear"
 grep -q -- '^metad-reach -kv fdb -cluster .* -all -count$' "$T/sfs.calls" && pass "it walks the restored store with metad-reach" || fail "reach: $(cat "$T/sfs.calls" 2>/dev/null)"
+for range in 1 2; do
+  prep_rs; echo "$range" > "$T/fail-range"; out=$(rs); rc=$?; rm "$T/fail-range"
+  [ "$rc" != 0 ] && [[ "$out" == *"could not check"* ]] && ! grep -q 'writemode' "$T/fdbcli.calls" && [ ! -f "$T/fdbrestore.calls" ] \
+    && pass "a failed read of range $range stops before any write or restore" || fail "failed range $range: rc=$rc"
+done
 prep_rs; echo 95000000000 > "$T/version"; out=$(rs); ! grep -q -- '-w$' "$T/fdbrestore.calls" 2>/dev/null && echo "$out" | grep -q 'not fresh' \
   && pass "a destination already past the restore version is refused before restoring" || fail "stale dest: $out"
 prep_rs; printf '`\\x02sfs\\x00'"'"'\n' > "$T/keys"; out=$(rs); echo "$out" | grep -q 'holds keys' && ! grep -q -- ' -w$' "$T/fdbrestore.calls" 2>/dev/null \
   && pass "a destination holding keys is refused" || fail "non-empty dest: $out"
 prep_rs; echo '{"client":{"database_status":{"available":true}},"cluster":{"layers":{}}}' > "$T/status"; out=$(rs); echo "$out" | grep -q 'no backup_agent' \
   && pass "a destination without backup agents is refused" || fail "no agents: $out"
+prep_rs; echo 92000000000 > "$T/next"; out=$(rs --catch-up-latest); rc=$?
+[ "$rc" = 0 ] && grep -q -- '--incremental --begin-version 90000000000 -v 92000000000 -w$' "$T/fdbrestore.calls" \
+  && grep -q 'advanceversion 92100000000' "$T/fdbcli.calls" && echo "$out" | grep -q 'canary is 60 s older' \
+  && pass "latest catch-up applies only newer logs and verifies the new point" || fail "catch-up: $out"
+prep_rs; echo 92000000000 > "$T/next"; touch "$T/replay-error"; out=$(rs --catch-up-latest); rc=$?
+[ "$rc" != 0 ] && ! grep -q advanceversion "$T/fdbcli.calls" && pass "failed replay stops before version advance" || fail "failed replay: $out"
+prep_rs; out=$(rs --catch-up-latest --version 90000000000); rc=$?
+[ "$rc" != 0 ] && [ ! -e "$T/fdbrestore.calls" ] && pass "a pinned restore cannot move forward" || fail "pinned replay: $out"
+prep_rs; echo $((NOWU + 3600)) > "$T/canary"; out=$(rs); rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"newer than the restore point"* && "$out" != *"and verified"* ]] \
+  && pass "a canary from the future fails verification" || fail "future canary: rc=$rc"
 prep_rs; echo $((NOWU - 4000)) > "$T/canary"; out=$(rs); [ "$(echo "$out" | grep -c FAIL)" = 1 ] && echo "$out" | grep -q 'FAIL the canary is 4000 s older' \
   && pass "a restore older than --max-canary-age fails verification" || fail "old canary: $out"
 prep_rs; echo 10 > "$T/inodes"; out=$(rs --expect-min-inodes 1000); echo "$out" | grep -q 'FAIL metad-reach found 10 inodes' && pass "too few inodes fails verification" || fail "inodes: $out"
+prep_rs; out=$(rs); grep -q -- '^metad-reach -kv fdb -cluster .* -all -verify -verify-read 2000 -s3-endpoint https://s3.example -s3-region fr-par -s3-bucket bkt -s3-prefix t/ -vol-root r/vol$' "$T/sfs.calls" \
+  && grep -qx 'keys in env' "$T/sfs.calls" && ! grep -q 'AKX\|SKX' <(echo "$out"; grep -v 'keys in env' "$T/sfs.calls") \
+  && pass "it checks the chunks with metad's bucket settings, the keys in the environment only" || fail "verify args: $(cat "$T/sfs.calls") $out"
+prep_rs; echo 3 > "$T/missing"; out=$(rs); rc=$?
+[ $rc != 0 ] && echo "$out" | grep -q 'FAIL chunks the restored history names cannot be read' && ! echo "$out" | grep -q 'and verified' \
+  && pass "a restore whose metadata names chunks the bucket no longer holds fails verification" || fail "missing chunks: rc=$rc $out"
+prep_rs; out=$(rs --metadata-only); rc=$?
+[ $rc = 0 ] && ! grep -q -- '-verify' "$T/sfs.calls" && echo "$out" | grep -q 'metadata verified only (chunks not checked)' \
+  && pass "--metadata-only skips the chunk check and says so" || fail "metadata only: rc=$rc $out"
+prep_rs; rm -f "$T/metad.env"; out=$(rs); rc=$?
+[ $rc != 0 ] && echo "$out" | grep -q 'metad-env .* is missing' && ! [ -f "$T/fdbrestore.calls" ] \
+  && pass "without metad's env file the restore is refused before it starts" || fail "no env: rc=$rc $out"
 
 for s in "$F"/*.sh; do bash -n "$s" || fail "bash -n $s"; done
 if command -v shellcheck >/dev/null 2>&1; then

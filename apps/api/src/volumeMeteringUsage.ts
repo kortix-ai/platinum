@@ -9,7 +9,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 
 type VolumeUsageRow = {
-  resource_kind: 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage';
+  resource_kind: 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage' | 'browser_recording';
   resource_id: string;
   gib_hours: number;
   /** What the meter computed, whether or not anyone was charged. */

@@ -237,12 +237,16 @@ func (f *file) Write(ctx context.Context, data []byte, off int64) (uint32, sysca
 	if f.n.s.opts.ReadOnly {
 		return 0, syscall.EROFS
 	}
+	defer f.n.s.touchKid(f.n)()
 	h, done, errno := f.use()
 	defer done()
 	if errno != 0 {
 		return 0, errno
 	}
 	w, errno := h.lf.Write(ctx, data, off)
+	if errno != 0 || int(w) < len(data) {
+		f.n.cache.spoiled()
+	}
 	if errno == 0 && w > 0 && f.pending.CompareAndSwap(false, true) {
 		f.n.s.changedInode(f.n.volPath(), &f.pending)
 	}
@@ -380,6 +384,7 @@ func (f *file) Allocate(ctx context.Context, off uint64, size uint64, mode uint3
 	if f.n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
+	defer f.n.s.touchKid(f.n)()
 	h, done, errno := f.use()
 	defer done()
 	if errno != 0 {

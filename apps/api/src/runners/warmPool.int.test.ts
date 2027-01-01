@@ -1,12 +1,15 @@
-// The warm pool's host slots against real Postgres: freeSlots counts what the
-// hosts of a pool can still take of a shape, by the scheduler's allocation
+// The warm pool's host room against real Postgres: hostRoom is what each
+// host of a pool can still take, by the scheduler's allocation
 // ratios, and only on hosts that would take work now.
 
 import { expect, afterAll } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeHost } from '../test/factories';
 import { cpuAllocRatio, ramAllocRatio } from '../scheduler';
-import { freeSlots } from './warmPool';
+import { hostRoom } from './warmPool';
+
+const free = async (pool: string, vcpu: number, ramMb: number) =>
+  (await hostRoom(pool)).reduce((n, h) => n + Math.floor(Math.min(h.vcpu / vcpu, h.ramMb / ramMb)), 0);
 
 const pg = intPg();
 const POOL = `wp-${Math.random().toString(36).slice(2, 10)}`;
@@ -27,16 +30,16 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('freeSlots counts the shape\'s room on the pool\'s ready, healthy, fresh hosts only', async () => {
-  expect(await freeSlots(POOL, 4, 16384)).toBe(0);
+dbTest('hostRoom is the room on the pool\'s ready, healthy, fresh hosts only', async () => {
+  expect(await free(POOL, 4, 16384)).toBe(0);
   await host(4, 16384);
   const one = Math.max(0, Math.min(Math.floor((16 * cpuAllocRatio() - 4) / 4), Math.floor((65536 * ramAllocRatio() - 16384) / 16384)));
-  expect(await freeSlots(POOL, 4, 16384)).toBe(one);
+  expect(await free(POOL, 4, 16384)).toBe(one);
   // A host with no heartbeat for a minute, and a cordoned one, take nothing.
   await host(0, 0, { heartbeatAgo: 60_000 });
   await host(0, 0, { cordoned: true });
-  expect(await freeSlots(POOL, 4, 16384)).toBe(one);
+  expect(await free(POOL, 4, 16384)).toBe(one);
   // A full host adds nothing, and never subtracts.
   await host(64, 1_000_000);
-  expect(await freeSlots(POOL, 4, 16384)).toBe(one);
+  expect(await free(POOL, 4, 16384)).toBe(one);
 });

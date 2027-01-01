@@ -32,6 +32,13 @@ const DIR = import.meta.dir;
  *  Adding a line here is a decision someone has to write down — which is the
  *  point. Keyed `file:method:path`. */
 const EXEMPT: Record<string, string> = {
+  // ── Managed PI's worker channel (/agent-worker/v1): a session's own worker,
+  // authenticated by that session's worker token, not by a user. The journal
+  // posts after every burst of events and the heartbeat every minute of a run:
+  // the user actions they carry are audited where the user sent them.
+  'agents.ts:POST:/journal': 'machine channel — the session worker copies its event log (worker token)',
+  'agents.ts:PUT:/blobs/:blob': 'machine channel — the session worker copies a blob its events name (worker token)',
+  'agents.ts:POST:/heartbeat': 'machine channel — every minute of a run (worker token)',
   // ── The host↔control-plane machine channel. Authenticated by host key, not by
   // a user, and called continuously: a heartbeat every 5s per host, a command
   // poll in a tight loop. One audit row each would be millions of rows a day and
@@ -50,6 +57,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/runner-cache/binding': 'machine channel — a read-only query (which org, repository and job a runner VM at this guest address serves, for the host\'s cache); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/runner-cache/git-source': 'machine channel — a read-only query (a repository\'s name and a short-lived contents:read token for the host\'s git warm cache); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/build-logs': 'machine channel — build log streaming',
+  'hosts.ts:POST:/:id/build-login': 'machine channel — the host asks for the login of the image it is pulling, once per run of the build; recorded on the command, and the release that asked for the build is audited',
   'hosts.ts:POST:/:id/cell-state': 'machine channel: every running cell\'s celld /state summary every 30 s, replacing the host\'s previous report (cellStates.ts)',
   'hosts.ts:POST:/:id/net-usage': 'machine channel: per-sandbox egress counters every report cycle; recorded in sandbox_egress_hourly and billed as billing_events',
   'hosts.ts:POST:/:id/egress-flows': 'machine channel: which of the host\'s sandboxes are runner VMs, and their new internet destinations every 30 s; a mining-pool hit is recorded as runner_abuse_flags and audited by the abuse response (runners/egressFlows.ts)',
@@ -58,6 +66,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/sandboxes/:sbxId/guest-caps': 'machine channel — a create\'s guest caps, template evidence',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/prefault-ram-discarded': 'machine channel — the host reporting that a stop degraded to disk-only and discarded guest RAM; records a host_event only, never state or columns',
+  'hosts.ts:POST:/:id/sandboxes/:sbxId/hot-pause-ended': 'machine channel — the host reporting that a hot pause ended with its own stop (hotPause.ts); clears hot_paused_until, records that stop\'s memory_saved and gives back the host capacity the pause kept booked, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
   // Volumes v1 host channel: vold and the gateway, per commit / per report.
   // The commits they create are rows in volume_commits, author and all.
@@ -101,6 +110,9 @@ const EXEMPT: Record<string, string> = {
   // per connection (activity, one metered request per opened connection), neither
   // of which the CP path audits either.
   'hosts.ts:POST:/:id/tcp-bindings': 'machine channel — the edge polls its direct tcp bindings; records activity + request counts only',
+  'hosts.ts:POST:/:id/direct-admit': 'machine channel — the host edge asks whether one direct request is admitted (directRouting.ts); a read, plus the host mark a handoff\'s close reads',
+  'hosts.ts:POST:/:id/direct-cert': 'machine channel — the host edge sends a CSR for its own wildcard; the CP orders it (one region_state row per host) and answers the certificate',
+  'hosts.ts:POST:/:id/direct-sync': 'machine channel — the host edge reports its open direct sockets and what it served; records activity + request counts only, answers which sockets to close',
 
   // ── Per-operation data-plane I/O inside a sandbox. A busy box does thousands
   // of file ops; auditing each would bury the control-plane events. This is the
@@ -147,13 +159,34 @@ const EXEMPT: Record<string, string> = {
 const AUDITED_VIA_HELPER: Record<string, string> = {
   'admin.ts:POST:/archive-tarballs/reap': 'reapRoute() audits admin.archive_tarballs_reaped (sync) for dry and live runs',
   'admin.ts:POST:/archived-backups/reap': 'reapRoute() audits admin.archived_backups_reaped (sync) for dry and live runs',
+  'sandboxes.ts:POST:/:id/runner/finish': 'runnerFinish (runners/apiRunner.ts) → audit(sandbox.runner.finish) on every finish that reaches the VM; its delete audits sandbox.delete',
   'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
   'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
+  'apps.ts:POST:/:id/exec': 'appExec() → audit(app.exec), before the command is sent',
+  'apps.ts:POST:/:id/vms/:vm/exec': 'appExec() → audit(app.exec), before the command is sent',
+  'apps.ts:POST:/:id/previews/:number/deploy': 'deployPreview() audits app.preview_deploy (sync), naming the pull request',
+  'apps.ts:POST:/:id/deploy-hook': 'makeHook() (appDeployHook.ts) audits app.deploy_hook.create (sync)',
+  'apps.ts:DELETE:/:id/deploy-hook': 'removeHook() (appDeployHook.ts) audits app.deploy_hook.delete (sync), when there was one',
+  'apps.ts:POST:/:id/domains': 'domainAudit() audits app.domain.create (sync), naming the domain',
+  'apps.ts:POST:/:id/domains/:did/verify': 'domainAudit() audits app.domain.verify (sync), once the domain is verified',
+  'apps.ts:PATCH:/:id/domains/:did': 'domainAudit() audits app.domain.update (sync), naming the domain and where it redirects to',
+  'apps.ts:DELETE:/:id/domains/:did': 'domainAudit() audits app.domain.delete (sync), naming the domain',
+  'appLogTargets.ts:POST:/': 'note() audits app.log_target.create (sync), naming the host logs go to',
+  'appLogTargets.ts:PATCH:/:id': 'note() audits app.log_target.update (sync), naming the fields',
+  'appLogTargets.ts:DELETE:/:id': 'note() audits app.log_target.delete (sync), naming the host',
+  'appLogTargets.ts:POST:/:id/test': 'note() audits app.log_target.test (sync) with what the service answered',
+  'sandboxes.ts:POST:/:id/exec': 'runExecUnderBudget → audit(sandbox.exec) on the direct and the queued path, as the handler did before; a streamed run writes its own row',
+  'sandboxes.ts:POST:/:id/clone': 'restoreSnapshotAsNewSandbox → audit(sandbox.clone)',
+  'sandboxes.ts:DELETE:/:id/snapshots/:snapId': 'deleteSnapshotRow → audit(snapshot.delete)',
+  'sandboxes.ts:DELETE:/snapshots/:snapId': 'deleteSnapshotRow → audit(snapshot.delete)',
   'sandboxes.ts:POST:/:id/processes/:handle/stdin': 'auditProcIo → audit(sandbox.proc_stdin), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
   'sandboxes.ts:POST:/:id/processes/:handle/resize': 'auditProcIo → audit(sandbox.proc_resize), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
   'ptxpAdmin.ts:PUT:/orgs/:ref': 'setPtxp() audits ptxp.org_enabled (sync) for every change; a no-op writes nothing and audits nothing',
   'ptxpAdmin.ts:DELETE:/orgs/:ref': 'setPtxp() audits ptxp.org_disabled (sync) for every change; a no-op writes nothing and audits nothing',
+  'volumes.ts:PUT:/:v': 'openVolume() audits volume.open or volume.create (shared with POST /v1/volumes if_exists "open")',
+  'volumes.ts:PATCH:/:v/s3-config': 'patchS3Config() audits volume.s3_config (shared with PATCH /v1/volumes/{v} s3_config)',
+  'volumes.ts:POST:/:v/source/test': 'testConnectedSource() audits volume.source.test (shared with POST /source dry_run)',
 };
 
 /** Reads that must stay reads: GET routes whose answer is a diagnosis, kept

@@ -1,0 +1,178 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-create-subsecond",
+  "pr": 3965,
+  "commit": "79e6b0246ee503a10c4632405a9c41efc07a2459",
+  "claim": "A restored browser's Chromium starts 100 ms after its CDP proxy instead of 380 ms (p50, Dev), and its first CDP answer comes 95 ms sooner; no unread CDP probe runs in the guest.",
+  "metrics": [
+    {
+      "name": "proxy spawn to Chromium spawn in restored browser guests (supervisor's /proc scan before the first Chromium start)",
+      "unit": "ms",
+      "before": 380,
+      "after": 100,
+      "n": 10,
+      "where": "dev",
+      "source": "scratchpad e2e-par/fast/ab.mjs, 2026-12-03 19:00 UTC: POST /v1/sandboxes from the global template browser-3d8e0ae1-f99992d6 (main's recipe) vs a private copy built from this commit's BROWSER_TEMPLATE_BUILD (e2e-fast-brw-56b59453), env PT_BROWSER_START=1, expose 3000, wait; all 20 via=restore; gap = /proc/PID/stat start ticks of /usr/bin/chromium minus node cdp-proxy.js. before 300-420, after 10-190."
+    },
+    {
+      "name": "first Browser.getVersion through the exposed CDP URL from the create's start, restored guests",
+      "unit": "ms",
+      "before": 2645,
+      "after": 2550,
+      "n": 10,
+      "where": "dev",
+      "source": "same ab.mjs runs, client clock (sandbox create, the CP's listening check, then a client's first CDP): before arm also fires the CP's unawaited cdpProbeCmd(15) exec after the listening check (main's restored path), after arm does not (this commit). before 2505-2762, after 2372-2718."
+    },
+    {
+      "name": "one Chromium kill scan right after a browser's first CDP answer (where a proxy create restarts Chromium)",
+      "unit": "ms",
+      "before": 180,
+      "after": 4.5,
+      "n": 12,
+      "where": "dev",
+      "source": "scratchpad e2e-par/fast/restartcost.mjs, 2026-12-03 19:50 UTC: 3 browsers via POST /v1/browsers, first Browser.getVersion, then in the guest (~100 processes) the old $(cat comm) loop and KILL_CHROMIUM, kill replaced by a no-op, alternated 4 times each: old 137-298, new 3-26. A restart runs the scan twice."
+    },
+    {
+      "name": "Chromium DevTools ready after the CDP proxy spawn in a restored guest with a warm page cache",
+      "unit": "ms",
+      "before": 612,
+      "after": 469,
+      "n_before": 8,
+      "n_after": 11,
+      "where": "dev",
+      "source": "scratchpad emul.mjs WARM=1: browser-template guests restored with no env (held), page cache warmed as the template capture does, then the supervisor's start replayed: proxy, scan, Chromium, listening, probe; curl /json/version every 20 ms. before = fork scan + probe (2 of 10 never answered in 28 s, left out), after = read scan, no probe."
+    },
+    {
+      "name": "CDP proxy listening after its spawn in a restored guest with a warm page cache (the create's longest step)",
+      "unit": "ms",
+      "before": 152,
+      "after": 116,
+      "n_before": 8,
+      "n_after": 11,
+      "where": "dev",
+      "source": "same emul.mjs WARM=1 runs: grep of /proc/net/tcp every 10 ms for :0BB8 LISTEN; the fork scan's 90 cat processes compete with node's start on the 2 vCPUs."
+    },
+    {
+      "name": "Chromium DevTools ready after the proxy spawn, warm page cache, the unread probe removed alone (fork scan kept)",
+      "unit": "ms",
+      "before": 612,
+      "after": 539,
+      "n_before": 8,
+      "n_after": 10,
+      "where": "dev",
+      "source": "same emul.mjs WARM=1 runs, arms cur vs noprobe; with the read scan the probe still costs 48 ms (fastprobe 517 vs fast 469, n=11 each)."
+    },
+    {
+      "name": "browser create wall time, POST /v1/browsers, restored (client clock)",
+      "unit": "ms",
+      "before": 1270,
+      "n": 9,
+      "where": "dev",
+      "source": "scratchpad measure.mjs at 862975888 (Dev main), 2026-12-03 18:33 UTC, one create at a time; server [req] p50 1200 ms; waterfall from CP/host journals and guest /proc: CP 45 ms, host restore 368, guest hold 39+17, proxy start to listening 718, response 6."
+    },
+    {
+      "name": "first CDP answer from the create's start, POST /v1/browsers then Browser.getVersion over cdp_url (client clock)",
+      "unit": "ms",
+      "before": 3331,
+      "n": 9,
+      "where": "dev",
+      "source": "same measure.mjs runs: the WebSocket opens 1860 ms (p50) after the create answers, as the proxy holds it until Chromium and the fingerprint session answer; getVersion answers 23 ms after open."
+    },
+    {
+      "name": "headless browser template entrypoint length (cap TEMPLATE_CMD_MAX 16384)",
+      "unit": "chars",
+      "before": 15800,
+      "after": 15670,
+      "n": 1,
+      "where": "local",
+      "source": "bun 1.4.2: BROWSER_TEMPLATE_BUILD.entrypoint.length at 862975888 (main) 15800, 79e6b0246 15815, 1cc566aae 15670; headful 15395, 15410, 15407. The capture hold calls the supervisor's kc function instead of its own loop."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/image.test.ts: the supervisor clears old Chromium processes by name without a fork per process",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test src/browsers/image.test.ts: 19 pass, 0 fail (sh, bash and dash run KILL_CHROMIUM on a fake /proc)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with image.ts reverted to gh/main (the constant kept, the supervisor loop unchanged): this test fails, 18 pass 1 fail: the loop does not start with KILL_CHROMIUM and still forks $(cat \"$d/comm\")."
+    },
+    {
+      "id": "apps/api/src/browsers/image.test.ts: every Chromium kill loop reads each name with the shell; the supervisors parse in sh, bash and dash; proxy.test.ts: the proxy setup restarts Chromium with the shared scan",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test src/browsers/image.test.ts (21 pass) src/browsers/proxy.test.ts (17 pass) at 1cc566aae",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the capture hold's loop put back as $(cat \"$d/comm\"): 1 fail; RESTART_CHROMIUM_CMD put back: 1 fail (toEqual); proxy.ts RESTART_CHROMIUM put back: 1 fail (toBe). Each loop reverted alone."
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts: a browser restored from the template image is handed out without waiting for Chromium; a cold boot waits",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun 1.4.2 test src/api/browsers.int.test.ts: 28 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with service.ts reverted to gh/main: 27 pass, 1 fail, probes Expected 0 Received 1 (the restored create still fired its unread CDP probe)."
+    },
+    {
+      "id": "verify/giga/checks_browsers_start.py::browsers.restored_start",
+      "kind": "giga",
+      "command": "python3 -I giga.py run --target dev --check browsers.restored_start: on Dev at 862975888 SKIP as designed (supervisor_scan=fork, proxy_to_chromium_spawn_ms=320, run 20261203T190719-32897d); its guest script on the 10 restored guests of this commit's recipe gave 10-190 ms, all under GAP_MAX_MS 400 (raised from 250 in 1cc566aae) (main's 300-420); the PR lane runs it on this head",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_browsers_start.py (5 tests: start ticks, read vs fork scan told apart, no restore, no Chromium, patterns)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_start test_browser_pids: 10 OK; python3 -m unittest discover -p 'test_*.py': 1077 OK",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts, src/api/browsers.tenancy.int.test.ts, src/browsers/limits.int.test.ts, src/browsers/orphans.int.test.ts, browsers unit files",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun 1.4.2 test each file: restrictedCdp.int 6/6, browsers.tenancy.int 7/7, limits.int 13/13, orphans.int 4/4; every src/browsers/*.test.ts unit file 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "79e6b0246ee503a10c4632405a9c41efc07a2459",
+      "result": "pass",
+      "detail": "This commit's browser recipe built as a private template on Dev (tpl_01M8YM7HXY38EXD8AHJMZ755JJ, ready in 142 s) and restored 10 times: every guest started Chromium 10-190 ms after its proxy and answered its first CDP call; 10 global-template guests in the same interleaved run: 300-420 ms.",
+      "source": "scratchpad e2e-par/fast build-tpl.mjs and ab.mjs 9 rounds, 2026-12-03 19:00-19:05 UTC, api-dev.platinum.dev"
+    },
+    {
+      "kind": "ci",
+      "commit": "79e6b0246ee503a10c4632405a9c41efc07a2459",
+      "result": "pass",
+      "detail": "Local at this commit: apps/api tsc --noEmit clean; image.test 19/19; browsers.int 28/28; restrictedCdp.int 6/6; browsers.tenancy.int 7/7; limits.int 13/13; orphans.int 4/4; verify/giga unittest discover 1077 OK.",
+      "source": "bun 1.4.2 (/opt/pt/mise/installs/bun/1.4.2), Postgres at 127.0.0.1:55433, python3 -m unittest"
+    },
+    {
+      "kind": "ci",
+      "commit": "1cc566aae9ce29706c94ed7b53c5d6529d46bd64",
+      "result": "pass",
+      "detail": "Local at this commit: apps/api tsc --noEmit clean; image.test 21/21; proxy.test 17/17; restrictedCdp.test 5/5; browsers.int 28/28; restrictedCdp.int 6/6; browsers.tenancy.int 7/7; limits.int 13/13; orphans.int 4/4; verify/giga unittest discover 1077 OK.",
+      "source": "bun 1.4.2, Postgres at 127.0.0.1:55433, python3 -m unittest"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "POST /v1/browsers create and first CDP after deploy",
+      "why": "Dev runs main until merge; the recipe change also rebuilds the browser template there. The restored-guest numbers above come from sandbox creates of a template built from this recipe, not from /v1/browsers."
+    },
+    {
+      "what": "end-to-end effect with today's cold guest page cache in held-guest replays",
+      "why": "Cold Chromium start on Dev is disk-bound and bimodal (1.6-28 s); with n=12 per arm the medians (cur 3726, noprobe 2032, fast 2612 ms) do not separate. The real restored A/B (n=10 per arm) is the cold number reported."
+    }
+  ],
+  "rollback": "Revert the PR. The next browser create starts the build of the previous recipe's template (or uses it if still ready); until then the template being replaced serves creates.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3965",
+    "apps/api/src/browsers/image.ts",
+    "apps/api/src/browsers/service.ts",
+    "verify/giga/checks_browsers_start.py"
+  ]
+}

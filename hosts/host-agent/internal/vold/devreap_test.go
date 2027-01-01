@@ -255,3 +255,31 @@ func TestDeviceRegistryAndStuckStop(t *testing.T) {
 		t.Fatalf("a clean stop paged: %v", alerts)
 	}
 }
+
+// A stuck-daemon stop reads the device again right before STOP_DEV and
+// sends it only while the device's server is still the stuck pid.
+func TestReapStuckStopRechecksTheOwner(t *testing.T) {
+	prevInfo, prevStop := reapInfo, stuckStopDev
+	t.Cleanup(func() { reapInfo, stuckStopDev = prevInfo, prevStop })
+	devs := map[int]devState{0: {State: ublk.StateLive, SrvPid: 4242}, 1: {State: ublk.StateLive, SrvPid: 5151}}
+	reapInfo = func(id int) (devState, error) {
+		st, ok := devs[id]
+		if !ok {
+			return devState{}, errNoDev
+		}
+		return st, nil
+	}
+	var stopped []int
+	stuckStopDev = func(id int) error { stopped = append(stopped, id); return nil }
+	if err := StopStuckDevice(0, 4242); err != nil {
+		t.Fatalf("owner matches: %v", err)
+	}
+	for name, c := range map[string]struct{ id, owner int }{"another server": {1, 4242}, "gone": {7, 4242}, "no owner": {0, 0}} {
+		if err := StopStuckDevice(c.id, c.owner); !errors.Is(err, ErrStuckOwnerGone) {
+			t.Fatalf("%s: %v, want ErrStuckOwnerGone", name, err)
+		}
+	}
+	if fmt.Sprint(stopped) != "[0]" {
+		t.Fatalf("stopped %v, want [0]", stopped)
+	}
+}

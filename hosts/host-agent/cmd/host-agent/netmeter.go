@@ -425,7 +425,9 @@ type meterBinding struct {
 }
 
 var meter = struct {
-	sync.Mutex
+	// A sync.Mutex whose starts can go ahead of queued teardowns
+	// (netlocks_create_first.go).
+	createFirstMutex
 	byTap map[string]*meterBinding
 	// owner is OUR belief of which counter each address maps to. Release
 	// deletes an element only while it still points at the releasing counter:
@@ -441,7 +443,11 @@ func meterBindTap(sandboxID, tapName, ip string) {
 	if tapName == "" || ip == "" {
 		return
 	}
-	meter.Lock()
+	if meterBindGroupCommit.Load() {
+		meterBindTapGrouped(sandboxID, tapName, ip) // netmeter_group.go: the same critical section, shared by a round
+		return
+	}
+	meter.LockStart()
 	defer meter.Unlock()
 	meterBindLocked(sandboxID, tapName, ip, true)
 }
@@ -451,6 +457,17 @@ func meterBindTap(sandboxID, tapName, ip string) {
 // this guest's (a missed teardown left the old one). The reconcile pass binds
 // with steal=false and backs off on any conflict.
 func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
+	b := meterPrepareLocked(sandboxID, tapName, ip)
+	if b == nil {
+		return
+	}
+	meterCommitLocked(tapName, b, steal)
+}
+
+// meterPrepareLocked finalizes a prior binding on the TAP name (it has been
+// recycled) and makes the new one: a fresh epoch and counter name, nothing
+// created yet. nil: the id does not encode to a counter name (logged).
+func meterPrepareLocked(sandboxID, tapName, ip string) *meterBinding {
 	if old := meter.byTap[tapName]; old != nil {
 		delete(meter.byTap, tapName)
 		meterFinalizeLocked(old, "tap rebound")
@@ -459,17 +476,30 @@ func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
 	name, ok := meterCounterName(sandboxID, epoch)
 	if !ok {
 		log.Printf("[netmeter] WARN %s: id does not encode to a counter name; egress not metered", sandboxID)
-		return
+		return nil
 	}
 	b := &meterBinding{sandboxID: sandboxID, epoch: epoch, counter: name, ip4: ip, boundAt: time.Now()}
 	if v6, ok := l2iso.GuestIP6(ip); ok {
 		b.ip6 = v6
 	}
+	return b
+}
+
+// meterBindScript is the nft script of b's counter and elements.
+func meterBindScript(b *meterBinding) string {
 	t := "inet " + meterTable
-	script := fmt.Sprintf("add counter %s %s\nadd element %s m4 { %s : \"%s\" }\n", t, name, t, b.ip4, name)
+	script := fmt.Sprintf("add counter %s %s\nadd element %s m4 { %s : \"%s\" }\n", t, b.counter, t, b.ip4, b.counter)
 	if b.ip6 != "" {
-		script += fmt.Sprintf("add element %s m6 { %s : \"%s\" }\n", t, b.ip6, name)
+		script += fmt.Sprintf("add element %s m6 { %s : \"%s\" }\n", t, b.ip6, b.counter)
 	}
+	return script
+}
+
+// meterCommitLocked creates b (native, then the nft script; with steal, an
+// address still mapped to another counter is taken over once) and publishes
+// it on the TAP. On failure nothing was created and nothing is published.
+func meterCommitLocked(tapName string, b *meterBinding, steal bool) {
+	script := meterBindScript(b)
 	out, err := meterBindTransaction(b, script)
 	if err != nil && steal {
 		// EEXIST: the address still maps to someone else's counter. Drop those
@@ -481,20 +511,38 @@ func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
 		out, err = meterNft(script, "-f", "-")
 	}
 	if err != nil {
-		log.Printf("[netmeter] WARN bind %s tap=%s ip=%s: %v: %s", sandboxID, tapName, ip, err, bytes.TrimSpace(out))
+		log.Printf("[netmeter] WARN bind %s tap=%s ip=%s: %v: %s", b.sandboxID, tapName, b.ip4, err, bytes.TrimSpace(out))
 		// The transaction is atomic, so nothing was created.
 		return
 	}
+	meterPublishLocked(tapName, b)
+}
+
+// meterPublishLocked records a created binding as the TAP's and its addresses'.
+func meterPublishLocked(tapName string, b *meterBinding) {
 	meter.byTap[tapName] = b
-	meter.owner[b.ip4] = name
+	meter.owner[b.ip4] = b.counter
 	if b.ip6 != "" {
-		meter.owner[b.ip6] = name
+		meter.owner[b.ip6] = b.counter
 	}
 }
 
-// meterReleaseTap is teardownTAP's half: final read, spool, delete.
+// meterReleaseTap is the final read, spool and delete of a TAP's counter, in
+// the plain lock order: a resume clearing its own TAP's previous life.
 func meterReleaseTap(tapName string) {
 	meter.Lock()
+	meterReleaseLocked(tapName)
+}
+
+// meterReleaseTapBehindStarts is teardownTAP's half. Its three nft processes
+// let a queued start's one-millisecond bind go first (netlocks_create_first.go).
+func meterReleaseTapBehindStarts(tapName string) {
+	meter.LockBehindStarts()
+	meterReleaseLocked(tapName)
+}
+
+// meterReleaseLocked does the release and unlocks meter.
+func meterReleaseLocked(tapName string) {
 	defer meter.Unlock()
 	b := meter.byTap[tapName]
 	if b == nil {
@@ -715,8 +763,8 @@ type meterRecord struct {
 	SandboxID   string `json:"sandboxId"`
 	Epoch       string `json:"epoch"`
 	EgressBytes uint64 `json:"egressBytes"`
-	// ResidentialBytes is set only on residential records (Epoch == resiEpoch,
-	// see upstream.go), whose EgressBytes is always 0.
+	// ResidentialBytes is set only on residential records (an "rp" epoch, see
+	// upstream.go), whose EgressBytes is always 0.
 	ResidentialBytes uint64 `json:"residentialBytes,omitempty"`
 	Final            bool   `json:"final,omitempty"`
 	At               int64  `json:"at,omitempty"`
@@ -776,7 +824,9 @@ func meterSpoolLoadLocked(now time.Time) (recs []meterRecord, dropped int, err e
 			continue
 		}
 		k := meterKey{r.SandboxID, r.Epoch}
-		if prev, ok := best[k]; !ok || r.EgressBytes > prev.EgressBytes {
+		// A residential record carries its count in ResidentialBytes, so compare
+		// the sum: EgressBytes alone kept the first residential line, not the largest.
+		if prev, ok := best[k]; !ok || r.EgressBytes+r.ResidentialBytes > prev.EgressBytes+prev.ResidentialBytes {
 			best[k] = r
 		}
 	}
@@ -845,9 +895,11 @@ func meterSpoolPending(now time.Time) []meterRecord {
 	return recs
 }
 
-// meterSpoolAck removes acked finals. Re-reads under the lock, so a record
-// appended since the send survives.
-func meterSpoolAck(acked map[meterKey]bool, now time.Time) error {
+// meterSpoolAck removes acked finals, given the value each ack was for.
+// Re-reads under the lock, so a record appended since the send survives,
+// including a larger final for an acked key (a residential counter's last
+// connection closing after the stop's final, upstream.go).
+func meterSpoolAck(acked map[meterKey]uint64, now time.Time) error {
 	if len(acked) == 0 {
 		return nil
 	}
@@ -859,7 +911,7 @@ func meterSpoolAck(acked map[meterKey]bool, now time.Time) error {
 	}
 	keep := recs[:0]
 	for _, r := range recs {
-		if !acked[meterKey{r.SandboxID, r.Epoch}] {
+		if sent, ok := acked[meterKey{r.SandboxID, r.Epoch}]; !ok || r.EgressBytes+r.ResidentialBytes > sent {
 			keep = append(keep, r)
 		}
 	}
@@ -929,7 +981,7 @@ func meterReportOnce(now time.Time) {
 		live = meterLiveRecords(st, meterLastAcked, now)
 		// Forget keys whose counter is gone; a final carries them now.
 		for k := range meterLastAcked {
-			if k.epoch == resiEpoch {
+			if isResiEpoch(k.epoch) {
 				continue
 			}
 			if n, ok := meterCounterName(k.sandboxID, k.epoch); !ok || st.counters[n] == 0 {
@@ -938,7 +990,7 @@ func meterReportOnce(now time.Time) {
 		}
 	}
 	for k := range meterLastAcked {
-		if k.epoch == resiEpoch && !residentialCounterLive(k.sandboxID) {
+		if isResiEpoch(k.epoch) && !residentialEpochLive(k.sandboxID, k.epoch) {
 			delete(meterLastAcked, k)
 		}
 	}
@@ -977,14 +1029,14 @@ func meterReportOnce(now time.Time) {
 		for _, a := range resp.Acked {
 			acked[meterKey{a.SandboxID, a.Epoch}] = true
 		}
-		var finalAcks = map[meterKey]bool{}
+		var finalAcks = map[meterKey]uint64{}
 		for _, r := range batch {
 			k := meterKey{r.SandboxID, r.Epoch}
 			if !acked[k] {
 				continue
 			}
 			if r.Final {
-				finalAcks[k] = true
+				finalAcks[k] = r.EgressBytes + r.ResidentialBytes
 			} else {
 				meterLastAcked[k] = meterAck{bytes: r.EgressBytes + r.ResidentialBytes, at: now}
 			}

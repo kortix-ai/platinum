@@ -31,6 +31,7 @@ func TestMergeOfSyncedFilesIntoAnExistingFolder(t *testing.T) {
 				})
 				g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
 				r.must(err)
+				t.Cleanup(g.WaitAudits)
 				job := func(id, mount string, side, base volimg.CommitRef) MergeJob {
 					j := driveJob(id, mount, side, base, false)
 					j.KeepBoth = drive

@@ -95,11 +95,11 @@ mock.module('../core/auth', () => ({
 
 const { daytonaCompatRoute } = await import('./router');
 
-const post = (path: string, body?: unknown) =>
+const post = (path: string, body?: unknown, headers: Record<string, string> = {}) =>
   daytonaCompatRoute.request(path, {
     method: 'POST',
     body: body === undefined ? undefined : JSON.stringify(body),
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
   });
 
 beforeEach(() => {
@@ -481,4 +481,13 @@ describe('GET /:id/ports/:port/preview-url', () => {
     }
     expect(exposeCalls).toEqual([]);
   });
+});
+
+it('regional canary refuses keyed Daytona create before native mapping effects', async () => {
+  actualConfig.__setConfigValueForTest('flags.regional_create_idempotency', true);
+  try {
+    const res = await post('/', { image: 'pt-base' }, { 'idempotency-key': 'daytona-fenced-canary' });
+    expect(res.status).toBe(409);
+    expect(createSpecs).toHaveLength(0);
+  } finally { actualConfig.__setConfigValueForTest('flags.regional_create_idempotency', undefined); }
 });

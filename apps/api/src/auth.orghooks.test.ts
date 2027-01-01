@@ -182,7 +182,20 @@ describe('beforeDeleteOrganization always soft-deletes and blocks the hard row d
     expect(caught.body.archived).toBe(true);
     expect(caught.body.deleted).toBe(false);
     expect(caught.body.organizationId).toBe('org_del_1');
-    expect(executeCalls.length).toBe(1);       // exactly one write: the tombstone upsert
+    // Three writes: the tombstone upsert, then the org's browser credentials (sealed logins to other
+    // sites) erased and detached from its browsers (browsers/credentials.ts; #4077).
+    expect(executeCalls.length).toBe(3);
+  });
+
+  test('the tombstone is written first; the org\'s browser credentials are erased after it', () => {
+    const fnAt = AUTH_INDEX_TS.indexOf('async function softDeleteOrganization(');
+    const fnSrc = AUTH_INDEX_TS.slice(fnAt, AUTH_INDEX_TS.indexOf('invalidateOrgTombstone(organization.id)', fnAt));
+    const tomb = fnSrc.indexOf('INSERT INTO org_tombstones');
+    const erase = fnSrc.indexOf('DELETE FROM browser_credentials WHERE org_id = ${organization.id}');
+    const detach = fnSrc.indexOf('UPDATE browsers SET credential_ids = NULL WHERE org_id = ${organization.id}');
+    expect(tomb).toBeGreaterThan(-1);
+    expect(erase).toBeGreaterThan(tomb);
+    expect(detach).toBeGreaterThan(erase);
   });
 
   test('the write targets org_tombstones and is an upsert keyed on org_id (safe to call twice)', () => {

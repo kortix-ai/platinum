@@ -137,51 +137,113 @@ export function runnerExit(procs: Array<{ cmd: string[]; running: boolean; exit_
 // ── demand ─────────────────────────────────────────────────────────────────
 
 /** One pool of an org (the runners a (scope, label) shares): its queued jobs, and the VMs that can still take one. */
-export type Demand = { pool: string; label: string; queued: number; unbound: number; oldestQueuedAt: number };
+export type Demand = { pool: string; label: string; queued: number; unbound: number; oldestQueuedAt: number; priority?: boolean };
 
 /**
- * How many VMs to start for each pool: its shortfall (queued jobs
- * no unbound VM covers), oldest waiting job first, within the room the
- * org's cap (`orgLive` of `ORG_MAX_RUNNERS`) and the process's spawn cap
- * (`spawnRoom`) leave.
+ * How many VMs to start for each pool: its shortfall (queued jobs no unbound
+ * VM covers), within the room the org's cap (`orgLive` of `ORG_MAX_RUNNERS`)
+ * and the process's spawn cap (`spawnRoom`) leave. The room is dealt one VM at
+ * a time round the pools with a shortfall, oldest waiting job first in each
+ * round, so no pool starves another. Oldest-first alone gave a pool all of it:
+ * 2026-12-06 at 5 spawns/min region-wide, a 4-vCPU pool whose oldest job stayed
+ * queued took every spawn for 20 min while 59 platinum-2vcpu jobs (Kortix dev
+ * deploys among them) waited with no VM.
+ *
+ * A `-priority` label's pool (labels.ts) is served first, in full, before the
+ * round goes on: the same day a Production deploy's job sat 5 min and its host
+ * roll's 15 min behind 90-odd CI jobs of the same 4-vCPU label.
  */
 export function planSpawns(demand: Demand[], orgLive: number, spawnRoom: number, orgCap = ORG_MAX_RUNNERS): Array<{ pool: string; label: string; n: number }> {
   let room = Math.max(0, Math.min(orgCap - orgLive, spawnRoom));
-  const out: Array<{ pool: string; label: string; n: number }> = [];
-  for (const d of [...demand].sort((a, b) => a.oldestQueuedAt - b.oldestQueuedAt)) {
-    if (room <= 0) break;
-    const n = Math.min(Math.max(0, d.queued - d.unbound), room);
-    if (n > 0) { out.push({ pool: d.pool, label: d.label, n }); room -= n; }
+  const line = [...demand].sort((a, b) => Number(!!b.priority) - Number(!!a.priority) || a.oldestQueuedAt - b.oldestQueuedAt)
+    .map((d) => ({ d, want: Math.max(0, d.queued - d.unbound), n: 0 }))
+    .filter((x) => x.want > 0);
+  for (const x of line) {
+    if (!x.d.priority) break;
+    x.n = Math.min(x.want, room); room -= x.n;
   }
-  return out;
+  while (room > 0 && line.some((x) => x.n < x.want)) {
+    for (const x of line) {
+      if (room <= 0) break;
+      if (x.n < x.want) { x.n++; room--; }
+    }
+  }
+  return line.filter((x) => x.n > 0).map((x) => ({ pool: x.d.pool, label: x.d.label, n: x.n }));
 }
 
 /** VMs of a pool beyond its queued jobs and its warm VMs (`warm`): idle ones this many can go. */
 export const surplusOf = (queued: number, unbound: number, warm = 0): number => Math.max(0, unbound - queued - warm);
 
-/** A pool's warm pool target (runners/warmPool.ts), with its demand: `want` unbound VMs on top of its `queued` jobs. */
-export type WarmWant = { pool: string; label: string; want: number; queued: number; unbound: number };
+/** What one VM takes of a host, and what one host has left. */
+export type Room = { vcpu: number; ramMb: number };
+
+/** A pool's warm pool target (runners/warmPool.ts), with its demand: `want` unbound VMs of `size` on top of its `queued` jobs. */
+export type WarmWant = { pool: string; label: string; size: Room; want: number; queued: number; unbound: number };
+
+/** How many more VMs of this size the hosts can take. */
+const slotsOf = (hosts: Room[], size: Room): number =>
+  hosts.reduce((n, h) => n + Math.max(0, Math.floor(Math.min(h.vcpu / size.vcpu, h.ramMb / size.ramMb))), 0);
+/** The hosts with one VM of this size placed on the one with the most CPU left that can take it, or null when none can. */
+function place(hosts: Room[], size: Room): Room[] | null {
+  let best = -1;
+  hosts.forEach((h, i) => { if (h.vcpu >= size.vcpu && h.ramMb >= size.ramMb && (best < 0 || h.vcpu > hosts[best]!.vcpu)) best = i; });
+  return best < 0 ? null : hosts.map((h, i) => (i === best ? { vcpu: h.vcpu - size.vcpu, ramMb: h.ramMb - size.ramMb } : h));
+}
 
 /**
  * How many warm VMs to start for each pool, after the queued jobs' spawns
  * (`spawned`, per pool, already planned this pass): each pool's shortfall
  * against its queued jobs plus its warm target, within the room left under
- * the org's cap and the spawn cap (`room`) and the host slots left for its
- * label (`slots`, by label, each keeping `reserve` free). `slots` is spent
- * as planned.
+ * the org's cap and the spawn cap (`room`).
+ *
+ * One budget for every label: the free CPU and RAM of each host. `taken` (the
+ * VMs on their way to these hosts, of any label) comes off it first; when that
+ * alone does not fit, jobs are waiting for room and no warm VM starts. Each
+ * warm VM then comes off it too, and starts only while `reserve` more of its
+ * size, and of every size started here, still fit.
  */
-export function planWarm(wants: WarmWant[], spawned: Map<string, number>, room: number, slots: Map<string, number>, reserve: number): Array<{ pool: string; label: string; n: number }> {
+export function planWarm(wants: WarmWant[], spawned: Map<string, number>, room: number, hosts: Room[], taken: Room[], reserve: number): Array<{ pool: string; label: string; n: number }> {
   const out: Array<{ pool: string; label: string; n: number }> = [];
+  let free = hosts;
+  for (const size of taken) {
+    const next = place(free, size);
+    if (!next) return out;
+    free = next;
+  }
   let left = Math.max(0, room);
+  const sizes: Room[] = [];
   for (const w of wants) {
-    if (left <= 0) break;
-    const short = w.queued + w.want - w.unbound - (spawned.get(w.pool) ?? 0);
-    const free = Math.max(0, (slots.get(w.label) ?? 0) - reserve);
-    const n = Math.min(Math.max(0, short), left, free);
-    if (n > 0) { out.push({ pool: w.pool, label: w.label, n }); left -= n; slots.set(w.label, (slots.get(w.label) ?? 0) - n); }
+    const short = Math.max(0, w.queued + w.want - w.unbound - (spawned.get(w.pool) ?? 0));
+    let n = 0;
+    while (n < short && left > 0) {
+      const next = place(free, w.size);
+      if (!next || [...sizes, w.size].some((size) => slotsOf(next, size) < reserve)) break;
+      free = next; n++; left--;
+    }
+    if (n > 0) { out.push({ pool: w.pool, label: w.label, n }); sizes.push(w.size); }
   }
   return out;
 }
 
 /** The cooldown after `failures` failed spawns in a row. */
 export const cooldownMs = (failures: number): number => Math.min(SPAWN_COOLDOWN_MAX_MS, SPAWN_COOLDOWN_BASE_MS * 2 ** Math.max(0, failures - 1));
+
+/**
+ * The next org of a pass (controller.ts pass): an org a wake named goes ahead
+ * of the rest of the line, once per pass. A wake for an org that already went
+ * ahead in this pass waits in `woken` for the next pass, so a steady stream of
+ * wakes cannot hold back the orgs in the line (or the pass's end). Mutates
+ * `line`, `woken` and `jumped`; null once the line is empty and no wake can jump.
+ */
+export function nextOrgOfPass(line: string[], woken: Set<string>, jumped: Set<string>): { orgId: string; woken: boolean } | null {
+  for (const w of woken) {
+    if (jumped.has(w)) continue;
+    woken.delete(w);
+    jumped.add(w);
+    const i = line.indexOf(w);
+    if (i >= 0) line.splice(i, 1);
+    return { orgId: w, woken: true };
+  }
+  const orgId = line.shift();
+  return orgId === undefined ? null : { orgId, woken: false };
+}

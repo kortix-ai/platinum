@@ -15,7 +15,7 @@
 // (blue-green swaps, dropped clients, SIGTERM mid-wait).
 
 import { test, expect, describe, afterEach } from 'bun:test';
-import { wakeHost, waitForWork, waitingHostCount, resetWaiters, drainWaiters, waitsDisabled } from './commandWake';
+import { wakeHost, waitForWork, waitingHostCount, resetWaiters, drainWaiters, waitsDisabled, setCrossProcessWakeHook, setRemoteWakeHook, armWork, waitingHostIds } from './commandWake';
 
 // The module holds process-global state, so a leaked waiter would silently change the
 // next test's result. Reset between every case, and assert no leak as we go.
@@ -121,6 +121,97 @@ describe('failure modes — these are the ones that ship', () => {
   test('zero timeout resolves false without hanging', async () => {
     expect(await waitForWork('host_A', 0)).toBe(false);
     expect(waitingHostCount()).toBe(0);
+  });
+});
+
+// placement.prefer_polling_hosts ranks a host with an open poll first. After ANY answer
+// the agent asks again within tens of ms; in that gap it must still count, or a burst
+// placed inside it all goes to the other host (prod 2026-12-23: 71 / 31).
+describe('between two polls (waitingHostIds)', () => {
+  const G = 1000;   // placement.repoll_grace_ms, as the scheduler passes it
+
+  test('off (grace 0, the default): only a live waiter counts, as before', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);
+    expect(waitingHostIds()).toEqual([]);
+    expect(waitingHostIds(0)).toEqual([]);
+  });
+
+  test('a poll that timed out keeps its host listed for the grace, then drops it', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);
+    expect(waitingHostCount()).toBe(0);                       // no live waiter
+    expect(waitingHostIds(G)).toEqual(['host_A']);             // but re-polling now
+    expect(waitingHostIds(G, Date.now() + G + 1)).toEqual([]);
+  });
+
+  test('waitForWork marks the same way, on a timeout and on a wake', async () => {
+    expect(await waitForWork('host_B', 5)).toBe(false);
+    const p = waitForWork('host_C', 5_000);
+    wakeHost('host_C');
+    expect(await p).toBe(true);
+    expect(waitingHostIds(G).sort()).toEqual(['host_B', 'host_C']);
+  });
+
+  test('a woken poll is marked too: the agent runs the work in goroutines and asks again', async () => {
+    const p = armWork('host_A').wait(5_000);
+    wakeHost('host_A');
+    expect(await p).toBe(true);
+    expect(waitingHostIds(G)).toEqual(['host_A']);
+  });
+
+  test('a poll answered without waiting (cancel: the claim found work) is marked', () => {
+    armWork('host_A').cancel();
+    expect(waitingHostIds(G)).toEqual(['host_A']);
+  });
+
+  test('an aborted poll (agent gone) leaves no mark', async () => {
+    const ac = new AbortController();
+    const p = armWork('host_A').wait(5_000, ac.signal);
+    const q = waitForWork('host_B', 5_000, ac.signal);
+    ac.abort();
+    expect(await p).toBe(false);
+    expect(await q).toBe(false);
+    expect(waitingHostIds(G)).toEqual([]);
+  });
+
+  test('a host that stops polling drops out once the grace has passed since its last answer', async () => {
+    expect(await armWork('host_A').wait(1)).toBe(false);
+    expect(waitingHostIds(20)).toEqual(['host_A']);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(waitingHostIds(20)).toEqual([]);
+  });
+
+  test('a host with a live waiter and a mark is listed once', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);
+    const p = waitForWork('host_A', 5_000);
+    expect(waitingHostIds(G)).toEqual(['host_A']);
+    wakeHost('host_A');
+    await p;
+  });
+});
+
+describe('the cross-process hand-off (dbWake.ts)', () => {
+  afterEach(() => { setCrossProcessWakeHook(null); setRemoteWakeHook(null); resetWaiters(); });
+
+  test('an enqueue with no poll held here is handed to the other processes, after the cross-region hook', () => {
+    const order: string[] = [];
+    setRemoteWakeHook((h) => order.push(`region:${h}`));
+    setCrossProcessWakeHook((h) => order.push(`process:${h}`));
+    wakeHost('host_X');
+    expect(order).toEqual(['region:host_X', 'process:host_X']);
+  });
+
+  test('an enqueue whose poll is held here wakes it and hands nothing on', async () => {
+    const handed: string[] = [];
+    setCrossProcessWakeHook((h) => handed.push(h));
+    const w = waitForWork('host_Y', 10_000);
+    wakeHost('host_Y');
+    expect(await w).toBe(true);
+    expect(handed).toEqual([]);
+  });
+
+  test('a hook that throws never fails the enqueue', () => {
+    setCrossProcessWakeHook(() => { throw new Error('boom'); });
+    expect(() => wakeHost('host_Z')).not.toThrow();
   });
 });
 

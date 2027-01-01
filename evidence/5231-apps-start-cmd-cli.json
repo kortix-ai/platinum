@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-start-cmd-cli",
+  "pr": 5231,
+  "commit": "16ec1918221fe76767177fd99ad1baea40c1db10",
+  "claim": "pt app set gives an app the command it starts with and takes it away again: 3 of 3 steps on a running control plane, where main's pt has no such flag.",
+  "metrics": [
+    {
+      "name": "steps of an app's start command with pt app set: set, both flags at once refused, clear",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps.cli_set_start_cmd on a control plane of main 978c51f8699c on a build machine, with Postgres and no VM host; before: the same check with main's packages/cli, which failed at the first step"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_start_cmd_cli.py::apps.cli_set_start_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_start_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI: pt app set --start-cmd exited 1, want 0, and the app has None"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI: the 3 tests of --start-cmd and the one that a static site refuses it fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "16ec1918221fe76767177fd99ad1baea40c1db10",
+      "result": "pass",
+      "detail": "apps.cli_set_start_cmd passed once, in 45.9 s, of which most is switching Apps on and off. Afterwards the API had the line as it was typed, quotes and $HOME included, and none after --clear-start-cmd.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_start_cmd"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app started on a VM with a command set this way",
+      "why": "the build machine has no VM host; apps.start_cmd of the change in the API started one on real VMs"
+    },
+    {
+      "what": "pt app create and pt app deploy with --start-cmd against a real API",
+      "why": "both queue a build, which the build machine cannot run; the unit tests cover what is sent, to an API that takes it, one that refuses it and one that ignores it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the command they have."
+}

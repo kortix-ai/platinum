@@ -71,6 +71,24 @@ sbx = dn.sandboxes.create(image=image, wait_for_running=True, wait_timeout_ms=60
 | `api_url` / `PT_API_URL` | `https://api.platinum.dev` | Control-plane URL (`PLATINUM_API_URL` also works) |
 | `timeout` | `60.0` | Per-request timeout in seconds (file transfer calls override per call) |
 | `transport` | — | httpx transport override (e.g. `httpx.MockTransport` in tests) |
+| `regional_routing` / `PLATINUM_REGIONAL_ROUTING` | on for `https://api.platinum.dev` | Send calls about a resource to its region's API host (below); `False` or `PLATINUM_REGIONAL_ROUTING=0` turns it off |
+
+## Regional routing
+
+`api.platinum.dev` is served from eu-west and forwards every call about a us-east sandbox or browser to the
+us-east control plane. With the default `api_url`, the client skips that hop:
+
+- a create that names a region with its own API host (`sandboxes.create(region="us-east")`,
+  `browsers.create(region="us-east")`) goes straight to it (`https://us-east.api.platinum.dev`);
+- every later call about that sandbox or browser by id (`get`, `delete`, `exec`, files, `cdp_url`, `live_url`, …)
+  goes there too, in any client of the same process, once an answer (a create, get or list) has named its region;
+- a create that names no region, lists, templates, profiles, keys and everything else stay on `api_url`.
+
+Each region's host comes from the API (`api_url` on `regions.list()` rows and on sandbox rows), seeded with
+`platinum.KNOWN_REGIONAL_HOSTS`; only the default host and names under it are used. If the regional host cannot be
+reached, its edge answers a read with a 5xx, or it does not have the resource (404), the call goes to `api_url` once. A custom `api_url` turns routing off unless you pass
+`regional_routing=True`; `regional_routing=False` or `PLATINUM_REGIONAL_ROUTING=0` keeps every call on `api_url`
+(a sandbox handle still pins to the sandbox's own `api_url`, as before). The async client takes the same option.
 
 ## Errors
 
@@ -111,6 +129,8 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Networking | `expose(port, public=, ttl_seconds=)` · `unexpose` · `exposed_url` · `revoke_expose_token` · `set_egress_policy` · `add_ssh_keys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) · `events(limit=, before=)` (failed starts, retries, disk pressure) |
 | Browsers | `browsers.create/list/get/pause/resume/delete` · `cdp_url(id, ttl_seconds=, rotate=)` — connect Playwright or Puppeteer to the `cdp_url` (a credential) |
+| Runners | `runners.create(size=, image=, caches=, ttl_seconds=)` (returns a `Runner` with a sandbox handle) · `finish(id, success=)` · `delete` · `caches.list/delete` |
+| Auth | `auth.oidc_exchange(jwt)` · `Platinum.from_oidc(jwt)` — a short-lived key from a CI job's OIDC token |
 | Volumes | `volumes.create/get/list/open/delete/rename` · per volume: `fork` · `tag`/`tags`/`untag` · `history` · `restore` · `diff` |
 | Secrets | `secrets.create/list/get/update/rotate/delete/bind/unbind` — the egress proxy spends them for a sandbox; the sandbox never sees the value |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `regions.list()` · `me()` · `health.check()` |
@@ -234,6 +254,61 @@ always take the one-request path and are not cut. `upload_files`/`download_files
 use the filesystem API and move large files in parts. A stopped sandbox is
 started again on the next call. `import platinum` does not import `deepagents`.
 
+The package also registers `platinum` with the Deep Agents CLI (`deepagents-code`)
+through the `deepagents_code.sandbox_providers` entry point. Install it next to the
+CLI (`dcode install platinum-sdk --package`) and run `dcode --sandbox platinum`: the
+agent's tools run in `/workspace` in a new sandbox, which the CLI deletes on exit
+(`--sandbox-id` attaches to an existing one and leaves it running).
+
+## Inspect AI
+
+`platinum.inspect_ai` is a sandbox environment for Inspect AI (`inspect-ai` 0.3.298 or
+later 0.3.x, Python 3.10+). Installing the extra registers `platinum` with Inspect, so
+each sample of an eval runs its tools in its own Platinum microVM:
+
+```bash
+pip install 'platinum-sdk[inspect-ai]'
+inspect eval task.py --sandbox platinum        # PT_TOKEN / PT_API_URL
+```
+
+With no config a sample boots `pt-base`. `PlatinumSandboxEnvironmentConfig` names a
+`template` or an `image` (built inline and cached), resources, `region`, `env`, `user`,
+`working_dir`, `ttl_seconds` and `allow_internet_access=False`. A one-service compose
+file maps its `image`, its `build` Dockerfile (translated into template steps: `FROM`,
+`RUN`, `ENV`, `ARG`, `WORKDIR`, `USER`, `COPY`/`ADD` of local files up to 256 KiB),
+`user`, `working_dir`, `environment`, `cpus`/`mem_limit` and `network_mode: none`, and
+an `x-platinum` block sets any config field (a base image's own `USER`, `WORKDIR` and
+`ENTRYPOINT` are not applied). Each command runs in a session of its own, so what it starts
+in the background (Inspect's tools server) outlives the call, as with Docker, and a timeout
+stops its process group. A timeout up to 70 s is one exec request; a longer one, or none,
+runs as a managed process. `user=` switches with `runuser` (a name) or `setpriv` (a UID).
+It passes Inspect's provider self-check (`tests/live/test_inspect_ai_self_check.py`).
+`import platinum` does not import `inspect_ai`.
+
+## smolagents
+
+`platinum.smolagents.PlatinumExecutor` runs a smolagents `CodeAgent`'s Python in a
+Platinum sandbox (`smolagents` 1.26 or later 1.x):
+
+```bash
+pip install 'platinum-sdk[smolagents]'
+```
+
+```python
+from smolagents import CodeAgent
+from platinum.smolagents import PlatinumExecutor
+
+with CodeAgent(tools=[], model=model, executor=PlatinumExecutor()) as agent:   # deleted on exit
+    agent.run("What is the 20th Fibonacci number?")
+```
+
+The code runs in one code context (a long-lived interpreter), so variables and tools
+persist between steps. `final_answer` ends the run; an exception or a step past
+`timeout` (30 s, up to 75 s) is an `AgentError` the model sees; a Platinum failure is
+raised as it is. Imports the sandbox lacks are `pip install`ed. It is also declared
+under the `smolagents.executors` entry point proposed in huggingface/smolagents#2722.
+`import platinum` does not import `smolagents`.
+
 ## Pydantic AI
 
 `platinum.pydantic_ai` is a workspace for Pydantic AI (`pydantic-ai` 2.71 or later 2.x,
@@ -308,6 +383,42 @@ code 124 and the output so far. Tool failures go back to the model as
 runs ADK's own `Execute`, `ReadFile`, `EditFile` and `WriteFile` in a sandbox.
 `import platinum` does not import `google.adk`.
 
+## browser-use
+
+`platinum.browser_use` runs a browser-use agent (`browser-use` 1.0.9, Python
+3.11+) on a Platinum browser. `PlatinumBrowser` creates the browser, mints a CDP
+URL that lives `ttl_seconds` (default 3600), waits until that URL answers
+(browser-use's daemon tries to connect once, with a 10 s handshake) and returns
+a `browser_use.Browser` on it:
+
+```bash
+pip install 'platinum-sdk[browser-use]'
+```
+
+```python
+from browser_use import Agent
+from platinum.browser_use import PlatinumBrowser
+
+async with PlatinumBrowser(headful=True) as browser:   # PT_TOKEN / PT_API_URL
+    await Agent("Find the opening hours of the Louvre.", llm="anthropic:claude-sonnet-5-5", browser=browser).run()
+```
+
+browser-use never ends a browser it reached by `cdp_url`. On exit, also when
+the agent raised or the task was cancelled, the adapter deletes the browser
+(`on_exit="delete"`, the default) or rotates its CDP URL and pauses it
+(`on_exit="pause"`). `save_profile=True` saves it into `profile_id` first, only
+when the block ended without an exception. A failed or cancelled start deletes
+the browser, a create that timed out included (found by its
+`platinum_browser_use` metadata tag), and the server ends it after
+`max_duration_minutes` (default `ttl_seconds` plus 10 minutes, `on_expire` as
+`on_exit`) whatever happens to your process. It takes the browser create options
+(`profile_id`, `headful`, `proxy`, `fingerprint`, `region`,
+`idle_timeout_minutes`, `cdp_access`, `web_bot_auth`, `name`); with
+`profile_id` set, `cdp_access` defaults to `"restricted"`. It prints the
+dashboard link to stderr and never the CDP URL. browser-use pins
+`pydantic-ai-slim==2.66.0`, so the extra cannot share an environment with the
+`pydantic-ai` extra. `import platinum` does not import `browser_use`.
+
 ## Limits worth knowing
 
 - **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
@@ -338,8 +449,10 @@ behavior. The live e2e is opt-in:
 `tests/test_openai_agents.py` runs only when `openai-agents` is installed
 (`pip install -e '.[test,openai-agents]'`) and is skipped otherwise;
 `tests/test_deepagents.py` likewise needs the `deepagents` extra,
-`tests/test_pydantic_ai.py` the `pydantic-ai` extra, and `tests/test_adk.py`
-the `adk` extra.
+`tests/test_pydantic_ai.py` the `pydantic-ai` extra, `tests/test_adk.py`
+the `adk` extra, `tests/test_inspect_ai.py` the `inspect-ai` extra,
+`tests/test_smolagents.py` the `smolagents` extra, and `tests/test_browser_use.py`
+the `browser-use` extra, in an environment of its own.
 
 ## Examples
 

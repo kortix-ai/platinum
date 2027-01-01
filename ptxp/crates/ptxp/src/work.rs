@@ -697,8 +697,17 @@ pub enum WorkCmd {
         #[arg(long)]
         plan: bool,
     },
-    /// (on a box) keep a folder on the saved disk: never placed on the scratch disk.
+    /// (on a box) keep a folder as it is: never placed on the scratch disk, never cleaned up.
     Keep { path: Option<String> },
+    /// (on a box) the box's own cleanup of /work: `--plan` shows what the next pass would do, `--log` what passes removed.
+    Clean {
+        /// Show what the next pass would remove and why the rest stays; change nothing.
+        #[arg(long)]
+        plan: bool,
+        /// Every removal so far, with its branch (`git worktree add <path> <branch>` makes a worktree again).
+        #[arg(long, conflicts_with = "plan")]
+        log: bool,
+    },
     /// (on a box) put one more ignored, untracked folder on the scratch disk.
     Scratch { path: Option<String> },
     /// (on a box) a repo's build output (.next, .turbo, target) on this box's disk.
@@ -716,6 +725,7 @@ pub async fn run(g: &Global, cmd: Option<WorkCmd>) -> anyhow::Result<i32> {
         WorkCmd::Leases => leases(g).await,
         WorkCmd::Placement { plan } => crate::placement::show(g, plan).await,
         WorkCmd::Keep { path } => crate::placement::rule_cmd(g, "keep", path).await,
+        WorkCmd::Clean { plan, log } => crate::cleanup::work_clean(g, plan, log).await,
         WorkCmd::Scratch { path } => crate::placement::rule_cmd(g, "scratch", path).await,
         WorkCmd::Release { path } => {
             let work = on_shared_box()?;

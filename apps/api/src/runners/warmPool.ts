@@ -19,8 +19,8 @@
 // Room: queued jobs come first, and warm VMs share the org's runner cap and
 // the spawn rate limits with them. A refill starts only while the hosts the
 // org's runners are placed on (runners.host_pool, else the general fleet)
-// keep reserveSlots slots of the label's size free beyond it, so warm VMs
-// never take the last room another org's queued job needs.
+// keep reserveSlots slots of the label's size free beyond it and beyond every
+// VM already on its way, whatever its label or org (vm.ts planWarm).
 //
 // Billing: a warm VM is billed to its org like any idle runner VM, per second
 // it exists. That is why the list is per org, and why a quiet pool keeps none.
@@ -31,7 +31,9 @@ import { K, RUNNER_WARM_POOL_DEFAULT, cfgJson, validateRunnerWarmPool, type Runn
 import { GENERAL_POOL } from '../hostPools';
 import { cpuAllocRatio, hostHealthGate, hostRunnerKindGate, ramAllocRatioSql } from '../scheduler';
 import { DEFAULT_RUNTIME } from '../runtimes';
-import { runnerJobs, runnerRepos } from './schema';
+import { runnerJobs, runnerRepos, runnerVms } from './schema';
+import { parseLabel } from './labels';
+import type { Room } from './vm';
 import { sameRepo } from './jobs';
 
 /** runners.warm_pool with every field present; an invalid stored value reads as the default (off). */
@@ -63,28 +65,38 @@ export async function activeRepos(orgId: string, labels: string[], enabled: stri
   return rows.map((r) => ({ repo: r.repo, label: r.label, last: r.last ?? since }));
 }
 
-type SlotProbe = (pool: string | null, vcpu: number, ramMb: number) => Promise<number>;
+type RoomProbe = (pool: string | null) => Promise<Room[]>;
 
 /**
- * How many more VMs of this shape the hosts of `pool` (null: the general
- * fleet) can take now, by the scheduler's own admission numbers: ready hosts
- * with a fresh heartbeat that pass the placement health gate, each one's CPU
- * and RAM allowance (scaled by the allocation ratios) less what is allocated.
- * An upper bound, as GET /v1/capacity is: disk and template gates still apply.
+ * What each host of `pool` (null: the general fleet) can take now, by the
+ * scheduler's own admission numbers: ready hosts with a fresh heartbeat that
+ * pass the placement health gate, each one's CPU and RAM allowance (scaled by
+ * the allocation ratios) less what is allocated. An upper bound, as GET
+ * /v1/capacity is: disk and template gates still apply.
  */
-const hostSlots: SlotProbe = async (pool, vcpu, ramMb) => {
+const readHosts: RoomProbe = async (pool) => {
   const rows = await db.execute(sql`
-    SELECT COALESCE(SUM(GREATEST(0, LEAST(
-             floor((cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) / ${vcpu}::float8),
-             floor((ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) / ${ramMb}::float8)))), 0) AS slots
+    SELECT cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated AS vcpu,
+           ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb AS ram_mb
       FROM hosts
      WHERE state = 'ready' AND pool = ${pool ?? GENERAL_POOL}
        AND extract(epoch from now() - last_heartbeat) < 30
        AND ${hostHealthGate()} AND ${hostRunnerKindGate(DEFAULT_RUNTIME)}`) as any[];
-  return Math.max(0, Math.floor(Number(rows[0]?.slots ?? 0)));
+  return rows.map((r) => ({ vcpu: Math.max(0, Number(r.vcpu)), ramMb: Math.max(0, Number(r.ram_mb)) }));
 };
-let slotProbe: SlotProbe = hostSlots;
-export const freeSlots: SlotProbe = (pool, vcpu, ramMb) => slotProbe(pool, vcpu, ramMb);
+let probe: RoomProbe = readHosts;
+export const hostRoom: RoomProbe = (pool) => probe(pool);
 
-/** Tests: answer freeSlots with `probe` (null: the hosts table again). */
-export function setSlotProbeForTest(probe: SlotProbe | null): void { slotProbe = probe ?? hostSlots; }
+/** Tests: answer hostRoom with `p` (null: the hosts table again). */
+export function setRoomProbeForTest(p: RoomProbe | null): void { probe = p ?? readHosts; }
+
+/**
+ * The size of every runner VM being created, of any org: its host may not
+ * count it yet, and the org passes before this one may just have started it.
+ * One that is counted already is taken twice for that moment, so a warm VM
+ * waits for the next pass rather than taking a queued job's room.
+ */
+export async function roomBeingTaken(): Promise<Room[]> {
+  const rows = await db.select({ label: runnerVms.label }).from(runnerVms).where(eq(runnerVms.state, 'creating'));
+  return rows.flatMap((r) => { const l = parseLabel(r.label); return l ? [{ vcpu: l.size.vcpu, ramMb: l.size.ramMb }] : []; });
+}

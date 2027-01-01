@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-alerts-cli",
+  "pr": 5051,
+  "commit": "1a04d17cd5e8c980a4cd78f6f9d4999f2cd9e672",
+  "claim": "pt app alert lists, changes and resets an app's alerts: 5 of 5 commands did what they say on a running control plane, where main's CLI has no such command.",
+  "metrics": [
+    {
+      "name": "pt app alert commands that did what they say",
+      "unit": "commands",
+      "before": 0,
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_alert, run 20261227T095948-e95619 on a control plane of #5092 at b13edb53e: ls, two sets, a set of a kind that is none, reset; before: main's CLI has no pt app alert"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_alerts_cli.py::apps.cli_alert",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_alert",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of main at eac6148ac: pt app alert is an unknown command and ls exits 1, run 20261227T100044-f69527"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the line for an app that has no alerts: 1 of 60 fails, the one for a preview"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1a04d17cd5e8c980a4cd78f6f9d4999f2cd9e672",
+      "result": "pass",
+      "detail": "apps.cli_alert passed in 46.3 s on a control plane of #5092 at b13edb53e, run 20261227T095948-e95619.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_alert"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an alert going off by itself",
+      "why": "the control plane used here has no hosts, so for pt app alert ls its alert rows were written into the database; the API's own checks make real ones"
+    },
+    {
+      "what": "the check on a control plane of main",
+      "why": "main has no CPU and disk alerts yet, which the check asks for; this merges after #5092"
+    },
+    {
+      "what": "the packed npm release of the CLI",
+      "why": "the check runs the CLI from its source; the release workflow builds and publishes it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit and release the CLI again."
+}

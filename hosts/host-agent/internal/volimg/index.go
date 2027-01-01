@@ -452,20 +452,33 @@ func (x *Index) Walk(ctx context.Context, dir string, fn func(*Entry) bool) erro
 	return x.walk(ctx, dir, fn, nil)
 }
 
-// walk is Walk calling before(pi) ahead of each page it reads.
+// walk is Walk calling before(pi) ahead of each page it reads. After dir's
+// own row it seeks to dir+"/": a page that holds only siblings sorting
+// between the two ("dir!", "dir-old/…", "dir.bak/…") is never read, however
+// many there are. Every descendant sorts in [dir+"/", dir+"0"), so the first
+// row past them ends the walk.
 func (x *Index) walk(ctx context.Context, dir string, fn func(*Entry) bool, before func(int)) error {
 	it := &Iter{x: x, ctx: ctx, before: before}
 	it.seek(dir)
+	if dir != "" {
+		if it.err != nil {
+			return it.err
+		}
+		// dir's own row is where the seek landed, or nowhere: every later
+		// page starts after dir. It is read in place, so no page past it
+		// is loaded before the seek to its descendants.
+		if it.pos < len(it.page) && it.page[it.pos].Path == dir && !fn(&it.page[it.pos]) {
+			return nil
+		}
+		it.seek(dir + "/")
+	}
 	for {
 		e := it.Next()
 		if e == nil {
 			return it.Err()
 		}
 		if !IsUnder(e.Path, dir) {
-			if e.Path >= dir+"0" {
-				return nil
-			}
-			continue // a sibling like "dir!" sorts between dir and dir/
+			return nil
 		}
 		if !fn(e) {
 			return nil

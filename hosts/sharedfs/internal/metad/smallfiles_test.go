@@ -30,11 +30,11 @@ func TestSmallFilesStoredAsDedupedChunks(t *testing.T) {
 	if len(gc.Chunks) != 1 || gc.Chunks[0] != a.C1 {
 		t.Fatalf("chunk rows %v", gc.Chunks)
 	}
-	raw, err := e.s.getChunkRaw(e.s.chunks, a.C1)
+	raw, err := e.s.getChunkRaw(e.s.chunks, "", a.C1)
 	if err != nil || !bytes.Equal(raw, body) {
 		t.Fatalf("getChunkRaw: %v", err)
 	}
-	st, err := e.s.getBlob(a.C1)
+	st, err := e.s.getBlob("", a.C1, true)
 	if err != nil || len(st) >= len(body) {
 		t.Fatalf("blob row: %v, stored %d (raw %d)", err, len(st), len(body))
 	}

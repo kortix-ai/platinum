@@ -448,6 +448,10 @@ fi
 # boots with the pid file of the box it was copied from, and that pid can
 # be any process here (the agent then never started on the copy).
 {keep}live() {{ ptxp_keep "$(cat "$1" 2>/dev/null || true)"; }}
+# The agent's box-local files (context, cleanup record, placement status) are
+# in /run/pt, which the host mounts root's at every boot (guest_guard.go):
+# dev's again at every start, as box setup makes it (skill_box.rs).
+install -d -o dev -g dev -m 755 {run_dir} 2>/dev/null
 if [ -x $B ] && ! live {agent_pid}; then
   install -d -m 750 -o root -g dev /run/pt-link
   # dev's log: this root shell opens it, and a later start as dev (the
@@ -474,6 +478,7 @@ sleep 0.2
         agent_pid = ptxp_link::protocol::AGENT_PIDFILE,
         agent_log = ptxp_link::protocol::AGENT_LOG,
         old_ctx_pid = "/run/pt-experience/context.pid",
+        run_dir = ptxp_link::agent_context::DIR,
     )
 }
 
@@ -707,6 +712,14 @@ mod tests {
         bash_n(SETUP_SH);
         bash_n(template_spec()["steps"][0]["cmd"].as_str().unwrap());
         assert!(bootstrap_script().trim_end().ends_with("echo ok"));
+    }
+
+    #[test]
+    fn every_start_gives_the_agent_its_run_dir_before_it_starts() {
+        // The host mounts /run/pt root's at every boot; box setup alone ran too rarely.
+        let s = daemons_script();
+        let mk = s.find("install -d -o dev -g dev -m 755 /run/pt ").expect("/run/pt made dev's");
+        assert!(mk < s.find("$B agent").unwrap(), "before the agent starts");
     }
 
     #[test]

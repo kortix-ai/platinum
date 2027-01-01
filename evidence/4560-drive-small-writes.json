@@ -1,0 +1,140 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drive-small-writes",
+  "pr": 4560,
+  "commit": "3cf09e3e5a66a0261c030e7a7c24ec7dffab5fdd",
+  "claim": "On a Drive, 256 MiB written in 4 KiB pieces goes from 77 to 283 MiB/s, reading it back in the same sandbox from 660 to 14802 MiB/s, and 64 KiB files from 1012 to 1977 per second.",
+  "metrics": [
+    {
+      "name": "256 MiB written in 4 KiB pieces and closed",
+      "unit": "MiB/s",
+      "before": 77.2,
+      "after": 283.0,
+      "n": 3,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P): Cloud Hypervisor 52 VM, 1 vCPU, 512 MB, guest kernel 6.8, this relay over vsock, a sharedfs client and an in-memory metad on the host; main 7e390f66e and this commit in turn, median of 3 runs"
+    },
+    {
+      "name": "256 MiB written in 8 KiB pieces and closed",
+      "unit": "MiB/s",
+      "before": 143.2,
+      "after": 594.3,
+      "n": 3,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P): Cloud Hypervisor 52 VM, 1 vCPU, 512 MB, guest kernel 6.8, this relay over vsock, a sharedfs client and an in-memory metad on the host; main 7e390f66e and this commit in turn, median of 3 runs"
+    },
+    {
+      "name": "256 MiB written in 128 KiB pieces and closed",
+      "unit": "MiB/s",
+      "before": 743.2,
+      "after": 685.7,
+      "n": 3,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P): Cloud Hypervisor 52 VM, 1 vCPU, 512 MB, guest kernel 6.8, this relay over vsock, a sharedfs client and an in-memory metad on the host; main 7e390f66e and this commit in turn, median of 3 runs"
+    },
+    {
+      "name": "first read of the 256 MiB file by the sandbox that wrote it in 4 KiB pieces",
+      "unit": "MiB/s",
+      "before": 660.3,
+      "after": 14802.2,
+      "n": 3,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P): Cloud Hypervisor 52 VM, 1 vCPU, 512 MB, guest kernel 6.8, this relay over vsock, a sharedfs client and an in-memory metad on the host; main 7e390f66e and this commit in turn, median of 3 runs"
+    },
+    {
+      "name": "64 KiB files made, written in 4 KiB pieces and closed, one after the other",
+      "unit": "files/s",
+      "before": 1012,
+      "after": 1977,
+      "n": 3,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P): Cloud Hypervisor 52 VM, 1 vCPU, 512 MB, guest kernel 6.8, this relay over vsock, a sharedfs client and an in-memory metad on the host; main 7e390f66e and this commit in turn, median of 3 runs"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/nodefs/ownwrites_sharedfs_linux_test.go::TestOwnWritesAreReadFromTheGuest",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestOwnWrites' -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the lease rule off (own := false) it fails: reading its own 3 MiB file cost the writer 24 READ requests in each of 3 rounds, want at most 1."
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/ownwrites_sharedfs_linux_test.go::TestOwnWritesTurnsOnTwoHosts",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestOwnWrites' -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the lease left unchecked (pages always kept) it fails: guest h still reads the old bytes of f0 2 s after host b changed them, first difference at 563."
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/writebehind_linux_test.go::TestWriteBehindIsSeenByEveryLook",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestWriteBehind' -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the barrier removed it fails: a direct read gives 98304 bytes, want 102400."
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/writebehind_linux_test.go::TestWriteBehindRandomAgainstModel",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestWriteBehind' -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the barrier removed it fails: after fsync the host has 8639 bytes of a file, want 25719."
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/writebehind_linux_test.go::TestWriteBehindReportsAFullVolume",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestWriteBehind' -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/writebehind_linux_test.go::TestWriteBehindLeavesAppendsAndSyncWritesAlone",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestWriteBehind' -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/writebehind_linux_test.go::TestWriteBehindNeedsTheServer",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestWriteBehind' -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.bulk_writes_read_back",
+      "kind": "giga",
+      "command": "local runner calling checks_sharedfs._pieces (the part of the check this PR adds) on the rig, with two guest mounts over two sharedfs clients in place of the two sandboxes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "3cf09e3e5a66a0261c030e7a7c24ec7dffab5fdd",
+      "result": "pass",
+      "detail": "The whole nodefs suite on the rig with a real sharedfs client: 106 pass, 0 fail, 7 benchmarks skipped. 100 of 100 random sequences of three clients on two hosts and 25 of 25 random write sequences with the connection cut every 7 ms.",
+      "source": "go test ./internal/nodefs -v with NODEFS_SHAREDFS_BIN set, then NODEFS_SEED=10100..20000"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "A sandbox on a production host",
+      "why": "The change is in the guest agent and the host agent, and neither is deployed from a PR."
+    },
+    {
+      "what": "A sandbox snapshot taken while a write is grouped",
+      "why": "The rig VM takes no snapshots."
+    },
+    {
+      "what": "The gate check volume.shared.bulk_writes_read_back end to end, with sandboxes on two hosts",
+      "why": "It needs the load lane: the release gate runs it."
+    }
+  ],
+  "rollback": "Revert the PR and roll the hosts. The host decides per session (WelcomeMsg.WriteBehind), so rolling the hosts back alone turns the grouping off in running guests as they reconnect."
+}

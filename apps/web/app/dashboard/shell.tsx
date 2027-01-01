@@ -124,7 +124,7 @@ export function Rail({
   items: NavItem[];
   tab: string;
   onTab: (key: string) => void;
-  /** Rows under the nav. A row with `href` is a link (Docs, PTXP); without one it is a dashboard tab (Referrals).
+  /** Rows under the nav. A row with `href` is a link; without one it is a dashboard tab (Referrals).
    *  `meta` is a quiet tag on the right of the label. */
   footer?: Array<{ key: string; label: string; icon: ReactNode; href?: string; external?: boolean; meta?: string }>;
   /** A section's own navigation (Runners) that replaces the main list while that section is open. It needs its

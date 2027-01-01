@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "snapshot-resolve-followers",
+  "pr": 4969,
+  "commit": "ed9a1a74d73137d80bf98f47d23bbf262a74575a",
+  "claim": "With flags.snapshot_resolve_followers on, a CP process that is not the region leader holds the warm-snapshot configs too (0 -> 3 of 3 locally), so its creates can restore instead of 6/6 cold boots.",
+  "metrics": [
+    {
+      "name": "creates through the us-east standby CP node (not the region leader) that restored a warm snapshot",
+      "unit": "creates",
+      "before": 0,
+      "n": 6,
+      "where": "prod",
+      "source": "prod us-east 2026-12-25 14:10Z: 12 sequential creates from a us-east sandbox alternating the two CP nodes, each pinned by IP (standby Ashburn 91.191.213.118, leader NYC 23.227.187.215), start kind of each create read back: standby 0/6 restored (6/6 cold boot), leader 6/6 restored. Same flags and database on both."
+    },
+    {
+      "name": "client-side create time through the standby node, slowest of 6 (all cold boots)",
+      "unit": "ms",
+      "before": 528,
+      "n": 6,
+      "where": "prod",
+      "source": "the same 12 pinned creates, client-side wall time per create: standby 301-528 ms, every one a cold boot."
+    },
+    {
+      "name": "reference: client-side create time through the leader node, slowest of 6 (all restores)",
+      "unit": "ms",
+      "before": 315,
+      "n": 6,
+      "where": "prod",
+      "source": "the same 12 pinned creates, client-side wall time per create: leader 184-315 ms, every one a restore. The standby's target once it resolves."
+    },
+    {
+      "name": "stateful template configs a follower CP process holds, of 3 ready stateful templates in its database",
+      "unit": "configs",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "two real control planes (bun 1.4.2 src/server.ts at ed9a1a74d, ports 39110/39120) on one postgres:16; the second is the follower. GET /internal/admin/snapshot-resolve on it: flag off resolved.stateful 0 (as on main; 397dda7 run too), after PUT /internal/admin/config/flags.snapshot_resolve_followers true 3 (passes 1, 3 at +11 s, failures 0); DELETE again: 0 after 9.5 s."
+    },
+    {
+      "name": "lookups that found no config while a dynamic refresh's query was in flight",
+      "unit": "lookups",
+      "before": 20,
+      "after": 0,
+      "n": 20,
+      "where": "local",
+      "source": "bun 1.4.2 test src/seedBaker.followerResolve.int.test.ts -t '(b)': db.execute held on a gate during refreshDynamicSnapshots, 20 snapshotConfigForTemplate calls: main's code 'Expected: 0 Received: 20' undefined, this commit 0 undefined (each equal to the previous config)."
+    },
+    {
+      "name": "time from the flag turned on to the follower holding every stateful config",
+      "unit": "s",
+      "after": 17.1,
+      "n": 2,
+      "where": "local",
+      "source": "the two-process run above, polling the follower's GET /internal/admin/snapshot-resolve once a second after the PUT: 17.1 s (397dda7) and 11.6 s (ed9a1a74d); the slowest is reported. It is the config refresh (~15 s) plus at most one 5 s tick."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/seedBaker.followerResolve.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun 1.4.2 test src/seedBaker.followerResolve.int.test.ts (DATABASE_URL: postgres:16 in docker, a clone of a db:migrate + migrations/*.sql database); also through scripts/test-files.sh with a per-file pristine clone, as api-int",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's seedBaker.ts + server.ts, new hooks as no-ops: 0 pass 5 fail. (a), (a2) 'Expected: true Received: false' (nothing resolved after 3 s); (b) 'Expected: 0 Received: 20'; (c) nothing resolved once on; wiring guard 'Received: -1'. Only the in-flight discard guard removed: (a2) fails (dynCfg() defined after the handover). This commit: 5 pass, 3 runs."
+    },
+    {
+      "id": "apps/api/src/sandboxBurstVcpus.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test src/sandboxBurstVcpus.test.ts (its source guard now reads readStatefulTemplates, which both refreshes use)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_snapshot_resolve.py::ops.snapshot_resolve_followers",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_snapshot_resolve: 10 pass, the registered check end to end against fake control planes (a lone leader and a leader plus a follower pass, the flag put back; no route, a leader running the loop beside its baker, a follower whose passes do not advance or fail: Fail; a draining colour left out; no operator key: Skip). Live: the pre-prod gate on the lane.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "a control plane without this change: Fail 'GET /internal/admin/snapshot-resolve -> 404: this control plane predates the follower resolve loop', and the flag is never turned on."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ed9a1a74d73137d80bf98f47d23bbf262a74575a",
+      "result": "pass",
+      "detail": "bun 1.4.2, postgres:16: the new int file 5/5; 17 related int files (seedBaker*, config*, sandboxes snapshot/burst/identity/terminal-gate, hostTemplatePageCache) all pass on per-file pristine clones; tsc --noEmit clean; verify/giga test_snapshot_resolve 10 pass plus the registry suites; infra/ci 144 pass (bun 1.3.14); two local CP processes: follower 0 -> 3 configs with the flag, 0 again off, loop stopped on failover.",
+      "source": "commands in tests[] and metrics[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of a create served by a follower process on the lane",
+      "why": "the lane runs one control-plane process, the region leader, so no create there is served by a follower. The lane check proves each process's role contract through the route; the integration test and the local two-process run prove a follower resolves."
+    },
+    {
+      "what": "creates through the us-east standby after the change",
+      "why": "needs this release on both us-east nodes and the flag turned on in prod, a production write this PR does not make. Measured then with the same 12 alternating pinned creates and added here."
+    },
+    {
+      "what": "the pre-prod gate and a live-dev eval of this head",
+      "why": "the gate runs on staging's head with every merged change before promote-prod, and Dev deploys main only after merge; a development agent dispatches neither. The giga check runs at that gate."
+    }
+  ],
+  "rollback": "DELETE /internal/admin/config/flags.snapshot_resolve_followers: within the config refresh each follower stops querying and drops the configs it resolved (its creates cold-boot, as before). Revert the PR to remove the loop and the leader's atomic swap. No migration.",
+  "links": [
+    "apps/api/src/seedBaker.ts",
+    "apps/api/src/seedBaker.followerResolve.int.test.ts",
+    "verify/giga/checks_snapshot_resolve.py",
+    "docs/internal/cp-dns-failover.md"
+  ]
+}

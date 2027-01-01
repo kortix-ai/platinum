@@ -2,31 +2,35 @@ import { test, expect, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
+  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run, dbConnLeakThreshold,
   alertRegion, alertFingerprint,
   markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN, guestDiskReason,
   type Metrics, type Config,
 } from './alert-cron';
+import { controlPlaneDbConnections } from '../src/db/poolSize';
+import { dbCapacityCheck } from '../src/dbCapacityAlert';
 
 const cfg: Config = {
   stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
   ramAllocRatio: 0.8, boxCpu: 16, boxRamMb: 65536, boxDiskGb: 100, guestDiskFullPct: 95, guestDiskFullMin: 10, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
+  volApi: { windowMin: 10, s3ErrPct: 5, s3MinRequests: 20, s3P95Ms: 2000, s3MinLatency: 20, sfsFailPct: 5, sfsBusyPct: 10, sfsMinCalls: 20 },
+  sharedfsKvCommitMs: 100, sharedfsKvGrvMs: 50,
   buildWindowMin: 30, buildFailThreshold: 1,
   billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
   billingUnsettledWarnSec: 900,
-  dbConnLeakAt: 34, billingUnsettledCritSec: 3600,
+  dbConnLeakAt: 34, dbVcpus: { global: 1 }, billingUnsettledCritSec: 3600,
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36, casSweepStaleHours: 48,
-  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
+  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3, guestUnreachableCheckEnabled: true,
   volRpoTargetS: 60, volRpoPageX: 5,
   inferenceCheckEnabled: true, inferenceWindowMin: 10, inferenceUnservedMin: 3,
   runnerQueueStuckMin: 15, runnerSpawnWindowMin: 15, runnerSpawnFailCount: 5, runnerVmMaxHours: 13, runnerVmAfterJobMin: 30,
-  runnerWebhookSilentMin: 60, runnerWebhookMinDeliveries: 20, runnerQueueP90Sec: 300, runnerQueueP90WindowMin: 15,
+  runnerWebhookSilentCheckEnabled: true, runnerWebhookSilentMin: 60, runnerWebhookMinDeliveries: 20, runnerQueueP90Sec: 300, runnerQueueP90WindowMin: 15,
 };
-const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -107,6 +111,11 @@ describe('evaluate', () => {
   test('a host that claims heavy work but finishes none pages critical', () => {
     const a = evaluate({ ...zero, heavyStalledHosts: 5 }, cfg);
     expect(a.map((x) => [x.key, x.severity, x.count])).toEqual([['heavy_ops_wedged', 'critical', 5]]);
+  });
+
+  test('builds that no host takes for minutes page critical', () => {
+    const a = evaluate({ ...zero, buildsWithoutHost: 2 }, cfg);
+    expect(a.map((x) => [x.key, x.severity, x.count])).toEqual([['builds_without_host', 'critical', 2]]);
   });
 
   test('the count that pages is the stalled one, never the raw depth', () => {
@@ -484,9 +493,9 @@ const CHECK_KEYS = [
   'usageExportUnprunedAgeSec',
   'stuckStopping',
   // Volumes v1: committed data not where it should be.
-  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'casSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'casSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted', 'volOrgsUnmeasured',
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
-  'heavyStalledHosts',
+  'buildsWithoutHost', 'heavyStalledHosts',
   'casGcStuckHosts',
   // Publisher-side WAL held back by logical replication slots (2026-10-16).
   'walSlotRetainedMb',
@@ -511,7 +520,13 @@ const CHECK_KEYS = [
   // Runners: GitHub Actions jobs on Platinum VMs (2026-11-22).
   'runnerQueueStuck', 'runnerQueueDetail', 'runnerSpawnFailed', 'runnerVmsLeaked', 'runnerWebhookSilentSec',
   // The runner controller's last finished pass (runners/controller.ts heartbeat).
-  'runnerControllerAgeSec', 'runnerQueueP90Sec',
+  'runnerControllerAgeSec', 'runnerQueueP90Sec', 'runnerOrgsAtCap', 'runnerCapDetail',
+  // Held commit metadata the bucket lost (vol/meta.ts verifyHeldMeta, 2026-12-07).
+  'volMetaLost',
+  // Objects the volume scrub found missing with no copy to write back (vol/scrub.ts).
+  'volObjectsMissing',
+  // A stuck Cloud Hypervisor exit past the reaper's handoff (ch_stuck_exit).
+  'chStuckExitsLong',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -865,7 +880,7 @@ describe('re-notify gate — no alert may page twice for the same thing', () => 
     // grouping. Normalising to a deficit is what makes "worse" mean worse.
     const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
       fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
-      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, hostVmLoss: 0, ourDbConns: 0 };
     const at = (slots: number) => evaluate({ ...zero, fleetSlots: slots }, cfg, Number.MAX_SAFE_INTEGER)
       .filter((a) => a.key === 'fleet_capacity_low');
 
@@ -884,7 +899,7 @@ describe('re-notify gate — no alert may page twice for the same thing', () => 
     // end, not just decideDeliveries in isolation.
     const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
       fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
-      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, hostVmLoss: 0, ourDbConns: 0 };
     let state: any = {};
     const delivered: Array<{ slots: number; severity: string }> = [];
     let t = T0;
@@ -1043,6 +1058,103 @@ describe('run', () => {
     const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
       { ...deps().deps, inference: async () => { throw new Error('boom'); } });
     expect(broken).toHaveLength(0);
+  });
+
+  // 2026-12-10: the home database lost us-east's slot and nothing paged for 12 h.
+  test('global replication down pages through run(); never on a tick the database is down', async () => {
+    const down = { key: 'global_replication_down', severity: 'critical' as const, count: 1,
+      message: 'global-table replication into this region is down for 5 runs in a row (about 10 min): slot pt_us_east does not exist on the home database.' };
+    let calls = 0;
+    const replication = async () => { calls += 1; return [down]; };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, replication });
+    expect(alerts.map((a) => a.key)).toEqual(['global_replication_down']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(calls).toBe(1);
+
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, replication });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, replication: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  // 2026-12-29: one us-east process refused every global-database call for 2 h 46 min,
+  // ~1,650 settlement rows waited up to 3.2 h, and nothing paged.
+  test('the global database breaker and outbox alerts page through run(); never on a tick the database is down', async () => {
+    const page = { key: 'global_db_unreachable', severity: 'critical' as const, count: 1,
+      message: 'the control plane on cp has refused every global-database call for 165+ min (circuit open)' };
+    let calls = 0;
+    const globalDb = async () => { calls += 1; return [page]; };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, globalDb });
+    expect(alerts.map((a) => a.key)).toEqual(['global_db_unreachable']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(calls).toBe(1);
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, globalDb });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, globalDb: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  // 2026-12-29 22:02:19Z: us-east's database refused a connection for want of slots, and the global
+  // one had averaged 97% CPU for 72 h. Neither was measured, so neither paged.
+  test('a database out of connection slots pages through run(); never on a tick the database is down', async () => {
+    let calls = 0;
+    const saved: unknown[] = [];
+    const dbCapacity = (s: any, c: typeof webhookCfg) => { calls += 1; return dbCapacityCheck(s, {
+      label: 'us-east', vcpus: c.dbVcpus, now: () => Date.UTC(2026, 11, 29, 22, 2, 19),
+      sample: async () => Array.from({ length: 5 }, () => ({ maxConn: 100, reserved: 3, used: 89, onCpu: 0 })),
+      load: async () => ({ connSince: null, busy: [] }), save: async (_s, _l, st) => { saved.push(st); },
+    }); };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, dbCapacity });
+    expect(alerts.map((a) => `${a.key} ${a.severity}`)).toEqual(['db_connections_high:us-east critical']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(alerts[0]!.message).toContain('89 of 97 connection slots in use (91%');
+    expect(calls).toBe(1);
+    expect(saved).toHaveLength(1);
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, dbCapacity });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, dbCapacity: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  test("readConfig: production's databases have their vCPUs for db_busy; PT_ALERT_DB_VCPUS adds or overrides", () => {
+    expect(readConfig({ PT_ENV: 'production' }).dbVcpus).toEqual({ global: 1, 'us-east': 0.25 });
+    expect(readConfig({ PT_ENV: 'production', PT_ALERT_DB_VCPUS: 'us-east=0.5' }).dbVcpus).toEqual({ global: 1, 'us-east': 0.5 });
+    expect(readConfig({ PT_ENV: 'staging' }).dbVcpus).toEqual({});
+    expect(readConfig({ PT_ALERT_DB_VCPUS: 'global=0.125' }).dbVcpus).toEqual({ global: 0.125 });
+  });
+
+  test('volume S3 API and shared volume file API alerts page through run() with the configured limits', async () => {
+    const page = { key: 'vol_s3_5xx_rate', severity: 'critical' as const, count: 30, message: 'volume S3 API: 30 of 100 answers in the last 10 min were 5xx.' };
+    let seen: unknown = null;
+    const volApi = async (_s: unknown, l: unknown) => { seen = l; return [page]; };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, volApi });
+    expect(alerts.map((a) => a.key)).toEqual(['vol_s3_5xx_rate']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(seen).toEqual(webhookCfg.volApi);
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, volApi });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, volApi: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  test('the volume API and metad store thresholds have their defaults and env knobs', () => {
+    expect(readConfig({}).volApi).toEqual({ windowMin: 10, s3ErrPct: 5, s3MinRequests: 20, s3P95Ms: 2000, s3MinLatency: 20, sfsFailPct: 5, sfsBusyPct: 10, sfsMinCalls: 20 });
+    expect(readConfig({}).sharedfsKvCommitMs).toBe(100);
+    expect(readConfig({}).sharedfsKvGrvMs).toBe(50);
+    expect(readConfig({ PT_ALERT_VOL_S3_5XX_PCT: '2', PT_ALERT_VOL_S3_P95_MS: '800', PT_ALERT_VOL_SHAREDFS_BUSY_PCT: '25', PT_ALERT_SHAREDFS_KV_GRV_MS: '20' }))
+      .toMatchObject({ volApi: { s3ErrPct: 2, s3P95Ms: 800, sfsBusyPct: 25 }, sharedfsKvGrvMs: 20 });
   });
 
   test('the inference checks run in production only, every 10 minutes of traffic, paging from 3 unserved requests', () => {
@@ -1249,38 +1361,46 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
   // connections older than 5 minutes, which is what an actual leak looks like.
   const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
     fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
-    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
-  const leakAt = (n: number) => evaluate({ ...zero, ourDbConns: n }, cfg, Number.MAX_SAFE_INTEGER)
-    .filter((a) => a.key === 'db_conn_leak');
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, hostVmLoss: 0, ourDbConns: 0 };
+  const leakAt = (n: number, threshold = dbConnLeakThreshold({})) =>
+    evaluate({ ...zero, ourDbConns: n }, { ...cfg, dbConnLeakAt: threshold }, Number.MAX_SAFE_INTEGER)
+      .filter((a) => a.key === 'db_conn_leak');
 
-  test('THE FALSE POSITIVE: a healthy direct pool (16) does not page', () => {
-    expect(leakAt(16).length).toBe(0);
+  test('THE 2026-12 FALSE POSITIVE: a healthy control plane at its full pool budget (46) does not page', () => {
+    // Dev paged at 34-46 in December 2026: request pool 8 + control pool 8 +
+    // the dedicated clients (sweep 4, status 2, billing 2, catalog 6, live 2,
+    // background 4, …) total 46 for ONE colour. The old 4×pool+2 threshold
+    // knew only about request + control (16 per colour) and fired at 34.
+    expect(controlPlaneDbConnections({})).toBe(46);
+    expect(dbConnLeakThreshold({})).toBe(94);
+    expect(leakAt(40).length).toBe(0);
+    expect(leakAt(46).length).toBe(0);
   });
 
-  test('a blue-green swap (~32) does not page', () => {
-    expect(leakAt(32).length).toBe(0);
+  test('a blue-green swap (two full colours) does not page', () => {
+    expect(leakAt(2 * controlPlaneDbConnections({})).length).toBe(0);
   });
 
   test('a genuinely leaked colour still pages', () => {
-    expect(leakAt(34).length).toBe(1);
-    expect(leakAt(60).length).toBe(1);
+    expect(leakAt(dbConnLeakThreshold({})).length).toBe(1);
+    expect(leakAt(120).length).toBe(1);
   });
 
   test('THE 2026-09-17 FALSE POSITIVE: the threshold follows PT_DB_POOL_MAX', () => {
     // The request pool went 8 → 16 and a fixed 34 paged on the next swap: 35
     // held, every one of them a healthy pool member. Same architecture, twice
     // the pool, so twice the number.
-    const wide = { ...cfg, dbConnLeakAt: 4 * 16 + 2 };
-    const at = (n: number) => evaluate({ ...zero, ourDbConns: n }, wide, Number.MAX_SAFE_INTEGER)
-      .filter((a) => a.key === 'db_conn_leak');
-    expect(at(35).length).toBe(0);
-    expect(at(54).length).toBe(0);
-    expect(at(66).length).toBe(1);
-    expect(at(66)[0].message).toContain('normal is ~32, ~64 mid-deploy');
+    const threshold = dbConnLeakThreshold({ PT_DB_POOL_MAX: '16' });
+    expect(threshold).toBe(110);
+    expect(leakAt(35, threshold).length).toBe(0);
+    expect(leakAt(54, threshold).length).toBe(0);
+    expect(leakAt(108, threshold).length).toBe(0);
+    expect(leakAt(110, threshold).length).toBe(1);
+    expect(leakAt(110, threshold)[0].message).toContain('normal is ~54, ~108 mid-deploy');
   });
 
-  test('it stays critical, and fires well before the server is exhausted at 100', () => {
-    expect(leakAt(34)[0].severity).toBe('critical');
+  test('it stays critical', () => {
+    expect(leakAt(dbConnLeakThreshold({}))[0].severity).toBe('critical');
   });
 });
 
@@ -1288,7 +1408,7 @@ describe('failed builds', () => {
   const m = (over: Partial<Metrics> = {}): Metrics => ({
     stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
     fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0,
-    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, ...over,
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, ...over,
   });
 
   test('ONE failed build pages — a build that reached failed already spent its retries', () => {
@@ -1310,7 +1430,7 @@ describe('failed builds', () => {
 });
 
 describe('guest_unreachable', () => {
-  const cfg = readConfig({});
+  const cfg = readConfig({ PT_ENV: 'production' });
   const m = (over: Partial<Metrics> = {}): Metrics => ({ ...zero, ...over } as Metrics);
 
   test('a running guest its host cannot reach pages critical (prod 2026-11-02: CH out of descriptors)', () => {
@@ -1322,6 +1442,37 @@ describe('guest_unreachable', () => {
   test('none, no page; and the threshold is over a minute of 30 s probes', () => {
     expect(evaluate(m(), cfg).map((x) => x.key)).not.toContain('guest_unreachable');
     expect(cfg.guestUnreachableMisses * 30).toBeGreaterThan(60);
+  });
+
+  test('dev/staging (guestUnreachableCheckEnabled=false) never pages wedged test sandboxes', () => {
+    expect(evaluate(m({ guestUnreachable: 2 }), { ...cfg, guestUnreachableCheckEnabled: false })).toEqual([]);
+  });
+
+  test('readConfig enables the guest unreachable check only for production env', () => {
+    expect(readConfig({ PT_ENV: 'production' }).guestUnreachableCheckEnabled).toBe(true);
+    expect(readConfig({ PT_SENTRY_ENV: 'production' }).guestUnreachableCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).guestUnreachableCheckEnabled).toBe(false);
+    expect(readConfig({}).guestUnreachableCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_GUEST_UNREACHABLE_FORCE: '1' }).guestUnreachableCheckEnabled).toBe(true);
+  });
+});
+
+describe('ch_stuck_exit', () => {
+  const cfg: Config = readConfig({});
+  const m = (over: Partial<Metrics> = {}): Metrics => ({ ...zero, ...over } as Metrics);
+
+  test('a fresh stuck exit heals within vold\'s reaper window and does not page', () => {
+    expect(evaluate(m({ chStuckExits: 1, chStuckExitsLong: 0 }), cfg).map((x) => x.key)).not.toContain('ch_stuck_exit');
+    expect(evaluate(m({ chStuckExits: 3, chStuckExitsLong: 0 }), cfg).map((x) => x.key)).not.toContain('ch_stuck_exit');
+  });
+
+  test('one still present past CH_STUCK_EXIT_CRIT_MIN pages critical with the long count', () => {
+    const a = evaluate(m({ chStuckExits: 3, chStuckExitsLong: 1 }), cfg).find((x) => x.key === 'ch_stuck_exit');
+    expect(a).toBeDefined();
+    expect(a!.severity).toBe('critical');
+    expect(a!.count).toBe(1);
+    expect(a!.message).toContain('over 5 min');
+    expect(a!.message).toContain("SELECT id, metadata->'chStuckExits' FROM hosts");
   });
 });
 
@@ -1358,6 +1509,8 @@ describe('volumes v1 alerts', () => {
     [{ volCommitJsonLag: 3 }, 'vol_commit_json_lag'],
     [{ volSweepAborted: 2 }, 'vol_sweep_aborted'],
     [{ volMetaFlushLag: 1 }, 'vol_meta_flush_lag'],
+    [{ volMetaLost: 1 }, 'vol_meta_lost'],
+    [{ volObjectsMissing: 2 }, 'vol_object_missing'],
     [{ volFastAckPendingStale: 1 }, 'vol_fast_ack_pending_age'],
     [{ volFastAckLost: 1 }, 'vol_fast_ack_lost'],
   ];
@@ -1418,7 +1571,7 @@ const cpBase = (over: Partial<Record<string, number>> = {}) => ({
   stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0,
   ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0,
   recurringFailure: 0, readyHosts: 3, hostVmLoss: 0, userFacingDenials: 0,
-  fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, cpSamplerStaleSec: 0, ...over,
+  fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, cpSamplerStaleSec: 0, ...over,
 }) as any;
 
 test('THE INCIDENT: a wedged CP pages even though every host is healthy', () => {
@@ -1635,7 +1788,58 @@ describe('runner controller alert', () => {
   test('a last pass over 10 minutes old → the controller stopped; no mark yet, or a fresh one → nothing', () => {
     expect(run(0)).toBeUndefined();
     expect(run(590)).toBeUndefined();
-    expect(run(900)).toMatchObject({ severity: 'warning', count: 15 });
+    expect(run(900)).toMatchObject({ severity: 'warning', count: 0 });
+    // The age grows every tick while the controller stays down: counted in hours,
+    // so the gate re-pages once per hour of growth, not on every 2-minute run.
+    expect(run(2 * 3600 + 900)).toMatchObject({ count: 2 });
+  });
+});
+
+describe('runner webhook silence alert', () => {
+  const run = (sec: number, c = cfg) => evaluate({ ...zero, runnerWebhookSilentSec: sec } as Metrics, c, 0, '', '', '', '', '', '', '', '')
+    .find((x) => x.key === 'runner_webhooks_silent');
+  test('production pages on a silence past the floor', () => {
+    expect(run(60 * 60 - 1)).toBeUndefined();
+    expect(run(60 * 60)).toMatchObject({ severity: 'critical', count: 1 });
+    expect(run(3 * 3600)).toMatchObject({ severity: 'critical', count: 3 });
+  });
+  test('dev/staging (runnerWebhookSilentCheckEnabled=false) never pages idle runner traffic', () => {
+    expect(run(3 * 3600, { ...cfg, runnerWebhookSilentCheckEnabled: false })).toBeUndefined();
+  });
+  test('readConfig enables the runner webhook silence check only for production env', () => {
+    expect(readConfig({ PT_ENV: 'production' }).runnerWebhookSilentCheckEnabled).toBe(true);
+    expect(readConfig({ PT_SENTRY_ENV: 'production' }).runnerWebhookSilentCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).runnerWebhookSilentCheckEnabled).toBe(false);
+    expect(readConfig({}).runnerWebhookSilentCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_RUNNER_WEBHOOK_SILENT_FORCE: '1' }).runnerWebhookSilentCheckEnabled).toBe(true);
+  });
+});
+
+describe('runner queue p90 alert', () => {
+  const run = (sec: number) => evaluate({ ...zero, runnerQueueP90Sec: sec } as Metrics, cfg, 0, '', '', '', '', '', '', '', '')
+    .find((x) => x.key === 'runner_queue_p90');
+  test('counts doublings over the threshold, so a wandering p90 is one incident', () => {
+    expect(run(300)).toBeUndefined();
+    expect(run(449)).toMatchObject({ count: 1 });
+    expect(run(461)).toMatchObject({ count: 1 });
+    expect(run(599)).toMatchObject({ count: 1 });
+    expect(run(600)).toMatchObject({ count: 2 });
+    expect(run(1300)).toMatchObject({ count: 3 });
+    expect(run(449)!.message).toContain('449s');
+  });
+  test('an org at its runner cap is its own alert, naming the org and its numbers', () => {
+    const a = evaluate({ ...zero, runnerOrgsAtCap: 1 } as Metrics, cfg, 0, '', '', '', '', '', '', '', '', '', 'org_k: 60/60 live runner VMs, 14 jobs waiting')
+      .find((x) => x.key === 'runner_org_at_cap');
+    expect(a).toMatchObject({ severity: 'warning', count: 1 });
+    expect(a!.message).toContain('org_k: 60/60 live runner VMs, 14 jobs waiting');
+  });
+  test('the gate holds a wandering p90 and re-pages when it doubles', () => {
+    const first = decideDeliveries([run(449)!], {}, 0);
+    expect(first.send).toHaveLength(1);
+    const again = decideDeliveries([run(461)!], first.next, 2 * 60_000);
+    expect(again.send).toHaveLength(0);
+    const doubled = decideDeliveries([run(700)!], again.next, 4 * 60_000);
+    expect(doubled.send).toHaveLength(1);
   });
 });
 

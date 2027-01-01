@@ -487,7 +487,7 @@ func (r *run) holder(i int, wg *sync.WaitGroup) {
 				mu.Unlock()
 				r.mu.Lock()
 				if len(r.dirs) < 400 && j == 0 && rng.Intn(3) == 0 {
-					r.dirs = append(r.dirs, lease) // let others wander in (recalls)
+					r.dirs = append(r.dirs, d.Inode.Ino) // let others wander in (recalls); lease is mu's, and 0 once recalled
 				}
 				r.mu.Unlock()
 			}

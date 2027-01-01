@@ -15,7 +15,9 @@
 #                 least free disk in the cluster, backup missing / paused / lag
 #
 # An alert is sent when it starts and again every PT_FDB_WATCH_ALERT_EVERY_S
-# (30 min) while it holds; a cleared alert is logged. The cluster controller's
+# (30 min) while it holds; a cleared alert is logged. A delivery no destination
+# accepted (onfailure-alert.sh exits non-zero) does not count as sent: it is
+# tried again after PT_FDB_WATCH_ALERT_RETRY_S (5 min). The cluster controller's
 # box also writes the backup canary, key \x01platinum/backup-canary = unix
 # seconds, which fdb-restore.sh reads back to prove a restore is recent. It
 # sits below \x02, outside every metad key (tuple strings, \x02...) and the
@@ -39,6 +41,7 @@ ALERT=${PT_FDB_WATCH_ALERT:-/opt/platinum/infra/scripts/onfailure-alert.sh}
 FILTER=${PT_FDB_WATCH_FILTER:-$HERE/fdb-watch.jq}
 NOW=${PT_FDB_WATCH_NOW:-$(date +%s)}
 ALERT_EVERY_S=${PT_FDB_WATCH_ALERT_EVERY_S:-1800}
+ALERT_RETRY_S=${PT_FDB_WATCH_ALERT_RETRY_S:-300}
 MYIP=${PT_FDB_PRIVATE_IP:-}
 METAD_UNIT=${PT_FDB_WATCH_METAD_UNIT:-platinum-sharedfs-metad-fdb}
 CANARY_KEY='\x01platinum/backup-canary'
@@ -123,8 +126,13 @@ while IFS=$'\t' read -r key sev msg; do
   last=$(num "$(cat "$f" 2>/dev/null)" 0)
   log 4 "$sev $key: $msg"
   if [ $((NOW - last)) -ge "$ALERT_EVERY_S" ]; then
-    "$ALERT" "platinum-fdb-$key" "[$sev] FoundationDB on $(hostname): $msg" || log 3 "alert delivery failed for $key"
-    echo "$NOW" > "$f"
+    if "$ALERT" "platinum-fdb-$key" "[$sev] FoundationDB on $(hostname): $msg"; then
+      echo "$NOW" > "$f"
+    else
+      # Not sent: due again in ALERT_RETRY_S, not ALERT_EVERY_S.
+      log 3 "alert delivery failed for $key; retrying in ${ALERT_RETRY_S}s"
+      echo $((NOW - ALERT_EVERY_S + ALERT_RETRY_S)) > "$f"
+    fi
   fi
 done < <(printf '%s' "$result" | "$JQ" -r '.alerts[] | [.key, .severity, (.message | gsub("[\t\n]"; " "))] | @tsv')
 

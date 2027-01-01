@@ -20,6 +20,8 @@ export const SUMMARY = [
   '> Regions: EU by default, US on request. Templates come from any Docker image. Clients: TypeScript and Python SDKs, the pt CLI, an MCP server.',
 ];
 const MIGRATIONS: Array<[string, string]> = [
+  ['/docs/sdk/browserbase-steel', '> From Browserbase or Steel: their SDKs run on Platinum browsers with a changed base URL'],
+  ['/docs/sdk/browser-vendors', '> From Kernel, Browser Use, Hyperbrowser or Anchor: their SDKs run on Platinum browsers with a changed base URL'],
   ['/docs/sdk/daytona', '> From Daytona: the Daytona SDK runs against Platinum unchanged'],
   ['/docs/sdk/e2b', '> From E2B: the E2B SDK runs against Platinum unchanged'],
   ['/docs/migrate-from-e2b', '> From E2B: a guide maps every E2B SDK call to Platinum'],

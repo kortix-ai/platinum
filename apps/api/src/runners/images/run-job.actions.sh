@@ -12,7 +12,8 @@
 #   run this under a temporary root).
 #
 # What it does:
-#   1. an empty /var/lib/ci/actions, which the runner gets as
+#   1. /var/lib/ci/actions, holding the image's baked archives
+#      (/opt/ci/action-archives, bake-actions.sh), which the runner gets as
 #      ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE: in "Set up job" it copies
 #      <owner>_<repo>/<sha>.tar.gz from there when the file exists, and
 #      downloads the action from GitHub when it does not;
@@ -32,6 +33,11 @@ ci_actions_setup() {
   rm -rf "$dir" "$root/var/lib/ci/actions.incoming"
   mkdir -p "$dir" "$root/var/lib/ci/actions.incoming" "$root/run/ci" "$root/var/log" || return 1
   chmod 0755 "$dir"
+  # The archives baked into the image (bake-actions.sh) first, hard links on
+  # the same disk: this directory takes the place of theirs for the runner.
+  if [ -d "$root/opt/ci/action-archives" ]; then
+    cp -al "$root/opt/ci/action-archives/." "$dir/" 2>/dev/null || cp -a "$root/opt/ci/action-archives/." "$dir/" 2>/dev/null || true
+  fi
   printf '%s\n' "ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=$dir" >> "$envf"
 
   # A shell of its own (no set -e), in its own session where there is setsid,

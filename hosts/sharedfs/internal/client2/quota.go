@@ -194,7 +194,7 @@ func (c *Client) renew(need int64, handBack bool) (got bool, granted, held int64
 	if errno != 0 {
 		return false, 0, 0, errors.New("quota: " + errno.Error())
 	}
-	if r.Quota == nil || r.Quota.Max <= 0 {
+	if r.Quota == nil || (r.Quota.Max <= 0 && !r.Quota.NoRoom) {
 		q.off.Store(true)
 		q.mu.Lock()
 		q.max = 0

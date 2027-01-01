@@ -35,6 +35,17 @@ test('a comment with quotes after a quoted value stays out of the value', () => 
   ]);
 });
 
+// The same table as the CLI's `--env-file` has (packages/cli/test/app-env-file.test.ts).
+test('in double quotes \\n, \\" and \\\\ stand for a line break, a quote and a backslash, each read once; nothing else does', () => {
+  const B = '\\';
+  for (const [written, value] of [
+    [`C:${B}${B}new`, `C:${B}new`], [`a${B}nb`, 'a\nb'], [`a${B}${B}${B}nb`, `a${B}\nb`], [`a${B}${B}${B}${B}nb`, `a${B}${B}nb`],
+    [`say ${B}"hi${B}"`, 'say "hi"'], [`end${B}${B}`, `end${B}`], [`${B}${B}${B}"`, `${B}"`], [`${B}t${B}d${B}$`, `${B}t${B}d${B}$`],
+  ] as const) assert.deepEqual(parseDotenv(`A="${written}"\nB=1`), [{ key: 'A', value }, { key: 'B', value: '1' }], written);
+  const raw = `C:${B}${B}new${B}n`;
+  assert.deepEqual(parseDotenv(`A='${raw}'\nB=${raw}`), [{ key: 'A', value: raw }, { key: 'B', value: raw }]);
+});
+
 test('a pasted key updates every duplicate row, so the value submitted (the last) is the pasted one', () => {
   const rows = [{ key: 'A', value: 'first' }, { key: 'A', value: 'last' }, { key: '', value: '' }];
   const r = mergeEnvPairs(rows, 2, [{ key: 'A', value: 'pasted' }]);

@@ -17,6 +17,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { newLoadFence } from './loadFence';
+import { forgetCreditGate } from './creditGateCache';
 
 // Asymmetric TTLs, because the two answers carry very different risk.
 //
@@ -64,6 +65,8 @@ export async function isOrgTombstoned(orgId: string): Promise<boolean> {
 export function invalidateOrgTombstone(orgId: string): void {
   cache.delete(orgId);
   fence.invalidate(orgId);
+  // The credit gate's admit cache reads the tombstone too (creditGateCache.ts).
+  forgetCreditGate(orgId);
 }
 
 /** Test seam — drop everything. */

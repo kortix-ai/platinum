@@ -105,7 +105,7 @@ func plainReq(r *wire2.Req) bool {
 			return false
 		}
 	}
-	if r.BaseRoot != "" || len(r.Patch) > 0 || r.Leaves {
+	if r.BaseRoot != "" || len(r.Patch) > 0 || r.Leaves || r.IfDest != "" {
 		return false // fields appendReq does not write
 	}
 	return true

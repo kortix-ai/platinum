@@ -56,7 +56,7 @@
 // receiver still reads any the log holds by the same rules: one whose inline
 // bytes were compacted away is never served.
 
-import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
+import { and, eq, getTableColumns, inArray, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeDriveLog, volumeMounts, volumes } from '../db/schema';
 import { enqueueHostCommand, policyFor } from '../hostCommandPolicy';
@@ -1032,8 +1032,12 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   // row this one query saw: a row appended after it (a later seq) is the next
   // read's. Reading the newest seq separately skipped a row appended between
   // the two reads.
-  type Row = typeof volumeDriveLog.$inferSelect;
-  let page: Row[] = await db.select().from(volumeDriveLog)
+  // Without the inline bytes, only how many each row holds: a page is cut at
+  // DRIVE_LOG_PAGE_INLINE_MAX of them and a mount is never sent its own rows,
+  // so most of what 2,000 rows of 64 KiB hold was read to be dropped.
+  type Row = Omit<typeof volumeDriveLog.$inferSelect, 'inlineData'> & { inlineLen: number | null; inlineData: Uint8Array | null };
+  const { inlineData: _bytes, ...cols } = getTableColumns(volumeDriveLog);
+  let page: Row[] = await db.select({ ...cols, inlineLen: sql<number | null>`octet_length(${volumeDriveLog.inlineData})`, inlineData: sql<null>`NULL` }).from(volumeDriveLog)
     .where(and(eq(volumeDriveLog.volumeId, volumeId), sql`${volumeDriveLog.seq} > ${after}`))
     .orderBy(volumeDriveLog.seq).limit(limit);
   let more = page.length === limit;
@@ -1060,7 +1064,7 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
     && (r.commitId !== '' || rowSelfContained(r)) && !past?.has(r.commitId);
   let data = 0;
   for (let i = 0; i < page.length - 1; i++) {
-    if (served(page[i]) && page[i].inlineData) data += page[i].inlineData!.length;
+    if (served(page[i])) data += page[i].inlineLen ?? 0;
     if (data >= DRIVE_LOG_PAGE_INLINE_MAX) {
       page = page.slice(0, i + 1);
       more = true;
@@ -1073,8 +1077,18 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   // givenRemovedCopies). An empty page says the host holds every row up to
   // after (a command carried the last of them): the mark goes to the
   // volume's newest row, which is at or before after.
-  if (page.length) await recordLogHanded(mountId, last);
-  else if (after > 0) await recordLogHanded(mountId, Math.min(after, await maxSeq(volumeId)));
+  if (page.length) {
+    const want = page.filter((r) => served(r) && r.inlineLen !== null).map((r) => Number(r.seq));
+    const [bytes] = await Promise.all([
+      want.length ? db.select({ seq: volumeDriveLog.seq, inlineData: volumeDriveLog.inlineData }).from(volumeDriveLog)
+        .where(and(eq(volumeDriveLog.volumeId, volumeId), inArray(volumeDriveLog.seq, want))) : [],
+      recordLogHanded(mountId, last),
+    ]);
+    // A row compacted between the two reads has no bytes now: it is served as
+    // a compacted one is, from its commit, or not at all when it has none.
+    const at = new Map(bytes.map((b) => [Number(b.seq), b.inlineData]));
+    for (const r of page) { r.inlineData = at.get(Number(r.seq)) ?? null; r.inlineLen = r.inlineData?.length ?? null; }
+  } else if (after > 0) await recordLogHanded(mountId, Math.min(after, await maxSeq(volumeId)));
   const entries = page.filter(served).map(logEntryOut);
   return ok({ entries, last, more });
 }
@@ -1131,8 +1145,8 @@ export async function recordLogHanded(mountId: string, last: number, ex: Tx = db
 }
 
 /** A receiver applies the row as served without the writer's commit (a compacted row's bytes are gone). */
-function rowSelfContained(r: { op: string; inlineMeta: unknown; inlineData: Uint8Array | null }): boolean {
-  return r.op === 'del' || r.op === 'rmdir' || 'inline' in inlineOut(r);
+function rowSelfContained(r: { op: string; inlineMeta: unknown; inlineData: Uint8Array | null; inlineLen?: number | null }): boolean {
+  return r.op === 'del' || r.op === 'rmdir' || (!!r.inlineMeta && (r.op === 'mkdir' || (r.op === 'put' && (r.inlineData ?? r.inlineLen ?? null) !== null)));
 }
 
 /** A row's inline fields as served: a put's only with its bytes, a mkdir's with its metadata. */

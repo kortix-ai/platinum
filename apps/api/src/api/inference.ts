@@ -49,7 +49,7 @@ import { usageMicros, usageWindow } from '../usageSource';
 import { chargeMicros } from '../meterCharge';
 import { recordInferenceRequest, type Attempt, type AttemptOutcome, type InferenceRequestRecord, type RequestStatus } from '../inferenceRequests';
 import {
-  acquireSlot, routeOrder, selfSteps,
+  acquireSlot, routeOrder, selfSteps, vendorSteps,
   costMicros, inferenceModel, namedInferenceModels, tokenCounts, upstreamAccess, upstreamRequest, upstreamSession,
   AUDIO_MODELS, audioModel, upstreamAuth,
   type AudioModel, type InferenceModel, type TokenCounts, type UpstreamRequest,
@@ -383,7 +383,8 @@ function sniffUsageStream(body: ReadableStream<Uint8Array>, stripUsage: boolean,
 // Statuses that say "this upstream cannot serve now", so the next one may.
 // Anything else in 4xx (400 context_length_exceeded, 413, 422) is about the
 // request and would repeat on every upstream: it goes straight to the caller.
-const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409, 425, 429].includes(s);
+// 424 is the upstream's own dependency failing (Ergo, 2026-12-30).
+const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409, 424, 425, 429].includes(s);
 
 /**
  * How long a stream may send only SSE comments before it is committed anyway.
@@ -447,6 +448,21 @@ function outputChars(part: any): number {
   if (Array.isArray(part.tool_calls)) for (const t of part.tool_calls) n += String(t?.function?.name ?? '').length + String(t?.function?.arguments ?? '').length;
   return n;
 }
+/**
+ * Why a request does not fit a step's token limits, or null. Such a step is
+ * never tried: nothing is cut to fit it.
+ * ponytail: a token is at least one byte, so the body's bytes bound the prompt.
+ * Safe for any text, but English over ~230k tokens is kept off a step it would
+ * fit; the model's tokenizer if long prompts need the fallback.
+ */
+function overLimit(req: UpstreamRequest, body: Record<string, any>): string | null {
+  const limits = 'limits' in req.step ? req.step.limits : undefined;
+  if (!limits) return null;
+  const output = Math.max(Number(body.max_tokens) || 0, Number(body.max_completion_tokens) || 0) || limits.output;
+  if (output > limits.output) return `at most ${limits.output} output tokens and this request asks for ${output}`;
+  const total = Buffer.byteLength(JSON.stringify(body)) + output;
+  return total > limits.context ? `at most ${limits.context} prompt plus output tokens and this request can need up to ${total}` : null;
+}
 function estimatedSettle(model: InferenceModel, req: UpstreamRequest, inChars: number, outChars: number): Settled | null {
   const s = settleUsage({
     prompt_tokens: Math.ceil(inChars / CHARS_PER_TOKEN),
@@ -455,12 +471,34 @@ function estimatedSettle(model: InferenceModel, req: UpstreamRequest, inChars: n
   return s && { ...s, estimated: true };
 }
 
-/** Platinum's price on `usage` (`usage.cost`, USD); upstream-only fields removed. */
+// The `usage` keys a caller may see: OpenAI's, plus `cost` (Platinum's price,
+// set below) and `cache_write_tokens` (billed at its own rate). Everything else
+// an upstream provider adds (its own cost, account flags, a block named after
+// itself) is dropped, whatever it is called.
+const USAGE_KEYS = new Set(['prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_tokens_details', 'completion_tokens_details']);
+const USAGE_DETAIL_KEYS: Record<string, Set<string>> = {
+  prompt_tokens_details: new Set(['cached_tokens', 'audio_tokens', 'cache_write_tokens']),
+  completion_tokens_details: new Set(['reasoning_tokens', 'audio_tokens', 'accepted_prediction_tokens', 'rejected_prediction_tokens']),
+};
+
+/** Keeps only the allowed `usage` keys, in place; detail objects keep only their numeric allowed keys. */
+function allowListUsage(usage: Record<string, any>): void {
+  for (const k of Object.keys(usage)) {
+    if (!USAGE_KEYS.has(k)) { delete usage[k]; continue; }
+    const allowed = USAGE_DETAIL_KEYS[k];
+    if (!allowed) continue;
+    const d = usage[k];
+    if (!d || typeof d !== 'object' || Array.isArray(d)) { delete usage[k]; continue; }
+    for (const dk of Object.keys(d)) if (!allowed.has(dk) || typeof d[dk] !== 'number') delete d[dk];
+  }
+}
+
+/** Platinum's price on `usage` (`usage.cost`, USD); every key outside the allow-list removed. */
 function settleUsage(usage: Record<string, any>, model: InferenceModel, req: UpstreamRequest): Settled | null {
   const tokens = tokenCounts(usage);
   const step = req.step;
   const reported = typeof usage.cost === 'number' ? usage.cost * 1_000_000 : null;
-  delete usage.cost; delete usage.cost_details; delete usage.is_byok;
+  allowListUsage(usage);
   if (!tokens) return null;
   const charge = costMicros(tokens, model.price);
   usage.cost = Number((charge / 1_000_000).toFixed(9));
@@ -659,9 +697,10 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
 /**
  * The caller's error, in the OpenAI shape. A request error (400/413/422) keeps
  * the upstream's explanation — the caller needs it (e.g. context_length_exceeded)
- * — with upstream names scrubbed. Anything else is Platinum's own message.
+ * — with upstream names scrubbed. Anything else is Platinum's own message, plus
+ * the token limit (`unfit`, overLimit) that kept the request off a fallback.
  */
-function errorBody(status: number, raw: string, requestError = false): string {
+function errorBody(status: number, raw: string, requestError = false, unfit: string | null = null): string {
   let message: string;
   if (requestError) {
     message = raw.slice(0, 2_000);
@@ -673,6 +712,7 @@ function errorBody(status: number, raw: string, requestError = false): string {
     message = scrubUpstreamNames(message);
   } else {
     message = status === 429 ? 'The model is busy. Retry shortly.' : 'The model is temporarily unavailable. Retry shortly.';
+    if (unfit) message += ` Its backup was not used: it takes ${unfit}.`;
   }
   return JSON.stringify({ error: { message, type: status === 429 ? 'rate_limit_error' : requestError ? 'invalid_request_error' : 'upstream_error', code: status } });
 }
@@ -748,11 +788,20 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
     return c.json({ error: { message: malformed, type: 'invalid_request_error', code: 'invalid_messages' } }, 400);
   }
 
-  const requests = routeOrder(model, session).map((step) => upstreamRequest(step, payload, session, today))
-    .filter((r): r is UpstreamRequest => r !== null);
+  // A step the request does not fit is dropped here, not in the loop: the step before it is then the last one.
+  let unfit: string | null = null;
+  // An operator can send a request to one vendor alone, to prove it before orgs are routed there.
+  const pin = auth.role === 'admin' ? c.req.header('x-platinum-upstream') : undefined;
+  const steps = pin ? model.chain.filter((s) => s.upstream === pin) : routeOrder(model, session, orgId);
+  const requests = steps.map((step) => upstreamRequest(step, payload, session, today))
+    .filter((r): r is UpstreamRequest => {
+      const why = r && overLimit(r, body);
+      if (why) unfit = why;
+      return r !== null && !why;
+    });
   if (!requests.length) {
     record('unavailable', 503);
-    return c.json({ error: { message: `${model.id} is not available right now`, type: 'upstream_error', code: 'model_unavailable' } }, 503);
+    return c.json({ error: { message: `${model.id} is not available right now${unfit ? `: it takes ${unfit}` : ''}`, type: 'upstream_error', code: 'model_unavailable' } }, 503);
   }
   phases.prep = round1(performance.now() - tPrep);
   // Circuit breakers (inferenceBreaker.ts): a step whose breaker is open is
@@ -883,7 +932,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
   // problems, never the caller's: they surface as 503.
   const status = last.status === 429 ? 429 : last.status >= 500 ? last.status : 503;
   record('failed', status);
-  return new Response(errorBody(status, last.body), { status, headers: { 'content-type': 'application/json' } });
+  return new Response(errorBody(status, last.body, false, unfit), { status, headers: { 'content-type': 'application/json' } });
 }
 
 function logPhases(model: string, upstream: string, p: Phases): void {
@@ -952,7 +1001,7 @@ async function listModels(c: any): Promise<Response> {
   const admin = auth.role === 'admin';
   const named = (admin || namedInferenceAllowed(auth.orgId) ? namedInferenceModels() : [])
     .filter((m) => admin || orgMayUseInferenceModel(auth.orgId, m))
-    .filter((m) => selfSteps(m.id).length > 0 || m.chain.some((s) => s.upstream !== 'self' && upstreamAccess(s.upstream)))
+    .filter((m) => selfSteps(m.id).length > 0 || vendorSteps(m, auth.orgId).some((s) => s.upstream !== 'self' && upstreamAccess(s.upstream)))
     .map((m) => ({
       id: m.id, object: 'model', owned_by: 'platinum', name: m.name,
       context_length: m.contextLength, max_output_tokens: m.maxOutputTokens,

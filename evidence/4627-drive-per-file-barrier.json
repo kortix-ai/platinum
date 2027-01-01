@@ -1,0 +1,118 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drive-per-file-barrier",
+  "pr": 4627,
+  "commit": "52d5ef3a7ebd122903eaa9c916ddcb6778bc8605",
+  "claim": "On a Drive, opening a file while 4 programs write other files in 4 KiB pieces goes from 6084 ms to 0.217 ms at the median.",
+  "metrics": [
+    {
+      "name": "open of one file while 4 programs write others, p50",
+      "unit": "ms",
+      "before": 6084,
+      "after": 0.217,
+      "n_before": 5,
+      "n_after": 6000,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), guest relay and host server on one machine over a sharedfs client and an in-memory metad; main 279e54404 and this commit in turn, 3 runs each, median of the runs' p50: NODEFS_BENCH=1 NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestOtherFileLatency$' -v"
+    },
+    {
+      "name": "fsync of one file while 4 programs write others, p50",
+      "unit": "ms",
+      "before": 971,
+      "after": 0.024,
+      "n_before": 14,
+      "n_after": 6000,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), guest relay and host server on one machine over a sharedfs client and an in-memory metad; main 279e54404 and this commit in turn, 3 runs each, median of the runs' p50: NODEFS_BENCH=1 NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestOtherFileLatency$' -v"
+    },
+    {
+      "name": "stat of one file while 4 programs write others, p50",
+      "unit": "ms",
+      "before": 529,
+      "after": 0.02,
+      "n_before": 16,
+      "n_after": 6000,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), guest relay and host server on one machine over a sharedfs client and an in-memory metad; main 279e54404 and this commit in turn, 3 runs each, median of the runs' p50: NODEFS_BENCH=1 NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestOtherFileLatency$' -v"
+    },
+    {
+      "name": "open of one file while 1 program writes another, p50",
+      "unit": "ms",
+      "before": 136.8,
+      "after": 0.106,
+      "n_before": 116,
+      "n_after": 6000,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), guest relay and host server on one machine over a sharedfs client and an in-memory metad; main 279e54404 and this commit in turn, 3 runs each, median of the runs' p50: NODEFS_BENCH=1 NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestOtherFileLatency$' -v"
+    },
+    {
+      "name": "slowest open of one file while 4 programs write others",
+      "unit": "ms",
+      "before": 7460,
+      "after": 1701,
+      "n_before": 5,
+      "n_after": 6000,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), guest relay and host server on one machine over a sharedfs client and an in-memory metad; main 279e54404 and this commit in turn, 3 runs each, median of the runs' p50: NODEFS_BENCH=1 NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestOtherFileLatency$' -v"
+    },
+    {
+      "name": "what the 4 programs write meanwhile, during the opens",
+      "unit": "MiB/s",
+      "before": 745,
+      "after": 677,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), guest relay and host server on one machine over a sharedfs client and an in-memory metad; main 279e54404 and this commit in turn, 3 runs each, median of the runs' p50: NODEFS_BENCH=1 NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run 'TestOtherFileLatency$' -v"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/invm-agent/internal/nodefsrelay/writebehind_linux_test.go::TestWriteBehindHoldsUpOnlyItsOwnFile",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -race -count=3 ./internal/nodefsrelay/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the old barrier it fails: op 20 on another file waited for this file's write."
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/writebehind_linux_test.go::TestWriteBehindRandomAgainstModel",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test -race ./internal/nodefs -run 'TestWriteBehind' -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.bulk_writes_read_back",
+      "kind": "giga",
+      "command": "local runner calling checks_sharedfs._quiet (the part of the check this PR adds) 3 times on the rig, with a guest mount over a sharedfs client in place of the sandbox",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the old barrier it fails 3 of 3: opening a file took 4038, 4123 and 1890 ms at the median while 4 programs wrote other files. With the change 0.169, 0.165 and 0.193 ms."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "52d5ef3a7ebd122903eaa9c916ddcb6778bc8605",
+      "result": "pass",
+      "detail": "The nodefs suite on the rig with a real sharedfs client and the race detector: 105 pass, 0 fail, 7 benchmarks and helpers skipped. TestWriteBehindReportsAFullVolume was left out of this run: it hung on a read in 1 of 25 runs on main 78739fd71, before this change.",
+      "source": "go test -race ./internal/nodefs -v -skip 'TestWriteBehindReportsAFullVolume$' with NODEFS_SHAREDFS_BIN set"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "The gate check volume.shared.bulk_writes_read_back end to end, with sandboxes on two hosts",
+      "why": "It needs the load lane: the release gate runs it."
+    },
+    {
+      "what": "A sandbox on a production host",
+      "why": "The change is in the guest agent, which is not deployed from a PR."
+    },
+    {
+      "what": "What the slowest opens wait for",
+      "why": "A lookup of the name still waits for every write, which is the old barrier kept for directory requests. It was not traced."
+    }
+  ],
+  "rollback": "Revert the PR and ship the guest agent. Rolling the hosts back alone turns the grouping off, and the barrier with it."
+}

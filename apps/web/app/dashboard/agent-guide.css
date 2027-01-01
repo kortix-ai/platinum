@@ -1,0 +1,100 @@
+/* The getting-started guide (agent-guide.tsx): a pixel cube in the bottom-right corner and what it says.
+ * Dashboard rules: --dx-* / --ui-* tokens in both themes, square corners, hairlines, Inter. One line, one sentence,
+ * one button: Copy is the card's one main action, so it is accent (components/ui/button.tsx).
+ * It sits under the phone rail (39/40), drawers (60) and ⌘K (100). Motion is stepped, like the sprite. */
+
+.pg-root {
+  --pg-gap: 20px;
+  --pg-size: 54px;   /* 3 CSS px per sprite pixel */
+  /* The cube's greys are the same in both themes; its outline and the bubble follow the page. */
+  --pg-top: #dcdce2;
+  --pg-left: #b9b9c1;
+  --pg-right: #7d7d88;
+  --pg-glint: #ffffff;
+  --pg-edge-lit: #ffffff;
+  --pg-ink: #0a0a0a;
+  --pg-outline: #000000;
+  --pg-bg: var(--ui-raised, #161616);
+  --pg-edge: color-mix(in srgb, var(--dx-text) 14%, var(--pg-bg));
+  position: fixed; right: var(--pg-gap); bottom: calc(var(--pg-gap) + env(safe-area-inset-bottom, 0px)); z-index: 30;
+  display: flex; flex-direction: column; align-items: flex-end;
+  pointer-events: none;
+}
+.pt-light .pg-root { --pg-outline: #191919; --pg-bg: #ffffff; }
+
+/* ── the cube ── */
+.pg-mascot {
+  pointer-events: auto; position: relative;
+  width: var(--pg-size); height: calc(var(--pg-size) + 8px); padding: 0; border: 0; background: none; cursor: pointer;
+  display: flex; align-items: flex-start; justify-content: center;
+  animation: pg-in 360ms steps(3, end) both;
+}
+.pg-cube { width: var(--pg-size); height: var(--pg-size); display: block; animation: pg-bob 1.8s steps(1, end) infinite; }
+.pg-o { fill: var(--pg-outline); }
+.pg-t { fill: var(--pg-top); }
+.pg-e { fill: var(--pg-edge-lit); }
+.pg-l { fill: var(--pg-left); }
+.pg-r { fill: var(--pg-right); }
+.pg-h { fill: var(--pg-glint); }
+.pg-eye { fill: var(--pg-ink); }
+.pg-blink { transform-box: fill-box; transform-origin: 50% 100%; animation: pg-blink 4.2s steps(1, end) infinite; }
+.pg-shadow {
+  position: absolute; left: 50%; bottom: 0; width: 56%; height: 3px; transform: translateX(-50%);
+  background: var(--dx-text); opacity: .14;
+  animation: pg-shadow 1.8s steps(1, end) infinite;
+}
+@media (hover: hover) and (pointer: fine) { .pg-mascot:hover .pg-cube { animation-duration: .6s; } }
+.pg-mascot:focus-visible { outline: 1px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
+
+@keyframes pg-in { 0% { opacity: 0; transform: translateY(12px); } 100% { opacity: 1; transform: none; } }
+@keyframes pg-bob { 0% { transform: none; } 50% { transform: translateY(-3px); } }
+@keyframes pg-shadow { 0% { width: 56%; } 50% { width: 44%; } }
+@keyframes pg-blink { 0%, 94% { transform: none; } 95%, 98% { transform: scaleY(.5); } }
+
+/* ── what it says ── */
+.pg-bubble {
+  pointer-events: auto; position: relative;
+  width: min(296px, calc(100vw - 2 * var(--pg-gap))); margin: 0 6px 18px 0; padding: 14px 16px 14px;
+  background: var(--pg-bg); color: var(--dx-text);
+  border: 1px solid var(--pg-edge);
+  box-shadow: 0 10px 30px rgb(0 0 0 / .35);
+  animation: pg-pop 200ms var(--dx-ease-out) both;
+}
+.pt-light .pg-bubble { box-shadow: 0 10px 30px rgb(0 0 0 / .08); }
+/* The first time, the bubble waits for the cube to land. */
+.pg-root.is-intro .pg-bubble { animation-delay: 420ms; }
+@keyframes pg-pop { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+.pg-title { margin: 0 24px 4px 0; font-size: 14px; font-weight: 600; line-height: 1.4; color: var(--dx-strong); }
+.pg-line { margin: 0 0 14px; font-size: 13px; line-height: 1.5; color: var(--dx-muted); }
+.pg-close {
+  position: absolute; top: 9px; right: 9px; width: 24px; height: 24px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--dx-muted); background: none; border: 0; cursor: pointer;
+}
+.pg-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.pg-hide {
+  position: relative; padding: 0; border: 0; background: none; cursor: pointer;
+  font-size: 12px; color: var(--dx-muted);
+}
+.pg-hide::before { content: ''; position: absolute; inset: -8px -6px; }   /* a 24 px+ target, nothing moves */
+@media (hover: hover) and (pointer: fine) {
+  .pg-close:hover, .pg-hide:hover { color: var(--dx-text); }
+  .pg-close:hover { background: var(--dx-hover); }
+}
+.pg-close:focus-visible, .pg-hide:focus-visible { outline: 1px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
+
+/* The tail: a stair of 3 px steps down to the cube, the bubble's fill over its bottom hairline. */
+.pg-tail { position: absolute; right: 18px; bottom: -12px; width: 12px; height: 12px; overflow: visible; }
+.pg-tail-edge { fill: var(--pg-edge); }
+.pg-tail-fill { fill: var(--pg-bg); }
+
+/* ── phones: 2 CSS px per sprite pixel, a whole multiple keeps every pixel the same size ── */
+@media (max-width: 640px) {
+  .pg-root { --pg-gap: 12px; --pg-size: 36px; }
+  .pg-tail { right: 10px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg-mascot, .pg-cube, .pg-blink, .pg-shadow, .pg-bubble { animation: none; }
+}

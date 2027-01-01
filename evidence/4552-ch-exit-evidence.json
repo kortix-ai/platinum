@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "ch-exit-evidence",
+  "pr": 4552,
+  "commit": "0cb3b1a3d98a4493e75b9cd96c19756deff8facd",
+  "claim": "With flags.ch_exit_evidence enabled, grouped CH-death events retain 1 bounded exit-status field instead of 0; lifecycle and paging stay unchanged.",
+  "metrics": [
+    {
+      "name": "retained_exit_status_fields",
+      "unit": "fields",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "DATABASE_URL=local bun test src/api/hosts.ch-exit-evidence.int.test.ts; same handler with legacy context restored: missing chExit; fixed context: pid=123 exit status 0"
+    },
+    {
+      "name": "maximum_retained_exit_status_length",
+      "unit": "characters",
+      "after": 256,
+      "n": 1,
+      "where": "local",
+      "source": "DATABASE_URL=local bun test src/api/hosts.ch-exit-evidence.int.test.ts: 257-character string recorded as 256"
+    },
+    {
+      "name": "unfixed_grouped_ch_death_baseline",
+      "unit": "occurrences",
+      "before": 45,
+      "n": 45,
+      "where": "dev",
+      "window": "2026-12-07 14:04:24 to 2026-12-14 14:04:24 UTC",
+      "source": "SELECT sum(exceptions_count) FROM remote(t502678_platinum_dev_metrics) WHERE dt >= now()-INTERVAL 7 DAY AND pattern='b55ddd27b676d3f38fe6d3d60e28bf0f6b5aa41ea4a973136a15a5c7bc8a4aef'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts.ch-exit-evidence.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=local bun test src/api/hosts.ch-exit-evidence.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring the legacy event context produced 2 failures: missing status and the bounded field absent; fixed handler passes all 5 tests."
+    },
+    {
+      "id": "TestCHDeathCompletionEvidence",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOMAXPROCS=2 CGO_ENABLED=1 go test -race -count=1 -run ^TestCHDeathCompletionEvidence$ ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Omitting result.chExit produced 3 failures for clean exit 0, failed exit 7 and SIGTERM; the fixed producer passes, including recovered/unknown."
+    },
+    {
+      "id": "verify/giga/checks_ch_exit.py::hosts.ch_exit_evidence",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_ch_exit.py -v (offline runner controls only; live dedicated-lane check not run in this session)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "0cb3b1a3d98a4493e75b9cd96c19756deff8facd",
+      "result": "pass",
+      "detail": "Local real Hono completion handler plus migrated Postgres: 5 tests pass; child-process watcher HTTP test passes under race detector. Default-off, on, malformed, old host, cap, duplicate and ownership boundaries covered.",
+      "source": "apps/api: bun 1.4.2 test src/api/hosts.ch-exit-evidence.int.test.ts; host-agent: go 1.26.10 test -race -run ^TestCHDeathCompletionEvidence$ ./cmd/host-agent"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "0cb3b1a3d98a4493e75b9cd96c19756deff8facd",
+      "result": "pass",
+      "detail": "Baseline compatibility smoke only, not deployed diagnostic proof: 1 CPU/1024 MB synthetic sandbox ran an exec with exit 0, was deleted, then GET returned 404. Serving Dev commit was f8dcdd408bbc, not this change.",
+      "source": "pdev api POST /v1/sandboxes; GET the created sandbox; POST its /exec printing pdev-krtx-3466-smoke-ok; DELETE; GET returned sandbox_not_found"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test live execution: hosts.ch_exit_evidence",
+      "why": "Registered destructive serial lane check creates and powers off only its own guest, reads its durable event and restores the flag. This session has no dedicated lane or admin credential; only its 6 offline controls and the real local route ran."
+    },
+    {
+      "what": "pre-prod gate and deployed changed-behavior eval",
+      "why": "This session has only Dev tenant API access and never dispatches release/deploy workflows. The local real-route eval proves the diagnostic; the live-Dev eval is explicitly a baseline smoke, not changed behavior."
+    },
+    {
+      "what": "hypervisor exit root cause and 24-hour quiet window",
+      "why": "Diagnostic-only alternative explicitly requested by retry; no live host mutation or severity suppression. The observed 45-occurrence baseline is not claimed fixed."
+    },
+    {
+      "what": "latency and throughput effect",
+      "why": "No latency or throughput claim. The completion gains 1 bounded optional string only when enabled."
+    }
+  ],
+  "rollback": "Set flags.ch_exit_evidence=false through the admin config API; revert this PR through main if needed. No migration or lifecycle change.",
+  "links": [
+    "apps/api/src/api/hosts.ch-exit-evidence.int.test.ts",
+    "hosts/host-agent/cmd/host-agent/chdeath_evidence_test.go"
+  ]
+}

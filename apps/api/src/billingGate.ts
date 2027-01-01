@@ -31,7 +31,8 @@
 // it owes a debit is retried, not finalized without one.
 
 import { db } from './db/client';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
+import { refuseWhen } from './db/pipeline';
 import { cfgBool, cfgJson, K } from './config';
 
 // Executor = db or a drizzle transaction — the create path calls this inside
@@ -115,11 +116,55 @@ export async function orgIsPostpaid(orgId: string, ex: Executor = db): Promise<b
 // map it to 403 (temporary) rather than 410 (gone).
 export type GateBlockReason = 'org_deleted' | 'org_suspended' | 'insufficient_credits';
 
+/** The one row the credit gate judges (creditGateAnswer, creditGateRefusal): its tombstone, its
+ *  live suspension, its balance, and its internal and postpaid marks, in one statement. */
+const gateRow = (orgId: string): SQL => sql`
+      SELECT
+        EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = ${orgId}) AS tombstoned,
+        EXISTS (SELECT 1 FROM org_suspensions s WHERE s.org_id = ${orgId} AND s.expires_at > now()) AS suspended,
+        COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}), 0) AS balance,
+        COALESCE((SELECT metadata->>'internal' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS internal,
+        COALESCE((SELECT metadata->>'postpaid' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS postpaid
+    `;
+
+/** Whether enforcement applies to the org at all, by the flags alone (creditGateAnswer's order). */
+const enforcedByFlags = (orgId: string, flags: GateFlags): boolean =>
+  flags.enforced && !(Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(orgId));
+
+/**
+ * creditGateBlockReason as a statement that FAILS when it would refuse (db/pipeline.ts refuseWhen):
+ * the same row (gateRow) judged in the same order, the refusal's detail its reason
+ * ('org_deleted', 'org_suspended', 'insufficient_credits'; refusalDetail reads it). For a transaction
+ * that sends its writes and its COMMIT behind the gate in one round trip (warmPool.ts claimPooled with
+ * a fast claim): a refusal aborts the transaction, so the COMMIT rolls back. One difference, on the
+ * safe side: a lookup that fails fails the statement too (creditGateAnswer fails open), and the
+ * caller's work is rolled back with it.
+ */
+export function creditGateRefusal(orgId: string, flags: GateFlags = liveFlags()): SQL {
+  const enforced = enforcedByFlags(orgId, flags);
+  const blocked = sql`g.tombstoned OR g.suspended OR (${enforced}::boolean AND g.internal <> 'true' AND g.postpaid <> 'true' AND g.balance <= 0)`;
+  const reason = sql`CASE WHEN g.tombstoned THEN 'org_deleted' WHEN g.suspended THEN 'org_suspended' ELSE 'insufficient_credits' END`;
+  return sql`SELECT ${refuseWhen(blocked, reason)} AS refused FROM (${gateRow(orgId)}) g`;
+}
+
 export async function creditGateBlockReason(
   orgId: string,
   ex: Executor = db,
   flags: GateFlags = liveFlags(),
 ): Promise<GateBlockReason | null> {
+  return (await creditGateAnswer(orgId, ex, flags)).reason;
+}
+
+/**
+ * creditGateBlockReason's answer, plus whether it came from the lookup (`looked`)
+ * or from the fail-open catch. Only creditGateCached needs the difference: a
+ * fail-open null is not an admit it may keep.
+ */
+export async function creditGateAnswer(
+  orgId: string,
+  ex: Executor = db,
+  flags: GateFlags = liveFlags(),
+): Promise<{ reason: GateBlockReason | null; looked: boolean }> {
   let tombstoned = false;
   let suspended = false;
   let balance = 0;
@@ -135,14 +180,7 @@ export async function creditGateBlockReason(
     // stops blocking without anyone having to clear the row.
     // The internal-org flag rides along too, so an enforced org costs one
     // round trip, not two (billingEnforcedFor would query it again).
-    const rows = await ex.execute(sql`
-      SELECT
-        EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = ${orgId}) AS tombstoned,
-        EXISTS (SELECT 1 FROM org_suspensions s WHERE s.org_id = ${orgId} AND s.expires_at > now()) AS suspended,
-        COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}), 0) AS balance,
-        COALESCE((SELECT metadata->>'internal' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS internal,
-        COALESCE((SELECT metadata->>'postpaid' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS postpaid
-    `) as any[];
+    const rows = await ex.execute(gateRow(orgId)) as any[];
     tombstoned = rows[0]?.tombstoned === true;
     suspended = rows[0]?.suspended === true;
     balance = Number(rows[0]?.balance ?? 0);
@@ -156,22 +194,22 @@ export async function creditGateBlockReason(
     // actual risk, which is a short, recoverable window where a just-deleted
     // org (or an underfunded one) can still spawn. Never fail closed here.
     console.warn(`[billing] tombstone/balance lookup failed for ${orgId} (fail-open): ${e?.message ?? e}`);
-    return null;
+    return { reason: null, looked: false };
   }
   // Absolute override: a soft-deleted org can never start new compute,
   // regardless of the enforcement flag, allowlist scoping, the internal-org
   // bypass, or a positive balance it still happens to carry.
-  if (tombstoned) return 'org_deleted';
+  const answer = (reason: GateBlockReason | null) => ({ reason, looked: true });
+  if (tombstoned) return answer('org_deleted');
   // Same absolute-override placement as the tombstone: a suspended org starts no
   // new compute regardless of flag, allowlist, internal bypass, or balance.
-  if (suspended) return 'org_suspended';
+  if (suspended) return answer('org_suspended');
   // billingEnforcedFor, answered from the row above.
-  if (!flags.enforced) return null;
-  if (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(orgId)) return null;
-  if (internal) return null;
+  if (!enforcedByFlags(orgId, flags)) return answer(null);
+  if (internal) return answer(null);
   // Postpaid: the balance is what it owes, never a reason to refuse it.
-  if (postpaid) return null;
-  return balance <= 0 ? 'insufficient_credits' : null;
+  if (postpaid) return answer(null);
+  return answer(balance <= 0 ? 'insufficient_credits' : null);
 }
 
 // True when the org must be refused new spend: either it is soft-deleted

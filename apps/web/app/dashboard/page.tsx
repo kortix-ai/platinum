@@ -11,6 +11,8 @@
 
 import { PlatinumSelect } from '@/components/platinum-select';
 import { ToneBadge } from '@/components/tone-badge';
+import { GpuCell, GpuPips, NvidiaLogo } from '@/components/gpu';
+import { gpuName, gpuText, gpuTotal } from '@/lib/gpu';
 import { reportPageError } from '@/lib/page-error';
 import { envPairsFrom, mergeEnvPairs } from '@/lib/dotenv';
 import { InlineError } from '@/components/inline-error';
@@ -27,10 +29,13 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
-import { AppsTab } from './AppsTab';
+import { AppsTab, OfOrg } from './_apps/AppsTab';
+import { AppsSubnav } from './_apps/across';
+import { hashTab } from '@/lib/apps';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
 import { RunnersTab, RunnersSubnav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
+import { AgentsTab } from './AgentsTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
 import { storedRefCode } from '@/lib/referral';
@@ -44,7 +49,7 @@ import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup, Textare
 import { Frame as UiFrame } from '@/components/ui/data';
 import {
   ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Eraser, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
-  EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown,
+  EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown, Robot,
 } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
 import '@/components/ui/ui.css';
@@ -52,6 +57,8 @@ import './login.css';
 import './shell.css';
 import { Rail, TopBar, CommandMenu, useCommandShortcut, useRailExpanded } from './shell';
 import { AccountTab } from './AccountTab';
+import { AgentGuide } from './agent-guide';
+import { apiUrlForHost, loginCommand } from '@/lib/agent-guide';
 import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
@@ -620,14 +627,14 @@ const fmtCost = (usd) => usd === 0 ? '$0' : usd < 0.01 ? '$' + usd.toFixed(6).re
 // for every org by default.
 function InferenceOff() {
   return h(UiFrame, { className: 'max-w-3xl p-6' },
-    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'Inference is turned off for this organization'),
+    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'AI Gateway is turned off for this organization'),
     h('p', { className: 'text-[13px] text-zinc-400 leading-relaxed mb-4 max-w-xl' },
       'Contact us to turn it back on.'),
     h('a', { href: '/contact', className: 'btn-primary inline-block' }, 'Contact us'),
   );
 }
 
-const INFERENCE_402 = 'Add credits to use Inference.';
+const INFERENCE_402 = 'Add credits to use the AI Gateway.';
 // ⌘ on Apple platforms, Ctrl elsewhere (read at render; the playground only renders client-side after data loads).
 const isMacPlatform = () => typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent);
 
@@ -782,7 +789,7 @@ console.log(r.choices[0].message.content);`;
         tabs: [codeTab('py', py), codeTab('ts', ts), codeTab('curl', curl)],
       }),
       h('div', { className: 'flex justify-end mt-4' },
-        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an inference key'))),
+        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an AI Gateway key'))),
 
     // ── Playground ──
     // Metering is written just after the response ends: refetch a moment later.
@@ -1061,6 +1068,7 @@ const Ico = {
   user: _ph(UserCircle),   // Account
   scroll: _ph(Scroll),   // Audit log
   inference: _ph(Cpu),   // Inference
+  agents: _ph(Robot),   // Agents: agent profiles
   github: (size = 16) => h(GithubMark, { size }),   // the real GitHub mark, never the outline cat
   send: _ph(PaperPlaneTilt),   // send a test event
   drain: _ph(ArrowLineDown),   // drain a host
@@ -1499,6 +1507,7 @@ function useApi(onAuthFail) {
         const err = new Error(msg);
         err.status = r.status;
         err.body = body;
+        err.retryAfter = Number(r.headers.get('retry-after')) || undefined;   // seconds
         // A page that reports its own failure (lib/page-error.ts) skips the toast this one already showed.
         err.toasted = toasted;
         throw err;
@@ -1999,7 +2008,8 @@ function navGroups(me) {
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
-    ...(me ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
+    // Agents: the AI keys and settings sandboxes get from an agent profile (AgentsTab.tsx).
+    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference'], ...(me?.features?.agentProfilesEnabled ? [['agents', 'Agents', 'agents']] : [])]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -2020,9 +2030,7 @@ function navGroups(me) {
     ['Billing', [
       ['billing', 'Billing', 'card'],
     ]],
-    ['Account', [
-      ['account', 'Account', 'user'],
-    ]],
+    // Account lives in the workspace menu at the rail's foot (shell.tsx), not as a row of its own (owner call 12-07).
   ];
   return groups;
 }
@@ -2037,12 +2045,11 @@ function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, on
   // Runners carries its own pages, nested under its row (shell.tsx folds and unfolds them).
   const items = navGroups(me).flatMap(([, items]) => items).map(([key, label, icon]) => ({
     key, label, icon: Ico[icon]?.(),
+    ...(key === 'apps' ? { sub: h(AppsSubnav, { active: tab === 'apps' }) } : {}),
     ...(key === 'runners' ? { sub: h(RunnersSubnav, { api, active: tab === 'runners', onOpen: () => onTab('runners') }) } : {}),
   }));
+  // Docs is the top bar's button and PTXP has its own pages (/ptxp/app), so neither repeats here (owner call 12-07).
   const footer = [
-    // PTXP: a page, not a tab, and only for an org with it (me.features.ptxpEnabled).
-    ...(me?.features?.ptxpEnabled ? [{ key: 'ptxp', label: 'PTXP', icon: Ico.shell?.(), href: '/ptxp/app' }] : []),
-    { key: 'docs', label: 'Docs', icon: Ico.book?.(), href: '/docs', external: true },
     // Referrals: the person's own page (ReferralsTab.tsx), so it sits with the account rows at the foot of the rail,
     // not in the organization's nav above.
     { key: 'referrals', label: 'Referrals', icon: Ico.gift?.(), meta: 'Earn' },
@@ -2136,6 +2143,8 @@ function Sandboxes({ api, me, authedAt }) {
   const [limit, setLimit]     = useState(50);
   const [offset, setOffset]   = useState(0);
   const { sorted, sort, onSort } = useSorted(data.rows);
+  // The GPU column: an org with GPU access, or one that still has a GPU sandbox from when it did.
+  const gpuCol = gpuEnabled || data.rows.some(s => s.gpus > 0);
   if (!loading) remRows('sbx', sorted.length);   // so next load's skeleton matches this row count
 
   // Load templates + secrets once + on org switch. Independent GETs
@@ -2158,6 +2167,22 @@ function Sandboxes({ api, me, authedAt }) {
       .then(r => setVolumes(r?.volumes || []))
       .catch(() => setVolumes([]));
   }, [api, volumesEnabled, spawnOpen]);
+
+  // The GPUs on offer and the org's limits, read on every open of the New-sandbox drawer. undefined = still loading: the
+  // form offers no GPU until both have answered. null = could not be read, and the server alone decides.
+  const [gpuCapacity, setGpuCapacity] = useState(undefined);
+  const [gpuQuota, setGpuQuota] = useState(undefined);
+  const platformAdmin = me?.role === 'admin';   // held to no per-sandbox cap
+  useEffect(() => {
+    if (!gpuEnabled || !spawnOpen) return;
+    let alive = true;
+    setGpuCapacity(undefined); setGpuQuota(undefined);
+    api.get('/v1/gpu/capacity', { quiet: true }).then(r => { if (alive) setGpuCapacity(r); }).catch(() => { if (alive) setGpuCapacity(null); });
+    api.get('/v1/auth/orgs/quota', { quiet: true })
+      .then(q => { if (alive) setGpuQuota({ gpus: q?.pool?.gpus ?? null, perSandbox: platformAdmin ? null : q?.perSandbox ?? null }); })
+      .catch(() => { if (alive) setGpuQuota(null); });
+    return () => { alive = false; };
+  }, [api, authedAt, gpuEnabled, spawnOpen, platformAdmin]);
 
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
@@ -2371,6 +2396,8 @@ function Sandboxes({ api, me, authedAt }) {
     runtimes,
     secrets,
     gpuEnabled,
+    gpuCapacity,
+    gpuQuota,
     residentialProxyEnabled,
     volumes: volumesEnabled ? volumes : [],
     volumesEnabled,
@@ -2443,6 +2470,7 @@ function Sandboxes({ api, me, authedAt }) {
             // Merged identity col — sorts by name; nameless units last (￿) so named group.
             h(SortTh, { sort, onSort, k: (s) => (s.name ? s.name.toLowerCase() : '￿' + s.id), label: 'sandbox' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
+            gpuCol && h(SortTh, { sort, onSort, k: gpuText, label: 'GPU' }),
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
             h(SortTh, { sort, onSort, k: 'region',      label: 'region' }),
             h(SortTh, { sort, onSort, k: (s) => s.lastActivityAt || s.last_activity_at || '', label: 'last active' }),
@@ -2452,9 +2480,9 @@ function Sandboxes({ api, me, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
+            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, ...(gpuCol ? [{ w: 80 }] : []), { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+              ? h('tr', null, h('td', { colSpan: gpuCol ? 9 : 8, className: 'py-10 text-center' },
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.cube(),
@@ -2501,6 +2529,7 @@ function Sandboxes({ api, me, authedAt }) {
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
                     }, '↻') : null,
                   ),
+                  gpuCol && h('td', null, h(GpuCell, { text: gpuText(s) })),
                   // Template — truncated; full on hover.
                   h('td', { className: 'text-zinc-400 text-[13px] max-w-[190px]' },
                     h('div', { className: 'truncate', title: s.templateName || s.template_name || s.template || '' },
@@ -2698,9 +2727,9 @@ function ResizeRow({ api, s, running }) {
     ),
     h('div', { className: 'grid grid-cols-3 gap-2', style: running ? { opacity: 0.5, pointerEvents: 'none' } : undefined },
       h('div', null, h('div', { className: 'label' }, 'vCPU'),
-        h(NumberField, { min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value) })),
+        h(NumberField, { min: 1, max: s.gpus > 0 ? 64 : 16, value: cpu, onChange: e => setCpu(e.target.value) })),
       h('div', null, h('div', { className: 'label' }, 'RAM (MiB)'),
-        h(NumberField, { min: 128, max: 32768, step: 128, value: ram, onChange: e => setRam(e.target.value) })),
+        h(NumberField, { min: 128, max: s.gpus > 0 ? 262144 : 32768, step: 128, value: ram, onChange: e => setRam(e.target.value) })),
       h('div', null, h('div', { className: 'label' }, 'Disk (GiB)'),
         h(NumberField, { min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value) })),
     ),
@@ -2801,7 +2830,7 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
       chip((s.cpu ?? '—') + ' vCPU'),
       chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
       chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),
-      (s.gpus > 0) ? chip(s.gpus + ' GPU') : null,
+      (s.gpus > 0) ? chip(gpuText(s)) : null,
     )),
     // Volumes: live mounts, with attach/unmount (orgs with Volumes; a cell mounts none)
     volumesEnabled && !isCell ? h(SandboxVolumes, { api, sandbox: s, ui: { Modal, confirm, toast } }) : null,
@@ -4947,7 +4976,7 @@ function BillingStat({ label, value, hint, tone = 'text-zinc-100', className = '
     h('div', { className: 'dx-kpi-label truncate' }, label),
     value == null
       ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.75rem', marginTop: '0.5rem' } })
-      : h('div', { className: 'dx-kpi-value tabular-nums truncate ' + tone }, value),
+      : h('div', { className: 'dx-kpi-value tabular-nums truncate ' + tone, style: { '--len': String(value).length } }, value),
     hint && h('div', { className: 'dx-kpi-hint truncate' }, hint));
 }
 
@@ -6698,7 +6727,6 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   const byEvent = (usage && (usage.by_event || usage.byEvent)) || {};
   let cpuSec = 0, ramGibSec = 0, diskGibSec = 0, sbxCreated = 0;
   for (const [k, v] of Object.entries(byEvent)) {
-    if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
     if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
     // RAM: new rows are ram_gib (GiB-seconds, used directly); legacy ram_mb
     // rows stored MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds.
@@ -6706,7 +6734,12 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     if (k.startsWith('sandbox.uptime/ram_mb'))  ramGibSec += (v.units || 0) * 10 / 1024;
     if (k === 'sandbox.uptime/storage') diskGibSec += v.units || 0;
   }
+  // Counted server-side from the sandboxes table; no billing event marks a create.
+  sbxCreated = Number(usage?.sandboxes_created ?? 0);
   const ready = usage != null;
+  // An org with neither GPU access nor GPU time sees nothing of GPUs.
+  const gpuUse = byEvent['sandbox.uptime/gpu'];
+  const showGpu = !!me?.features?.gpuEnabled || gpuTotal({ units: gpuUse?.units, bySandbox }).seconds > 0;
 
   // Usage — the history chart renders at once (its own fetch); the totals and
   // tables below it fill in from the roll-up, each skeletoned at its final
@@ -6714,6 +6747,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   return h(React.Fragment, null,
     banners,
     tabBar,
+    showGpu && !err && h(GpuUsageCard, { api, authedAt, ready: ready && !!(bySandbox || bySandboxErr), units: gpuUse?.units, micros: gpuUse?.micros || 0, bySandbox }),
     h(UsageHistoryChart, { api, authedAt }),
     err
       ? h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err)
@@ -6722,8 +6756,8 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
             h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'totals · last 30 days'),
             since && h('div', { className: 'text-[11px] text-zinc-600' },
               'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
-          h(UiFrame, { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 mb-4' },
-            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
+          h(UiFrame, { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 mb-4' + (showGpu ? ' dx-kpis-gpu' : '') },
+            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + fmtUsd(total) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
             h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
             h(BillingStat, { label: 'Memory · GiB-hours', value: ready ? fmtQty(ramGibSec / 3600) : null }),
@@ -6731,10 +6765,65 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
           ),
           h(BillingBySandboxTable, {
             rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr,
-            truncated: !!bySandbox?.truncated, runners: bySandbox?.runners || null,
+            truncated: !!bySandbox?.truncated, runners: bySandbox?.runners || null, showGpu,
           }),
           h(BillingByEventTable, { byEvent: ready ? byEvent : null }),
         ),
+  );
+}
+
+// The org's GPUs over the last 30 days, on top of Usage: what they cost (their hours while GPUs have no price), a bar
+// a day, and how many of the org's limit are in use now. The bars are hours: the series has no cost of its own per
+// resource. Whatever the server does not send yet (hours by day, the limit) is left out.
+function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
+  const [points, setPoints] = useState(null);
+  const [gpus, setGpus] = useState(null);
+  const range = USAGE_RANGES[2];
+  useEffect(() => {
+    let alive = true;
+    setPoints(null); setGpus(null);
+    api.get(`/v1/billing/usage?series=${range.bucket}&since_ms=${Date.now() - range.windowMs}`, { quiet: true })
+      .then(r => { if (alive) setPoints(r?.points || []); }).catch(() => { if (alive) setPoints([]); });
+    api.get('/v1/auth/orgs/quota', { quiet: true }).then(q => { if (alive) setGpus(q?.pool?.gpus || null); }).catch(() => {});
+    return () => { alive = false; };
+  }, [api, authedAt]);
+  // A day the server could not count (null) stays null: no bar, and no "0 GPU-hours" on hover.
+  const data = useMemo(() => usageGapFill(points, range.bucket, range.windowMs)
+    .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: p.gpu_seconds === null ? null : (p.gpu_seconds || 0) / 3600 })), [points]);
+  const uncounted = (points || []).some(p => p.gpu_seconds === null);
+  const { seconds, partial } = gpuTotal({ units, bySandbox, points });
+  const hours = !ready || !points ? null : partial && !seconds ? '—' : (partial ? '≥ ' : '') + fmtQty(seconds / 3600);
+  const figure = micros > 0 ? '$' + fmtUsd(micros / 1e6) : hours === '—' ? hours : hours + ' h';
+  const unpriced = seconds > 0 && !(micros > 0);
+  const capped = gpus && gpus.cap > 0;
+  return h('section', { className: 'dx-bcard dx-gpu-card mb-4', 'aria-label': 'GPU usage' },
+    h('div', null,
+      h('h2', { className: 'dx-card-title flex items-center gap-2' }, h(NvidiaLogo, { size: 18 }), 'GPU'),
+      hours == null
+        ? h('span', { className: 'skeleton block', style: { width: 140, height: 40, marginTop: 14 } })
+        : h('div', { className: 'dx-gpu-figure tabular-nums', style: { '--len': figure.length } }, figure),
+      hours != null && h('div', { className: 'dx-gpu-note' },
+        micros > 0 ? `${hours} GPU-hours in 30 days` : 'GPU-hours in 30 days' + (unpriced ? ', price not set' : '')),
+      hours != null && partial && h('div', { className: 'dx-gpu-note' }, bySandbox
+        ? 'GPU time without a price is only known for your 200 costliest sandboxes. There may be more.'
+        : 'Hours per sandbox are unavailable right now. There may be more.'),
+      gpus && h('div', { className: 'dx-gpu-now' },
+        capped && gpus.cap <= 16 && h(GpuPips, { used: gpus.used, cap: gpus.cap }),
+        h('span', { className: 'tabular-nums whitespace-nowrap' }, capped ? `${gpus.used} of ${gpus.cap} in use` : `${gpus.used} in use`))),
+    data.some(d => d.value > 0) && h('div', { className: 'min-w-0' },
+     h('div', { style: { height: 132 }, role: 'img', 'aria-label': 'GPU-hours per day, last 30 days' },
+      h(ResponsiveContainer, { width: '100%', height: '100%' },
+        h(BarChart, { data, margin: { top: 8, right: 0, left: 0, bottom: 0 } },
+          h(XAxis, { hide: true, dataKey: 'label' }),
+          h(Tooltip, {
+            cursor: { fill: ct.cursor },
+            contentStyle: { background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 },
+            labelStyle: { color: ct.ttLabel },
+            formatter: v => [fmtQty(v) + ' GPU-hours', 'GPU'],
+          }),
+          h(Bar, { dataKey: 'value', fill: '#db2777', maxBarSize: 44, isAnimationActive: false })))),
+     uncounted && h('div', { className: 'dx-gpu-note' }, 'Some days could not be counted and show no bar.')),
   );
 }
 
@@ -6743,7 +6832,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
 // burned what, not just the org total. Runner VMs (the CI runners) are
 // sandboxes billed like any other; the API marks each with its label and
 // repository and totals them all in `runners`, which the title carries.
-function BillingBySandboxTable({ rows, error = '', truncated = false, runners = null }) {
+function BillingBySandboxTable({ rows, error = '', truncated = false, runners = null, showGpu = false }) {
   const [query, setQuery] = useState('');
   const list = useMemo(() => (rows || []).map(r => ({
     sandbox_id: r.sandbox_id,
@@ -6752,6 +6841,8 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
     cpu_hours: r.cpu_hours || 0,
     ram_gb_hours: r.ram_gb_hours || 0,
     disk_gb_hours: r.disk_gb_hours || 0,
+    gpu_hours: gpuHoursOf(r),
+    gpu: gpuHoursOf(r) > 0 ? gpuText(r) || gpuName(r.gpu_model) : '',
     cost_usd: r.cost_usd || 0,
     requests: r.requests || 0,
   })), [rows]);
@@ -6764,8 +6855,8 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
   const { sorted, sort, onSort } = useSorted(filtered, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
   const exportCsv = () => downloadCsv(`sandbox-costs-${csvStamp()}.csv`,
-    ['Sandbox ID', 'Name', 'Runner label', 'Runner repository', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', 'Network requests', 'Cost (USD)'],
-    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.runner?.label || '', r.runner?.repo || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, r.requests, r.cost_usd]));
+    ['Sandbox ID', 'Name', 'Runner label', 'Runner repository', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', ...(showGpu ? ['GPU', 'GPU (GPU-hours)'] : []), 'Network requests', 'Cost (USD)'],
+    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.runner?.label || '', r.runner?.repo || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, ...(showGpu ? [r.gpu, r.gpu_hours] : []), r.requests, r.cost_usd]));
 
   const body = error
     ? h(UiAlert, { variant: 'destructive' }, error)
@@ -6788,9 +6879,11 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
                     h('tr', null,
                       h(SortTh, { sort, onSort, k: 'sandbox_id',   label: 'sandbox' }),
                       h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
+                      showGpu && h(SortTh, { sort, onSort, k: 'gpu', label: 'GPU' }),
                       h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu · core-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'memory · GiB-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'disk_gb_hours', label: 'disk · GiB-h', align: 'right' }),
+                      showGpu && h(SortTh, { sort, onSort, k: 'gpu_hours', label: 'GPU · h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
                     ),
@@ -6805,9 +6898,11 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
                             ? h('span', { className: 'inline-flex items-center gap-1.5', title: 'Runner VM · ' + r.runner.label + ' · ' + r.runner.repo },
                                 h('span', { className: 'text-zinc-500' }, Ico.github()), r.runner.repo)
                             : r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
+                        showGpu && h('td', null, h(GpuCell, { text: r.gpu })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.disk_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+                        showGpu && h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.gpu ? r.gpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 }) : '—'),
                         h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'network requests' }, r.requests.toLocaleString()),
                         h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
                       ),
@@ -6846,6 +6941,7 @@ const USAGE_RESOURCES = [
   { match: k => k === 'sandbox.uptime/ram_mb',  label: 'Memory',            unit: 'GiB-hours',  qty: u => u * 10 / 1024 / 3600 },
   // Before the generic '/storage' line: snapshot rows are storage rows too.
   { match: k => k === 'sandbox.snapshot/storage', label: 'Snapshots',       unit: 'GiB-hours',  qty: u => u / 3600 },
+  { match: k => k === 'sandbox.uptime/gpu',     label: 'GPU compute',       unit: 'GPU-hours',  qty: u => u / 3600 },
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k === 'sandbox.egress/egress_bytes', label: 'Network egress', unit: 'GiB',     qty: u => u / 1024 ** 3 },
   { match: k => k === 'sandbox.residential_proxy/residential_bytes', label: 'Residential proxy', unit: 'GiB', qty: u => u / 1024 ** 3 },
@@ -6853,11 +6949,11 @@ const USAGE_RESOURCES = [
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
   // Inference: tokens against a per-1M price (named models), or per token (the GPU box).
-  { match: k => k === 'inference.tokens/input_mtok',        label: 'Inference · input tokens',        unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'Inference · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/output_mtok',       label: 'Inference · output tokens',       unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/input_tokens',      label: 'Inference · input tokens',        unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/output_tokens',     label: 'Inference · output tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_mtok',        label: 'AI Gateway · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'AI Gateway · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_mtok',       label: 'AI Gateway · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_tokens',      label: 'AI Gateway · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_tokens',     label: 'AI Gateway · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
   // Volume lines already carry GiB-hours.
   { match: k => k === 'volume.storage/volume',          label: 'Volumes',          unit: 'GiB-hours', qty: u => u },
   { match: k => k === 'volume.storage/volume_snapshot', label: 'Volume snapshots', unit: 'GiB-hours', qty: u => u },
@@ -6867,6 +6963,8 @@ const usageResourceOf = (k) => USAGE_RESOURCES.find(r => r.match(k)) || {
   label: (() => { const ev = String(k).split('/')[0].split('.').pop() || 'Other'; return ev.charAt(0).toUpperCase() + ev.slice(1).replace(/_/g, ' '); })(),
   unit: '', qty: u => u,
 };
+// GPU-hours of one row of the per-sandbox usage; a server without GPU prices sends only the seconds.
+const gpuHoursOf = (r) => r.gpu_hours ?? (r.gpu_seconds || 0) / 3600;
 const fmtQty = (n) => Number(n).toLocaleString(undefined, { maximumFractionDigits: n < 10 ? 2 : n < 1000 ? 1 : 0 });
 
 // Cost by resource — sortable, searchable. Default sort is cost desc.
@@ -6971,7 +7069,10 @@ const CHARGE_TONE = {
   requires_action:    'border-amber-700 text-amber-400',
   canceled:           'border-zinc-700 text-zinc-500',
 };
-const INVOICE_TYPE_LABEL = { purchase: 'Credit purchase', topup: 'Auto top-up', other: 'Other' };
+// Stripe's stored PDF link goes stale, so every PDF link asks the API, which
+// fetches the current link and redirects to it (GET /v1/billing/invoices/:id/pdf).
+const invoicePdfHref = (id) => API + '/v1/billing/invoices/' + encodeURIComponent(id) + '/pdf';
+const INVOICE_TYPE_LABEL = { purchase: 'Credit purchase', topup: 'Auto top-up', usage: 'Usage statement', other: 'Other' };
 // The statuses GET /v1/billing/invoices?status= accepts, plus "all".
 const INVOICE_STATUS_FILTERS = [['', 'All statuses'], ['paid', 'Paid'], ['open', 'Open'], ['draft', 'Draft'], ['void', 'Void'], ['uncollectible', 'Uncollectible']];
 
@@ -7095,7 +7196,7 @@ function InvoicesPanel({ api, authedAt }) {
                           h('td', { className: 'text-right whitespace-nowrap' },
                             // rel=noopener on both: these are third-party (Stripe) origins.
                             inv.pdf_url && h('a', {
-                              href: inv.pdf_url, target: '_blank', rel: 'noopener noreferrer',
+                              href: invoicePdfHref(inv.id), target: '_blank', rel: 'noopener noreferrer',
                               className: 'text-[12px] text-zinc-400 hover:text-zinc-100 transition-colors',
                             }, 'PDF'),
                             inv.pdf_url && inv.hosted_url && h('span', { className: 'text-zinc-700 mx-2' }, '·'),
@@ -7163,7 +7264,8 @@ function InvoicesPanel({ api, authedAt }) {
                         h('td', { className: 'text-right whitespace-nowrap' },
                           ch.invoice_pdf_url || ch.invoice_hosted_url
                             ? h('a', {
-                                href: ch.invoice_pdf_url || ch.invoice_hosted_url, target: '_blank', rel: 'noopener noreferrer',
+                                href: ch.invoice_id ? invoicePdfHref(ch.invoice_id) : (ch.invoice_pdf_url || ch.invoice_hosted_url),
+                                target: '_blank', rel: 'noopener noreferrer',
                                 className: 'text-[12px] text-zinc-400 hover:text-zinc-100 transition-colors',
                               }, ch.invoice_number || 'invoice')
                             : h('span', { className: 'text-zinc-700 text-[12px]' }, '—'),
@@ -7190,6 +7292,7 @@ const WEBHOOK_EVENT_GROUPS = [
   { group: 'Snapshot', events: ['snapshot.created', 'snapshot.removed'] },
   { group: 'Template', events: ['template.state_updated'] },
   { group: 'Org', events: ['org.usage_alert', 'org.usage_limit_reached'] },
+  { group: 'App', events: ['app.deploy_succeeded', 'app.deploy_failed', 'app.alert_fired', 'app.alert_resolved'] },
 ];
 const ALL_WEBHOOK_EVENTS = WEBHOOK_EVENT_GROUPS.flatMap(g => g.events);
 
@@ -9080,9 +9183,10 @@ const TAB_META = {
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   workers:      ['Workers',      'Folders a cell boots from: an active version and the cells running it.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
-  inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
+  inference:    ['AI Gateway',   'Open models over an OpenAI-compatible API, zero data retention.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
+  agents:       ['Agents',       'The AI keys your sandboxes use, grouped into profiles.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
   organization: ['Organization', 'Settings for this organization.'],
   members:      ['Members',      'People with access to this organization.'],
@@ -9097,13 +9201,13 @@ const TAB_META = {
 // the button.
 const TAB_DOCS = {
   sandboxes: '/docs/sandboxes', templates: '/docs/templates', volumes: '/docs/volumes', browsers: '/docs/browsers',
-  apps: '/docs/cli#deploy-apps',
+  apps: '/docs',
   inference: '/docs/inference', apikeys: '/docs/api-keys', secrets: '/docs/secrets', webhooks: '/docs/webhooks',
   audit: '/docs/audit', billing: '/docs/billing', limits: '/docs/billing#set-spend-limits', referrals: '/docs/referrals',
 };
 const docsFor = (tab) => TAB_DOCS[tab] || '/docs';
 // Tabs that read as a document rather than a list: their body sits in one centred column.
-const CENTERED_TABS = new Set(['account', 'billing', 'invoices', 'limits', 'audit', 'inference', 'secrets', 'apikeys', 'webhooks', 'organization', 'members', 'referrals']);
+const CENTERED_TABS = new Set(['account', 'billing', 'invoices', 'limits', 'audit', 'inference', 'agents', 'secrets', 'apikeys', 'webhooks', 'organization', 'members', 'referrals']);
 // Tabs whose toolbar row shows the description inline.
 
 // ── pending-purchase watcher (post-Stripe-checkout processing UX) ──
@@ -9420,12 +9524,14 @@ function App() {
     // relays them to the control plane.
     const q = new URLSearchParams(location.search);
     if (q.get('state') && (q.get('installation_id') || q.get('setup_action'))) return 'runners';
-    return ['login', 'signup', 'forgot'].includes(h) ? 'sandboxes' : (h || 'sandboxes');
+    // The tab is the hash's first part: #apps/<id>/logs is a page inside Apps (lib/apps.ts).
+    return ['login', 'signup', 'forgot'].includes(h) ? 'sandboxes' : (hashTab(h) || 'sandboxes');
   });
   const [authedAt, setAuthedAt] = useState(0);
   const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
   const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
   const [cmdOpen, setCmdOpen] = useState(false);  // ⌘K command menu
+  const [guideSummon, setGuideSummon] = useState(0);   // ⌘K → "Set up with your agent" reopens the guide (agent-guide.tsx)
   useCommandShortcut(setCmdOpen);
   const [railExpanded, toggleRail] = useRailExpanded();
   const devNonce = useDevToolsNonce();   // local dev tools: a settings change remounts the page body so it refetches
@@ -9495,12 +9601,13 @@ function App() {
     const onHash = () => {
       const h = location.hash.replace('#', '');
       if (['login', 'signup', 'forgot'].includes(h)) return;
-      setTab(h || 'sandboxes');
+      setTab(hashTab(h) || 'sandboxes');
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
-  useEffect(() => { if (sessionAuthed) location.hash = tab; }, [tab, sessionAuthed]);
+  // Only when the tab differs: a page inside the tab (#apps/<id>) keeps its own address.
+  useEffect(() => { if (sessionAuthed && hashTab(location.hash) !== tab) location.hash = tab; }, [tab, sessionAuthed]);
 
   const logout = async () => {
     try {
@@ -9726,7 +9833,9 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, me, ui: { Modal, Drawer, Ico, confirm, toast, fmtDate, SearchInput, Segmented } });
+      body = h(AppsTab, { api, telemetry: !!me.features.appsTelemetry, previews: !!me.features.appPreviews, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
+        orgSlug: me.orgs?.find((o) => o.id === me.activeOrgId)?.slug, orgCount: me.orgs?.length, apiUrl: apiUrlForHost(window.location.hostname) }) });
+      body = h(OfOrg, { org: me.activeOrgId }, body);
     }
   }
   else if (tab === 'workers') {
@@ -9789,6 +9898,17 @@ function App() {
   // the deployment state it is. Reads are open to members; every mutation is
   // owner/admin, and the panel hides what would 403 rather than faking it.
   else if (tab === 'secrets')   body = h(Secrets,  { api, me, authedAt });
+  else if (tab === 'agents')    {
+    // Granted per org, with the same pre-probe `!me` guard as #workers. Off, the page does not exist.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.agentProfilesEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = null;
+    } else {
+      body = h(AgentsTab, { api, me, authedAt, ui: { confirm, toast } });
+    }
+  }
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
   // `platformAdmin` is the PLATFORM role (me.role), not the org role — the plan
@@ -9800,15 +9920,19 @@ function App() {
   else if (tab === 'referrals') body = h(ReferralsTab, { key: me?.user?.id || 'referrals', api, me, toast, ui: { Stat: BillingStat, Badge, CopyButton, EmptyState, EaArt, InlineError } });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  const goTab = (k) => { setTab(k); setNavOpen(false); };
+  // Picking the open tab again goes back to its first page (#apps/<id> → #apps).
+  const goTab = (k) => { if (k === tab && location.hash !== '#' + k) location.hash = k; setTab(k); setNavOpen(false); };
   // ⌘K: every place the rail and the account menu can take you, plus the few actions that live there.
   const commands = [
     ...navGroups(me).flatMap(([, items]) => items).map(([k, label, icon]) =>
-      ({ id: 'nav-' + k, group: 'Go to', label, icon: Ico[icon]?.(), run: () => goTab(k) })),
+      ({ id: 'nav-' + k, group: 'Go to', label, keywords: k, icon: Ico[icon]?.(), run: () => goTab(k) })),
     // Account is already a rail item; Referrals lives only in the account menu.
     { id: 'nav-referrals', group: 'Go to', label: 'Referrals', icon: Ico.gift?.(), run: () => goTab('referrals') },
+    { id: 'nav-account', group: 'Go to', label: 'Account', icon: Ico.user?.(), run: () => goTab('account') },
     { id: 'act-theme', group: 'Actions', label: resolvedTheme === 'light' ? 'Switch to dark theme' : 'Switch to light theme',
       keywords: 'theme appearance dark light', run: () => setTheme(resolvedTheme === 'light' ? 'dark' : 'light') },
+    { id: 'act-guide', group: 'Actions', label: 'Set up with your agent', icon: Ico.copy?.(),
+      keywords: 'getting started guide onboarding prompt agent claude codex cursor new', run: () => setGuideSummon(n => n + 1) },
     { id: 'act-docs', group: 'Actions', label: 'Open docs', icon: Ico.book?.(), keywords: 'documentation help api',
       run: () => window.open('/docs', '_blank', 'noopener') },
     { id: 'act-logout', group: 'Actions', label: 'Sign out', icon: Ico.logout?.(), keywords: 'log out', run: logout },
@@ -9839,6 +9963,7 @@ function App() {
     h(ToastHost, null),
     h(ConfirmHost, null),
     h(CommandMenu, { open: cmdOpen, onOpenChange: setCmdOpen, commands }),
+    h(AgentGuide, { api, me, summon: guideSummon }),
     h(DevTools, null),
   )), loginEl);
 }

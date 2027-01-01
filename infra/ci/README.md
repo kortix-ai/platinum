@@ -298,8 +298,9 @@ controller-loss fallback.
 
 ## A job its `if` leaves out
 
-Some jobs never run on some events: `api-coverage` (quality.yml) runs nightly, on
-ready pull requests and on demand, never on a push. The controller still posts
+Some jobs never run on some events: `api-coverage` (quality.yml) runs nightly and
+on demand, never on a push or a pull request (a pull request's coverage comment
+comes from tests.yml's `gate`). The controller still posts
 the job's context, and a run that passed with no error but has no result for it
 reports `success`, "skipped: not run for this event" (`contextStatus` in
 `run.ts`). A context with no result because its run broke stays `error`, "Did not

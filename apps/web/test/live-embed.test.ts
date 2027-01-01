@@ -33,14 +33,32 @@ test('/live may be framed by any site; every other path still may not', async ()
 
 test('the dashboard and the live page share one viewer: no second socket loop, no second input mapping', () => {
   const read = (p: string) => readFileSync(join(import.meta.dirname, '..', p), 'utf8');
-  const tab = read('app/dashboard/BrowsersTab.tsx'), page = read('app/live/live-page.tsx');
-  for (const src of [tab, page]) {
-    assert.match(src, /useLiveView\(/);
+  const tab = read('app/dashboard/BrowsersTab.tsx'), view = read('app/dashboard/BrowserView.tsx'), parts = read('app/dashboard/browser-parts.tsx');
+  const page = read('app/live/live-page.tsx'), prime = read('app/dashboard/live-prime.ts');
+  for (const src of [tab, view, parts, page]) {
     assert.doesNotMatch(src, /new WebSocket\(/);
     assert.doesNotMatch(src, /Page\.startScreencast|windowsVirtualKeyCode/);
   }
-  // The dashboard asks for a control live link, never the browser's CDP URL, for its viewer.
-  assert.match(tab, /\/live-url`, \{ mode: 'control'/);
+  // One hook opens the dashboard's viewer (the panel and the full-size view both call it); the page has its own call.
+  for (const src of [parts, page]) assert.match(src, /useLiveView\(/);
+  for (const src of [tab, view]) { assert.doesNotMatch(src, /useLiveView\(/); assert.match(src, /useBrowserLive\(/); }
+  // The dashboard asks for a drive live link, never the browser's CDP URL, for its viewer: the tab strip and
+  // the address bar go on it. No control link stands in (it refuses every one of them), and no owner's CDP URL:
+  // an API that refuses the drive mode is the view's error, in words (DRIVE_REFUSED).
+  assert.match(parts, /\/live-url`, DRIVE_LINK, \{ quiet: true \}/);
+  assert.match(prime, /export const DRIVE_LINK = \{ mode: 'drive', ttl_seconds: 900 \} as const;/);
+  // The link asked for as the page loads (live-prime.ts) is the same drive link, held in memory only.
+  assert.match(prime, /\/live-url`, \{ method: 'POST', body: DRIVE_LINK \}/);
+  assert.doesNotMatch(prime, /localStorage|sessionStorage|console\.|mode: 'control'/);
+  assert.match(parts, /mint: \(\) => mintDrive\(api, browser\.id, \{ screen: !!opts\.screen && !!browser\.headful \}\)/);
+  // A headful browser's full-size view also mints a view link, for its display stream's pixels only (a drive
+  // link has none: apps/api live.ts screenFor); its CDP URL is never used.
+  assert.match(parts, /\/live-url`, \{ mode: 'view', ttl_seconds: 900 \}, \{ quiet: true \}\)\)\.screen_url \?\? null/);
+  assert.match(parts, /if \(e\?\.status === 400\) throw new Error\(`\$\{DRIVE_REFUSED\}: \$\{errText\(e\)\}`\)/);
+  for (const src of [tab, view, parts]) {
+    assert.doesNotMatch(src, /mode: 'control'/);
+    assert.doesNotMatch(src, /ownerMint|\/cdp-url`, \{ ttl_seconds/);
+  }
   // The page connects only to what linkFromFragment accepted, and never stores or logs the link.
   assert.match(page, /linkFromFragment\(window\.location\.hash/);
   assert.doesNotMatch(page, /localStorage|sessionStorage|console\./);

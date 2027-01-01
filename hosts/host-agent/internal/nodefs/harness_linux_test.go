@@ -151,6 +151,9 @@ func (l *link) dial(ctx context.Context) (net.Conn, error) {
 	l.srv, l.cli, l.dialed = sfd, cfd, true
 	l.dials.Add(1) // after the fds: a kill that saw this dial cuts this connection
 	l.mu.Unlock()
+	if dialWrap != nil {
+		cli = dialWrap(cli)
+	}
 	go func() {
 		s, err := l.hub.ServeConn(context.Background(), srv, l.peer)
 		if err == nil {
@@ -285,6 +288,8 @@ func pair(t testing.TB, opts Options) (root string, a, b *guest) {
 func TestGuestRelayCopyIsCurrent(t *testing.T) {
 	for _, c := range []struct{ ours, theirs string }{
 		{"internal/nodefsrelay/relay_linux.go", "../../../invm-agent/internal/nodefsrelay/relay_linux.go"},
+		{"internal/nodefsrelay/lease_linux.go", "../../../invm-agent/internal/nodefsrelay/lease_linux.go"},
+		{"internal/nodefsrelay/writebehind_linux.go", "../../../invm-agent/internal/nodefsrelay/writebehind_linux.go"},
 		{"nodefswire/wire.go", "../../../invm-agent/internal/nodefswire/wire.go"},
 	} {
 		ours, err := os.ReadFile(c.ours)
@@ -317,6 +322,13 @@ func TestGuestRelayCopyIsCurrent(t *testing.T) {
 
 func openFd(p string, flags int, perm uint32) (int, error) {
 	return unix.Open(p, flags|unix.O_CLOEXEC, perm)
+}
+
+// openFile is os.OpenFile without that: Go does not poll a file it did not
+// open itself, if reads of it block.
+func openFile(t *testing.T, p string, flags int) *os.File {
+	t.Helper()
+	return os.NewFile(uintptr(mustOpen(t, p, flags)), p)
 }
 
 func readFile(p string) ([]byte, error) {

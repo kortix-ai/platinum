@@ -127,8 +127,8 @@ func TestVolDaemonNeverStartsBesideALiveOne(t *testing.T) {
 	if err := volLockDaemon(); err != nil {
 		t.Fatalf("after the old daemon exited: %v", err)
 	}
-	b, err := os.ReadFile(volLockPath())
-	if err != nil || strings.TrimSpace(string(b)) != strconv.Itoa(os.Getpid()) {
-		t.Fatalf("lock file names %q (%v), want this process's pid", b, err)
+	pid, start := volLockHolder()
+	if pid != os.Getpid() || start == 0 || start != volStartTime(os.Getpid()) {
+		t.Fatalf("lock holder %d %d does not identify the current daemon", pid, start)
 	}
 }

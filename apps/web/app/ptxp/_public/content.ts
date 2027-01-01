@@ -110,7 +110,7 @@ export const FAQ: { q: string; a: string }[] = [
   },
   {
     q: 'How many boxes can I run?',
-    a: 'ptxp scale N forks main N times, up to 30 and more, all on the same home. Your plan sets the ceiling: 30 boxes of 4 vCPU and 8 GB need tier 2 or above.',
+    a: 'ptxp scale N forks main N times, up to 30 and more, all on the same home. Your plan sets the ceiling: 30 boxes of 4 vCPU and 8 GB need tier 3 or above.',
   },
   {
     q: 'What does it cost?',

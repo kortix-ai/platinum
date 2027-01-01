@@ -24,6 +24,15 @@ test('sealed under the keyring, bound to the org, the source and the endpoint ho
   expect(() => openSourceKeys({ ...row, keysEnc: null })).toThrow();
 });
 
+test('a session token is sealed with the pair and opens with it', () => {
+  const withToken = { ...keys, sessionToken: 'session-token-value' };
+  const env = sealSourceKeys(row.orgId, row.id, row.endpoint, withToken);
+  expect(JSON.stringify(env)).not.toContain('session-token-value');
+  expect(openSourceKeys({ ...row, keysEnc: env })).toEqual(withToken);
+  // a pair sealed before tokens were kept opens without one
+  expect(openSourceKeys({ ...row, keysEnc: sealSourceKeys(row.orgId, row.id, row.endpoint, keys) })).toEqual(keys);
+});
+
 test('the public shape of a source never carries the keys', () => {
   const env = sealSourceKeys(row.orgId, row.id, row.endpoint, keys);
   const s: any = {

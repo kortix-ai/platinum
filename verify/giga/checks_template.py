@@ -33,10 +33,25 @@ def catalogue(ctx):
         raise Fail(f"template {ctx.t.template} state {mine[0].get('state')!r}")
 
 
+# Templates other checks create and then patch or delete while this one runs (template.patch*,
+# from_image_build_boots): booting one races its owner ("sandbox not running"), so they are skipped.
+# Live browser images (live-browser-*, browsers/liveTemplate.ts) are skipped too: a sandbox create from
+# one is refused by design (403 template_reserved, checks_browsers_live_image.py tests that), and each
+# re-bake deletes the previous one, so one listed here can be gone by its create (404 template_not_found,
+# preprod gate fa7ca6741 2026-12-21). The catalogue lists newest first, so they took boot slots too.
+_OTHER_CHECKS_TEMPLATES = ("giga-patch-", "giga-img-", "giga-drv-", "live-browser-")
+
+
+def boot_candidates(rows):
+    """The ready, named templates this check boots (up to 6), without other checks' throwaway ones."""
+    return [t for t in rows if t.get("state") in (None, "ready") and t.get("name")
+            and not t["name"].startswith(_OTHER_CHECKS_TEMPLATES)][:6]
+
+
 @check("template.every_ready_template_boots", "template", cost="heavy", needs=("fleet",))
 def every_ready(ctx):
     """Each ready template in the catalogue (up to 6) creates a sandbox that runs a command."""
-    rows = [t for t in _templates(ctx) if t.get("state") in (None, "ready") and t.get("name")][:6]
+    rows = boot_candidates(_templates(ctx))
     if not rows:
         raise Skip("no ready templates")
     bad = []
@@ -53,6 +68,11 @@ def every_ready(ctx):
                 bad.append(f"{t['name']}: exec {out!r}")
             ctx.delete(sid)
         except Fail as e:
+            # A template only Platinum Browsers may create from (a live browser image, browsers/
+            # liveImage.ts): the sandbox create's 403 template_reserved is the design, not a boot failure.
+            if "template_reserved" in str(e):
+                ctx.note(f"{t['name']} is reserved for Platinum Browsers (403 template_reserved): skipped")
+                continue
             bad.append(f"{t['name']}: {e}")
     if bad:
         raise Fail("; ".join(bad)[:600])

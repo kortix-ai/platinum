@@ -1,7 +1,7 @@
 // volpieces prints, for files of a format 2 block volume commit, the format
 // 2 pieces that hold their bytes, as the shared volumes' adopt call takes
 // them (POST /v1/volumes/{vol}/adopt, hosts/sharedfs/internal/fileapi):
-// one JSON object per file, {"path", "size", "refs", "spans"}. It only
+// one JSON object per file, {"path", "size", "refs", "spans", "blocks"}. It only
 // reads (the commit's image map, index pages and block recipes).
 //
 //	volpieces -org O -volume V -commit C -image-sha S -index-sha S [-size N] PATH...
@@ -46,6 +46,9 @@ type file struct {
 	Mtime int64  `json:"mtime_ms"`
 	Refs  []ref  `json:"refs"`
 	Spans []span `json:"spans"`
+	// per 1 MiB chunk, the image block it is ("" when none): adopt names
+	// such a chunk without reading it
+	Blocks []string `json:"blocks"`
 }
 
 func main() {
@@ -127,6 +130,13 @@ func main() {
 		}
 		for _, s := range fp.Spans {
 			f.Spans = append(f.Spans, span{s.Off, s.Len, s.Ref, s.RefOff})
+		}
+		for _, b := range fp.Blocks {
+			if b.IsZero() {
+				f.Blocks = append(f.Blocks, "")
+			} else {
+				f.Blocks = append(f.Blocks, b.String())
+			}
 		}
 		if err := enc.Encode(f); err != nil {
 			fmt.Fprintln(os.Stderr, err)

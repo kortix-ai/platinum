@@ -1,0 +1,1 @@
+ALTER TABLE "agent_profiles" ADD COLUMN "provider_settings" jsonb DEFAULT '{}'::jsonb NOT NULL;

@@ -65,6 +65,8 @@ export async function gatePreviewRequest<R extends ResumeRoute>(input: GateInput
   if (!autoResumeAllowed(route)) return { ok: false, reason: 'auto-resume-disabled' };
 
   const woke = await input.wake(route);
-  if (woke && woke.state === 'running' && woke.internalIp) return { ok: true, route: woke, justWoke: true };
+  // The control plane's answer has the sandbox's state and address now; what
+  // only the signed hint names (an app's public hostname) stays the request's.
+  if (woke && woke.state === 'running' && woke.internalIp) return { ok: true, route: { ...route, ...woke }, justWoke: true };
   return { ok: false, reason: 'not-running' };
 }

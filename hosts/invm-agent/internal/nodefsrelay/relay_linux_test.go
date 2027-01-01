@@ -32,9 +32,7 @@ func needFuse(t *testing.T) {
 }
 
 const (
-	opLookup  = 1
 	opForget  = 2
-	opGetattr = 3
 	opInit    = 26
 	opBForget = 42
 	inHdrLen  = 40
@@ -346,6 +344,39 @@ func TestRelayCloseUnmounts(t *testing.T) {
 	}
 	if id := connIDOf(mnt); id != 0 {
 		t.Fatalf("%s is still a FUSE mount after Close", mnt)
+	}
+}
+
+// Close comes while the relay reconnects: the connection that is there a moment
+// later must not keep it.
+func TestRelayCloseWhileItReconnects(t *testing.T) {
+	dev, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0) // no mount: root is not needed
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newStub()
+	r := &Relay{target: t.TempDir(), session: 7, dev: dev, done: make(chan struct{}), notes: make(chan []byte, 1), ackKick: make(chan struct{}, 1)}
+	r.leaseInit()
+	r.wb.init()
+	dialing, failed := make(chan struct{}), make(chan struct{})
+	r.opts = Options{HandshakeTimeout: 10 * time.Second, ReconnectWindow: 10 * time.Second, Dial: func(ctx context.Context) (net.Conn, error) {
+		close(dialing)
+		<-failed
+		return s.dial(ctx)
+	}}
+	lost, server := net.Pipe()
+	server.Close()
+	r.wg.Add(1)
+	go r.supervise(lost)
+	<-dialing
+	r.fail(ErrClosed) // Close's first step: it finds no connection to close
+	close(failed)
+	closed := make(chan struct{})
+	go func() { r.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close still waits, though the relay has nothing left to do")
 	}
 }
 

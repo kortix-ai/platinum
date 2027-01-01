@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,6 +46,13 @@ func TestNodefsSmallFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { os.RemoveAll(root) })
+	}
+	if us, _ := strconv.Atoi(os.Getenv("NODEFS_SMALL_RTT_US")); us > 0 {
+		// A transport round trip like a VM's vsock: every message the
+		// guest sends reaches the host us later (in order, without holding
+		// up the sender), so each request that waits for its reply pays it.
+		dialWrap = func(c net.Conn) net.Conn { return newDelayedConn(c, time.Duration(us)*time.Microsecond) }
+		t.Cleanup(func() { dialWrap = nil })
 	}
 	opts := Options{Root: root}
 	var trace *opTrace
@@ -219,6 +228,61 @@ func TestNodefsSmallFiles(t *testing.T) {
 			}
 		}
 	})
+}
+
+// dialWrap, if set, wraps the guest end of every test connection.
+var dialWrap func(net.Conn) net.Conn
+
+// delayedConn delivers each write d after it was made, in order.
+type delayedConn struct {
+	net.Conn
+	d    time.Duration
+	q    chan delayedWrite
+	once sync.Once
+}
+
+type delayedWrite struct {
+	due time.Time
+	b   []byte
+}
+
+func newDelayedConn(c net.Conn, d time.Duration) *delayedConn {
+	dc := &delayedConn{Conn: c, d: d, q: make(chan delayedWrite, 4096)}
+	go func() {
+		for w := range dc.q {
+			for time.Now().Before(w.due) {
+				// spin: sleep's granularity is coarser than d
+			}
+			if _, err := dc.Conn.Write(w.b); err != nil {
+				return
+			}
+		}
+	}()
+	return dc
+}
+
+func (c *delayedConn) Write(b []byte) (n int, err error) {
+	defer func() {
+		if recover() != nil { // written after Close
+			n, err = 0, net.ErrClosed
+		}
+	}()
+	c.q <- delayedWrite{time.Now().Add(c.d), append([]byte(nil), b...)}
+	return len(b), nil
+}
+
+// Close shuts the socket down first: its fd may be blocking, and a read
+// blocked on it would hold up the close.
+func (c *delayedConn) Close() error {
+	c.once.Do(func() {
+		close(c.q)
+		if sc, ok := c.Conn.(syscall.Conn); ok {
+			if raw, err := sc.SyscallConn(); err == nil {
+				raw.Control(func(fd uintptr) { unix.Shutdown(int(fd), unix.SHUT_RDWR) })
+			}
+		}
+	})
+	return c.Conn.Close()
 }
 
 func (c *channel) opsSnapshot() [64]uint64 {

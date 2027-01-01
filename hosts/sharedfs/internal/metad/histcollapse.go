@@ -307,6 +307,16 @@ func (k *keys) logFloorKey() []byte { return cat(k.p, pack("logfloor")) }
 // it may be gone): the subscriber gets a resync, never a silent gap.
 var errLogTrimmed = errors.New("log trimmed past the cursor")
 
+// logTrimmedPast: a reader at cursor, below the log floor fl, missed
+// trimmed entries. Only if the head is past the cursor: a cursor at the head
+// has read every entry there was. A volume idle past the GC horizon has its
+// whole log trimmed and its floor above its head, so a reader at the head is
+// below the floor and still current (answering it errLogTrimmed made a
+// tailer resync to the head, read again and get it again, forever).
+func logTrimmedPast(cursor, head, fl []byte) bool {
+	return bytes.Compare(cursor, fl) < 0 && head != nil && bytes.Compare(cursor, head) < 0
+}
+
 // logFloor: the stamp below which the volume's log was trimmed (nil: never).
 func (v *Volume) logFloor() []byte {
 	r, err := v.srv.kv.Read(func(tx Tx) (any, error) { return must(tx.Get(v.k.logFloorKey())), nil })
@@ -525,6 +535,12 @@ func setGCFloor(kv KV, k *keys, cutoff []byte) error {
 // checkHistFloor: every layer this point-in-time read uses must be read at
 // or above that layer's history floor, or at one of its pins.
 func (c *txc) checkHistFloor() error {
+	return c.checkFloor(false)
+}
+
+// Only reads can use the idle-head exception. Creating a pin below the
+// floor while GC is already running needs the original, stricter check.
+func (c *txc) checkFloor(read bool) error {
 	if c.at == nil {
 		return nil
 	}
@@ -540,7 +556,16 @@ func (c *txc) checkHistFloor() error {
 			continue
 		}
 		fl := must(fs[i])
-		if fl == nil || bytes.Compare(l.at, fl) >= 0 || c.isPin(l.k, l.at) {
+		if fl == nil || bytes.Compare(l.at, fl) >= 0 {
+			continue
+		}
+		// An idle volume's last write can predate the GC horizon. Its current
+		// state still exists. Check the exact head in this read transaction,
+		// on every request, and keep checking ancestor layers independently.
+		if read && i == 0 && bytes.Equal(l.at, must(c.tx.Get(l.k.head()))) {
+			continue
+		}
+		if c.isPin(l.k, l.at) {
 			continue
 		}
 		return fail(wire2.ESTALE, "history before %x was collected (read point %x)", fl, l.at)

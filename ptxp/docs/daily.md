@@ -58,9 +58,11 @@ ptxp share 3000 --stop     # every link to the port stops working
 
 ## Sleep and wake
 
-Your computer sleeps by itself when nothing runs, and the next window wakes
-it. `ptxp stop` puts it to sleep now; `ptxp up` starts it. Sleeping keeps
-everything: home, `/work`, and what you installed.
+Your computer stays on, idle or not, until you run `ptxp stop`: it never
+sleeps by itself. `ptxp up` (or the next window) starts it again. Sleeping
+keeps everything: home, `/work`, and what you installed. Extra machines
+(`ptxp new`, `fork`, `scale`) sleep by themselves after 30 idle minutes, and
+the next window on one wakes it. A spend limit still stops any machine.
 
 `ptxp restart` stops and starts it in one step, also when it does not
 answer: its disk is saved from the host first, then it boots again (running

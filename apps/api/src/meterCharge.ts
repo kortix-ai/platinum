@@ -1,4 +1,4 @@
-// One settled charge of the egress, template build or snapshot meter.
+// One settled charge of the egress, template build or snapshot meter, or of a browser's CAPTCHA solve.
 //
 // Every meter writes the same three things for a settled quantity, inside the
 // transaction that also moves its own cursor (billed_through, settled_bytes):
@@ -25,7 +25,7 @@ import { ledgerDedupReady } from './billingGuard';
 import { recordSettlementRows, type SettlementKind, type SettlementRow } from './billingSettlementShip';
 import { USAGE_DIVISORS } from './usageSource';
 
-type MeterName = 'egress' | 'residential_proxy' | 'template_build' | 'snapshot_storage' | 'worker_storage';
+type MeterName = 'egress' | 'residential_proxy' | 'template_build' | 'snapshot_storage' | 'worker_storage' | 'captcha';
 
 type Charge = {
   /** Deterministic settlement key: the same settled interval always yields the same key. */

@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-volumes",
+  "pr": 4741,
+  "commit": "b817b1bce7b4fe90a48f42130f05a22a8fa16a4f",
+  "claim": "An app serves files from a shared volume it mounts, before and after a redeploy, and a visit that wakes it gets the file as changed while it slept.",
+  "metrics": [
+    {
+      "name": "pages an app served from its shared volume, mounted and then remounted read-only",
+      "unit": "pages",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "apps_volume_pages_served of the check apps.volumes; at main e1b3d04dc the check stopped before the mount, as an app accepted a writable block mount"
+    },
+    {
+      "name": "time of the visit that woke an app with its volume mounted, answered with the file as changed while it slept",
+      "unit": "ms",
+      "after": 3530,
+      "n": 1,
+      "where": "local",
+      "source": "a scripted request to the app's hostname after its VM had stopped; the file was changed through the files API in between"
+    },
+    {
+      "name": "starts queued by the visit that woke that app",
+      "unit": "starts",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "host_commands of the app's VM since just before the visit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.volumes",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.volumes",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at main e1b3d04dc: a writable block mount on an app -> 201, want 400 volume_not_shared"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b817b1bce7b4fe90a48f42130f05a22a8fa16a4f",
+      "result": "pass",
+      "detail": "apps.volumes passed on real VMs on a local stack at this commit: a writable block mount and an exclusive mount were refused, a write to the read/write mount worked, and one to the read-only mount failed as a read-only file system. In a scripted run a write in the VM was read back through the files API, before the app slept and after it woke.",
+      "source": "the command in tests[], and one scripted app that mounts a volume, sleeps and is visited"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the volume scope that running a command in an app now asks for, on a real VM",
+      "why": "the live runs used a key that has the volume scopes; an integration test covers the refusal"
+    },
+    {
+      "what": "converting a volume that an app mounts",
+      "why": "not run on a real host; tests cover the refusal"
+    },
+    {
+      "what": "more than one region",
+      "why": "the local stack has one; the tests only imitate the split database"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The two columns of migration 0273 can stay; apps that mount volumes get releases without them."
+}

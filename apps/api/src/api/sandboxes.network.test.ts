@@ -157,6 +157,18 @@ mock.module('../audit', () => ({
   audit: async (_c: any, action: string) => { audits.push(action); },
 }));
 
+// The residential proxy's switches and payment gate, on, for the browser-sandbox tests below
+// (their own modules are tested in residentialGrants.test.ts and residentialProxy.int.test.ts).
+process.env.IPROYAL_PROXY_USERNAME ??= 'resiuser';
+process.env.IPROYAL_PROXY_PASSWORD ??= 'resipass';
+const actualGrants = await import('../residentialGrants');
+mock.module('../residentialGrants', () => ({
+  ...actualGrants,
+  residentialProxyEnabled: () => true,
+  residentialProxyPaidFor: async () => true,
+  residentialBudgetRefusal: async () => null,
+}));
+
 const { sandboxesRoute } = await import('./sandboxes');
 
 // ── app + fixtures ──────────────────────────────────────────────────────────
@@ -606,4 +618,55 @@ test('blocked: an old host, a timeout and a failure each say what happened', asy
 
   seedSandbox({ deletedAt: new Date() });
   expect((await req('GET', `/${ID}/network/blocked`)).status).toBe(404);
+});
+
+// ── a managed-proxy browser's sandbox ───────────────────────────────────────
+//
+// Its policy is the browser's residential shape (network.ts browserResidential): webOnly, only
+// the platform API host bypassed, the image's resolvers. A POST that re-sends GET's `owned`
+// block, or names its own bypass, keeps that shape; one that drops the managed proxy is a 409.
+
+const BROWSER_ID = 'brw_01KZ00000000000000000000AA';
+const BROWSER_NET = {
+  v: 2, allow: [], deny: [], domains: [], allowDns: ['1.1.1.1/32', '8.8.8.8/32'], rules: [], proxy: true,
+  residential: { country: 'us', bypass: ['api.platinum.dev'], webOnly: true },
+};
+const seedBrowser = () => seedSandbox({ metadata: { browser_id: BROWSER_ID, network: { ...BROWSER_NET, applied_at: '2026-12-03T00:00:00Z' } } });
+
+test('a browser sandbox shows web_only, and re-sending its owned block keeps webOnly, the bypass and the resolvers', async () => {
+  seedBrowser();
+  const got = await jsonOf(await req('GET', `/${ID}/network`));
+  expect(got.residential_proxy).toEqual({ country: 'us', bypass: ['api.platinum.dev'], web_only: true });
+  seedBrowser();
+  const r = await req('POST', `/${ID}/network`, { network: got.owned });
+  expect(r.status).toBe(200);
+  expect(enqueued[0].payload).toMatchObject({ upstream: true, webOnly: true, bypass: ['api.platinum.dev'], allowDns: ['1.1.1.1/32', '8.8.8.8/32'] });
+  expect(metaUpdate()).toBeTruthy();
+  expect((await jsonOf(r)).residential_proxy).toEqual({ country: 'us', bypass: ['api.platinum.dev'], web_only: true });
+  // A bypass of the caller's own is not kept: the browser's traffic goes through the exit.
+  seedBrowser(); enqueued = [];
+  const own = await req('POST', `/${ID}/network`, { network: { residential_proxy: { country: 'de', bypass: ['github.com'] } } });
+  expect(own.status).toBe(200);
+  expect(enqueued[0].payload).toMatchObject({ webOnly: true, bypass: ['api.platinum.dev'], residential: { country: 'de' } });
+});
+
+test('a browser sandbox refuses a policy that drops its managed proxy, or adds an address allow, before any push', async () => {
+  seedBrowser();
+  const off = await req('POST', `/${ID}/network`, { network: { deny_out: ['198.51.100.0/24'] } });
+  expect(off.status).toBe(409);
+  expect((await jsonOf(off)).code).toBe('browser_managed_proxy');
+  seedBrowser();
+  const allow = await req('POST', `/${ID}/network`, { network: { residential_proxy: true, allow_out: ['203.0.113.0/24'] } });
+  expect(allow.status).toBe(400);
+  expect((await jsonOf(allow)).code).toBe('network_policy_invalid');
+  expect(enqueued).toEqual([]);
+  expect(metaUpdate()).toBeUndefined();
+});
+
+test('a sandbox that is no browser\'s keeps the plain residential shape: no webOnly, the default bypass', async () => {
+  seedSandbox({ metadata: { network: { ...CARRYING, applied_at: '2026-07-01T00:00:00Z' } } });
+  const r = await req('POST', `/${ID}/network`, { network: { residential_proxy: { country: 'us' } } });
+  expect(r.status).toBe(200);
+  expect('webOnly' in enqueued[0].payload).toBe(false);
+  expect(enqueued[0].payload.bypass).toContain('github.com');
 });

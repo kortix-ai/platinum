@@ -518,6 +518,15 @@ describe('process.stream', () => {
     expect(calls).toHaveLength(2);   // no third attempt
   });
 
+  test('a 501 is an answer too: this runtime has no processes, so it throws at once with that error', async () => {
+    const { sbx, calls } = sandbox(() => json(501, { error: "runtime 'cell' has no processes", code: 'runtime_capability_unsupported' }));
+    let err: unknown;
+    try { await collect(new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).stream({ maxReconnects: 5, reconnectDelayMs: 1 })); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect([(err as PlatinumError).status, (err as PlatinumError).code]).toEqual([501, 'runtime_capability_unsupported']);
+    expect(calls).toHaveLength(1);
+  });
+
   test('a 5xx on resume IS a blip — it is retried', async () => {
     const { sbx, calls } = sandbox(() => {
       if (calls.length === 1) return sse();

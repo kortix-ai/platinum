@@ -2,8 +2,15 @@
 // gets, and what a minute of it costs. Pure: no config, no DB; prices are
 // passed in.
 //
-// A label is <prefix>-<N>vcpu-ubuntu-<release>[-arm], e.g.
+// A label is <prefix>-<N>vcpu-ubuntu-<release>[-arm][-priority], e.g.
 // platinum-4vcpu-ubuntu-2404 or platinum-8vcpu-ubuntu-2204-arm.
+//
+// `-priority` asks for the same machine from a pool of its own that the org's
+// spawns serve before any other (vm.ts planSpawns): for the few short jobs a
+// release waits on (deploy, smoke, promotion, host roll), which otherwise
+// queue behind every CI job of the same label. GitHub hands a new runner any
+// queued job its labels match, so only a label of their own lets the
+// controller start a machine for those jobs and no other.
 
 import {
   meterCpuMicros, meterCpuSecs, meterRamGibSecs, meterRamMicros, meterStorageGibSecs, meterStorageMicros, type SamplePrices,
@@ -82,9 +89,9 @@ export function billingNote(diskBilled: boolean): string {
     'The GitHub-hosted price is the published list price per job minute, for comparison.';
 }
 
-export type Label = { label: string; vcpu: Vcpu; image: string; os: string; arch: Arch; size: Size };
+export type Label = { label: string; vcpu: Vcpu; image: string; os: string; arch: Arch; size: Size; priority: boolean };
 
-const LABEL_RE = new RegExp(`^(${PREFIXES.join('|')})-(\\d+)vcpu-ubuntu-(\\d{4})(-arm)?$`);
+const LABEL_RE = new RegExp(`^(${PREFIXES.join('|')})-(\\d+)vcpu-ubuntu-(\\d{4})(-arm)?(-priority)?$`);
 
 /** The machine a `runs-on` label asks for, or null when it is not one of ours. */
 export function parseLabel(label: string): Label | null {
@@ -94,7 +101,7 @@ export function parseLabel(label: string): Label | null {
   const image = m[3]! + (m[4] ?? '');
   const img = IMAGES[image];
   if (!VCPUS.includes(vcpu) || !img) return null;
-  return { label, vcpu, image, os: img.os, arch: img.arch, size: sizeFor(vcpu) };
+  return { label, vcpu, image, os: img.os, arch: img.arch, size: sizeFor(vcpu), priority: m[5] === '-priority' };
 }
 
 /** The labels advertised, in the canonical spelling: x64 first, newest release first, then by size. */

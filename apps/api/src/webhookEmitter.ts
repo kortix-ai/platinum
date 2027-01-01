@@ -1,25 +1,26 @@
 // HMAC-signed webhook deliveries for cluster events.
 //
-// Two pieces:
+// Three pieces:
 //   1. fireWebhook() — called from lifecycle paths. Writes a 'pending' row to
 //      webhook_deliveries, attempts POST, updates the row with the result.
 //      Out-of-band so it never blocks the caller.
 //   2. startWebhookRetryLoop() — every RETRY_TICK_MS, scans webhook_deliveries
 //      for failed-but-eligible rows and retries them with exponential backoff.
 //      After MAX_ATTEMPTS, marks dead_letter so the panel shows it.
+//   3. startWebhookRetention() — deletes deliveries older than
+//      DELIVERY_RETENTION_DAYS that no attempt can still touch.
 //
-// History persists in the table forever (caller deletes when needed); the
-// dashboard renders deliveries.
+// The dashboard renders deliveries, so it shows that many days of history.
 
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { webhooks, webhookDeliveries } from './db/schema';
 import { sql, inArray } from 'drizzle-orm';
-import { createHmac } from 'node:crypto';
-import { ulid } from 'ulid';
+import { createHash, createHmac } from 'node:crypto';
+import { encodeTime, ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
 import { recordDeliveryOutcome } from './webhookDeliveryState';
-import { embeddedV4, isBlockedIp, v4Int, v6Hextets } from './net/publicEgress';
+import { canonicalIp, firstBytes, isBlockedIp } from './net/publicEgress';
 
 // Resolve a webhook row's HMAC signing secret: prefer the encrypted column
 // (AES-256-GCM at rest), fall back to the legacy plaintext `secret` for rows
@@ -58,8 +59,23 @@ export const WEBHOOK_EVENTS = [
   // Auto top-up stopped charging the saved card (decline, authentication, or the
   // daily limit). Sent once per pause, deduped in billing_notifications.
   'billing.auto_topup_paused',
+  // A browser's CAPTCHA agent (browsers/captcha.ts): one found on a page, passed (by waiting, free;
+  // or by a solve, billed), not passed (free), a solve/spend cap reached, or the browser moved to
+  // another exit (or kept its own) because a site kept challenging it.
+  'browser.captcha_detected', 'browser.captcha_solved', 'browser.captcha_failed', 'browser.captcha_limit_reached',
+  'browser.captcha_exit_moved',
+  // An auto browser (browsers/auto.ts) changed egress because a site blocked it: moved to the
+  // residential exit, or put one host back on the datacenter address.
+  'browser.egress_changed',
+  // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
+  // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
+  'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
+  // A deploy of an app went live, or failed (apps/deployWebhooks.ts).
+  'app.deploy_succeeded', 'app.deploy_failed',
+  // An app is in trouble, or out of it again (apps/alertNotify.ts).
+  'app.alert_fired', 'app.alert_resolved',
 ] as const;
-type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
+export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 // One delivery's whole deadline: DNS, connect, request and the reply sample.
@@ -87,21 +103,7 @@ function sample(s: string, max = 500): string {
 
 // The address ranges live in net/publicEgress.ts, shared with every other
 // customer-named endpoint (a connected bucket's).
-export { isBlockedIp };
-
-// One spelling per address, so a resolved `::ffff:51.158.1.2` and a stored
-// `51.158.1.2` compare equal. null for anything that is not an IP literal.
-export function canonicalIp(ip: string): string | null {
-  const s = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  const n = v4Int(s);
-  if (n !== null) return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
-  const pct = s.indexOf('%');
-  const hx = v6Hextets(pct >= 0 ? s.slice(0, pct) : s);
-  if (!hx) return null;
-  const v4 = embeddedV4(hx);
-  if (v4 && !(hx[0] === 0x2002)) return v4;   // mapped / translated / compat / NAT64 name the v4 itself
-  return hx.map((h) => h.toString(16)).join(':');
-}
+export { canonicalIp, isBlockedIp };
 
 // THE PLATFORM'S OWN HOSTS. A host's edge on :80 trusts the control plane as
 // its one peer (EDGE_PEER_GATE), and its vsock-rpc proxy on :18048 answers the
@@ -200,31 +202,11 @@ const RESPONSE_READ_MAX_BYTES = 4096;
 export const COMPRESSED_BODY_NOTE = '[compressed response body]';
 
 async function readResponseSample(res: Response): Promise<string> {
-  const body = res.body;
-  if (!body) return '';
-  const reader = body.getReader();
   // Fetched with decompress: false and accept-encoding: identity, so an encoded
   // body is a receiver that ignored that: its bytes are not text, say so instead.
   const enc = (res.headers.get('content-encoding') ?? '').trim().toLowerCase();
-  if (enc && enc !== 'identity') { reader.cancel().catch(() => {}); return COMPRESSED_BODY_NOTE; }
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (total < RESPONSE_READ_MAX_BYTES) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value?.byteLength) continue;
-      const take = Math.min(value.byteLength, RESPONSE_READ_MAX_BYTES - total);
-      chunks.push(take === value.byteLength ? value : value.subarray(0, take));
-      total += take;
-    }
-  } catch { /* reset or timed out mid-body: keep what arrived */ }
-  // Stop pulling: the rest is never read, and cancelling closes the connection.
-  reader.cancel().catch(() => {});
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const ch of chunks) { out.set(ch, off); off += ch.byteLength; }
-  return new TextDecoder().decode(out);
+  if (res.body && enc && enc !== 'identity') { res.body.cancel().catch(() => {}); return COMPRESSED_BODY_NOTE; }
+  return new TextDecoder().decode(await firstBytes(res, RESPONSE_READ_MAX_BYTES));
 }
 
 // `p`, or an AbortError the moment `signal` aborts, whichever is first. The DNS
@@ -326,16 +308,20 @@ export const __deliverForTests = deliver;
 // coherence mechanism. Empty results are cached too — that is the common case.
 const SUBS_TTL_MS = 10_000;
 const subsCache = new Map<string, { rows: any[]; expires: number }>();
-export function invalidateWebhookSubs(orgId: string): void { subsCache.delete(orgId); }
+let subsEvictions = 0;
+export function invalidateWebhookSubs(orgId: string): void { subsEvictions++; subsCache.delete(orgId); }
 export function __resetWebhookSubsCacheForTests(): void { subsCache.clear(); }
 export async function enabledSubscriptions(orgId: string): Promise<any[]> {
   const now = Date.now();
   const hit = subsCache.get(orgId);
   if (hit && hit.expires > now) return hit.rows;
+  const evictions = subsEvictions;
   const rows = await db.execute(sql`
     SELECT id, org_id, url, secret, secret_enc, events FROM ${webhooks}
      WHERE org_id = ${orgId} AND enabled = true
   `) as any;
+  // Read before a write that evicted meanwhile: kept, it would hide that write for the whole TTL.
+  if (evictions !== subsEvictions) return rows;
   subsCache.set(orgId, { rows, expires: now + SUBS_TTL_MS });
   if (subsCache.size > 10_000) {
     for (const [k, v] of subsCache) { if (v.expires < now) subsCache.delete(k); if (subsCache.size < 5_000) break; }
@@ -389,6 +375,11 @@ function deliveryBody(deliveryId: string, event: string, orgId: string, payload:
   return JSON.stringify({ event, org_id: orgId, ts: new Date().toISOString(), delivery_id: deliveryId, data: payload });
 }
 
+/** Write down one delivery as pending. False when one with this id is there already. */
+const openDelivery = async (id: string, sub: any, orgId: string, event: string, payload: Record<string, unknown>): Promise<boolean> =>
+  (await dbGlobal.insert(webhookDeliveries).values({ id, webhookId: sub.id, orgId, event, payload, status: 'pending', attempt: 0 })
+    .onConflictDoNothing({ target: webhookDeliveries.id }).returning({ id: webhookDeliveries.id })).length > 0;
+
 // Insert one 'pending' delivery row, POST it, and record the outcome. Shared by
 // fireWebhook's fan-out and the "send test" endpoint. Returns the delivery id
 // (or null if the row couldn't be inserted, e.g. the hook was just deleted).
@@ -396,13 +387,34 @@ export async function deliverToHook(
   sub: any, orgId: string, event: string, payload: Record<string, unknown>,
 ): Promise<string | null> {
   const dlvId = `whd_${ulid()}`;
+  try { await openDelivery(dlvId, sub, orgId, event, payload); } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
+  await firstAttempt(dlvId, sub, orgId, event, payload);
+  return dlvId;
+}
+
+/** The webhooks of the org that take `event` now. Throws when that cannot be read. */
+export const subscribersOf = async (orgId: string, event: WebhookEvent): Promise<string[]> =>
+  (await enabledSubscriptions(orgId)).filter((s) => subscribesTo(s, event)).map((s) => s.id);
+
+/**
+ * Hand an event to the webhooks `to`, for a caller that writes down whom it owes
+ * what before it asks. However often it asks with the same `key` and `at`, each
+ * gets one delivery: its id is made of them, and begins with the time as every
+ * delivery's does. When this returns they are written, and the retry loop sees to
+ * them; the first attempts are not waited for. Throws when one could not be
+ * written: ask again. Returns those that have it: not one switched off since.
+ */
+export async function deliverOnce(to: string[], orgId: string, event: WebhookEvent, payload: Record<string, unknown>, key: string, at: Date): Promise<string[]> {
+  const subs = (await enabledSubscriptions(orgId)).filter((s) => to.includes(s.id) && subscribesTo(s, event));
+  await Promise.all(subs.map(async (sub) => {
+    const id = `whd_${encodeTime(at.getTime(), 10)}${createHash('sha256').update(`${key}/${sub.id}`).digest('hex').slice(0, 16).toUpperCase()}`;
+    if (await openDelivery(id, sub, orgId, event, payload)) void firstAttempt(id, sub, orgId, event, payload).catch(() => {});
+  }));
+  return subs.map((s) => s.id);
+}
+
+async function firstAttempt(dlvId: string, sub: any, orgId: string, event: string, payload: Record<string, unknown>): Promise<void> {
   const body = deliveryBody(dlvId, event, orgId, payload);
-  try {
-    await dbGlobal.insert(webhookDeliveries).values({
-      id: dlvId, webhookId: sub.id, orgId, event, payload,
-      status: 'pending', attempt: 0,
-    });
-  } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
   const r = await deliver(sub.id, dlvId, sub.url, whSecret(sub), event, body);
   // Fenced on the row still being 'pending': a first fire slower than the
   // orphan re-arm below has been handed to the retry loop, whose outcome wins.
@@ -420,7 +432,56 @@ export async function deliverToHook(
       nextRetryAt: retryAt,
     }).catch(() => {});
   }
-  return dlvId;
+}
+
+// ── retention ───────────────────────────────────────────────────────────────
+
+export const DELIVERY_RETENTION_DAYS = 30;
+export const DELIVERY_PRUNE_BATCH = 1000;
+const DELIVERY_PRUNE_EVERY_MS = 10 * 60_000;
+/** How long one prune keeps taking batches; the next one takes the rest. */
+const DELIVERY_PRUNE_BUDGET_MS = 10_000;
+
+/** Its own timer, so neither a delivery nor the retry loop waits for it. `isLeader` is checked per tick. */
+export function startWebhookRetention(isLeader: () => boolean): void {
+  setInterval(() => {
+    if (!isLeader()) return;
+    pruneWebhookDeliveries().catch((e) => console.warn(`[webhooks] delivery prune: ${(e as Error).message}`));
+  }, DELIVERY_PRUNE_EVERY_MS).unref();
+}
+
+/**
+ * Delete finished deliveries past the retention, in batches of DELIVERY_PRUNE_BATCH, until a
+ * batch comes back short or the budget is spent. Returns how many rows went.
+ *
+ * No index leads with created_at, but every id is 'whd_' + ULID (deliverToHook, the only insert),
+ * so ids sort by time and the primary key reads the old ones. created_at still decides: an id that
+ * sorts early never deletes a recent row.
+ *
+ * Only the terminal states go (webhookDeliveryState.ts). 'pending' and 'failed' rows still have an
+ * attempt coming, and so does a dead letter a user retried, which is 'failed' again. The row lock
+ * re-checks that on the row's latest version, and SKIP LOCKED passes over a row that a manual
+ * retry or another control plane's prune holds.
+ */
+export async function pruneWebhookDeliveries(budgetMs = DELIVERY_PRUNE_BUDGET_MS): Promise<number> {
+  const end = Date.now() + budgetMs;
+  const before = `whd_${encodeTime(Date.now() - DELIVERY_RETENTION_DAYS * 86_400_000, 10)}`;
+  let total = 0;
+  for (;;) {
+    const rows = await dbGlobal.execute(sql`
+      DELETE FROM ${webhookDeliveries} WHERE id = ANY(ARRAY(
+        SELECT id FROM ${webhookDeliveries}
+         WHERE id < ${before}
+           AND created_at < now() - make_interval(days => ${DELIVERY_RETENTION_DAYS})
+           AND status IN ('success', 'dead_letter')
+         ORDER BY id
+         LIMIT ${DELIVERY_PRUNE_BATCH}
+         FOR UPDATE SKIP LOCKED))
+      RETURNING id
+    `) as unknown as unknown[];
+    total += rows.length;
+    if (rows.length < DELIVERY_PRUNE_BATCH || Date.now() >= end) return total;
+  }
 }
 
 let retryStarted = false;
@@ -453,6 +514,18 @@ export const RETRY_CYCLE_MAX = 100;
 export const RETRY_PER_ORG_PER_CYCLE = 5;
 export const RETRY_CONCURRENCY = 16;
 
+// A manual retry (POST /v1/webhooks/:id/deliveries/:did/retry) is a row whose
+// error_message ends with this tag. Only that route appends it, and every
+// outcome of the attempt that claims the row rewrites error_message (null on
+// success), so the tag lasts from the press to that outcome. `attempt = 0` is
+// no marker: a first failure and an orphan re-arm are attempt 0 too.
+export const MANUAL_RETRY_TAG = ' [manual retry]';
+// The claim serves those first, within the org's share and in the cycle's cap.
+// The route sets next_retry_at = now(), the NEWEST due time of its org, so
+// oldest-first alone put a person's retry behind the org's whole automatic
+// backlog, 5 rows per 30 s (951 rows on the release lane, 2026-12-07).
+const MANUAL_FIRST = sql.raw(`(error_message LIKE '%${MANUAL_RETRY_TAG}') IS TRUE DESC`);
+
 type ClaimedDelivery = { id: string; webhook_id: string; org_id: string; event: string; payload: unknown; attempt: number | null; lease: string };
 
 async function retryDueOnce(): Promise<void> {
@@ -474,10 +547,15 @@ async function retryDueOnce(): Promise<void> {
   // outcome. If we crash mid-delivery the lease expires and it retries. Hard cap
   // per cycle so a backlog doesn't pin the DB.
   //
-  // Fair share: the innermost read ranks each org's due rows oldest first and
-  // keeps the first RETRY_PER_ORG_PER_CYCLE; the locking SELECT around it
-  // re-checks that each row is still due and takes the oldest RETRY_CYCLE_MAX
-  // of those. The ranking sits in its own subquery because Postgres refuses
+  // Fair share: the innermost read ranks each org's due rows manual retries
+  // first, then round robin across the org's hooks (every hook's oldest due
+  // row, then every hook's second, ...), and keeps the first
+  // RETRY_PER_ORG_PER_CYCLE. Ranked oldest first across the whole org, one hook
+  // whose endpoint fails every event builds a backlog that takes all of the
+  // org's automatic slots each cycle, and a sibling hook's retries wait until
+  // that backlog drains: about an hour behind 500 due rows at 5 per 30 s cycle.
+  // The locking SELECT around it re-checks that each row is still due and takes
+  // RETRY_CYCLE_MAX of those, manual retries first. The ranking sits in its own subquery because Postgres refuses
   // FOR UPDATE on a query level with a window function; the lock and the due
   // re-check stay on the same level as before, so a row another claimer locked
   // is skipped and one it already leased is no longer due.
@@ -488,14 +566,18 @@ async function retryDueOnce(): Promise<void> {
        SELECT id FROM ${webhookDeliveries}
         WHERE id IN (
                 SELECT ranked.id FROM (
-                  SELECT id, row_number() OVER (PARTITION BY org_id ORDER BY next_retry_at ASC, id ASC) AS org_rank
-                    FROM ${webhookDeliveries}
-                   WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
+                  SELECT id, row_number() OVER (PARTITION BY org_id ORDER BY ${MANUAL_FIRST}, hook_rank ASC, next_retry_at ASC, id ASC) AS org_rank
+                    FROM (
+                      SELECT id, org_id, next_retry_at, error_message,
+                             row_number() OVER (PARTITION BY webhook_id ORDER BY next_retry_at ASC, id ASC) AS hook_rank
+                        FROM ${webhookDeliveries}
+                       WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
+                    ) per_hook
                 ) ranked
                  WHERE ranked.org_rank <= ${sql.raw(String(RETRY_PER_ORG_PER_CYCLE))}
               )
           AND status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
-        ORDER BY next_retry_at ASC
+        ORDER BY ${MANUAL_FIRST}, next_retry_at ASC
         LIMIT ${sql.raw(String(RETRY_CYCLE_MAX))}
         FOR UPDATE SKIP LOCKED
      )

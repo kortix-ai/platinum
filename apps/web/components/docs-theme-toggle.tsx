@@ -7,7 +7,7 @@
 
 import { useEffect, useState } from 'react';
 import { useTheme } from 'next-themes';
-import { Moon, Sun, XLogo } from '@phosphor-icons/react';
+import { Moon, Sun } from '@phosphor-icons/react';
 
 export function DocsThemeToggle() {
   const { resolvedTheme, setTheme } = useTheme();
@@ -36,9 +36,6 @@ export function DocsThemeToggle() {
           </button>
         ))}
       </div>
-      <a className="pt-foot-x" href="https://x.com/platinumdotdev" target="_blank" rel="noreferrer" aria-label="Platinum on X" title="Platinum on X">
-        <XLogo size={16} aria-hidden />
-      </a>
     </div>
   );
 }

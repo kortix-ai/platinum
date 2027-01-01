@@ -77,7 +77,7 @@ func volShareTestEnvDaemon(t *testing.T) (mntRoot string, d *volShareTestDaemon)
 	oldRoot := dataRoot
 	dataRoot = t.TempDir()
 	mntRoot = filepath.Join(dataRoot, "sharedfs")
-	oldGuest, oldReady, oldReport, oldSettle := volShareGuestFn, volShareSharedfsReadyFn, volReportFn, volShareRemountSettle
+	oldGuest, oldReady, oldReport, oldSettle, oldMove := volShareGuestFn, volShareSharedfsReadyFn, volReportFn, volShareRemountSettle, volShareMoveFn
 	volSharesMu.Lock()
 	volShares = map[string]map[string]volShareAtt{}
 	volShareListening = map[string]bool{}
@@ -102,9 +102,10 @@ func volShareTestEnvDaemon(t *testing.T) (mntRoot string, d *volShareTestDaemon)
 		volClientMu.Unlock()
 		volShareLoaded.Store(wasLoaded)
 		dataRoot = oldRoot
-		volShareGuestFn, volShareSharedfsReadyFn, volReportFn, volShareRemountSettle = oldGuest, oldReady, oldReport, oldSettle
+		volShareGuestFn, volShareSharedfsReadyFn, volReportFn, volShareRemountSettle, volShareMoveFn = oldGuest, oldReady, oldReport, oldSettle, oldMove
 	})
 	volShareSharedfsReadyFn = func(context.Context, string) error { return nil }
+	volShareMoveFn = func(context.Context, string, bool) (bool, error) { return false, nil }
 	return mntRoot, d
 }
 
@@ -315,6 +316,38 @@ func TestVolShareAttachAndDetachCommands(t *testing.T) {
 	if !errors.As(err, &ce) || ce.Code != volTemplateLacksShare || !isTemplateVolumeRefusal(map[string]any{"code": ce.Code}) {
 		t.Fatalf("old guest agent: %v", err)
 	}
+	// One that can be moved onto the host's agent is, and then mounts. The
+	// attach (a running sandbox) asks the move not to cut open requests.
+	var movedBusy []bool
+	volShareMoveFn = func(_ context.Context, sid string, refuseIfBusy bool) (bool, error) {
+		movedBusy = append(movedBusy, refuseIfBusy)
+		mu.Lock()
+		oldAgent = false
+		mu.Unlock()
+		return true, nil
+	}
+	if _, err := volCmdShareAttach(context.Background(), json.RawMessage(payload)); err != nil {
+		t.Fatalf("attach after the agent move: %v", err)
+	}
+	if len(movedBusy) != 1 || !movedBusy[0] || len(volSharesOf("sbx_A")) != 1 {
+		t.Fatalf("moves %v, registered %d", movedBusy, len(volSharesOf("sbx_A")))
+	}
+	if c := calls[len(calls)-1]; c.Op != "vol_share_mount" {
+		t.Fatalf("no mount after the move: %+v", c)
+	}
+	volCmdShareDetach(context.Background(), json.RawMessage(`{"sandboxId":"sbx_A","attachmentId":"vm_1"}`))
+	// A busy guest is left for a retry, and nothing stays registered.
+	mu.Lock()
+	oldAgent = true
+	mu.Unlock()
+	volShareMoveFn = func(context.Context, string, bool) (bool, error) { return false, errGuestBusy }
+	if _, err := volCmdShareAttach(context.Background(), json.RawMessage(payload)); !errors.Is(err, errGuestBusy) {
+		t.Fatalf("busy guest: %v", err)
+	}
+	if len(volSharesOf("sbx_A")) != 0 {
+		t.Fatal("a busy attach stayed registered")
+	}
+	volShareMoveFn = func(context.Context, string, bool) (bool, error) { return false, nil }
 	oldAgent = false
 	// A shared volume whose client never mounts on this host fails the attach too.
 	fail = false

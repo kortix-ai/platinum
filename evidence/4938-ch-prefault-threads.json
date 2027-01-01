@@ -1,0 +1,143 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "ch-prefault-threads",
+ "pr": 4938,
+ "commit": "b8f962ed62bdb03cd53ccfe36c8e4b07b435f9af",
+ "claim": "With PT_CH_PREFAULT_THREADS=4 and CH 0014 a restore's background prefault runs on 4 threads: local KVM restore to 'prefault done' p50 929 -> 319 ms, demand faults 5,906 -> 1,929.",
+ "metrics": [
+  {
+   "name": "Local KVM restore to 'prefault done', 4 vCPU/2 GiB guest, 1,109 MiB data, 65,536-page list: 1 thread vs 0014 x4",
+   "unit": "ms p50",
+   "before": 929.2,
+   "after": 318.5,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "local",
+   "source": "sudo env KERNEL=vmlinux-x86_64 (cloud-hypervisor/linux ch-release-v7.2.8-20261125) INITRAMFS=init.cpio HOT=65536 REUSE=1 python3 prefault_ab.py /dev/shm/pfmt 7 base=ch-0001-0013:1 new1=ch-0014:1 new2=ch-0014:2 new4=ch-0014:4 new8=ch-0014:8 on 2026-12-24 01:38Z, nested KVM on an EPYC 8434P PTXP box, restores interleaved; base 923-938, 4 threads 316-331, 2 threads p50 534, 8 threads p50 299"
+  },
+  {
+   "name": "The same, 0001-0013 vs 0014 with no marker file (the setting off): one thread either way",
+   "unit": "ms p50",
+   "before": 929.2,
+   "after": 935.8,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "local",
+   "source": "same run as above: base 923-938, 0014 without the file 922-957; replay p50 197.8 vs 197.3 ms, demand faults p50 5,906 vs 5,929"
+  },
+  {
+   "name": "Local KVM restore to 'prefault done', no wake-up list (sweep only), uncapped: 0001-0013 vs 0014 four threads",
+   "unit": "ms p50",
+   "before": 925.9,
+   "after": 293.7,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "local",
+   "source": "same harness with HOT=0, configs base=ch-0001-0013:1 new1=ch-0014:1 new4=ch-0014:4 (0014 without the file 930.4), 2026-12-24 01:39Z"
+  },
+  {
+   "name": "Demand faults per restore during the prefault (CH's 'prefault done ... served='): one thread vs four",
+   "unit": "pages p50",
+   "before": 5906,
+   "after": 1929,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "local",
+   "source": "same run as the first metric; prefaulted p50 261,815 vs 265,792 of 524,288 pages; skipped as holes 240,183 in every restore at every thread count, in all four runs; exactly one 'prefault done' line in every restore's ch.log"
+  },
+  {
+   "name": "Restore to 'prefault done', CH in a cgroup capped at 4 CPUs (a 4-vCPU scope, no headroom): one thread vs four",
+   "unit": "ms p50",
+   "before": 933.7,
+   "after": 424.1,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "local",
+   "source": "same harness with CPU_MAX='400000 100000' (CH started inside /sys/fs/cgroup/pfmt-cap-*), configs base/new1/new2/new4, 2026-12-24 01:41Z; 2 threads p50 524 (505-541)"
+  },
+  {
+   "name": "The same 4-CPU cap: the cgroup's throttled time up to 'prefault done' (cpu.stat throttled_usec), one thread vs four",
+   "unit": "ms p50",
+   "before": 0,
+   "after": 508,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "local",
+   "source": "same run; 2 threads 0 ms; with an 8-CPU cap (4 vCPU + 4 CPUs of restore headroom, CPU_MAX='800000 100000', 01:42Z) four threads took p50 356 ms (308-425) throttled 0 ms, one thread 979 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/ch/patches/0014-vmm-prefault-on-several-threads.patch",
+   "kind": "unit",
+   "command": "build-patched-ch.sh's fork commit and rust image, patches 0001-0014 applied: docker run --security-opt seccomp=unconfined ... cargo test --locked --release -p vmm --features kvm,io_uring --lib memory_manager::unit_tests (27 passed, 7 new on a real userfaultfd; also 27 natively as uid 1000)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On 0001-0013 the 7 new tests do not compile. Mutations of 0014, each killed: a failed thread not stopping the others, workers skipping the list, other threads' counts dropped, abort ignored, overlapping stripes, holes copied densely, a partial first page rounded up, stripe holes not counted."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/prefault_threads_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go vet ./cmd/host-agent/ && go test -race -count=1 -run PrefaultThreads ./cmd/host-agent/ (7 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With prefaultThreadsPrepare's marker write removed: FAIL TestPrefaultThreadsMarkerWhenAskedAndCHReadsIt 'snap: no marker for a host that asks' and TestPrefaultThreadsFollowsNoSymlink."
+  },
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "shell",
+   "command": "cd infra && bash test/host-install-hardening-carry.test.sh (23 passed)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without PT_CH_PREFAULT_THREADS in host-install.sh's carry list: FAIL 'PT_CH_PREFAULT_THREADS lost on reinstall: HOST<<>>' (22 passed, 1 failed)."
+  },
+  {
+   "id": "verify/giga/checks_browsers_prefault_threads.py::browsers.prefault_threads",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_prefault_threads: 12 pass, the registered check run end to end against a fake control plane and host: on with 4 threads and whole memory passes, off with one thread passes, a CH without 0014 passes, CH threads nobody asked for fail, two 'prefault done' lines fail, corrupt memory fails, no restore and no host access skip",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the check module does not exist. A host that asked for 4 threads whose CH logged no thread count (a CH ignoring the marker) fails: 'the host asked for 4 threads, CH said nothing'."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "b8f962ed62bdb03cd53ccfe36c8e4b07b435f9af",
+   "detail": "CH built by infra/ch/build-patched-ch.sh with its pins from this commit's patches (0001-0014, sha256 d547f9376a7b) and from 0001-0013 (93f18628b419, the fleet's build), restored 98 times (timed) on a local nested KVM with --seccomp true across 4 runs (with and without a wake-up list, uncapped and capped at 4 and 8 CPUs): every restore logged exactly one 'prefault done', no CH error, and skipped the same 240,183 hole pages at every thread count.",
+   "result": "pass",
+   "source": "/var/tmp/pfmt/bench/prefault_ab.py runs A-D (runA.json .. runD.json) and summarize.py on the PTXP box"
+  },
+  {
+   "kind": "ci",
+   "commit": "b8f962ed62bdb03cd53ccfe36c8e4b07b435f9af",
+   "detail": "On this commit: the CH unit tests above, the host-agent PrefaultThreads tests with -race and go vet clean, infra/test ch-patches, ch-supply-pins, deploy-ch and host-install-hardening-carry, verify/giga test_browsers_prefault_threads and test_browsers_holes_native.",
+   "result": "pass",
+   "source": "local runs on the PR head before push"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the effect on Prod us-node1, the OVH host or a Dev host",
+   "why": "it needs a CH roll with 0014 (deploy-hosts ch=patched) and PT_CH_PREFAULT_THREADS in a host's host.env, host changes for the owner; the Prod numbers in the PR body (807 vs 202 ms) are the before"
+  },
+  {
+   "what": "dynamic test browsers.prefault_threads live with the setting on",
+   "why": "the lane's hosts run a CH without 0014 and the setting off, so on the lane the check proves the off path (one thread, one 'prefault done'); the on path is proven by the local KVM runs and the unit tests"
+  },
+  {
+   "what": "the guest's own first command or CDP open during the window with threads on",
+   "why": "in the nested local KVM every guest pass after a restore took ~0.5 s whatever the threads (EPT faults through two hypervisors), so it cannot resolve the guest side; a canary host's cdp_first_open will"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "not run by hand; the gate runs at release on the candidate"
+  }
+ ],
+ "rollback": "Remove PT_CH_PREFAULT_THREADS from /etc/platinum/host.env and restart platinum-host-agent: the next restore removes the marker and CH prefaults on one thread. deploy-hosts ch=prev restores the previous CH; git revert removes the patch, the agent code and the check.",
+ "links": [
+  "infra/ch/patches/0014-vmm-prefault-on-several-threads.patch",
+  "hosts/host-agent/cmd/host-agent/prefault_threads.go",
+  "verify/giga/checks_browsers_prefault_threads.py"
+ ]
+}

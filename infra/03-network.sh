@@ -131,7 +131,16 @@ set -e
 BRIDGE=$BRIDGE
 SUBNET=$SUBNET
 HOST_IP=$HOST_IP
+# The IPv4 default route can come later than network-online.target: a NIC with a static IPv6 address next to
+# DHCPv4 (OVH, 2026-12-07) counts as online before DHCP answers. Without the route there is no uplink, and the
+# NAT rule below became \`oifname "" masquerade\`, a syntax error: the unit failed at every boot and the host
+# had no bridge or NAT. Wait for it, 60 s at most, and refuse loudly rather than write an empty uplink.
+i=0
+while ! ip -4 route show default | grep -q .; do
+  i=\$((i + 1)); [ "\$i" -ge "\${PT_NET_ROUTE_WAIT_S:-60}" ] && break; sleep 1
+done
 EXT_IF=\$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if(\$i=="dev") print \$(i+1)}')
+[ -n "\$EXT_IF" ] || { echo "aec-network-up: no IPv4 uplink (no default route after \${PT_NET_ROUTE_WAIT_S:-60} s); bridge and NAT not set up" >&2; exit 1; }
 ip link show "\$BRIDGE" >/dev/null 2>&1 || { ip link add name "\$BRIDGE" type bridge; ip link set "\$BRIDGE" up; }
 ip addr show dev "\$BRIDGE" | grep -q "\$HOST_IP/16" || ip addr add "\$HOST_IP/16" dev "\$BRIDGE"
 ip link set "\$BRIDGE" up

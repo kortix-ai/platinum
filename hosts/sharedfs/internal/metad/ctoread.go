@@ -79,7 +79,9 @@ func (c *txc) prefetchCTO(r *wire2.Req) {
 	}
 	if r.HC1 != "" {
 		if raw, err := hex.DecodeString(r.HC1); err == nil && len(raw) == 32 {
-			t.issue(c.v.srv.blobKey(raw))
+			for _, k := range c.v.srv.blobKeys(c.v.orgName(), raw) {
+				t.issue(k)
+			}
 		}
 	}
 	c.tx = t

@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-image-spec-room",
+  "pr": 4039,
+  "commit": "5f0bf17c8606dd475b38b43e04b3ac5e88e39e6e",
+  "claim": "Runner image specs ship their shell scripts without comments, so the largest spec (2204-arm) drops from 101,646 to 84,554 bytes, 17,846 under the 100 KiB budget.",
+  "rollback": "Revert this PR: recipe.ts goes back to file() for the shell scripts and the specs return to their old size; the template name hashes the bundle, so each runner image rebuilds once more. Nothing is stored or migrated.",
+  "metrics": [
+    {
+      "name": "runner template spec size, worst image (2204-arm), JSON.stringify(recipe(image).spec).length",
+      "unit": "bytes",
+      "before": 101646,
+      "after": 84554,
+      "n": 3,
+      "where": "local",
+      "source": "a bun script importing recipe.ts that prints, for each of 2204, 2204-arm, 2404, 2404-arm, JSON.stringify(recipe(i).spec).length, 3 runs at 5f0bf17c8 (after) and with recipe.ts and bundle.ts from merge base 96821b5db (before); deterministic, identical each run"
+    },
+    {
+      "name": "runner template spec size, 2404 image (the one giga builds)",
+      "unit": "bytes",
+      "before": 100363,
+      "after": 83267,
+      "n": 3,
+      "where": "local",
+      "source": "same command as the worst-image metric"
+    },
+    {
+      "name": "whole-line comment lines after line 1 across the 10 shipped shell scripts of the 2404 bundle",
+      "unit": "count",
+      "before": 564,
+      "after": 20,
+      "n": 1,
+      "where": "local",
+      "source": "the bundle tar from recipe('2404').spec extracted to a temp root at 5f0bf17c8 and at merge base 96821b5db, then checks_runners.py SCRIPTS_PROBE run on each root with R set to that root (the 20 left are here-document bodies)"
+    },
+    {
+      "name": "shipped /opt/ci/run-job.sh length in the 2404 bundle",
+      "unit": "lines",
+      "before": 394,
+      "after": 226,
+      "n": 1,
+      "where": "local",
+      "source": "line count of each recipe('2404').files body at 5f0bf17c8 and with merge base 96821b5db's recipe.ts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/images/bundle.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/runners/images/bundle.test.ts (8 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With merge base 96821b5db's recipe.ts (scripts bundled by file(), not script()), 2 of 8 fail: 'bash parses every shipped script to the same commands as its source' and the bundle-contents test, each showing 168 extra comment lines in run-job.sh."
+    },
+    {
+      "id": "apps/api/src/runners",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/runners/ (192 pass, 149 skip without a local Postgres, 0 fail; tsc --noEmit clean)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.image_scripts_stripped",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check runners.image_scripts_stripped on this PR head's bench lane (builds runner_image_2404.json's template if the target lacks it)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Its SCRIPTS_PROBE run locally on the 2404 bundle extracted from merge base 96821b5db's recipe printed comments=564, over SHIPPED_COMMENT_MAX 60, so the check fails; on this branch's bundle it printed comments=20 with every script passing bash -n."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "runners.image_scripts_stripped in a runner VM on the rig",
+      "why": "allen-metal and jang were locked by another evidence agent's giga run when this was written, and the check builds a runner image (up to 40 min); the bench lane runs it on this head."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the change only alters the runner image bundle, and the lane runs the giga check on this head."
+    },
+    {
+      "what": "spec size with #4001, #4011, #4013, #4017 and #4022 merged on top",
+      "why": "The PR body's 89,938 bytes came from an unpushed local merge that is not on disk any more, so it is not repeated here as a measurement."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5f0bf17c8606",
+      "result": "pass",
+      "detail": "Quality on this PR's code commit: api-typecheck, api-coverage, route-coverage and edge-typecheck passed.",
+      "source": "gh run view 47337009338 (https://github.com/kortix-ai/platinum/actions/runs/47337009338)"
+    }
+  ],
+  "links": [
+    "apps/api/src/runners/images/bundle.ts",
+    "apps/api/src/runners/images/recipe.ts",
+    "verify/giga/checks_runners.py"
+  ]
+}

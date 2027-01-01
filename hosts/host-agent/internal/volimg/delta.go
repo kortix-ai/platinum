@@ -854,12 +854,14 @@ func (d *deltaRun) keep(path string, e *Entry) {
 }
 
 // delBelow deletes every base path under dir, and dir itself with self.
-// The subtree's pages, from dir's to the one after its last path, are read
-// ahead.
+// The pages the walk reads are read ahead: dir's, then from the one its
+// first descendant sorts into to the one after its last path (the walk
+// skips the pages between, which hold only siblings such as "dir.bak").
 func (d *deltaRun) delBelow(dir string, self bool) error {
 	var plan []int
 	if a, b := d.base.pageOf(dir), d.base.pageOf(dir+"0"); a < b {
-		for pi := a; pi <= b; pi++ {
+		plan = append(plan, a)
+		for pi := d.base.pageOf(dir + "/"); pi <= b; pi++ {
 			plan = append(plan, pi)
 		}
 	}

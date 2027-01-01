@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restore-defer-guest-chores",
+  "pr": 4621,
+  "commit": "3086de764eb0ecf4c75f993b341c92e1af7dbd31",
+  "claim": "With flags.restore_defer_guest_chores a restored sandbox's upkeep starts 1 s after the restore, not beside its first command: Dev node -v 132 to 98 ms p50.",
+  "metrics": [
+    {
+      "name": "node -v on a restored Dev sandbox beside the agent's two chore scripts (before) or alone (after); p90 166 -> 155",
+      "unit": "ms p50",
+      "before": 132,
+      "after": 98,
+      "n_before": 18,
+      "n_after": 18,
+      "where": "dev",
+      "source": "node:22 stateful template, cpu 1, idle host. scratch emul.py on Dev 2026-12-16 15:0xZ (LEAD_S=0) under the Dev burst lock: 3 restores of the pdev-c100next-node22 template, 6 interleaved pairs each; the chore scripts are guestBaselineScript() and pt-tmp-migrate.sh from this tree, sent as two POST /v1/sandboxes/ID/exec, and answered p50 148 ms. With a 70 ms lead (emul1, n=30 per arm) 96 vs 109 ms, within noise"
+    },
+    {
+      "name": "client first command (cmdMs) in a c100 burst, Prod us-east, bench-lab; second burst p50/p95 286/624",
+      "unit": "ms p50",
+      "before": 302,
+      "n": 100,
+      "where": "prod",
+      "source": "bench-lab c100 tti burst c100next-a1 2026-12-16 14:23:42Z on the US runner (tti.bench.ts --iterations 100 --concurrency 100, /root/bin/ptnew.mjs SDK 0.13.7, PT_TTI_SPLIT=1), [tti-split] lines; p95 686; second burst c100next-a2 14:29:5xZ"
+    },
+    {
+      "name": "guest baseline answered, after the restore was done (host clocks), first c100 burst; second burst p50 491 p95 744",
+      "unit": "ms p50",
+      "before": 473,
+      "n": 100,
+      "where": "prod",
+      "source": "us-node1 and the OVH US host journalctl -u platinum-host-agent (read-only, ptxp local exec ssh) for c100next-a1, per sandbox: the 'guest baseline exit=' line time minus its 'restoreClone TOTAL=' line time; p95 804"
+    },
+    {
+      "name": "first exec, control plane time, the half of a burst whose baseline answered first (other half 393)",
+      "unit": "ms p50",
+      "before": 182,
+      "n": 50,
+      "where": "prod",
+      "source": "us-cp journalctl [req] POST /v1/sandboxes/ID/exec ms joined per sandbox to the host lines above (c100next-a1), split at the burst's median baseline answer; c100next-a2 163 vs 400; both halves also track host load"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_chores_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && umask 022 && GOTOOLCHAIN=go1.26.10 go vet ./cmd/host-agent/ && GOTOOLCHAIN=go1.26.10 go test -race -run 'GuestChores|RestoreCloneDefersChores|ExecPriority|CloneHygiene|HolesNative|CaptureFreeze|EveryResume|CpuBurst|CpuHeadroom' -count=3 ./cmd/host-agent/ (7 new tests)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "restoreCloneFrom starting go migrateGuestTmp / go applyGuestBaseline directly again (the pre-change body): FAIL TestRestoreCloneDefersChoresFromThePayload 'restoreCloneFrom must sync the clock, start the keepalive, then the chores with the boot's epoch and img.deferChores'. The independent review's overlay that runs the chores at once failed 3 GuestChores tests."
+    },
+    {
+      "id": "apps/api/src/restoreDeferGuestChores.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/restoreDeferGuestChores.test.ts ./src/restoreHolesNative.test.ts ./src/restoreExecPriority.test.ts (12 pass) and config.policy, config.validate, config.validation-boundary, configWriters.lint, orgLimits.caps, registryProbe, config.reloadOrder (80 pass), bun 1.4.2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the payload line removed from api/sandboxes.ts: (fail) the create sends it on the restore_clone payload, beside holesNative (3 pass, 1 fail)."
+    },
+    {
+      "id": "verify/giga/checks_sandbox_defer_chores.py::sandbox.restore_defers_guest_chores",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_defer_chores: 10 pass, the check run against a fake control plane and host journal: on passes (3 restores), off fails, an early start fails, a late deferred line is waited for, a cold template falls back to browsers, no restore or an unread journal skips, the override is put back",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A host journal with the restore's TOTAL line and no guest-chores line (the setting off, or an agent without guest_chores.go): Fail 'its host-agent logged no guest-chores line'; on main the check module does not exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "3086de764eb0ecf4c75f993b341c92e1af7dbd31",
+      "result": "pass",
+      "detail": "On this commit: the host-agent tests above pass under go1.26.10 with -race (-count=3), go vet and gofmt clean; apps/api 92 tests pass and tsc --noEmit exits 0 (bun 1.4.2); all 184 verify/giga test modules pass, one process per module as tests.yml runs them; independent review PASS after its two should-fix findings (boot epoch guard, the check's wait for a late line) were applied.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit; the tests.yml giga module loop run locally"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a c100 burst's tti with this agent and the setting on",
+      "why": "Dev's hosts run main until this merges (deploy-hosts rolls Dev from main); the Dev burst A/B under the Dev burst lock follows the merge, and Prod needs a host roll plus the flag, both the owner's"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not run by hand; the gate runs at release on the candidate"
+    },
+    {
+      "what": "sandboxes started by a resume (loadAndResume) or a cold boot",
+      "why": "this change covers restore_clone (creates from a stateful template, warm forks) only"
+    }
+  ],
+  "rollback": "flags.restore_defer_guest_chores false (the default) or limits.org_overrides[org].restoreDeferGuestChores false: no restore_clone payload carries deferChores and the agent starts the chores at once, as before; or revert (no migration).",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/guest_chores.go",
+    "hosts/host-agent/cmd/host-agent/snapshot.go",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_sandbox_defer_chores.py"
+  ]
+}

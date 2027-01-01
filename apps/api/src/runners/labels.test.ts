@@ -15,6 +15,17 @@ test('parses the canonical prefix and the legacy one to the same machine', () =>
   expect(a).toMatchObject({ vcpu: 4, image: '2204', os: 'Ubuntu 22.04', arch: 'x64', size: { vcpu: 4, ramMb: 16384, diskGb: 45 } });
   expect({ ...b, label: a.label }).toEqual(a);
   expect(parseLabel('platinum-2vcpu-ubuntu-2404-arm')).toMatchObject({ vcpu: 2, image: '2404-arm', arch: 'arm64' });
+  expect(a.priority).toBe(false);
+});
+
+test('-priority is the same machine from a pool of its own', () => {
+  const plain = parseLabel('platinum-4vcpu-ubuntu-2404')!;
+  const pri = parseLabel('platinum-4vcpu-ubuntu-2404-priority')!;
+  expect(pri).toEqual({ ...plain, label: 'platinum-4vcpu-ubuntu-2404-priority', priority: true });
+  expect(parseLabel('platinum-2vcpu-ubuntu-2204-arm-priority')).toMatchObject({ image: '2204-arm', priority: true });
+  for (const l of ['platinum-4vcpu-ubuntu-2404-priority-arm', 'platinum-4vcpu-ubuntu-2404-prio', 'platinum-4vcpu-ubuntu-2404--priority']) {
+    expect(parseLabel(l)).toBeNull();
+  }
 });
 
 test('anything else is not ours', () => {

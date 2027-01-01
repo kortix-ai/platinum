@@ -4,7 +4,7 @@
 //! agents running) and, within the budget in `~/.config/platinum/ptxp.toml`
 //! `[autopilot]`:
 //!
-//! - stops an extra box (never `main`) idle for `idle_stop_minutes`: no
+//! - stops an extra box (never the primary) idle for `idle_stop_minutes`: no
 //!   session, no terminal attached, no agent, no CPU;
 //! - answers `ptxp scale --for-agent N` (from a box, over the link; or here):
 //!   one box per agent, an idle running extra box first, then a sleeping
@@ -206,7 +206,8 @@ pub struct View {
     pub running: bool,
     /// Can be started (stopped, paused, failed to start).
     pub startable: bool,
-    /// `main`: never stopped or reused by the autopilot.
+    /// The primary (`main`, or the recorded one): never stopped or reused by
+    /// the autopilot; it stays on until `ptxp stop`.
     pub primary: bool,
     pub cpu: u32,
     pub ram_mb: u32,
@@ -810,7 +811,7 @@ pub async fn command(g: &crate::cli::Global, action: Option<crate::cli::Autopilo
         return Ok(0);
     }
     let mut s = format!(
-        "autopilot  {}\nmax        {} boxes running · ${:.2}/h\nidle stop  {} min (extra machines; the primary follows its auto-stop)\nask above  ${:.2}/h added · {} agents per box\n",
+        "autopilot  {}\nmax        {} boxes running · ${:.2}/h\nidle stop  {} min (extra machines; the primary stays on until ptxp stop)\nask above  ${:.2}/h added · {} agents per box\n",
         if c.enabled { "on" } else { "off   (ptxp autopilot on)" },
         c.max_boxes,
         c.max_hourly_usd,

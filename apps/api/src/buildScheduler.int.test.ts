@@ -8,9 +8,10 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, cleanupOrg } from './test/factories';
-import { reconcileQueuedBuilds, lineageAvoidHosts, BUILD_REBALANCE_AFTER_S } from './buildScheduler';
+import { reconcileQueuedBuilds, lineageAvoidHosts, buildMoveTarget, BUILD_REBALANCE_AFTER_S } from './buildScheduler';
 import { pickHealthyBuildHost } from './api/templates';
 import { DEFAULT_HOST_BUILD_SLOTS as SLOTS } from './buildOps';
+import { NO_ROOM_HOST } from './buildRetry';
 
 const REGION = 'fr-par';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -159,6 +160,11 @@ dbTest('a roll kill, a reaped build or an input that cannot build says nothing a
   await ok('roll-image');
   expect(await lineageAvoidHosts(ORG, 'roll-image-f0000002')).toEqual([]);
 
+  // Nor does a build it had no room for: a disk that is full now is not later.
+  await fail('room-image', NO_ROOM_HOST, 0);
+  await ok('room-image');
+  expect(await lineageAvoidHosts(ORG, 'room-image-f0000002')).toEqual([]);
+
   // Their broken revision failed here; their fixed one built elsewhere.
   await fail('input-image', 'extract build context: exit status 2: gzip: stdin: invalid compressed data--format violated', 0);
   await fail('input-image', 'podman build: exit status 125\nError: dockerfile parse error line 3: unknown instruction: RUNN', 1);
@@ -216,4 +222,140 @@ dbTest('END TO END: 8 builds over 2 hosts — placed by load, claimed by slot, d
   expect(await poll(b)).toBe(SLOTS);
   const [{ n: leftOnA }] = await pg!`SELECT count(*)::int n FROM host_commands WHERE host_id = ${a} AND status = 'pending'`;
   expect(leftOnA).toBe(0);
+});
+
+dbTest('a move skips full and lineage-avoided hosts without a GPU for a GPU host with a free slot', async () => {
+  await isolate();
+  const src = await host();
+  for (let i = 0; i < SLOTS; i++) await build(src, { status: 'in_progress' });
+  const { cmd } = await build(src, { ageS: BUILD_REBALANCE_AFTER_S + 60 });
+  const full = await host();
+  for (let i = 0; i < SLOTS; i++) await build(full, { status: 'in_progress' });
+  const gpu = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu}`;
+  // A first pick still prefers the host without a GPU, full or not: the build waits there.
+  expect((await pickHealthyBuildHost(REGION, src))?.id).toBe(full);
+  // The move ranks GPU hosts last only among the hosts that can run it now.
+  expect(await buildMoveTarget({ orgId: null, name: 'gpu-move', region: REGION }, src)).toBe(gpu);
+  await reconcileQueuedBuilds();
+  expect(await hostOf(cmd)).toBe(gpu);
+  // A host the lineage keeps failing on does not hide it either, free slot or not.
+  await isolate();
+  const src2 = await host();
+  const bad = await host();
+  const gpu2 = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu2}`;
+  for (let i = 0; i < 3; i++) await build(bad, { status: 'failed', finished: true, name: `gpumove-image-${(0xa1000000 + i).toString(16)}`, orgId: ORG });
+  await build(src2, { status: 'done', finished: true, name: 'gpumove-image-b1000001', orgId: ORG });
+  const lineage = { orgId: ORG, name: 'gpumove-image-c1000002', region: REGION };
+  expect(await lineageAvoidHosts(ORG, lineage.name)).toEqual([bad]);
+  expect(await buildMoveTarget(lineage, src2)).toBe(gpu2);
+});
+
+dbTest('a first pick takes a healthy GPU host over a host without one the lineage keeps failing on', async () => {
+  await isolate();
+  const bad = await host();
+  const gpu = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu}`;
+  const pick = async () => (await pickHealthyBuildHost(REGION, null, { avoidHostIds: [bad] }))?.id;
+  expect(await pick()).toBe(gpu);
+  // Another host without a GPU still comes before the GPU host, and a cordoned GPU host after every other.
+  const good = await host();
+  await build(good, { status: 'in_progress' });
+  expect(await pick()).toBe(good);
+  await pg!`UPDATE hosts SET state = 'draining' WHERE id = ${good}`;
+  await pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"cordoned":"true"}'::jsonb WHERE id = ${gpu}`;
+  expect(await pick()).toBe(bad);
+});
+
+dbTest('a host without a GPU and with a free slot still beats a GPU host for a move', async () => {
+  await isolate();
+  const src = await host();
+  const gpu = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu}`;
+  const cpu = await host();
+  await build(cpu, { status: 'in_progress' });   // busier than the GPU host, one slot left
+  expect(await buildMoveTarget({ orgId: null, name: 'cpu-first', region: REGION }, src)).toBe(cpu);
+});
+
+dbTest('with every healthy host full, a build waits rather than move to a cordoned or stale host', async () => {
+  await isolate();
+  const src = await host();
+  const full = await host();
+  for (let i = 0; i < SLOTS; i++) await build(full, { status: 'in_progress' });
+  const cordoned = await host();
+  await pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"cordoned":"true"}'::jsonb WHERE id = ${cordoned}`;
+  const stale = await host();
+  await pg!`UPDATE hosts SET last_heartbeat = now() - interval '120 seconds' WHERE id = ${stale}`;
+  expect(await buildMoveTarget({ orgId: null, name: 'wait-here', region: REGION }, src)).toBeNull();
+});
+
+dbTest('an app\'s build goes to a host that has Railpack, and once its command says so it stays on such hosts', async () => {
+  const roll = (id: string) => pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"railpackV":1}'::jsonb WHERE id = ${id}`;
+  const rollBack = (id: string) => pg!`UPDATE hosts SET metadata = metadata - 'railpackV' WHERE id = ${id}`;
+  await isolate();
+  const old = await host(), rolled = await host();
+  await roll(rolled);
+  for (let i = 0; i < SLOTS; i++) await build(rolled, { status: 'in_progress' });
+  const pick = async (railpack?: 'prefer' | 'require') => { const h = await pickHealthyBuildHost(REGION, null, { railpack }); return h && [h.id, h.railpack]; };
+  // Any other build goes where there is a slot. An app's waits for the host that can build it.
+  expect(await pick()).toEqual([old, false]);
+  expect(await pick('prefer')).toEqual([rolled, true]);
+  // A cordon still comes first, and a fleet that was not rolled still answers.
+  await pg!`UPDATE hosts SET metadata = metadata || '{"cordoned":"true"}'::jsonb WHERE id = ${rolled}`;
+  expect(await pick('prefer')).toEqual([old, false]);
+  await pg!`UPDATE hosts SET metadata = metadata - 'cordoned' WHERE id = ${rolled}`;
+  // Queued behind the full host: the free one cannot run it, so only another build moves there.
+  const railpack = await build(rolled), plain = await build(rolled);
+  await pg!`UPDATE host_commands SET payload = payload || '{"builder":"railpack"}'::jsonb WHERE id = ${railpack.cmd}`;
+  await reconcileQueuedBuilds();
+  expect([await hostOf(railpack.cmd), await hostOf(plain.cmd)]).toEqual([rolled, old]);
+  const queued = { orgId: null, name: 'app-queued', region: REGION, payload: { builder: 'railpack' } };
+  expect(await buildMoveTarget(queued, rolled)).toBeNull();
+  // Another host is rolled: it moves there. Rolled back: it does not.
+  const rolled2 = await host();
+  await roll(rolled2);
+  expect(await buildMoveTarget(queued, rolled)).toBe(rolled2);
+  await rollBack(rolled2);
+  expect(await buildMoveTarget(queued, rolled)).toBeNull();
+  await roll(rolled2);
+  await reconcileQueuedBuilds();
+  expect(await hostOf(railpack.cmd)).toBe(rolled2);
+  // What an agent might say that is not a version is no capability.
+  for (const v of ['"1"', '0', 'true', 'null']) {
+    await pg!`UPDATE hosts SET metadata = metadata || jsonb_build_object('railpackV', ${v}::text::jsonb) WHERE id IN (${rolled}, ${rolled2})`;
+    expect(await pick('require')).toBeNull();
+  }
+});
+
+dbTest('a build that must have a store of its own waits for a host that has such stores, and one that had no room for it is no better place', async () => {
+  const roll = (id: string, v: unknown = 1) => pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || ${pg!.json({ ownStoreV: v } as any)} WHERE id = ${id}`;
+  await isolate();
+  const old = await host(), able = await host();
+  const pick = async (ownStore: boolean) => (await pickHealthyBuildHost(REGION, null, { ownStore }))?.id ?? null;
+  // Not one host has them: no answer, though both are free. Nor is what an agent might say that is not a version.
+  for (const v of [undefined, '1', 0, true, null]) {
+    if (v !== undefined) await roll(able, v);
+    expect(await pick(true), String(v)).toBeNull();
+  }
+  await roll(able);
+  for (let i = 0; i < SLOTS; i++) await build(able, { status: 'in_progress' });
+  expect([await pick(false), await pick(true)]).toEqual([old, able]);
+  // Queued behind the full host: the free one cannot run it, so only another build moves there.
+  const own = await build(able), plain = await build(able);
+  const says = (more: object) => pg!`UPDATE host_commands SET payload = payload || ${pg!.json({ store: 'own', ...more } as any)} WHERE id = ${own.cmd}`;
+  await says({});
+  await reconcileQueuedBuilds();
+  expect([await hostOf(own.cmd), await hostOf(plain.cmd)]).toEqual([able, old]);
+  // Nor one that had no room for it. Another host that has them can.
+  const full = await host();
+  await roll(full);
+  await says({ noRoomOn: [full] });
+  await reconcileQueuedBuilds();
+  expect(await hostOf(own.cmd)).toBe(able);
+  const other = await host();
+  await roll(other);
+  await build(other, { status: 'in_progress' });   // busier than the one without room
+  await reconcileQueuedBuilds();
+  expect(await hostOf(own.cmd)).toBe(other);
 });

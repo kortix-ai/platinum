@@ -43,14 +43,12 @@ The template argument names a Platinum [template](../templates.md). No template,
 
 ## Compatibility matrix
 
-The machine-readable version lives in `packages/compat-matrix.json`.
-
 ### Sandbox lifecycle
 
 | Capability | Status | Notes |
 |---|---|---|
 | Create, list, get info, connect, kill | Supported | |
-| Pause and resume | Supported | A pause is a Platinum [stop](../sandboxes.md#stop-and-start), which can keep memory and running processes |
+| Pause and resume | Supported | A pause is a Platinum [stop](../sandboxes-lifecycle.md#stop-a-sandbox), which can keep memory and running processes |
 | Set timeout | Partial | Maps to Platinum's idle-stop minutes |
 | Internet access and network rules | Supported | Maps to Platinum's [egress policy](../networking.md). Header transforms apply to HTTP/1.1; a request whose Host disagrees with its TLS SNI is refused |
 | Templates (build) | Unsupported | Build templates with Platinum's native API and CLI |

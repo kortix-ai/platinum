@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "fileapi-write-reply-head",
+  "pr": 4337,
+  "commit": "050af1a98d152b0ad2e8acdae39e6cbeec1bf2ae",
+  "claim": "A file API write reply (PUT, mkdir, move, symlink, attr, delete) now opens 0 new metad sessions instead of 1, taking the head from the volume's open writer.",
+  "metrics": [
+    {
+      "name": "metad sessions opened by 50 sequential file API PUT replies",
+      "unit": "sessions",
+      "before": 50,
+      "after": 0,
+      "n_before": 3,
+      "n_after": 4,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test -count=N -run TestWriteRepliesOpenNoSessions -v ./internal/fileapi/ (a counting listener on metad's ops port): on 050af1a98 1+3 runs PASS with 0 accepted; with answer() put back to a.head() 3 of 3 runs report '50 writes opened 50 metad sessions'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/fileapi/conns_test.go::TestWriteRepliesOpenNoSessions",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -count=3 -run TestWriteRepliesOpenNoSessions -v ./internal/fileapi/ on 050af1a98 (PASS)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With answer() in fileapi/api.go calling a.head(vol) again instead of a.headAfterWrite(vol): 3 of 3 FAIL, conns_test.go:71: 50 writes opened 50 metad sessions; want none"
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "DB=postgres://127.0.0.1:5432/pt_evidence_sfs_4328 (scratch, both migration lanes) clients/ptfs/e2e/start.sh on 050af1a98, which builds metad with its file API from this tree, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "050af1a98d152b0ad2e8acdae39e6cbeec1bf2ae",
+      "detail": "volume.mount_ops PASS (run 20261209T012936-b7e36a) on the local ptfs e2e stack: a PUT's reply version equals the listing's, symlink, chmod and touch keep the version, If-Match from a replaced version gets 412. These replies now carry the writer's head. Block refusal step not reached: no block host",
+      "source": "clients/ptfs/e2e/start.sh then python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    },
+    {
+      "kind": "ci",
+      "commit": "050af1a98d152b0ad2e8acdae39e6cbeec1bf2ae",
+      "detail": "Tests run 48189734686 on this head (Linux): go (hosts/sharedfs) and go-sharedfs metad-a, metad-b, client2-a, client2-b all success",
+      "source": "gh run view 48189734686 --json jobs (GitHub Actions workflow tests.yml on 050af1a98d15)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run for this PR. The gate's giga suite reaches the file API through the control plane, but none of its checks counts metad sessions, which is the effect here"
+    },
+    {
+      "what": "a giga check that fails without the change",
+      "why": "The reply's body and stamp semantics are unchanged (a stamp at or past the write); only the number of metad sessions behind it changes, which no API answer shows. TestWriteRepliesOpenNoSessions is the discriminating test"
+    },
+    {
+      "what": "files-API PUT/s at 16 concurrent (PR body: 1944/1949 before, 2129/2080 after)",
+      "why": "That local harness's exact command is not recorded, so it is not used as a metric here"
+    }
+  ],
+  "rollback": "Revert the PR: each write reply dials metad for the head again. No key, wire, format or schema change.",
+  "links": [
+    "hosts/sharedfs/internal/fileapi/api.go",
+    "hosts/sharedfs/internal/fileapi/conns_test.go",
+    "hosts/sharedfs/internal/client2/client.go"
+  ]
+}

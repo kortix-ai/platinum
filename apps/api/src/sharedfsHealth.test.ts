@@ -48,6 +48,17 @@ describe('sharedfs metad alerts', () => {
     expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, opsTotal: 10_010, renewErrors: 1 }), base))).toEqual(['sharedfs_error_rate:m/warning']);
     expect(sharedfsMetadAlerts('m', sample({ at: 300_000, opsTotal: 50, eio: 50 }), base)).toEqual([]);
   });
+  test('a slow metadata store pages while transactions run, never on an idle metad', () => {
+    const base = sample({ at: 0, kvUpdates: 1000 });
+    const kv = { commitMs: 100, grvMs: 50 };
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 2000, commitEwmaUs: 150_000 }), base, kv))).toEqual(['sharedfs_kv_slow:m/warning']);
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 2000, grvP50Us: 300_000 }), base, kv))).toEqual(['sharedfs_kv_slow:m/critical']);
+    expect(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 2000, commitEwmaUs: 5_000, grvP50Us: 1_000 }), base, kv)).toEqual([]);
+    // idle (no transaction since the baseline), no baseline, or a baseline from a metad without the field
+    expect(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 1000, commitEwmaUs: 900_000 }), base, kv)).toEqual([]);
+    expect(sharedfsMetadAlerts('m', sample({ kvUpdates: 2000, commitEwmaUs: 900_000 }), undefined, kv)).toEqual([]);
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 5, commitEwmaUs: 150_000 }), sample({ at: 0 }), kv))).toEqual(['sharedfs_kv_slow:m/warning']);
+  });
   test('the baseline rolls once it is a window old, or after a restart', () => {
     const base = sample({ at: 0, opsTotal: 100 });
     expect(nextBaseline(sample({ at: 60_000, opsTotal: 200 }), base)).toBe(base);
@@ -57,7 +68,10 @@ describe('sharedfs metad alerts', () => {
   test('parses a real /stats shape', () => {
     const s = parseMetadStats({ ops_total: 9, eio: 1, live: { renew_errors: 2 },
       chunks: { s3_pending: 4, s3_stuck: 0, disk_free: 10, disk_total: 100, disk_low: 1 } }, 7)!;
-    expect(s).toEqual({ at: 7, s3Pending: 4, s3Stuck: 0, opsTotal: 9, eio: 1, renewErrors: 2, diskFree: 10, diskTotal: 100, diskLow: true });
+    expect(s).toEqual({ at: 7, s3Pending: 4, s3Stuck: 0, opsTotal: 9, eio: 1, renewErrors: 2, diskFree: 10, diskTotal: 100, diskLow: true,
+      kvUpdates: 0, commitEwmaUs: 0, grvP50Us: 0 });
+    const k = parseMetadStats({ chunks: {}, live: { commit_ewma_us: 4000 }, txn: { updates: 12, grv: { p50_us: 900, p99_us: 5000, n: 12 } } }, 1)!;
+    expect([k.kvUpdates, k.commitEwmaUs, k.grvP50Us]).toEqual([12, 4000, 900]);
     expect(parseMetadStats({ ops: {} }, 0)).toBeNull();
   });
   test('only http(s) URLs are read from the env', () => {

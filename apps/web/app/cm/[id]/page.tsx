@@ -26,7 +26,7 @@ import { API_ORIGIN, resolveCmLink } from '@/lib/cm-api';
 import { isRealOpen, recordAndPing, scanMessage, scanRecord } from '@/lib/cm-scan';
 import CmClient from './cm-client';
 
-// The page line's key facts in white, like the site's README ("They're running in 0.6 s"): numbers, prices, times and
+// The page line's key facts in white, like the site's README ("They're running in under a second"): numbers, prices, times and
 // the one-phrase claims the cards print.
 const FACT = /(\d+(?:\.\d+)?%|\$\d[\d.]*|\d+(?:\.\d+)? s\b|no runtime cap|its own kernel|an EU region|memory_saved)/;
 function facts(line: string) {

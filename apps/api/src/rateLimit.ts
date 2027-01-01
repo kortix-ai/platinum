@@ -134,6 +134,19 @@ export function rateRefund(key: string, burst: number): void {
 }
 
 /**
+ * The per-IP spawn bucket's key for one create. An org with its own per-IP limits has its own bucket
+ * (`<ip>@<org>`), as before. A create with no client address (clientIp's 'unknown': a create made
+ * in-process, the browsers service's, a compat layer's, a warm-pool fill, or a request that reached
+ * this process with no address headers) has nothing to key an IP on, so it keys on its org: before,
+ * every org's such creates shared one bucket, `spawn:unknown`, and one org's burst (a browser
+ * benchmark's 50 creates at once) refused every other org's browser creates until it refilled. The org
+ * axis (spawn-org:<org>) still bounds each org as it did.
+ */
+export function spawnIpKey(ip: string, orgId: string, ownBucket: boolean): string {
+  return ownBucket || ip === 'unknown' ? `${ip}@${orgId}` : ip;
+}
+
+/**
  * Spawn admission for endpoints that mint a brand-new billed VM.
  *
  * The ORG bucket is checked FIRST and deliberately so: rateCheck always allows
@@ -144,20 +157,26 @@ export function rateRefund(key: string, burst: number): void {
  * IP-denied request is abusive traffic anyway.
  *
  * Either axis is independently disabled by passing a rate of 0.
- * Returns which bucket denied so the caller can label the 429 and the audit row.
+ * `ip` is the IP bucket's identity: a bare rateIpKey, shared by every org behind
+ * that address, or `<ip>@<org>` for an org with its own per-IP limits
+ * (orgSpawnLimits().ipOwnBucket).
+ * Returns which bucket denied, and its key, so the caller can label the 429 and
+ * sample the audit row on the bucket that actually refused.
  */
 export function spawnAdmit(
   orgId: string, ip: string,
   orgRate: number, orgBurst: number, ipRate: number, ipBurst: number,
   now: number = Date.now(),
-): { ok: true } | { ok: false; bucket: 'org' | 'ip'; retryAfterS: number; limitPerS: number; burst: number } {
+): { ok: true } | { ok: false; bucket: 'org' | 'ip'; key: string; retryAfterS: number; limitPerS: number; burst: number } {
   if (orgRate > 0) {
-    const r = rateCheck(`spawn-org:${orgId}`, orgRate, orgBurst, now);
-    if (!r.ok) return { ok: false, bucket: 'org', retryAfterS: r.retryAfterS, limitPerS: orgRate, burst: orgBurst };
+    const key = `spawn-org:${orgId}`;
+    const r = rateCheck(key, orgRate, orgBurst, now);
+    if (!r.ok) return { ok: false, bucket: 'org', key, retryAfterS: r.retryAfterS, limitPerS: orgRate, burst: orgBurst };
   }
   if (ipRate > 0) {
-    const r = rateCheck(`spawn:${ip}`, ipRate, ipBurst, now);
-    if (!r.ok) return { ok: false, bucket: 'ip', retryAfterS: r.retryAfterS, limitPerS: ipRate, burst: ipBurst };
+    const key = `spawn:${ip}`;
+    const r = rateCheck(key, ipRate, ipBurst, now);
+    if (!r.ok) return { ok: false, bucket: 'ip', key, retryAfterS: r.retryAfterS, limitPerS: ipRate, burst: ipBurst };
   }
   return { ok: true };
 }
@@ -279,6 +298,17 @@ export function isInternalIp(ip: string): boolean { return inList(INTERNAL, ip);
 const LOOPBACK = blockList(['127.0.0.0/8'], ['::1/128']);
 /** 127/8 or ::1 (IPv4-mapped forms included): a proxy on this same box. */
 export function isLoopbackIp(ip: string): boolean { return inList(LOOPBACK, ip); }
+
+const FORWARDED_HEADERS = ['x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip', 'true-client-ip'];
+/**
+ * The TCP peer (x-pt-peer-ip, stamped by server.ts) of a request nobody
+ * forwarded; '' when a proxy sent it on for someone else, or the peer is not
+ * known. For what only this machine may do: a proxy on this
+ * box passes the whole internet on from loopback, with the client in a header.
+ */
+export function directPeer(headers: Headers): string {
+  return FORWARDED_HEADERS.some((h) => headers.has(h)) ? '' : hopAddr(headers.get('x-pt-peer-ip'));
+}
 
 /**
  * The client's IP address (see the block above), or 'unknown'. Never throws.

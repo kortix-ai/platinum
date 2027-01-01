@@ -60,7 +60,7 @@ hello world
 True
 ```
 
-The guest runs its own kernel, and `memory_saved: true` means a later start would have brought its processes back ([what a stop saved](/docs/sandboxes#what-a-stop-saved)).
+The guest runs its own kernel, and `memory_saved: true` means a later start would have brought its processes back ([what a stop saved](/docs/sandboxes-lifecycle#check-what-a-stop-kept)).
 
 ## When to pick each
 

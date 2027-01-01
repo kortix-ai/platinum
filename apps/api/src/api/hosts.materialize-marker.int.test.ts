@@ -80,6 +80,28 @@ dbTest('successful materialization completion publishes exact host locality', as
   expect(value).toBeLessThanOrEqual(Date.now());
 });
 
+for (const metadata of ['[]', '[{"cordoned":true}]', 'null', 'true', '"legacy"', '42']) {
+  dbTest(`materialization completion preserves non-object metadata ${metadata}`, async () => {
+    if (metadata === 'null') {
+      await pg!`UPDATE hosts SET metadata = 'null'::jsonb WHERE id = ${hostId}`;
+    } else {
+      await pg!`UPDATE hosts SET metadata = ${pg!.json(JSON.parse(metadata))} WHERE id = ${hostId}`;
+    }
+    const templateId = `tpl_legacy_${process.pid}`;
+    const commandId = await makeHostCommand(pg!, { hostId, templateId }, {
+      op: 'template.materialize', status: 'in_progress',
+    });
+    const response = await complete(commandId, 'done');
+
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await marker(templateId)).toBeNull();
+    const [row] = await pg!`SELECT status FROM host_commands WHERE id = ${commandId}`;
+    expect(row.status).toBe('done');
+    const [host] = await pg!`SELECT metadata::text AS metadata FROM hosts WHERE id = ${hostId}`;
+    expect(JSON.parse(host.metadata)).toEqual(JSON.parse(metadata));
+  });
+}
+
 dbTest('failed and duplicate completions cannot publish or refresh locality', async () => {
   const failed = await makeHostCommand(pg!, {
     hostId,

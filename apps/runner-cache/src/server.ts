@@ -21,6 +21,7 @@
 // results). A cache left out of the config answers 404 everywhere under its
 // prefix, which every script takes as "no cache".
 import type { Server } from 'bun';
+import { createHash } from 'node:crypto';
 import { statfs } from 'node:fs/promises';
 import {
   decodeRequest, encodingOf, isMethod, notOk, twirpResponse, TWIRP_PREFIX,
@@ -32,6 +33,7 @@ import { decideWrite, lookupPlan, readScopes, writeScope } from './scope.ts';
 import { parseBlockList, Store, StoreError, type StoreOptions, type Tenant } from './store.ts';
 import { Replicator, type ReplicatorOptions } from './replicate.ts';
 import type { GitMirrors } from './gitmirror.ts';
+import { CHECKOUT_AUTH, CHECKOUT_HEADER, type CheckoutVerifier } from './checkout.ts';
 import { parseReport, type ActionArchives } from './actions.ts';
 import type { ReleaseAssets } from './releases.ts';
 import { LINT_KEY, decideLintWrite, lintCacheAllowed, lintReadRefs, type LintCache } from './eslint.ts';
@@ -75,6 +77,11 @@ export type RunnerCacheConfig = {
   git?: GitMirrors;
   /** The longest a manifest request waits for its mirror's refresh (default 10 s). */
   gitMaxWaitMs?: number;
+  /**
+   * Whether a checkout's token can read a repository (checkout.ts). Every
+   * git request needs one that can; unset: the git warm cache serves nothing.
+   */
+  gitCheckout?: CheckoutVerifier;
   /** Action archive cache: public action tarballs for the runner. Unset: /actions/* answers 404. */
   actions?: ActionArchives;
   /** Release asset cache: public GitHub release downloads. Unset: /releases/* answers 404. */
@@ -477,28 +484,121 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
   //
   // No runtime token: the VM asks before its job starts (git, actions) or
   // from tools that send no header (release mirrors, the ESLint preload). The
-  // binding at the caller's address is the whole authority, and nothing in a
-  // request names a repository: a VM only ever reads what belongs to the
-  // (org, repository) it is bound to, or public files.
+  // binding at the caller's address is the whole authority. The one request
+  // that names a repository (git's `repo`) is only a selector the binding
+  // must agree with: a VM only ever reads what belongs to the (org,
+  // repository) it is bound to, or public files.
 
   const plain = (status: number, msg: string, headers: Record<string, string> = {}) =>
     new Response(`${msg}\n`, { status, headers: { 'content-type': 'text/plain', ...headers } });
   const tenantOf = (b: VmBinding): Tenant => ({ orgId: b.orgId, repoId: b.repoId });
 
+  // Fresh binding lookups for the git warm cache, one in flight per address:
+  // however many requests a VM makes while it waits for its job, the
+  // control plane is asked at most once per round trip for it.
+  const freshInFlight = new Map<string, Promise<VmBinding | null>>();
+  function freshBinding(ip: string): Promise<VmBinding | null> {
+    let p = freshInFlight.get(ip);
+    if (!p) {
+      p = cfg.bindings.resolve(ip, { fresh: true }).catch(() => null).finally(() => freshInFlight.delete(ip));
+      freshInFlight.set(ip, p);
+    }
+    return p;
+  }
+
+  /**
+   * The VM's binding once GitHub has said which job its runner took and that
+   * job is of repository `repo`: fresh answers, for up to waitMs while the
+   * webhook naming the runner is on its way. Null otherwise (no job yet, a
+   * job of another repository, or another VM at the address by now).
+   */
+  async function jobBinding(req: Request, server: Server<unknown>, b: VmBinding, repo: number, waitMs: number): Promise<VmBinding | null> {
+    const ok = (x: VmBinding | null): boolean =>
+      !!x && x.jobId != null && x.repoId === repo && x.sandboxId === b.sandboxId && x.orgId === b.orgId;
+    if (ok(b)) return b;
+    // A job is final: one of another repository is no reason to ask the
+    // control plane again (the VM chooses `repo`, and could ask in a loop).
+    if (b.jobId != null) return null;
+    const ip = addressOf(req, server);
+    if (!ip) return null;
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const fresh = await freshBinding(normalizeIp(ip));
+      if (fresh && ok(fresh)) return fresh;
+      // A job is final (a runner takes one): another repository's stays so.
+      if (!fresh || fresh.sandboxId !== b.sandboxId || fresh.jobId != null || Date.now() >= deadline) return null;
+      await Bun.sleep(Math.min(250, Math.max(0, deadline - Date.now())));
+    }
+  }
+
+  // Checkout tokens GitHub said can read a repository, per (VM, job,
+  // repository, token), for CHECKOUT_GRANT_MS: a checkout's manifest and
+  // packs cost one question to GitHub. A job may try only a few tokens, so a
+  // VM cannot make this host ask GitHub on its behalf in a loop.
+  const CHECKOUT_GRANT_MS = 30 * 60_000, CHECKOUT_TRIES = 4;
+  const checkoutGrants = new Map<string, number>();
+  const checkoutTries = new Map<string, { n: number; at: number }>();
+  const sweep = <V>(m: Map<string, V>, old: (v: V) => boolean) => {
+    if (m.size < 10_000) return;
+    for (const [k, v] of m) if (old(v)) m.delete(k);
+    while (m.size >= 10_000) m.delete(m.keys().next().value!);
+  };
+
+  /** Null when the checkout's token (the request's CHECKOUT_HEADER) can read the binding's repository; else why not. */
+  async function checkoutRefused(req: Request, b: VmBinding): Promise<{ status: number; why: string } | null> {
+    if (!cfg.git || !cfg.gitCheckout) return { status: 403, why: 'this host cannot check a checkout token' };
+    const authz = req.headers.get(CHECKOUT_HEADER);
+    if (!authz || !CHECKOUT_AUTH.test(authz)) return { status: 403, why: "a mirror is only for a checkout, with the checkout's token" };
+    const now = Date.now();
+    const grant = createHash('sha256').update(`${b.orgId}\0${b.sandboxId}\0${b.jobId}\0${b.repoId}\0${authz}`).digest('hex');
+    if ((checkoutGrants.get(grant) ?? 0) > now) return null;
+    const job = `${b.sandboxId}\0${b.jobId}`;
+    const tries = checkoutTries.get(job) ?? { n: 0, at: now };
+    if (tries.n >= CHECKOUT_TRIES) return { status: 403, why: 'too many checkout tokens tried for this job' };
+    const src = await cfg.git.source(tenantOf(b));
+    if (!src) return { status: 404, why: 'not mirrored' };
+    checkoutTries.set(job, { n: tries.n + 1, at: tries.at });
+    sweep(checkoutTries, (v) => now - v.at > CHECKOUT_GRANT_MS);
+    if (!(await cfg.gitCheckout.canRead(src.fullName, authz))) {
+      return { status: 403, why: `the checkout token cannot read ${src.fullName}` };
+    }
+    checkoutGrants.set(grant, now + CHECKOUT_GRANT_MS);
+    sweep(checkoutGrants, (exp) => exp <= now);
+    return null;
+  }
+
+  // Which repository's mirror a VM may read, and when: only its job's
+  // repository (GitHub's webhook naming this runner, as the control plane
+  // recorded it), only during a checkout of it (run-job.git.sh asks from
+  // inside the checkout's fetch, forwarding its token), and only when GitHub
+  // says that token can read that repository (contents: read). A repository
+  // runner is no different: its mirror waits for its job's checkout too.
+  // The request's `repo` is only a selector that must agree; never the VM's
+  // word alone, and nothing before the job is known.
   async function git(req: Request, server: Server<unknown>, url: URL): Promise<Response> {
     if (!cfg.git || (req.method !== 'GET' && req.method !== 'HEAD')) return plain(404, 'not found');
     const b = await vmOf(req, server);
     if (typeof b === 'string') { metrics.inc('git_auth_denied_total'); return plain(403, b); }
+    let repo = b.repoId;
+    const asked = url.searchParams.get('repo');
+    if (asked !== null) {
+      repo = /^[1-9][0-9]{0,15}$/.test(asked) ? Number(asked) : NaN;
+      if (!Number.isSafeInteger(repo)) return plain(400, 'repo must be a GitHub repository id');
+    }
+    const bound = await jobBinding(req, server, b, repo, url.pathname === '/git/v1/manifest' ? o.bindingWaitMs : 0);
+    if (!bound) { metrics.inc('git_job_unbound_total'); return plain(404, 'no job of that repository on this vm'); }
+    const refused = await checkoutRefused(req, bound);
+    if (refused) { metrics.inc('git_checkout_refused_total'); return plain(refused.status, refused.why); }
     try {
       if (url.pathname === '/git/v1/manifest') {
         const wait = Math.min(Math.max(0, Number(url.searchParams.get('wait')) || 0) * 1000, cfg.gitMaxWaitMs ?? 10_000);
-        const m = await cfg.git.manifest(tenantOf(b), wait);
+        const m = await cfg.git.manifest(tenantOf(bound), wait);
         if (!m) { metrics.inc('git_manifest_miss_total'); return plain(404, 'no mirror yet'); }
         metrics.inc('git_manifest_total');
         return new Response(m, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
       }
       const pm = /^\/git\/v1\/pack\/([^/]+)$/.exec(url.pathname);
-      const f = pm ? cfg.git.packPath(tenantOf(b), pm[1]!) : null;
+      const f = pm ? cfg.git.packPath(tenantOf(bound), pm[1]!) : null;
       if (!f) return plain(404, 'no such pack');
       const file = Bun.file(f);
       if (req.method === 'GET') metrics.inc('git_pack_bytes_total', file.size);

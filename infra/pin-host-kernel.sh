@@ -48,7 +48,10 @@ pin_from_launchpad() {
     curl -fsSL --retry 3 -o "$d/$p.deb" \
       "https://launchpad.net/ubuntu/+archive/primary/+files/${p}-${PIN_KVER}_${PIN_DEB_VERSION}_amd64.deb" || rc=1
   done
-  [ "$rc" -eq 0 ] && { dpkg -i "$d/linux-modules.deb" "$d/linux-image.deb" "$d/linux-modules-extra.deb" || rc=1; }
+  # apt, not dpkg -i: it also installs what the three depend on. dpkg stopped at
+  # linux-modules-extra on a host without wireless-regdb, left it unconfigured, and
+  # that failed the host's next install at its dpkg check.
+  [ "$rc" -eq 0 ] && { apt-get install -y "$d/linux-modules.deb" "$d/linux-image.deb" "$d/linux-modules-extra.deb" || rc=1; }
   rm -rf "$d"
   [ "$rc" -eq 0 ] && [ -e "/boot/vmlinuz-$PIN_KVER" ] && [ -d "/lib/modules/$PIN_KVER" ]
 }
