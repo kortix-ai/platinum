@@ -30,6 +30,7 @@ import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 import { sharedfsHealthCheck } from '../src/sharedfsHealth';
+import { ECHOED_STEP, WANTS_LOGIN } from '../src/buildRetry';
 import { volApiHealthCheck, type VolApiLimits } from '../src/vol/volApiStats';
 import { globalReplicationCheck } from '../src/replicationAlert';
 import { globalDbCheck } from '../src/globalDbAlert';
@@ -1299,7 +1300,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- "did not resolve to an alias" is deliberately NOT here: that means
           -- OUR host is missing unqualified-search-registries (#499) and must
           -- keep paging. The line is who can fix it.
-          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'
+          -- The builder prints each instruction before it runs it: what a login is
+          -- told by is not looked for there (buildRetry.ts stripEchoedDockerfile).
+          AND regexp_replace(COALESCE(build_logs, ''), ${`${ECHOED_STEP}.*$`}::text, '', 'gin') !~* ${WANTS_LOGIN}::text
+          AND COALESCE(build_logs, '') !~ 'manifest unknown|name unknown|invalid reference format|repository not found'
           -- …and so is a build without a Dockerfile whose own step failed, or whose
           -- source could not be planned (host-agent build_railpack.go; buildRetry.ts
           -- railpack_failed). Matched from the start of the last line, which the

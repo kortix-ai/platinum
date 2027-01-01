@@ -8,7 +8,7 @@
 /* ── types ────────────────────────────────────────────────────────────────── */
 
 export type AppSource =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token?: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   /** An uploaded folder served as it is, with no VM: there is nowhere to run a release command. */
@@ -546,6 +546,14 @@ export function imageProblem(image: string): string | null {
   const tag = v.split('/').pop()!.split(':')[1];
   if (!tag) return 'Add a version, like :1.2.3.';
   return tag === 'latest' ? 'Use a fixed version instead of :latest, so every deploy runs the same image.' : null;
+}
+
+/** The repository an image is in, written the one way all its spellings share, as the API compares them. */
+export function imageRepository(image: string): string {
+  const name = image.trim().replace(/@.*$/, '').replace(/:[^/:]*$/, ''), slash = name.indexOf('/'), first = name.slice(0, Math.max(slash, 0));
+  const own = /[.:]|^localhost$/i.test(first), path = own ? name.slice(slash + 1) : name;
+  const registry = own ? first.toLowerCase().replace(/^index\.docker\.io$/, 'docker.io') : 'docker.io';
+  return `${registry}/${registry === 'docker.io' && !path.includes('/') ? 'library/' : ''}${path}`;
 }
 
 /* ── variables ────────────────────────────────────────────────────────────── */

@@ -46,6 +46,8 @@ MARKERS = (
     " healthy`",  # of the VMs of an app, how many
     "ap-why",  # what a failing health check saw
     "Leave it empty if the app answers no HTTP.",
+    "Stored encrypted and used only to pull the image.",
+    "The login is used from the next deploy.",
 )
 
 

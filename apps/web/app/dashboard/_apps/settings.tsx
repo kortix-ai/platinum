@@ -38,6 +38,8 @@ export const asksFor = (d: SettingsDraft): { http: boolean; port: boolean; extra
 };
 
 type SettingsBody = Record<string, unknown> & { start_cmd?: string[] | null; release_cmd?: string[] | null; health_cmd?: string[] | null };
+/** Whether the form still says the image the app had when it was opened. */
+const sameImage = (a: App, d: SettingsDraft) => d.source.kind === 'image' && a.source?.kind === 'image' && d.source.image.trim() === a.source.image;
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
  *  The rest does not: the API applies the name, the paths a push has to touch, the number of VMs, sleeping and who can open it to the running app as it is. */
 export function settingsPatch(a: App, d: SettingsDraft): { body: SettingsBody; deploys: boolean } {
@@ -54,7 +56,8 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: SettingsBody; d
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
   if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = cmdWords(d.release);
   if (a.health_cmd !== undefined && d.health.trim() !== was.health.trim()) body.health_cmd = cmdWords(d.health);
-  const deploys = Object.keys(body).length > 0;
+  // No release has the login of its image: with the same image, another login waits for the next deploy.
+  const deploys = Object.keys(body).some((k) => k !== 'source' || !sameImage(a, d));
   num('vms', 'replicas');
   if (a.watch_paths !== undefined && pathLines(d.watch).join('\n') !== was.watch) body.watch_paths = pathLines(d.watch);
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
@@ -62,6 +65,7 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: SettingsBody; d
   if (a.access_mode !== undefined) Object.assign(body, accessPatch(d.access, a.access_mode));
   return { body, deploys };
 }
+const MOVED = 'The app was given another image while this page was open. It is shown now, and nothing was saved. Check the login, then save again.';
 export const healthPath = (v: string) => `/${v.trim().replace(/^\/+/, '')}`;
 export const portProblem = (v: string) => (/^\d+$/.test(v) && +v >= 1 && +v <= 65535 ? null : 'Enter a port from 1 to 65535.');
 
@@ -72,8 +76,8 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const d = draft ?? draftOf(app);
   const change = (p: Partial<SettingsDraft>) => {
     const next = { ...d, ...p };
-    // A mount row still blank and a secret about to be typed are kept, though there is nothing of them to save yet.
-    const begun = next.volumes.length !== volumeRows(next.from.volumes).length || (next.access.secret !== null && !!next.from.has_access_secret);
+    // A mount row still blank, a secret about to be typed and a password without its user name are kept, though there is nothing of them to save yet.
+    const begun = next.volumes.length !== volumeRows(next.from.volumes).length || (next.access.secret !== null && !!next.from.has_access_secret) || (next.source.kind === 'image' && !!next.source.password);
     form.edit(begun || Object.keys(settingsPatch(next.from, next).body).length ? next : null);
   };
   const { body, deploys } = settingsPatch(d.from, d), asks = asksFor(d);
@@ -82,9 +86,26 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || (asks.port ? portProblem(d.run.port) : null) || (hasVm && app.ports !== undefined && asks.extra ? extraPortProblem(d.extra, asks.port ? d.run.port : '', app.slug) : null) || cmdProblem('start', body.start_cmd) || cmdProblem('release', body.release_cmd) || cmdProblem('health', body.health_cmd) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    // A password without its user name is in no edit yet, and is not left out without a word.
+    const problem = (body.source || (d.source.kind === 'image' && d.source.password) ? sourceProblem(d.source) : null) || (asks.port ? portProblem(d.run.port) : null) || (hasVm && app.ports !== undefined && asks.extra ? extraPortProblem(d.extra, asks.port ? d.run.port : '', app.slug) : null) || cmdProblem('start', body.start_cmd) || cmdProblem('release', body.release_cmd) || cmdProblem('health', body.health_cmd) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
-    const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
+    // A password is saved with its image, to be for no other. One that this form did not change must still be the app's: the
+    // API would take it for a new one, and deploy the old image again.
+    const keeps = sameImage(d.from, d) && !!body.source && 'image' in (body.source as object);
+    const met: { app?: App } = {};
+    const r = await form.save(async () => {
+      if (keeps) {
+        const seen = await api.get(`/v1/apps/${app.id}`, { quiet: true }) as App;
+        if (!sameImage(seen, d)) { met.app = seen; throw new Error(MOVED); }
+      }
+      return api.patch(`/v1/apps/${app.id}`, body, { quiet: true });
+    }, withAnswer) as any;
+    if (met.app) {
+      // What was typed stays, beside the source the app has by now.
+      form.edit({ ...d, from: { ...d.from, source: met.app.source }, source: { ...formOf(met.app.source), user: d.source.user, password: d.source.password } });
+      form.refuse(MOVED);
+      return;
+    }
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
     else if (r) ui.toast.success('Saved');
   };
@@ -138,7 +159,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
-      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
+      <SaveBar show={Object.keys(body).length > 0 || !!err} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} say={body.source && !deploys ? 'Saving does not redeploy the app. The login is used from the next deploy.' : undefined} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
       <section className="ap-delete"><h2 className="ap-h">Delete app</h2><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );

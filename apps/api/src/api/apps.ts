@@ -23,7 +23,7 @@ import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appUrl } from '../appDomain';
 import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sameSource, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
-import { keepLogin } from '../apps/imageLogin';
+import { LoginRefused, keepLogin, loginFields, removeLogin, sealLogin } from '../apps/imageLogin';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
@@ -96,7 +96,8 @@ import { appTelemetry } from './observe/usage';
 /** Days a deleted app's slug stays with the org that deleted it (see the create route). */
 export const SLUG_HOLD_DAYS = 30;
 const SourceZ = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: imageRefZ }),
+  // username and token: the login of its registry, when it asks for one (apps/imageLogin.ts). The token is write-only.
+  z.object({ kind: z.literal('image'), image: imageRefZ, ...loginFields }),
   // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
@@ -121,17 +122,24 @@ const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('static'), bundle_s3_key: uploadKeyField(), spa: z.boolean().optional() }),
 ]);
 
-type SourceIn = z.infer<typeof SourceZ>;
+const [ImageZ, ...OtherSourceZ] = SourceZ.options;
+/** An edit can also leave the image out, with `token: null`: the login goes, and the app keeps the image it has by then. */
+const SourceEditZ = z.discriminatedUnion('kind', [
+  ImageZ.partial({ image: true }).refine((s) => s.image !== undefined || s.token === null, { path: ['image'], message: 'Required' }),
+  ...OtherSourceZ,
+]);
+
+type SourceIn = z.infer<typeof SourceEditZ>;
 
 /**
  * A source as it is stored: its inline token encrypted, never in plaintext. The
  * token is write-only, so a client editing the branch cannot send it back; for
  * the same repository the stored one is kept (`token: null` removes it). For
  * another repository it is dropped: it was given for that one. An image's login is kept the
- * same way.
+ * same way, and one that cannot be used is refused.
  */
 export function sealSource(input: SourceIn, stored?: AppSource): AppSource {
-  if (input.kind === 'image') return keepLogin(input, stored);
+  if (input.kind === 'image') return input.image === undefined ? removeLogin(stored) : sealLogin({ ...input, image: input.image }, stored);
   if (input.kind !== 'git') return input;
   const { token, ...rest } = input;
   if (token) return { ...rest, token_enc: encrypt(token) };
@@ -785,7 +793,7 @@ const TemplateDeployBody = z.strictObject({
 
 const PatchBody = z.object({
   name: z.string().max(128).nullable().optional(),
-  source: SourceZ.optional(),
+  source: SourceEditZ.optional(),
   port: z.number().int().min(1).max(65535).optional(),
   runtime_env: EnvEditZ.optional(),
   build_env: EnvEditZ.optional(),
@@ -903,7 +911,7 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
   try { return await work(); }
   catch (e) {
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
-    if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
+    if (e instanceof Refused || e instanceof LoginRefused) return c.json({ error: e.message, code: e instanceof LoginRefused ? e.code : 'bad_source', hint: e.hint }, 400);
     if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
@@ -1226,6 +1234,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (bad) return c.json(bad, 400);
       if (body.watch_paths?.length && (source ?? app.source).kind !== 'git') return c.json({ error: 'watch_paths: only an app from a git repository is deployed by a push', code: 'bad_request' }, 400);
       const moved = !!source && !sameSource(source, app.source);
+      // At most another login for the image it has: no release has that, so it ships nothing, nor what else waits to be.
+      const onlyLogin = source?.kind === 'image' && !moved;
       if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const noPort = body.ports === undefined && body.port === undefined && !source ? null
         : portsRefusal({ slug: app.slug, source: source ?? app.source, port: body.port ?? app.port, ports: body.ports !== undefined ? portsIn(body.ports) : app.ports });
@@ -1278,7 +1288,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
       // Who decides about its VMs is made sure of first: that is where it is written.
       if (slept && sleepMinutesOf(x.app) === 0) { await vmsOf(x.tx, x.app); await markRestarting(x.app.id, x.tx); }
-      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k))) return { d: null, access };
+      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k) && !(k === 'source' && onlyLogin))) return { d: null, access };
       const d = await shipEdit(x, auth, moved);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
       if (!d) await admitAppVolumes(app.orgId, auth, mountsOf(x.app.source, x.app), x.tx);
