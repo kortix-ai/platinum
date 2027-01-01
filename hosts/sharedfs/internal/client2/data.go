@@ -1435,15 +1435,14 @@ func (fd *fileData) appendRound() syscall.Errno {
 		return e
 	case forgot(r):
 		return fd.forgotten(&req, fmt.Sprintf("%d appended bytes", alen), r)
-	case (errno == syscall.EIO || errno == syscall.ETIMEDOUT) && r == nil, errno == syscall.EBUSY:
-		// EBUSY: this copy was shed, but an earlier copy of the same id
-		// (resent after EUNKNOWN or a reconnect) may have committed: an
-		// append has no base version, so a fresh id could apply it twice
-		// no answer: it may have committed. Resent with the same id
-		// before anything else (resolveUnknown); metad's record decides.
+	case unsure(r, errno, false), errno == syscall.EBUSY:
+		// No answer, or one that leaves open what an earlier copy of it
+		// did: it may have committed. An append has no base version, so a
+		// fresh id could apply it twice. Resent with the same id before
+		// anything else (resolveUnknown); metad's record decides.
 		cp := req
 		fd.unk, fd.unkLen = &cp, alen
-		c.logf("append ino=%d: outcome unknown (no response); will resend request %d", fd.ino, req.ID)
+		c.logf("append ino=%d: outcome unknown (%v, %s); will resend request %d", fd.ino, errno, detail(r), req.ID)
 		return errno
 	case errno == syscall.EFBIG:
 		// metad cannot append to it (it would pass the inline limit, or
@@ -2087,7 +2086,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			req.BaseVer = fd.ver
 		}
 		if !fd.appendOnly {
-			req.HeldVer, req.HeldGen = fd.heldBy()
+			fd.nameLock(&req)
 		}
 		r, errno = c.call(req)
 		done()
@@ -2099,12 +2098,12 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return fd.forgotten(&req, fmt.Sprintf("%d appended bytes", len(fd.appendBuf)), r)
 		case forgot(r):
 			return fd.forgotten(&req, "a save", r)
-		case fd.appendOnly && (errno == syscall.EIO || errno == syscall.ETIMEDOUT) && r == nil:
+		case fd.appendOnly && unsure(r, errno, false):
 			cp := req
 			fd.unk, fd.unkLen = &cp, len(fd.appendBuf)
-			c.logf("publish ino=%d: outcome unknown (no response); will resend request %d", fd.ino, req.ID)
+			c.logf("publish ino=%d: outcome unknown (%v, %s); will resend request %d", fd.ino, errno, detail(r), req.ID)
 			return errno
-		case !fd.appendOnly && unsure(r, errno, false):
+		case unsure(r, errno, false):
 			fd.inDoubt(&sentSave{req: req, shas: shas, leaves: newLeaves, t0: t0})
 			return errno
 		}

@@ -1,7 +1,10 @@
 package client2
 
 import (
+	"errors"
 	"net"
+	"runtime/debug"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -28,10 +31,14 @@ func newCutOff(t *testing.T, wait time.Duration) *cutOff { // wait: for an answe
 	keep := metad.OpRetain
 	metad.OpRetain = 0
 	t.Cleanup(func() { metad.OpRetain = keep })
+	return newCutOffOn(t, wait, metad.NewMemKV())
+}
+
+func newCutOffOn(t *testing.T, wait time.Duration, kv metad.KV) *cutOff {
 	cfg := metad.DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfstest", t.TempDir(), false
 	cfg.LeaseTTL, cfg.Cool = time.Second, 500*time.Millisecond
-	x := &cutOff{T: t, kv: metad.NewMemKV()}
+	x := &cutOff{T: t, kv: kv}
 	s, err := metad.New(cfg, x.kv)
 	if err != nil {
 		t.Fatal(err)
@@ -297,4 +304,74 @@ func openAppend(t *testing.T, c *Client, ino uint64) *handle {
 	h := openH(t, c, ino)
 	h.append = true
 	return h
+}
+
+// fullStore takes no writes while it is full, and says so at once. A client may
+// still connect.
+type fullStore struct {
+	metad.KV
+	full atomic.Bool
+}
+
+func (f *fullStore) Update(fn func(metad.Tx) (any, error)) (any, []byte, int, error) {
+	if f.full.Load() && !strings.Contains(string(debug.Stack()), ").handshake(") {
+		return nil, nil, 1, errors.New("no space left")
+	}
+	return f.KV.Update(fn)
+}
+
+// An append is in the file, and its answer is lost with the connection. It goes out
+// again, and now the service fails before it can look for its record. That says
+// nothing about the first time: the bytes may not go out as another append.
+func TestAnAppendWhoseRepeatFailsIsNotDoneTwice(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rec  int
+	}{{"placed by the service", 10}, {"published by the mount", appendChunkMax + 10}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			kv := &fullStore{KV: metad.NewMemKV()}
+			x := newCutOffOn(t, 30*time.Second, kv)
+			ino := create(t, x.see, "log")
+			waitFor(t, func() bool { _, e := x.c.getattr(ino, true); return e == 0 })
+			h := openAppend(t, x.c, ino)
+			x.append(h, "a;")
+			if errno := h.Fsync(bg, 0); errno != 0 {
+				t.Fatal(errno)
+			}
+			x.c.testDropPublish.Store(true)
+			go func() {
+				for x.c.testDropPublish.Load() {
+					time.Sleep(time.Millisecond)
+				}
+				kv.full.Store(true) // it is done
+				x.line.Reset()
+			}()
+			var failed atomic.Bool
+			x.tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				r, errno := send()
+				if kv.full.Load() && errno == syscall.EIO && r != nil && r.Resent && (q.Op == wire2.OAppend || q.Op == wire2.OPublish) {
+					failed.Store(true)
+					kv.full.Store(false)
+				}
+				return r, errno
+			})
+			want := "a;" + strings.Repeat("b", tc.rec-1) + ";"
+			x.append(h, want[2:])
+			if errno := h.Fsync(bg, 0); errno != 0 {
+				t.Errorf("fsync: %v", errno)
+			}
+			if !failed.Load() {
+				t.Fatal("no repeat was answered with an error")
+			}
+			f, errno := x.see.OpenIno(ino, false)
+			if errno != 0 {
+				t.Fatal(errno)
+			}
+			defer f.Close()
+			if got, _, err := f.ReadAll(); err != 0 || string(got) != want {
+				t.Errorf("the file has %d bytes, want %d (%v)", len(got), len(want), err)
+			}
+		})
+	}
 }
