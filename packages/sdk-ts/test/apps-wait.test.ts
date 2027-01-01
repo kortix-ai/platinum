@@ -88,15 +88,20 @@ describe('apps: waitForLive', () => {
     for (const [reads, app, minutes, says] of [
       [[{ status: 'building' }, () => json({ error: 'unavailable' }, 503)], appView(), 2, /^release 2 \(dpl_2\) did not go live: building: what became of it could not be read: .*503/],
       [[{ status: 'checking' }], appView(), 20, /^release 2 \(dpl_2\) did not go live: checking: it was still under way after 20 minutes$/],
-      // As long as a release of this app may take.
-      [[{ status: 'checking' }], appView({ start_timeout_minutes: 15, release_timeout_minutes: 30 }), 57, /after 57 minutes$/],
-      [[{ status: 'checking' }], appView({ start_timeout_minutes: 1 }), 20, /after 20 minutes$/],
+      // As long as this release may take, whatever its app is set to by now or whether that can be read.
+      [[{ status: 'checking', wait_ms: 45 * 60_000 }], appView(), 45, /after 45 minutes$/],
+      [[{ status: 'checking', wait_ms: 45 * 60_000 }], json({ error: 'x' }, 500), 45, /after 45 minutes$/],
+      [[{ status: 'checking', wait_ms: 20 * 60_000 }], appView({ start_timeout_minutes: 15, release_timeout_minutes: 30 }), 20, /after 20 minutes$/],
+      // An API that does not say: the usual, also where it says no time at all.
+      [[{ status: 'checking' }], appView({ start_timeout_minutes: 15, release_timeout_minutes: 30 }), 20, /after 20 minutes$/],
+      [[{ status: 'checking', wait_ms: null }], appView(), 20, /after 20 minutes$/],
     ] as const) {
       const from = clock, t = api([...reads], sent, { app }), e = await failure(t.apps.deploy('app_1', undefined, wait));
       expect(e).toBeInstanceOf(AppDeploymentNotLiveError);
       expect(e.message).toMatch(says);
       expect(Math.floor((clock - from) / 60_000)).toBe(minutes);
       expect(t.changes().length).toBe(1);
+      expect(t.calls).not.toContain(`GET ${APP}`);
     }
   });
 
@@ -118,8 +123,22 @@ describe('apps: waitForLive', () => {
     }
   });
 
+  test('a signal that fires while the app is read after its release ended is no success', async () => {
+    for (const status of ['live', 'failed']) {
+      const stop = new AbortController();
+      const fetch = (async (u: any, init?: any) => {
+        if (new URL(String(u)).pathname === APP && (init?.method ?? 'GET') === 'GET') { stop.abort(); throw new Error('aborted'); }
+        return json(init?.method === 'PATCH' ? appView({ redeploy_queued: true, deployment: queued }) : { ...queued, status });
+      }) as typeof globalThis.fetch;
+      const { apps } = new Platinum({ token: 'tok', apiUrl: 'http://t', fetch, retries: 0 });
+      const e = await failure(apps.update('app_1', { port: 81 }, { ...wait, signal: stop.signal }));
+      expect(e).toBeInstanceOf(PlatinumConnectionError);
+      expect(e.message).toContain('release 2 (dpl_2) aborted by caller');
+    }
+  });
+
   test('an edit that queued nothing and a create without a source answer at once', async () => {
-    for (const none of [{ redeploy_queued: false }, { redeploy_queued: false, deployment: null }]) {
+    for (const none of [appView({ redeploy_queued: false }), appView({ redeploy_queued: false, deployment: null })]) {
       const t = api([], none);
       expect(await t.apps.update('app_1', { name: 'n' }, wait) as unknown).toEqual(none);
       expect(t.calls).toEqual(['PATCH /v1/apps/app_1']);
@@ -131,13 +150,17 @@ describe('apps: waitForLive', () => {
 
   test('an answer that does not say what was queued is an error, and not "nothing"', async () => {
     const edit = (a: Platinum['apps']) => a.update('app_1', { port: 81 }, wait), deploy = (a: Platinum['apps']) => a.deploy('app_1', undefined, wait);
+    const bare = (a: Platinum['apps']) => a.create({ slug: 'web', port: 1 }, wait);
     const create = (a: Platinum['apps']) => a.create({ slug: 'web', port: 1, source: image }, wait);
     for (const [changed, call] of [
       ...['', '<html>', null, [], {}, { redeploy_queued: true }, { redeploy_queued: true, deployment: null }, { redeploy_queued: true, deployment: 'dpl_2' },
-        { redeploy_queued: true, deployment: { seq: 2, status: 'queued' } }, { redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2 } }, { redeploy_queued: false, deployment: {} }].map((c) => [c, edit] as const),
+        { redeploy_queued: true, deployment: { seq: 2, status: 'queued' } }, { redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2 } }, { redeploy_queued: false, deployment: {} },
+        // No app in it, so nothing it says of one counts.
+        { redeploy_queued: false }, { id: '', slug: 'web', redeploy_queued: false }, { id: 'app_1', redeploy_queued: false }].map((c) => [c, edit] as const),
       ...['', {}, { redeploy_queued: false }].map((c) => [c, deploy] as const),
       // It had a source, so there is a release; or there is one, and no app to ask for it.
       ...['', {}, appView(), { deployment: queued }].map((c) => [c, create] as const),
+      ...[{ id: '' }, { id: '', slug: 'web' }, { id: 'app_1' }, { id: 7, slug: 'web' }].map((c) => [c, bare] as const),
     ] as Array<[unknown, (a: Platinum['apps']) => Promise<unknown>]>) {
       const t = api([{ status: 'live' }], changed, { status: 200 }), e = await failure(call(t.apps));
       expect([changed, e instanceof AppDeploymentNotLiveError, e.message.startsWith('release 2') || e.deployment === null, e.message.includes('undefined'), t.calls.length]).toEqual([changed, true, true, false, 1]);

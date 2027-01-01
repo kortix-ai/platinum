@@ -22,7 +22,7 @@ describe('apps: the release command', () => {
   });
 
   test('a waited release that failed after its command was sent says it may have run', async () => {
-    const { pt } = client({ id: 'dpl_2', seq: 2, status: 'failed', errorMessage: 'x', release_cmd_may_have_run: true, redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2, status: 'queued' } });
+    const { pt } = client({ slug: 'web', id: 'dpl_2', seq: 2, status: 'failed', errorMessage: 'x', release_cmd_may_have_run: true, redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2, status: 'queued' } });
     const e = await pt.apps.update('app_1', { port: 2 }, { waitForLive: true }).catch((x) => x);
     expect(e).toBeInstanceOf(AppDeploymentNotLiveError);
     expect(e.deployment.release_cmd_may_have_run).toBe(true);

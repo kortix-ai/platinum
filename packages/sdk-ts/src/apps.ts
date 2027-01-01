@@ -117,6 +117,8 @@ export interface AppDeployment {
   started_at: string | null;
   finished_at: string | null;
   duration_ms: number | null;
+  /** How long `waitForLive` waits for it, by the time limits it was queued with. An API from before says none: 20 minutes. */
+  wait_ms?: number;
   /** True while this superseded release can be restored by `rollback`. */
   can_rollback: boolean;
   /** The release ended without going live after its release command was sent: the command may have run. */
@@ -358,7 +360,7 @@ export interface AppRollbackOptions {
 /** Whether the call waits for the release it queues to end. */
 export interface AppWaitOptions {
   /** Answer once the release has ended. One that did not go live (failed, cancelled, superseded, or still under way
-   *  after 20 minutes, and as much more as the app's time limits are above the usual) throws
+   *  after 20 minutes, and as much more as the time limits it was queued with are above the usual) throws
    *  `AppDeploymentNotLiveError`. The change is sent once; the release is then asked for until it has ended. */
   waitForLive?: boolean;
   /** Ends the call, and with it the wait: a `PlatinumConnectionError`. A release that is queued by then goes on. */
@@ -607,7 +609,7 @@ export type AppLogTargetTest = { ok: boolean; http_status: number | null; error:
 
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
-/** How a waited release is asked for: how long in all, how often (less and less), and for how long it may not be read. */
+/** How a waited release is asked for: how long in all when the API does not say, how often (less and less), and for how long it may not be read. */
 const WAIT = { usualMs: 20 * 60_000, everyMs: 1_000, atMostMs: 5_000, unreadMs: 2 * 60_000 };
 /** What a release is when nothing more will become of it. Any other state, also one not known here, is on its way. */
 const ENDED: readonly string[] = ['live', 'superseded', 'failed', 'cancelled'];
@@ -698,8 +700,10 @@ function logTargetBody(opts: AppLogTargetCreateOptions | AppLogTargetUpdateOptio
   return { ...opts };
 }
 
-/** What a waited call is about: its app, when there is one yet, and, for a call that answers with the app, whether an answer without a release says that it queued none. */
-type Waited = { app?: string; none?: (answer: Record<string, unknown>) => boolean };
+/** What a waited call is about: its app, for one that answers with the release; or, for one that answers with the app, whether an answer without a release says that it queued none. */
+type Waited = { app: string } | { none: (answer: Record<string, unknown>) => boolean };
+const text = (v: unknown): v is string => typeof v === 'string' && v !== '';
+const aborted = (d: AppDeploymentRef, cause?: unknown) => new PlatinumConnectionError(undefined, `waiting for release ${d.seq} (${d.id}) aborted by caller: the release goes on`, cause);
 
 /** Whether asking once more may give an answer: not so for an app that is gone or a key that is refused. */
 const mayPass = (e: unknown): boolean => e instanceof PlatinumError && (e.status === 0 || e.status === 408 || e.status === 429 || e.status >= 500);
@@ -728,24 +732,25 @@ export class AppsClient {
   /** A change is sent once, never again on its own: a 503 or a dropped
    *  connection does not say whether it was applied, and a second deploy,
    *  rollback or create is not the same as one. */
-  private async change(method: string, path: string, body?: unknown, wait?: AppWaitOptions, about: Waited = {}): Promise<any> {
+  private async change(method: string, path: string, body?: unknown, wait?: AppWaitOptions, about?: Waited): Promise<any> {
     const r = await this.client.requestOnce<any>(method, path, body, { redirect: 'error', ...(wait?.signal ? { signal: wait.signal } : {}) });
-    if (!wait?.waitForLive) return r;
-    const answer = isPlainObject(r) ? r : null;
-    if (answer && answer.deployment == null && about.none?.(answer)) return r;
-    const d = completeRef(answer?.deployment), app = about.app ?? answer?.id;
+    if (!wait?.waitForLive || !about) return r;
+    const answer = isPlainObject(r) ? r : null, ofApp = 'none' in about;
+    const app = !ofApp ? about.app : text(answer?.id) && text(answer.slug) ? answer.id : null;
+    if (app && ofApp && answer!.deployment == null && about.none(answer!)) return r;
+    const d = completeRef(answer?.deployment);
     // The change was accepted, and what it queued cannot be followed.
-    if (!answer || !d || typeof app !== 'string' || !app) throw new AppDeploymentNotLiveError(answer?.deployment as Partial<AppDeploymentRef> | null, r);
+    if (!answer || !d || !app) throw new AppDeploymentNotLiveError(answer?.deployment as Partial<AppDeploymentRef> | null, r);
     const end = await this.ended(app, d, answer, wait.signal);
     // As the API answers a request that waits itself: an app as it is now, or the release and what the call did.
     let said: Record<string, unknown>;
-    if (!about.none) {
+    if (!ofApp) {
       const { queued: _, deployment: __, rolling_back_to, ...rest } = answer;
       const { error, ...ref } = end;
       said = { ...ref, error, ...rest, ...(rolling_back_to === undefined ? {} : { rolled_back_to: rolling_back_to }), deployment: ref };
     } else {
       // It has ended: that its app cannot be read just now does not change what became of it.
-      const now = await this.client.request<any>('GET', this.base(app), undefined, { redirect: 'error', signal: wait.signal }).catch(() => null);
+      const now = await this.client.request<any>('GET', this.base(app), undefined, { redirect: 'error', signal: wait.signal }).catch((e) => { if (wait.signal?.aborted) throw aborted(d, e); return null; });
       const kept = Object.entries(answer).map(([k, v]) => [k, isPlainObject(now) && k in now ? now[k] : v]);
       said = { ...Object.fromEntries(kept), ...(answer.redeploy_queued === undefined ? {} : { redeployed: true }), deployment: end };
     }
@@ -757,36 +762,26 @@ export class AppsClient {
   private async ended(app: string, d: AppDeploymentRef, answer: unknown, signal?: AbortSignal): Promise<AppDeploymentRef & { error: string | null }> {
     const path = `${this.base(app)}/deployments/${resourceIdSegment(d.id, 'deployment id')}`;
     const from = retryRuntime.now();
-    let now = d, limit = WAIT.usualMs, asked = false, read = from;
+    let now = d, limit = WAIT.usualMs, read = from;
     const stop = (why: string) => new AppDeploymentNotLiveError({ ...now, error: why }, answer);
     for (let wait = WAIT.everyMs; ; wait = Math.min(WAIT.atMostMs, wait * 1.5)) {
-      if (signal?.aborted) throw new PlatinumConnectionError(undefined, `waiting for release ${d.seq} (${d.id}) aborted by caller: the release goes on`);
+      if (signal?.aborted) throw aborted(d);
       try {
         const r = await this.client.request<any>('GET', path, undefined, { redirect: 'error', signal });
         const ref = completeRef(r);
         if (!ref || ref.id !== d.id) throw new PlatinumConnectionError(r, 'the answer is not the release that was asked for');
         now = { id: ref.id, seq: ref.seq, status: ref.status, ...(r.release_cmd_may_have_run ? { release_cmd_may_have_run: true as const } : {}) };
         if (ENDED.includes(ref.status)) return { ...now, error: typeof r.errorMessage === 'string' ? r.errorMessage : null };
+        if (typeof r.wait_ms === 'number' && r.wait_ms > 0) limit = r.wait_ms;
         read = retryRuntime.now();
       } catch (e) {
         if (signal?.aborted) continue;
         if (!mayPass(e)) throw e;
         if (retryRuntime.now() - read >= WAIT.unreadMs) throw stop(`what became of it could not be read: ${(e as Error).message}`);
       }
-      if (retryRuntime.now() - from >= limit && !asked) {
-        asked = true;
-        limit = await this.waitMs(app, signal);
-      }
       if (retryRuntime.now() - from >= limit) throw stop(`it was still under way after ${Math.round(limit / 60_000)} minutes`);
       await retryRuntime.sleep(wait, signal);
     }
-  }
-
-  /** How long a release of this app may take: 20 minutes, and as much more as its time limits are above the usual 3 and 5. */
-  private async waitMs(app: string, signal?: AbortSignal): Promise<number> {
-    const a = await this.client.request<any>('GET', this.base(app), undefined, { redirect: 'error', signal }).catch(() => null);
-    const more = (minutes: unknown, usual: number) => (typeof minutes === 'number' ? Math.max(0, minutes - usual) * 60_000 : 0);
-    return WAIT.usualMs + more(a?.start_timeout_minutes, 3) + more(a?.release_timeout_minutes, 5);
   }
 
   /** GET /v1/apps — all of the org's apps, newest first: one request for each 200 of them. */
@@ -808,7 +803,7 @@ export class AppsClient {
   /** POST /v1/apps — create an app; with a `source` its first release is queued.
    *  With `waitForLive`, a first release that does not go live throws `AppDeploymentNotLiveError`. */
   async create(opts: AppCreateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
-    return this.change('POST', '/v1/apps', appBody(opts, 'apps.create'), reqOpts, { none: (a) => typeof a.id === 'string' && !opts.source });
+    return this.change('POST', '/v1/apps', appBody(opts, 'apps.create'), reqOpts, { none: () => !opts.source });
   }
 
   /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
@@ -823,7 +818,7 @@ export class AppsClient {
     }
     // env_mode alone, or only fields this SDK does not know, changes nothing it can name.
     if (!Object.keys(body).some((k) => UPDATE_FIELDS.has(k))) throw refuse('options', 'apps.update needs at least one field to change');
-    return this.change('PATCH', path, body, reqOpts, { app: id, none: (a) => a.redeploy_queued === false });
+    return this.change('PATCH', path, body, reqOpts, { none: (a) => a.redeploy_queued === false });
   }
 
   /** DELETE /v1/apps/:id — the app, its releases and its VM. */

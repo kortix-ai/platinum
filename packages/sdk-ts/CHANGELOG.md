@@ -40,7 +40,7 @@
   and `has_token`, never the token.
 - `start_timeout_minutes` (1 to 15, usually 3) and `release_timeout_minutes` (1 to 30, usually 5) on `apps.create` and `apps.update`:
   how long an app may take to start, and its release command to run. `null` goes back to the usual time. A change deploys nothing: the
-  next deploy has it. `waitForLive` waits as long as a release with them may take.
+  next deploy has it. `waitForLive` waits as long as the release it queued may take, which `wait_ms` of a release says.
 - `signal` beside `waitForLive`: ends the wait. The release goes on.
 
 ### Changed
