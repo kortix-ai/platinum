@@ -101,6 +101,12 @@ func repairRootfsBeforeColdBoot(sandboxID, jailDir, ext4Path string) {
 	if !pending {
 		return
 	}
+	// The repair changes the disk under the memory image of the last stop, and
+	// this start may still be refused after it: the image is used up first.
+	if err := retireStopSnapMemory(jailDir); err != nil {
+		log.Printf("[rootfs-repair] %s: could not mark the last stop's memory image as used (%v); the rootfs is left as it is", sandboxID, err)
+		return
+	}
 	log.Printf("[rootfs-repair] %s: cold boot of a rootfs the integrity gate called damaged (%s); running e2fsck -fy on %s first", sandboxID, findings, ext4Path)
 	outcome, err := fsckExt4Command(ext4Path, "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
 	keep, line := coldBootRepairVerdict(outcome, err)

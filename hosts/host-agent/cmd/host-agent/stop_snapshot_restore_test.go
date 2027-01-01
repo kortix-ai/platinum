@@ -1372,6 +1372,19 @@ func TestAColdBootUsesUpTheMemoryImage(t *testing.T) {
 		}
 	})
 
+	// Unless the disk was owed a repair, which ran before the refusal.
+	t.Run("a start refused after it repaired the disk does not", func(t *testing.T) {
+		jail, kernel := stopped(t)
+		noteRootfsDamage(jail, "bitmap differences")
+		volStashStart(id, []vold.VolMount{{MountID: "vm_excl", MountPath: "/work", Generation: 2, Exclusive: true}})
+		if err := start(jail, kernel); !errors.Is(err, errVolUnavailable) {
+			t.Fatalf("a start without its exclusive volume: %v", err)
+		}
+		if valid, diskOnly := localStopSnapshotValid(jail); !valid || !diskOnly {
+			t.Fatalf("valid=%t diskOnly=%t: the next start would resume the old memory over the repaired disk", valid, diskOnly)
+		}
+	})
+
 	// No start can read such a record, so it stands in nobody's way.
 	t.Run("a record that does not parse does not stop a restore from a backup", func(t *testing.T) {
 		jail, kernel := stopped(t)
