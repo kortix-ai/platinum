@@ -9,6 +9,7 @@ import { Step, Steps } from 'fumadocs-ui/components/steps';
 import { OpenAPIPage } from '@/components/api-page';
 import { PageActions } from '@/components/page-actions';
 import { Mermaid } from '@/components/mermaid';
+import { SandboxMotion } from '@/components/sandbox-motion/scenes';
 import { ExpandableTable } from '@/components/expandable-table';
 import { ScrollTable } from '@/components/scroll-table';
 import { DocsIndex } from '../index-page';
@@ -133,6 +134,7 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
             Tabs,
             Callout,
             Mermaid,
+            SandboxMotion,
             ExpandableTable,
             table: ScrollTable,
             Step,

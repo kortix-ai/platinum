@@ -1,0 +1,97 @@
+/* Sandbox scenes (scenes.tsx): the voxel faces and edges of the brand art, a dashed ghost for a sandbox that is not
+   there yet or is stopped, the violet mark for a running one. Tones follow the site theme (html[data-pt-theme]) and
+   the docs theme (html.dark). The keyframes live in each scene's own <style>; this sheet holds the tones and the
+   rest frame only. Owner call 2026-12-05: these diagrams may move on their own, because each move is a real state
+   change; they never fade in on scroll, and reduced motion shows the rest frame. */
+.sx {
+  --sx-l: var(--vox-l, #1a1a1f);
+  --sx-r: var(--vox-r, #232329);
+  --sx-t: var(--vox-t, #33333b);
+  --sx-edge: var(--vox-edge, #5c5c65);
+  --sx-l-p: var(--vox-l-p, #2c2c33);
+  --sx-r-p: var(--vox-r-p, #3a3a43);
+  --sx-t-p: var(--vox-t-p, #4e4e58);
+  --sx-edge-p: var(--vox-edge-p, #8a8a95);
+  --sx-shadow: var(--vox-shadow, rgba(0, 0, 0, .55));
+  --sx-run: var(--pt-accent, #a78bfa);
+  --sx-ink: #e8e8ec;
+  --sx-mute: #a4a4ac;
+  --sx-line: #3c3c42;
+  display: block;
+  width: 100%;
+  color: var(--sx-mute);
+}
+html[data-pt-theme='light'] .sx,
+html:not(.dark) .pt-docs-root .sx {
+  --sx-l: var(--vox-l, #e8e8ec);
+  --sx-r: var(--vox-r, #dedee3);
+  --sx-t: var(--vox-t, #f2f2f5);
+  --sx-edge: var(--vox-edge, #9a9aa2);
+  --sx-l-p: var(--vox-l-p, #d4d4da);
+  --sx-r-p: var(--vox-r-p, #c8c8cf);
+  --sx-t-p: var(--vox-t-p, #e2e2e7);
+  --sx-edge-p: var(--vox-edge-p, #6d6d76);
+  --sx-shadow: rgba(0, 0, 0, .06);
+  --sx-ink: #1f1f24;
+  --sx-mute: #4a4a53;
+  --sx-line: #c4c4ca;
+}
+
+.sx .sx-svg { display: block; width: 100%; height: auto; overflow: visible; }
+
+/* faces */
+.sx polygon { stroke: var(--sx-edge); stroke-width: 1; stroke-linejoin: round; }
+.sx .sx-l { fill: var(--sx-l); }
+.sx .sx-r { fill: var(--sx-r); }
+.sx .sx-t { fill: var(--sx-t); }
+.sx .sx-shadow { fill: var(--sx-shadow); }
+.sx .sx-rule { stroke: var(--sx-edge); stroke-width: 1; opacity: .6; }
+
+/* a sandbox: the brighter tier; lit = running, edges and mark in the accent */
+.sx .sx-sbx .sx-l { fill: var(--sx-l-p); }
+.sx .sx-sbx .sx-r { fill: var(--sx-r-p); }
+.sx .sx-sbx .sx-t { fill: var(--sx-t-p); }
+.sx .sx-sbx polygon { stroke: var(--sx-edge-p); }
+.sx .sx-mark { fill: var(--sx-edge-p); stroke: none; }
+.sx .sx-lit polygon { stroke: var(--sx-run); }
+.sx .sx-lit .sx-mark { fill: var(--sx-run); }
+
+/* a ghost: the outline of a sandbox that is not there (yet), dashed, no faces */
+.sx .sx-ghost polygon { fill: none; stroke: var(--sx-edge); stroke-dasharray: 3 3; }
+.sx .sx-flash polygon { stroke: var(--sx-run); }
+
+/* storage */
+.sx .sx-disk polygon { stroke: var(--sx-edge-p); }
+.sx .sx-cold .sx-l, .sx .sx-cold .sx-r { fill: var(--sx-l); }
+.sx .sx-cold .sx-t { fill: var(--sx-r); }
+
+/* tokens: a request, a block of memory, an image layer */
+.sx .sx-token .sx-l { fill: var(--sx-r-p); }
+.sx .sx-token .sx-r { fill: var(--sx-t-p); }
+.sx .sx-token .sx-t { fill: var(--sx-edge-p); }
+.sx .sx-token polygon { stroke: var(--sx-edge-p); }
+.sx .sx-token-run polygon { stroke: var(--sx-run); }
+.sx .sx-token-run .sx-t { fill: var(--sx-run); }
+
+/* tracks and links */
+.sx .sx-track { stroke: var(--sx-line); stroke-width: 1; stroke-dasharray: 2 4; }
+.sx .sx-link { stroke: var(--sx-edge-p); stroke-width: 1; fill: none; }
+
+/* labels: state names are API values, so they take the code face; captions take the text face */
+.sx text { font-size: 13px; letter-spacing: .01em; }
+.sx .sx-state { font-family: var(--font-obel, var(--font-mono, ui-monospace)), ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--sx-ink); }
+.sx .sx-state.sx-run { fill: var(--sx-run); }
+.sx .sx-name { font-family: var(--font-inter, ui-sans-serif), system-ui, sans-serif; fill: var(--sx-mute); font-size: 12.5px; }
+
+/* motion parts move as whole groups */
+.sx g { transform-box: view-box; }
+
+/* a figure in the docs: the scene in a hairline frame, the caption under it */
+.sx-figure { margin: 1.75rem 0; }
+.sx-figure > .sx { padding: 28px 16px 20px; border: 1px solid var(--pt-docs-line, var(--sx-line)); background: var(--pt-docs-cell-2, transparent); }
+.sx-figure > figcaption { margin-top: 10px; font-size: 13px; line-height: 1.5; color: var(--color-fd-muted-foreground, var(--sx-mute)); }
+
+@media (prefers-reduced-motion: reduce) {
+  .sx *, .sx *::before, .sx *::after { animation: none !important; transition: none !important; }
+}
+.sx-figure > .sx > .sx-svg { max-width: 600px; margin-inline: auto; }
