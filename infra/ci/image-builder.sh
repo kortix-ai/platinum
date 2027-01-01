@@ -45,9 +45,14 @@ case "${EVENT:-}" in
 esac
 
 gha() {
+  # A runner may point ACTIONS_RESULTS_URL at its host cache. If that host
+  # rejects the runtime token, BuildKit silently loses both cross-job caches
+  # (ignore-error keeps image publication independent of cache availability).
+  # Use GitHub's v2 endpoint for these layers across all runner hosts.
+  local backend='type=gha,version=2,url_v2=https://results-receiver.actions.githubusercontent.com/'
   for s in api web; do
-    echo "from_$s=type=gha,scope=platinum-$s"
-    echo "to_$s=type=gha,scope=platinum-$s,mode=max,ignore-error=true"
+    echo "from_$s=${backend},scope=platinum-$s"
+    echo "to_$s=${backend},scope=platinum-$s,mode=max,ignore-error=true"
   done >> "$out"
 }
 
