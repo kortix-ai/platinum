@@ -127,14 +127,12 @@ Confine a key to one sandbox with the `sandbox:<id>` scope. Use it to give an ag
 
 ```ts
 const sbx = await client.sandboxes.create({ template: "pt-base" });
-// no typed method in the published SDK; client.request() sends POST /v1/sandboxes/:id/keys
-const key = await client.request<{ token: string }>("POST", `/v1/sandboxes/${sbx.id}/keys`, { name: "agent" });
+const key = await sbx.createKey({ name: "agent" });
 await sbx.setEnv({ PT_TOKEN: key.token });   // scope sandbox:<sbx.id>, expires in 24 h
 ```
 ```python
 sbx = client.sandboxes.create(template="pt-base", wait_for_running=True)
-# no typed method in the published SDK; client.request() sends POST /v1/sandboxes/:id/keys
-key = client.request("POST", f"/v1/sandboxes/{sbx.id}/keys", json={"name": "agent"})
+key = sbx.create_key("agent")
 sbx.set_env({"PT_TOKEN": key["token"]})   # scope sandbox:<sbx.id>, expires in 24 h
 ```
 ```bash
@@ -166,12 +164,12 @@ Mint a key for a child with the parent's own key. A key confined to a sandbox mi
 ```ts
 // Inside the parent sandbox, with its own sandbox key as PT_TOKEN:
 const child = await client.sandboxes.create({ template: "pt-base" });
-const key = await client.request<{ token: string }>("POST", `/v1/sandboxes/${child.id}/keys`, { name: "worker-1" });
+const key = await child.createKey({ name: "worker-1" });
 await child.setEnv({ PT_TOKEN: key.token });
 ```
 ```python
 child = client.sandboxes.create(template="pt-base", wait_for_running=True)
-key = client.request("POST", f"/v1/sandboxes/{child.id}/keys", json={"name": "worker-1"})
+key = child.create_key("worker-1")
 child.set_env({"PT_TOKEN": key["token"]})
 ```
 ```bash

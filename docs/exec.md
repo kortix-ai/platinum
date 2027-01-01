@@ -224,8 +224,10 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 
 | Status | `code` | Cause |
 | --- | --- | --- |
+| `400` | `context_requires_python` | A `context` runs Python only. Drop `context`, or set `lang` to `python`. |
 | `403` | `insufficient_scope` | `?resume=true` needs a key with `sandboxes:write`. |
 | `409` | `sandbox_not_running` | The sandbox is not `running`. Start it, or add `?resume=true`. |
+| `409` | `too_many_contexts` | The sandbox has 8 contexts, the most it can have. Use one again, or pass `reset` with its name. |
 | `413` | `output_too_large` | `stdout` and `stderr` passed 16 MiB. The command has run. `max_bytes` holds the limit. |
 | `413` | `code_too_large` | The code sent to a `context` is over 64 KiB. |
 | `429` | `rate_limited` | Over 50 calls per second. Retry after `Retry-After`. |
