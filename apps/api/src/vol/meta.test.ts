@@ -3,7 +3,7 @@
 // or an image.json / index.bin that is not the commit's own.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { verifyInlineMeta, MetaRejected, META_INLINE_MAX_BYTES } from './meta';
+import { verifyInlineMeta, MetaRejected, META_INLINE_MAX_BYTES, prunePauseMs, PRUNE_PAUSE_MAX_MS } from './meta';
 
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64');
@@ -55,4 +55,16 @@ describe('inline commit metadata', () => {
   for (const [what, fn] of rejects) {
     test(`refused: ${what}`, () => { expect(fn).toThrow(MetaRejected); });
   }
+});
+
+describe('held metadata prune pace', () => {
+  test('the pause after a delete is at least as long as the delete, so the prune holds the database at most half the time', () => {
+    expect(prunePauseMs(200, 30)).toBe(200);        // a quick delete: the floor
+    expect(prunePauseMs(200, 1200)).toBe(1200);     // a slow one: as long again
+    expect(prunePauseMs(200, 60_000)).toBe(PRUNE_PAUSE_MAX_MS);  // never longer than the cap
+    expect(prunePauseMs(200, -5)).toBe(200);        // a clock step back is no delete time
+  });
+  test('no pause asked, none given (tests and a forced prune)', () => {
+    expect(prunePauseMs(0, 5000)).toBe(0);
+  });
 });

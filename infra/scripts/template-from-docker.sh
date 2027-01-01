@@ -24,6 +24,10 @@
 #   --rootless              the image is in pt-builder's rootless store, where a
 #                           PT_BUILD_ROOTLESS=1 `podman build` committed it: every
 #                           podman call below goes through pt-builder-podman.sh.
+#   --store <name>          with --rootless: the image is in the build's own store,
+#                           and so is this script's scratch.
+#   --keep-free-mb N        fail before the template is written if that would leave
+#                           less than N MB on its filesystem.
 #
 # Examples:
 #   sudo template-from-docker.sh python:3.13-slim    aec-python --size-mb 768
@@ -48,6 +52,8 @@ SKIP_PULL=0
 KERNEL_MODULES="runtime"
 USERNS=0; [ "${PT_BUILD_USERNS:-}" = 1 ] && USERNS=1
 ROOTLESS=0
+STORE=""
+KEEP_FREE_MB=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
@@ -57,6 +63,8 @@ while [ $# -gt 0 ]; do
     --skip-pull)   SKIP_PULL=1;   shift;;
     --userns)      USERNS=1;      shift;;
     --rootless)    ROOTLESS=1;    shift;;
+    --store)       STORE="$2"; shift 2;;
+    --keep-free-mb) KEEP_FREE_MB="$2"; shift 2;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
@@ -64,6 +72,7 @@ case "$KERNEL_MODULES" in
   runtime|container) ;;
   *) echo "invalid --kernel-modules profile: $KERNEL_MODULES (expected runtime or container)"; exit 1;;
 esac
+[ -z "$STORE" ] || [ "$ROOTLESS" = 1 ] || { echo "--store needs --rootless"; exit 1; }
 # A caller passing 0 (or a negative) means "size it for me" — same as "auto".
 [ "$SIZE_MB" -eq 0 ] 2>/dev/null && SIZE_MB="auto"
 
@@ -81,6 +90,7 @@ mkdir -p "$TEMPLATE_DIR"
 # inherited TMPDIR, so we can't rely on the environment — pin the base here explicitly,
 # falling back to the system default only if the data dir is somehow unavailable.
 PT_BUILD_TMP="${PT_BUILD_TMP:-/var/platinum/data/build-tmp}"
+[ -z "$STORE" ] || PT_BUILD_TMP="/run/pt-store/$STORE/build-tmp"
 if mkdir -p "$PT_BUILD_TMP" 2>/dev/null; then
   WORK=$(mktemp -d -p "$PT_BUILD_TMP")
 else
@@ -467,7 +477,7 @@ trap 'exit 143' TERM
 # --rootless: the image lives in pt-builder's store, not root's. A rootless
 # export writes the container's own ids into the tar, exactly as root's does.
 _podman() {
-  if [ "$ROOTLESS" = 1 ]; then bash "$_PT_SCRIPTS/pt-builder-podman.sh" "$@"; else podman "$@"; fi
+  if [ "$ROOTLESS" = 1 ]; then bash "$_PT_SCRIPTS/pt-builder-podman.sh" ${STORE:+--store "$STORE"} "$@"; else podman "$@"; fi
 }
 
 if [ "$SKIP_PULL" -eq 0 ]; then
@@ -510,6 +520,11 @@ AVAIL_WORK_MB=$(( $(df -Pm "$WORK" | awk 'NR==2{print $4}') ))
 log "capacity guard: rootfs tar ${TAR_MB} MB, est ext4 ${EXT4_EST_MB} MB → need ~${NEED_WORK_MB} MB on $(df -P "$WORK" | awk 'NR==2{print $6}'), have ${AVAIL_WORK_MB} MB"
 if [ "$AVAIL_WORK_MB" -lt "$NEED_WORK_MB" ]; then
   echo "ERROR: insufficient build-disk space. Need ~${NEED_WORK_MB} MB on the build filesystem (rootfs tar ${TAR_MB} MB + extraction + ext4 ${EXT4_EST_MB} MB + ${GUARD_MARGIN_MB} MB margin) but only ${AVAIL_WORK_MB} MB is free at ${WORK}. Free space (reap deprecated/failed templates + prune podman images + clear build scratch) or point PT_BUILD_TMP at a larger filesystem, then retry. Aborting BEFORE extraction so nothing is half-written." >&2
+  exit 1
+fi
+AVAIL_TPL_MB=$(df -Pm "$TEMPLATE_DIR" | awk 'NR==2{print $4}')
+if [ "$KEEP_FREE_MB" -gt 0 ] && [ "$(( AVAIL_TPL_MB - EXT4_EST_MB ))" -lt "$KEEP_FREE_MB" ]; then
+  echo "ERROR: insufficient disk space for the template: ~${EXT4_EST_MB} MB of the ${AVAIL_TPL_MB} MB free at ${TEMPLATE_DIR}, where ${KEEP_FREE_MB} MB must stay free." >&2
   exit 1
 fi
 # -----------------------------------------------------------------------------

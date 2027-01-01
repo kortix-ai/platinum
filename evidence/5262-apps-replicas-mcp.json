@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-replicas-mcp",
+  "pr": 5262,
+  "commit": "032682048baf2893c135428601332230cb77c93a",
+  "claim": "An agent sets how many VMs an app runs on with app_deploy, 1 to 10, and app_get shows it. The TypeScript SDK takes the same field, which it refused until now.",
+  "metrics": [
+    {
+      "name": "calls that say how many VMs run an app",
+      "unit": "calls",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "packages/mcp/test/appReplicas.test.ts and packages/sdk-ts/test/apps-replicas.test.ts: app_deploy, apps.create and apps.update. Before: main 9b7b341c0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_replicas",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_replicas",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane and tools of main 9b7b341c0: app_deploy with replicas 2 answers 409 no_source, as it drops the number and tries a deploy"
+    },
+    {
+      "id": "packages/mcp/test/appReplicas.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appReplicas.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 0 pass, 1 fail. The tool drops the number and deploys the app again instead"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-replicas.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-replicas.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 0 pass, 1 fail. The SDK refuses an edit of it alone"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "032682048baf2893c135428601332230cb77c93a",
+      "result": "pass",
+      "detail": "apps.mcp_replicas passed once, in 45.5 s: 2 and then 1 are saved, shown by app_get, and nothing is deployed.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_replicas, on a control plane of this commit with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app that runs on the VMs an agent asked for",
+      "why": "the build machine has no VM host. The request is the API's own, whose live check apps.several_vms runs such an app"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the number of VMs they have."
+}

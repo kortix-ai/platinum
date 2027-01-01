@@ -120,8 +120,9 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // which a running restricted browser must get. Raised rather than left to the policy check (exit 11):
 // a node at the same generation with the other policy would write its own back (a rolling deploy, a
 // revert), and each write restarts Chromium; a higher generation is left as it is by an older node
-// (the mixed-version test below).
-const PINNED = { generation: 5, filter: '22a120faa604cca2f2f3521030481cd4e16bf8e238fce65a992841e2cc4b598a', policy: 'eedb7f0e4bd5886d37838e525046cfc8212dc4eaeb07cf30e58bd7bb7348354e' };
+// (the mixed-version test below). The fix of the proof's certificate, whose serial number had a zero byte too many one
+// time in 256, rides along without a raise: a running browser was already proven and need not get it.
+const PINNED = { generation: 5, filter: '6e2c80046c348afdcb15754018a2b4b3ed2e3ae3d8d8570ce77fd1bfae774fa6', policy: 'eedb7f0e4bd5886d37838e525046cfc8212dc4eaeb07cf30e58bd7bb7348354e' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 /** Where a supervisor's CDP proxy starts doing anything: the release of a prestarted one (image.ts

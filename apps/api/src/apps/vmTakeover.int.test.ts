@@ -102,10 +102,10 @@ describe('an app with one VM, beside a control plane that knows no app_vms', () 
     const tried: string[] = [];
     worker.__setAppsPlatformForTests({ deleteVm: async (_d, vm) => { tried.push(vm); if (vm.startsWith('sbx_stuck')) throw new Error('its host does not answer'); } });
     try {
-      // Two at a time.
+      // Two at a time, side by side.
       expect([await worker.sweepVms(2), await worker.sweepVms(2)]).toEqual([0, 1]);
-      expect(tried).toEqual(['sbx_stuck_1', 'sbx_stuck_2', 'sbx_not_there', 'sbx_stuck_1']);
-      expect((await rows(a.id)).filter((v) => v.state === 'draining').map((v) => [v.sandbox_id, v.delete_failures, v.error])).toEqual([['sbx_stuck_1', 2, 'its host does not answer'], ['sbx_stuck_2', 1, 'its host does not answer']]);
+      expect([tried.slice(0, 2).sort(), tried.length, tried.includes('sbx_not_there')]).toEqual([['sbx_stuck_1', 'sbx_stuck_2'], 4, true]);
+      expect((await rows(a.id)).filter((v) => v.state === 'draining').map((v) => [v.delete_failures, v.error]).sort()).toEqual([[1, 'its host does not answer'], [2, 'its host does not answer']]);
     } finally { worker.__setAppsPlatformForTests(null); worker.TUNING.perProcess = 4; }
     await remove(a.id);
   });

@@ -1,0 +1,47 @@
+name: App templates, newer versions
+
+# One pull request for each app template whose program has a newer version (apps/api/scripts/bump-app-templates.ts). It
+# never merges: somebody reads what changed and tries the template (app-templates-nightly.yml) first. It runs only when
+# somebody starts it, and it can open pull requests only once the repository's setting "Allow GitHub Actions to create
+# and approve pull requests" is on. To have it every week, name who merges what it opens, and add
+#
+#   schedule:
+#     - cron: '0 6 * * 1'
+
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: app-templates-weekly
+
+permissions:
+  contents: write # the branch
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.2 }
+      - name: one pull request for each template with a newer version
+        run: |
+          (cd apps/api && bun install --frozen-lockfile && bun scripts/bump-app-templates.ts --write)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for file in $(git diff --name-only -- apps/api/templates); do
+            id=$(basename "$file" .toml)
+            image=$(sed -n 's/^image = "\(.*\)"$/\1/p' "$file")
+            # The same version has the same branch, so a pull request that was opened or turned down is not opened again.
+            branch="app-templates/$id-$(printf %s "$image" | sha256sum | cut -c1-10)"
+            if [ "$(gh pr list --state all --head "$branch" --json number --jq length)" != 0 ]; then echo "$id: already asked"; continue; fi
+            git switch -q -c "$branch" "$GITHUB_SHA" --merge
+            git commit -qm "chore(apps): the $id template runs its newest version" -- "$file"
+            git push -qf origin "$branch"
+            gh pr create --base main --head "$branch" --title "chore(apps): the $id template runs its newest version" \
+              --body "The program has a newer version: \`$image\`. Read its release notes, and try it with the workflow \"App templates, for real\" before merging. Apps that were made from the template keep the version they have."
+          done
