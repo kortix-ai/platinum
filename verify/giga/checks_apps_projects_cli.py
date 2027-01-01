@@ -7,7 +7,7 @@ from core import Fail, check
 
 @check("apps.cli_project", "lifecycle", kind="correctness", cost="light", serial=True)
 def cli_project(ctx):
-    """pt app project renames a project, pt app set puts an app in it and takes it out, a project with an app
+    """pt app project renames a project and sets what it shares, pt app set puts an app in it and takes it out, a project with an app
     is not deleted and one without is. The app has no source: nothing is deployed, so this needs no VM."""
     with _cli() as cli, apps_on(ctx) as apps, _projects(apps) as make:
         name = _name(ctx)
@@ -24,10 +24,12 @@ def cli_project(ctx):
             ctx.metric("apps_cli_project_steps", done)
 
         pt(0, "project", "rename", p, f"{name}-2")
+        pt(0, "project", "env", p, "--set", "MODE=a", "--secret", "TOKEN=shh")
         pt(0, "set", a, "--project", p)
         got = apps.call("GET", f"/projects/{p}")
-        if got["name"] != f"{name}-2" or [x["id"] for x in got["apps"]] != [a]:
+        if got["name"] != f"{name}-2" or got["runtime_env"] != {"MODE": {"secret": False, "value": "a"}, "TOKEN": {"secret": True}} or [x["id"] for x in got["apps"]] != [a]:
             raise Fail(f"the project is not what pt was told: {str(got)[:300]}")
+        pt(0, "project", "deploy", p)
         pt(1, "project", "rm", p)
         pt(0, "set", a, "--clear-project")
         pt(0, "project", "rm", p)
