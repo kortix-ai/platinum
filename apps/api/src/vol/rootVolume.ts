@@ -731,7 +731,7 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
     }
   }
   const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt),
-    // Pending: a start pointed it at its next opening and was taken back before it queued its command. An open one may yet open it.
+    // Pending: a start pointed it at its next opening. Its command, while open, may yet open it.
     m.state === 'pending' ? sql`NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = ${sandboxId} AND c.status IN ('pending', 'in_progress'))` : undefined);
   if (force) {
     // A fenced host that answers with the mount closed and its writes still
@@ -740,6 +740,12 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
     // open under a CH that cannot exit) is released at its last commit.
     const draining = !!st?.known && !!st.closed && st.clean === false;
     if (draining) return 'held';
+    // A pending mount names the host of a later start, not always the one the
+    // restart was fenced off: what that host says of it is not overruled.
+    if (force === 'fenced' && m.state === 'pending') {
+      if (st ? (st.known ? !st.closed : !!st.onDisk?.length) : false) return 'held';
+      if (!st && m.hostId !== rs.host_from) return 'unknown';
+    }
     return await releaseLost(sandboxId, m, what, same,
       force === 'host_lost'
         ? `lost: host ${m.hostId} stopped reporting; changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`
@@ -830,15 +836,21 @@ export async function endDeletedSoleMounts(opts: SettleOpts & { full?: boolean }
   return ended;
 }
 
-/** Parks a mount at its last commit with a `lost:` error, and records the loss on the sandbox's restart. One that was never opened lost nothing. */
+/**
+ * Parks a mount at its last commit with a `lost:` error, and records the loss on the sandbox's restart. A pending one whose
+ * boot no host was ever handed was never opened, and lost nothing. One that was handed over may have been opened and
+ * written to, whatever became of the command: only its report is missing (or its host's row, and the commands with it).
+ */
 async function releaseLost(sandboxId: string, m: typeof volumeMounts.$inferSelect, what: string, same: SQL | undefined, lost: string): Promise<'released' | 'skipped'> {
-  const opened = m.state !== 'pending';
-  const done = await db.update(volumeMounts).set({ state: 'parked', dirtyBytes: 0, error: opened ? lost : m.error, updatedAt: new Date() })
-    .where(same).returning({ id: volumeMounts.id });
-  if (done.length === 0) return 'skipped'; // it moved meanwhile: the caller looks again
+  const opened = m.state !== 'pending' ? sql<boolean>`true` : sql<boolean>`(NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = ${m.hostId})
+    OR EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = ${sandboxId} AND (c.picked_at IS NOT NULL OR c.attempts > 0)
+      AND c.payload->'volMounts' @> ${JSON.stringify([{ mountId: m.id, generation: Number(m.generation) }])}::jsonb))`;
+  const [done] = await db.update(volumeMounts).set({ state: 'parked', dirtyBytes: 0, error: sql`CASE WHEN ${opened} THEN ${lost} ELSE ${volumeMounts.error} END`, updatedAt: new Date() })
+    .where(same).returning({ opened });
+  if (!done) return 'skipped'; // it moved meanwhile: the caller looks again
   notifyVol(mountKey(m.id));
-  if (!opened) {
-    console.warn(`[${what}] ${sandboxId}: mount ${m.id} released: the start that was to open it never queued its command`);
+  if (!done.opened) {
+    console.warn(`[${what}] ${sandboxId}: mount ${m.id} released: no host was handed the start that was to open it`);
     return 'released';
   }
   // The start's repoint clears the mount's error a moment later; the restart

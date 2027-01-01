@@ -484,6 +484,62 @@ dbTest('a stopped sandbox\'s exclusive mount that reads busy long after the stop
   }
 });
 
+/** A starting sandbox whose exclusive mount a start pointed at `host`, generation 2; `boot`: what became of that start's command. */
+async function pointedAt(host: string, restart: Record<string, unknown>, boot?: { picked?: boolean; attempts?: number; generation?: number }) {
+  const v = await volume();
+  const w = await workSandbox(v.id, v.head, host, { state: 'pending', sbxState: 'starting', generation: 2 });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ restart: { phase: 'starting', ...restart } } as any)} WHERE id = ${w.sbx}`;
+  if (boot) {
+    await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, picked_at, attempts)
+             VALUES (gen_random_uuid()::text, ${host}, ${w.sbx}, 'sandbox.create', ${pg.json({ volMounts: [{ mountId: newMountId(), generation: 7 }, { mountId: w.mount, generation: boot.generation ?? 2 }] })},
+               'failed', ${boot.picked ? new Date() : null}, ${boot.attempts ?? 0})`;
+  }
+  const now = async () => (await pg`SELECT m.state, m.error, s.metadata->'restart'->'losses' AS losses FROM volume_mounts m JOIN sandboxes s ON s.id = m.sandbox_id WHERE m.id = ${w.mount}`)[0]!;
+  return { ...w, now };
+}
+
+dbTest('a pending exclusive mount is released as lost when a host was handed its boot, and without a word when none was', async () => {
+  const { settleStrandedExclusiveMounts } = await import('./rootVolume');
+  const lost = await makeHost(pg, { state: 'lost', lastHeartbeat: new Date(Date.now() - 11 * 60_000) });
+  try {
+    for (const [name, boot, told] of [
+      ['its boot was never queued', undefined, false],
+      ['its boot was never handed out', {}, false],
+      ['an earlier generation was', { picked: true, generation: 1 }, false],
+      ['its boot was handed out', { picked: true }, true],
+      ['its boot was handed out and queued again', { attempts: 1 }, true],
+    ] as const) {
+      const m = await pointedAt(lost, {}, boot);
+      expect(await settleStrandedExclusiveMounts(m.sbx, { ask: async () => null }), name).toBe('released');
+      const r = await m.now();
+      expect([r.state, !!r.error?.startsWith('lost:'), r.losses?.length ?? 0], name).toEqual(['parked', told, told ? 1 : 0]);
+    }
+  } finally {
+    await pg`DELETE FROM volume_mounts WHERE host_id = ${lost}`;
+    await pg`UPDATE sandboxes SET host_id = NULL WHERE host_id = ${lost}`;
+    await pg`DELETE FROM hosts WHERE id = ${lost}`;
+  }
+});
+
+dbTest('a fenced restart never takes a pending mount from a host that says it holds it, nor from one it was not fenced off that says nothing', async () => {
+  const { settleStrandedExclusiveMounts } = await import('./rootVolume');
+  type Said = { known: boolean; closed?: boolean; clean?: boolean; onDisk?: string[] } | null;
+  const open: Said = { known: true, closed: false, clean: false }, gone: Said = { known: false, onDisk: [] };
+  for (const [name, from, said, want] of [
+    ['the new host has it open', hostA, open, 'held'],
+    ['the new host has it on disk', hostA, { known: false, onDisk: ['2'] }, 'held'],
+    ['the new host says nothing', hostA, null, 'unknown'],
+    ['the new host holds nothing', hostA, gone, 'released'],
+    ['the new host closed it clean', hostA, { known: true, closed: true, clean: true, onDisk: ['2'] }, 'released'],
+    ['the fenced host has it open', hostB, open, 'held'],
+    ['the fenced host says nothing', hostB, null, 'released'],
+  ] as Array<[string, string, Said, string]>) {
+    const m = await pointedAt(hostB, { fenced: true, host_from: from }, { picked: true });
+    expect(await settleStrandedExclusiveMounts(m.sbx, { ask: async () => said }), name).toBe(want as any);
+    expect((await m.now()).state, name).toBe(want === 'released' ? 'parked' : 'pending');
+  }
+});
+
 /** A root disk for `sbx`, so that it boots from a volume. */
 async function rootDiskOf(sbx: string, host: string) {
   const r = await volume({ syncMode: 'git' });
