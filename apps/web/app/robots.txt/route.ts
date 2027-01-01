@@ -6,7 +6,7 @@ Disallow: /dashboard
 Disallow: /admin
 Disallow: /_admin
 Disallow: /cli-auth
-Content-Signal: ai-train=no, search=yes, ai-input=yes
+Content-Signal: ai-train=yes, search=yes, ai-input=yes
 
 Sitemap: https://www.platinum.dev/sitemap.xml
 `;
