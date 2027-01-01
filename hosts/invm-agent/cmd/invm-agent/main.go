@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -747,9 +749,29 @@ func handle(c net.Conn) {
 	}
 }
 
+// How a terminal is given back when its shell has ended while something else still holds it: what is in it goes out, until
+// nothing came for ptyQuiet. One that is written to all the time, or a caller that does not read, has ptyDrainMax.
+const (
+	ptyQuiet    = 100 * time.Millisecond
+	ptyDrainMax = 5 * time.Second
+)
+
+// ptySize is the size that was asked for. A caller that names none, or none that a terminal can have, gets 80x24.
+func ptySize(r req) *pty.Winsize {
+	size := &pty.Winsize{Rows: 24, Cols: 80}
+	if r.Rows > 0 && r.Rows <= math.MaxUint16 {
+		size.Rows = uint16(r.Rows)
+	}
+	if r.Cols > 0 && r.Cols <= math.MaxUint16 {
+		size.Cols = uint16(r.Cols)
+	}
+	return size
+}
+
 // handlePTY: after sending one ack JSON, the connection becomes a raw bidirectional
-// byte stream between the user (caller's WS / TTY) and a bash PTY.
-// Caller writes keystrokes; we write PTY output.
+// PTY stream. Caller writes keystrokes; we write PTY output. It ends with the
+// caller, or with the shell: a job that the shell left in the background keeps
+// the terminal open for as long as it runs, but not the connection.
 func handlePTY(c net.Conn, r req) {
 	cmd := ptyShellCmd()
 	if len(r.Cmd) > 0 {
@@ -758,20 +780,64 @@ func handlePTY(c net.Conn, r req) {
 	cmd.Env = append(childEnv(os.Environ()), "TERM=xterm-256color")
 	var ptmx *os.File
 	var err error
-	if cmd, err = startWork(cmd, func(cmd *exec.Cmd) (err error) { ptmx, err = pty.Start(cmd); return err }); err != nil { // control.go
+	if cmd, err = startWork(cmd, func(cmd *exec.Cmd) (err error) { ptmx, err = pty.StartWithSize(cmd, ptySize(r)); return err }); err != nil { // control.go
 		writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
-	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
-	// Initial 80x24 — caller can resend later if desired (out of v1 scope).
-	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 80})
+	ended := make(chan struct{})
+	go func() { _, _ = cmd.Process.Wait(); close(ended) }()
+	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); <-ended }()
 	_ = writeJSON(c, resp{OK: true})
 
 	// Pipe both directions.
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(ptmx, c); done <- struct{}{} }() // user → pty
-	go func() { _, _ = io.Copy(c, ptmx); done <- struct{}{} }() // pty → user
-	<-done
+	gone, closed := make(chan struct{}), make(chan struct{})
+	var steps atomic.Uint64                                 // of pty → user: odd while something that was read is not written yet
+	go func() { _, _ = io.Copy(ptmx, c); close(gone) }()    // user → pty
+	go func() { copyPTY(c, ptmx, &steps); close(closed) }() // pty → user
+	select {
+	case <-gone:
+	case <-closed:
+	case <-ended:
+		drainPTY(closed, &steps)
+	}
+}
+
+// copyPTY copies what is written to the terminal until it or the caller is gone, and counts each read and each write.
+func copyPTY(to io.Writer, ptmx io.Reader, steps *atomic.Uint64) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := ptmx.Read(buf)
+		if n > 0 {
+			steps.Add(1)
+			if _, werr := to.Write(buf[:n]); werr != nil {
+				return
+			}
+			steps.Add(1)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// drainPTY returns when the terminal is empty: closed, or nothing under way for ptyQuiet.
+func drainPTY(closed <-chan struct{}, steps *atomic.Uint64) {
+	tick, end := time.NewTicker(ptyQuiet), time.After(ptyDrainMax)
+	defer tick.Stop()
+	for was := steps.Load(); ; {
+		select {
+		case <-closed:
+			return
+		case <-end:
+			return
+		case <-tick.C:
+		}
+		is := steps.Load()
+		if is == was && is%2 == 0 {
+			return
+		}
+		was = is
+	}
 }
 
 // ptyShellCmd picks an interactive login shell for a terminal session, resilient
