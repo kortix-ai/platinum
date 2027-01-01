@@ -92,7 +92,7 @@ func TestPTYGivesASlowCallerEverything(t *testing.T) {
 
 func TestPTYEndsAlsoWhenAJobInTheBackgroundWritesForEver(t *testing.T) {
 	begin := time.Now()
-	conn, _ := openPTY(t, req{Cmd: []string{"bash", "-c", "set -m; (while :; do echo on; sleep 0.02; done) & sleep 0.1"}})
+	conn, _ := openPTY(t, req{Cmd: []string{"bash", "-c", "set -m; (for i in $(seq 1000); do echo on; sleep 0.02; done) & sleep 0.1"}})
 	_, err := io.Copy(io.Discard, conn)
 	if took := time.Since(begin); err != nil || took > ptyDrainMax+3*time.Second {
 		t.Errorf("open for %s (%v), at most %s after its shell", took, err, ptyDrainMax)
