@@ -141,7 +141,10 @@ def _restore(ctx, patch, old):
     patch({k: v for k, v in back.items() if v})
 
 
-@check("placement.sandbox_prefer_hosts", "placement", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+# Both destructive: 18 sandboxes each do not fit the heavy run's budget (2026-12-14: with the first one in it, three
+# later checks were skipped as "run budget" and the release gate failed), and where a create lands is clearest on a
+# quiet lane.
+@check("placement.sandbox_prefer_hosts", "placement", kind="correctness", cost="destructive", serial=True, needs=("fleet",))
 def sandbox_prefer_hosts(ctx):
     """With the org's sandboxPreferHosts naming one general host and sandboxPreferHostsMinCpu the large size, every
     large create lands on that host, then on the other when it is named instead; the small creates are placed as
@@ -210,7 +213,7 @@ def sandbox_prefer_hosts(ctx):
             _restore(ctx, patch, old)
 
 
-@check("placement.sandbox_prefer_hosts_lone", "placement", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+@check("placement.sandbox_prefer_hosts_lone", "placement", kind="correctness", cost="destructive", serial=True, needs=("fleet",))
 def sandbox_prefer_hosts_lone(ctx):
     """With the org's sandboxPreferHosts naming one general host, a minimum above the small size and
     sandboxPreferHostsLone, every lone small create (one after another) lands on that host, then on the other when it
