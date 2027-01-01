@@ -56,6 +56,9 @@ func (g *Gateway) MkRootfs(ctx context.Context, r MkRootfsReq) (*MkRootfsResult,
 	if !rootfsKeyRE.MatchString(r.Key) || r.SizeGiB <= 0 || r.SizeGiB > 16384 {
 		return nil, badRequest("bad rootfs seed key or size")
 	}
+	if g.cfg.ImageTool == nil {
+		return nil, errors.New("volgw: mkrootfs: no image tool configured")
+	}
 	t0 := time.Now()
 	st := g.cfg.Store
 	dir := RootfsDir(r.Key)
@@ -77,32 +80,35 @@ func (g *Gateway) MkRootfs(ctx context.Context, r MkRootfsReq) (*MkRootfsResult,
 	}
 	path := filepath.Join(scratch, "mkrootfs-"+strconv.FormatInt(time.Now().UnixNano(), 36)+".img")
 	defer os.Remove(path)
-	run := func(ok func(code int) bool, name string, args ...string) error {
-		out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-		var ee *exec.ExitError
-		if err != nil && errors.As(err, &ee) && ok != nil && ok(ee.ExitCode()) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("volgw: mkrootfs: %s: %v: %s", name, err, strings.TrimSpace(string(out)))
-		}
-		return nil
+	if out, err := exec.CommandContext(ctx, "cp", "--reflink=auto", "--sparse=always", r.Source, path).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("volgw: mkrootfs: cp: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	if err := run(nil, "cp", "--reflink=auto", "--sparse=always", r.Source, path); err != nil {
-		return nil, err
+	tool := func(argv ...string) (string, error) {
+		out, err := g.cfg.ImageTool(ctx, path, argv...)
+		if err != nil {
+			return "", fmt.Errorf("volgw: mkrootfs: %s: %w: %s", argv[0], err, strings.TrimSpace(string(out)))
+		}
+		return string(out), nil
 	}
 	if err := os.Truncate(path, size); err != nil {
 		return nil, err
 	}
 	// e2fsck exits 1 when it corrected something; resize2fs wants a checked fs.
-	if err := run(func(c int) bool { return c == 1 }, "e2fsck", "-fy", path); err != nil {
+	var ee *exec.ExitError
+	if _, err := tool("e2fsck", "-fy", path); err != nil && !(errors.As(err, &ee) && ee.ExitCode() == 1) {
 		return nil, err
 	}
-	if err := run(nil, "resize2fs", path); err != nil {
+	if _, err := tool("resize2fs", path); err != nil {
 		return nil, err
 	}
-	if err := run(nil, "sh", "-c", `dumpe2fs -h "$1" 2>/dev/null | grep -q has_journal || tune2fs -O has_journal "$1"`, "sh", path); err != nil {
+	head, err := tool("dumpe2fs", "-h", path)
+	if err != nil {
 		return nil, err
+	}
+	if !strings.Contains(head, "has_journal") {
+		if _, err := tool("tune2fs", "-O", "has_journal", path); err != nil {
+			return nil, err
+		}
 	}
 	f, err := os.Open(path)
 	if err != nil {

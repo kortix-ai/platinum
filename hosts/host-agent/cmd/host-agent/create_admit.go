@@ -1,7 +1,6 @@
 package main
 
 import (
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -76,8 +75,8 @@ func admitCreate(sandboxID string) createAdmission {
 	if v != nil {
 		return createAdmission{verdict: createTracked, ip: ip, ready: ready, release: none}
 	}
-	if findCHPidForSock(filepath.Join(jailDirFor(sandboxID), "api.sock")) > 0 {
-		return createAdmission{verdict: createRefused, reason: "a hypervisor already runs for it on this host without a recovered VM entry; not re-created over it", release: none}
+	if vmRunsUntracked(sandboxID) {
+		return createAdmission{verdict: createRefused, reason: "a hypervisor of it runs on this host, or may, without a recovered VM entry; not re-created over it", release: none}
 	}
 	createClaimMu.Lock()
 	createClaims[sandboxID] = struct{}{}

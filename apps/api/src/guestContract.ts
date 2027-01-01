@@ -127,7 +127,9 @@ export const GUEST_CONTRACT = 6;
  *  the agent itself links just after it first starts. Only an app's VM will name
  *  any. Without them the program starts as before
  *  (infra/test/pt-app-volumes-first.test.sh), and no default template runs an app. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '3563dccec3140baab3c3546ec3f519a4c7ed97c486453e32b348d72daeef8efc';
+/* 2026-12-29 (digest only): --store and --keep-free-mb say where a build's image and
+ *  scratch are and how much disk must stay free. Nothing that reaches a guest changes. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'd1e6a2914034894ea59511000fa2322d453e39cc5e5775adb934627a4a01b38f';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
