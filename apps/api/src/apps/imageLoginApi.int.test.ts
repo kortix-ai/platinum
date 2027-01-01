@@ -32,8 +32,7 @@ dbTest('a login is stored with a create, changed or kept by an edit and a deploy
   const id = r.body.id as string, first = await rig.ended(r.body.deployment.id);
   expect([first.status, first.source]).toEqual(['live', src({ username: 'robot' })]);
   expect(await held(id)).toEqual(['robot', 'one']);
-  const [cmd] = await pg`SELECT payload FROM host_commands WHERE op = 'template.build_from_image' AND payload->>'templateId' = ${first.template_id}`;
-  if (cmd) expect(cmd.payload).toMatchObject({ login: true, store: 'own' });
+  expect(rig.built.get(first.template_id)).toMatchObject({ op: 'template.build_from_image', login: true, store: 'own' });
   const got = (await rig.call('GET', `/${id}`)).body.source;
   expect(got).toEqual(src({ username: 'robot', has_token: true }));
 
@@ -60,6 +59,48 @@ dbTest('a login is stored with a create, changed or kept by an edit and a deploy
   expect((await patch(id, src({ token: null }, 'r.example.com/acme/web:2'))).status).toBe(200);
   expect(await held(id)).toEqual([null, null]);
   expect((await rig.call('GET', `/${id}`)).body.source).toEqual(src({}, 'r.example.com/acme/web:2'));
+  await remove(id);
+});
+
+dbTest('a login is removed from the image the app has by then: a deploy of another is not undone, and nothing is deployed', async () => {
+  const id = (await create(src({ username: 'robot', token: 'one' }))).body.id as string;
+  await rig.settled(id);
+  const gone = { kind: 'image', token: null }, two = src({}, 'r.example.com/acme/web:2');
+  const images = async () => (await pg`SELECT source->>'image' AS image FROM app_deployments WHERE app_id = ${id} ORDER BY seq`).map((d) => d.image);
+  const source = async () => (await rig.call('GET', `/${id}`)).body.source;
+
+  // Whoever removes it has read web:1. Then both wait for the app at once, and come in either order.
+  expect((await source()).image).toBe(IMAGE);
+  let both!: [ReturnType<typeof patch>, ReturnType<typeof patch>];
+  await pg.begin(async (t) => {
+    await t`SELECT 1 FROM apps WHERE id = ${id} FOR UPDATE`;
+    both = [rig.call('POST', `/${id}/deploy`, { source: two }), patch(id, gone)];
+    await Bun.sleep(400);
+  });
+  const [d, e] = await Promise.all(both);
+  expect([d.status, e.status, e.body.deployment ?? null, e.body.redeploy_queued]).toEqual([202, 200, null, false]);
+  expect([await source(), await held(id), await images()]).toEqual([two, [null, null], [IMAGE, two.image]]);
+  await rig.settled(id);
+
+  // Nor does it ship what the app says and no release has yet; a port sent with it is deployed, as ever.
+  await patch(id, src({ username: 'robot', token: 'two' }, two.image));
+  await pg`UPDATE apps SET source = jsonb_set(source, '{image}', '"r.example.com/acme/web:3"') WHERE id = ${id}`;
+  expect((await patch(id, gone)).body).toMatchObject({ redeploy_queued: false, source: src({}, 'r.example.com/acme/web:3') });
+  expect(await images()).toEqual([IMAGE, two.image]);
+
+  // An app without a login, of any kind, is refused, with the whole edit. Only an edit can leave the image out, and only so.
+  const none = [400, 'no_image_login', 'this app has no image login, so nothing was changed'];
+  const sources = [{ kind: 'image', image: IMAGE }, { kind: 'git', repo: 'https://git.example.com/a/b', token_enc: { n: 'n', c: 'c' } }, { kind: 'source', context_s3_key: 'k' }, { kind: 'static', bundle_s3_key: 'k' }];
+  for (const had of sources) {
+    await pg`UPDATE apps SET source = ${pg.json(had)} WHERE id = ${id}`;
+    const r = await rig.call('PATCH', `/${id}`, { name: 'Shop', source: gone }), now = await rig.app(id);
+    expect([[r.status, r.body.code, r.body.error], now.source, now.name]).toEqual([none, had, null]);
+  }
+  for (const r of [await patch(id, { kind: 'image' }), await patch(id, { kind: 'image', username: 'robot', token: 'x' }), await create(gone), await rig.call('POST', `/${id}/deploy`, { source: gone })]) {
+    expect([r.status, r.body.error]).toEqual([400, expect.stringMatching(/^source\.image: /)]);
+  }
+  await pg`UPDATE apps SET source = ${pg.json(two)} WHERE id = ${id}`;
+  expect(await images()).toEqual([IMAGE, two.image]);
   await remove(id);
 });
 

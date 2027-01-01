@@ -536,6 +536,14 @@ export function imageProblem(image: string): string | null {
   return tag === 'latest' ? 'Use a fixed version instead of :latest, so every deploy runs the same image.' : null;
 }
 
+/** The repository an image is in, written the one way all its spellings share, as the API compares them. */
+export function imageRepository(image: string): string {
+  const name = image.trim().replace(/@.*$/, '').replace(/:[^/:]*$/, ''), slash = name.indexOf('/'), first = name.slice(0, Math.max(slash, 0));
+  const own = /[.:]|^localhost$/i.test(first), path = own ? name.slice(slash + 1) : name;
+  const registry = own ? first.toLowerCase().replace(/^index\.docker\.io$/, 'docker.io') : 'docker.io';
+  return `${registry}/${registry === 'docker.io' && !path.includes('/') ? 'library/' : ''}${path}`;
+}
+
 /* ── variables ────────────────────────────────────────────────────────────── */
 
 /** One editor row. `sealed`: a stored secret whose value the API never sends back; it stays as it is until replaced. */

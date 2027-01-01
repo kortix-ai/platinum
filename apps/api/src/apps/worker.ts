@@ -503,7 +503,7 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   if (why && src.kind === 'image' && !src.username && LOGIN_WANTED.test(b.logs)) {
     return end(c, 'failed', {
       code: 'build_failed', message: `the registry asks for a login for ${src.image}`,
-      hint: "Save one in the app's settings, or run pt app deploy ID --image IMAGE --image-user NAME. If the image is public, check its name.",
+      hint: "Save one in the app's settings, or set PT_APP_IMAGE_TOKEN to its password and run pt app deploy ID --image IMAGE --image-user NAME. If the image is public, check its name.",
     }, close);
   }
   return end(c, 'failed', {

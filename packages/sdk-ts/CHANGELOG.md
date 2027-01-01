@@ -33,7 +33,8 @@
 - `ports` on `apps.create` and `apps.update`: a port beside the main one, by name (`{ admin: 9000 }`). The app answers on it at
   an address of its own, which `apps.get` shows in `port_urls`. `null` takes it off. An API that cannot set it yet refuses it with a 400.
 - `username` and `token` on an `image` source of `apps.create`, `apps.update` and `apps.deploy`: the login of a registry that
-  asks for one. It is kept while the image stays in its repository, and `token: null` removes it. `apps.get` shows `username`
+  asks for one. It is kept while the image stays in its repository, and `token: null` removes it: on `apps.update` also without
+  an `image`, which keeps the one the app has and deploys nothing. `apps.get` shows `username`
   and `has_token`, never the token.
 
 ### Fixed

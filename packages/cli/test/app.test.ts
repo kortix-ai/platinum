@@ -67,6 +67,7 @@ beforeAll(() => {
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (notYet && body?.start_cmd) return Response.json({ error: 'start_cmd: not available yet; the app starts with the command its image names', code: 'bad_request' }, { status: 400 });
     if (notYet && body?.ports) return Response.json({ error: 'ports: not available yet; the app answers on its main port', code: 'bad_request' }, { status: 400 });
+    if (refusal && req.method === 'PATCH') return Response.json({ error: refusal, code: 'bad_request' }, { status: 400 });
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') {
       if (!pages) return Response.json(mine);   // an API from before the list had pages
@@ -130,7 +131,8 @@ beforeAll(() => {
 });
 afterAll(() => server?.stop(true));
 let noAddress = false;
-beforeEach(() => { noAddress = false; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; source = undefined; });
+let refusal = ''; // what an edit is refused with
+beforeEach(() => { noAddress = false; refusal = ''; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; source = undefined; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -226,17 +228,18 @@ describe('pt app', () => {
     for (const r of [made, flag, bad]) expect(r.out + r.err).not.toMatch(/giga-mark|other-mark/);
   });
 
-  test('set --clear-image-login forgets the login of the image it has, and nothing of an app without one', async () => {
-    const image = 'r.example.com/acme/web:1';
-    source = { kind: 'image', image, username: 'robot', has_token: true };
-    expect((await pt('set', 'app_1', '--clear-image-login', '--name', 'Shop')).code).toBe(0);
-    expect(last('PATCH').body).toEqual({ name: 'Shop', source: { kind: 'image', image, token: null } });
-    calls = [];
-    for (source of [{ kind: 'image', image, has_token: false }, { kind: 'git', repo: 'https://github.com/me/shop', has_token: true }]) {
-      const no = await pt('set', 'app_1', '--clear-image-login', '--name', 'Shop');
-      expect([no.code, no.err.includes('has no image login, so nothing was changed')]).toEqual([1, true]);
+  test('set --clear-image-login names no image, so none that was read before is put back, and says when it was refused', async () => {
+    const clear = () => pt('set', 'app_1', '--clear-image-login', '--name', 'Shop');
+    expect((await clear()).code).toBe(0);
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps'))).toEqual([{ method: 'PATCH', path: '/v1/apps/app_1', body: { name: 'Shop', source: { kind: 'image', token: null } } }]);
+    for (const [error, said] of [
+      ['this app has no image login, so nothing was changed', 'this app has no image login, so nothing was changed'],
+      ['source.image: Invalid input: expected string, received undefined', 'this server does not support --clear-image-login, so nothing was changed'],
+    ] as const) {
+      refusal = error;
+      const no = await clear();
+      expect([no.code, no.err.includes(said)]).toEqual([1, true]);
     }
-    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
   });
 
   test('env sends only what it names, without reading the rest first; alone it lists', async () => {

@@ -35,3 +35,27 @@ it('app_deploy sends the login as given, app_get says who it is, and no answer o
   expect(said.join('')).not.toContain(token);
   await close();
 });
+
+it('app_deploy removes the login without naming an image, deploys nothing, and says when an API from before refused it', async () => {
+  let refused: object | null = null;
+  const m = routeMock([
+    { method: 'PATCH', path: '/v1/apps/app_1', respond: () => (refused ? { status: 400, json: refused } : { status: 200, json: { ...app, source: { kind: 'image', image, has_token: false }, redeploy_queued: false } }) },
+  ]);
+  const { client, close } = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }), { permissions: [...ALL_PERMISSIONS], toolsets: ['apps'] });
+  const source = { kind: 'image', token: null }, remove = () => callTool(client, 'app_deploy', { app_id: 'app_1', source } as any);
+  expect((await remove()).text).toContain('saved source of app_1 (web) at https://web.apps.test/; nothing was deployed');
+  expect(m.calls.map((c) => [c.method, c.body as any])).toEqual([['PATCH', { source }]]);
+  for (const [body, said] of [
+    [{ error: 'source.image: Invalid input: expected string, received undefined', code: 'bad_request' }, 'cannot remove an image login without its image yet. Nothing was changed'],
+    [{ error: 'x', code: 'no_image_login' }, 'the app has no image login to remove: nothing was changed'],
+  ] as const) {
+    refused = body;
+    const r = await remove();
+    expect([r.isError, r.text.includes(said)]).toEqual([true, true]);
+  }
+  // Without an image there is nothing else it can mean.
+  const sent = m.calls.length;
+  expect((await callTool(client, 'app_deploy', { app_id: 'app_1', source: { kind: 'image' } } as any)).isError).toBe(true);
+  expect(m.calls.length).toBe(sent);
+  await close();
+});

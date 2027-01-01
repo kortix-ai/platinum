@@ -681,7 +681,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.replicas !== undefined) a.vms = body.replicas;
     if (body.watch_paths) { a.watch = body.watch_paths; a.leftOut = null; }
     if (body.sleep_after_minutes !== undefined) { a.sleepAfter = body.sleep_after_minutes || null; if (!a.sleepAfter) a.asleep = false; }   // applied live, no release
-    if (body.source) a.source = toSource(body.source);
+    if (body.source) a.source = toSource(body.source.kind === 'image' && a.source.kind === 'image' ? { image: a.source.image, ...body.source } : body.source);
     for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];
     if (body.build_env) a.buildEnv = toEnv(body.build_env, a.buildEnv);
     if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);

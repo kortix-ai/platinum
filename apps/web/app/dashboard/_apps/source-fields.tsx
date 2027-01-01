@@ -10,21 +10,22 @@ import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Combobox, type ComboOption } from '@/components/ui/combobox';
 import { Field, Input } from '@/components/ui/field';
-import { appsHref, imageProblem, normalizeRepo, repoLooksValid, type AppSource } from '@/lib/apps';
+import { appsHref, imageProblem, imageRepository, normalizeRepo, repoLooksValid, type AppSource } from '@/lib/apps';
 import { LinkButton, useConnectGithub } from './parts';
 import { repoKey, repoUrl, useRepos } from './use-repos';
 
-export type SourceForm = { kind: 'git' | 'image'; repo: string; ref: string; subdir: string; dockerfile: string; connection: string; token: string; hasToken: boolean; image: string; user: string; password: string; /** Whose password is stored, or none. */ stored: string };
+export type SourceForm = { kind: 'git' | 'image'; repo: string; ref: string; subdir: string; dockerfile: string; connection: string; token: string; hasToken: boolean; image: string; user: string; password: string; /** The login that is stored: whose, and for which image. */ stored?: { user: string; image: string } };
 
 export const formOf = (s?: AppSource | null): SourceForm => {
   const g = s?.kind === 'git' ? s : undefined, i = s?.kind === 'image' ? s : undefined;
-  return { kind: s?.kind === 'image' ? 'image' : 'git', repo: g?.repo ?? '', ref: g?.ref ?? '', subdir: g?.subdir ?? '', dockerfile: g?.dockerfile ?? '', connection: g?.connection_id ?? '', token: '', hasToken: !!g?.has_token, image: i?.image ?? '', user: i?.username ?? '', password: '', stored: i?.has_token ? i.username ?? '' : '' };
+  return { kind: s?.kind === 'image' ? 'image' : 'git', repo: g?.repo ?? '', ref: g?.ref ?? '', subdir: g?.subdir ?? '', dockerfile: g?.dockerfile ?? '', connection: g?.connection_id ?? '', token: '', hasToken: !!g?.has_token, image: i?.image ?? '', user: i?.username ?? '', password: '', stored: i?.has_token ? { user: i.username ?? '', image: i.image } : undefined };
 };
 export function sourceOf(f: SourceForm) {
   if (f.kind === 'image') {
-    const username = f.user.trim();
-    // Without a login the API keeps the one there is; an emptied user name takes it away.
-    return { kind: 'image' as const, image: f.image.trim(), ...(username ? { username, ...(f.password ? { token: f.password } : {}) } : f.stored ? { token: null } : {}) };
+    const username = f.user.trim(), image = f.image.trim();
+    // Without a login the API keeps the one there is; an emptied user name takes it away, from the image the app has by then.
+    if (!username && f.stored) return { kind: 'image' as const, ...(image === f.stored.image ? {} : { image }), token: null };
+    return { kind: 'image' as const, image, ...(username ? { username, ...(f.password ? { token: f.password } : {}) } : {}) };
   }
   const t = (v: string) => v.trim() || undefined;
   return {
@@ -32,11 +33,13 @@ export function sourceOf(f: SourceForm) {
     ...(f.connection ? { connection_id: f.connection } : f.token ? { token: f.token } : {}),
   };
 }
-/** What is wrong with an image's login. Whether the stored password is for the image's repository, the API says. */
-export function loginProblem({ user, password, stored }: SourceForm): string | null {
-  const name = user.trim();
+/** Whether the stored password goes with what the form says: it is for one user name and one repository. */
+const keepsLogin = ({ user, image, stored }: SourceForm) => !!stored && stored.user === user.trim() && imageRepository(stored.image) === imageRepository(image);
+/** What is wrong with an image's login. */
+export function loginProblem(f: SourceForm): string | null {
+  const name = f.user.trim(), { password } = f;
   if (!name) return password ? 'Enter the user name.' : null;
-  return /[:\p{Cc}]/u.test(name) ? 'A user name has no colon.' : !password && name !== stored ? 'Enter the password or access token.' : null;
+  return /[:\p{Cc}]/u.test(name) ? 'A user name has no colon.' : !password && !keepsLogin(f) ? 'Enter the password or access token.' : null;
 }
 export function sourceProblem(f: SourceForm): string | null {
   if (f.kind === 'image') return (!f.image.trim() ? 'Enter an image.' : imageProblem(f.image)) ?? loginProblem(f);
@@ -69,14 +72,14 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
 
   if (form.kind === 'image') {
     const bad = imageProblem(form.image);
-    const login = showErrors ? loginProblem(form) : null, kept = !!form.stored && form.stored === form.user.trim();
+    const login = showErrors ? loginProblem(form) : null, kept = keepsLogin(form);
     return (
       <>
         <Field label="Image" error={(showErrors || form.image.length > 3) && bad ? bad : showErrors && !form.image.trim() ? 'Enter an image.' : undefined}>
           <Input value={form.image} placeholder="ghcr.io/owner/app:1.2.3" spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ image: e.target.value })} /></Field>
         {priv ? (
           <div className="ap-two ap-two-login">
-            <Field label="User name" error={login && !login.startsWith('Enter the password') ? login : undefined}>
+            <Field label="User name" help={form.stored ? 'Clear it to remove the login.' : undefined} error={login && !login.startsWith('Enter the password') ? login : undefined}>
               <Input value={form.user} spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ user: e.target.value })} /></Field>
             <Field label="Password or access token" help={kept ? undefined : 'Stored encrypted and used only to pull the image.'} error={login?.startsWith('Enter the password') ? login : undefined}>
               <Input type="password" value={form.password} placeholder={kept ? 'Stored. Leave empty to keep it.' : undefined} autoComplete="new-password" onChange={(e) => onChange({ password: e.target.value })} /></Field>

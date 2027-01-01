@@ -64,6 +64,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   not_found: 'not found: the app, release or item was deleted, or the id is wrong (app_list)',
   bad_request: 'the request was refused: check the arguments',
   bad_source: 'the source cannot be built: check the image and its login, repository, branch or build context',
+  no_image_login: 'the app has no image login to remove: nothing was changed',
   floating_tag_rejected: 'the image must be pinned: a tag other than latest, or a digest',
   no_source: 'the app has nothing to deploy yet: pass source',
   no_release: 'the app has no live release yet: deploy it first',
@@ -453,11 +454,12 @@ const repoSchema = z.string().min(1).max(512).superRefine((v, ctx) => {
 });
 const sourceSchema = z.discriminatedUnion('kind', [
   z.object({
-    kind: z.literal('image'), image: z.string().min(1).max(512).describe('A pinned image: a tag other than latest, or a digest.'),
+    kind: z.literal('image'), image: z.string().min(1).max(512).optional().describe('A pinned image: a tag other than latest, or a digest. Left out only with token null.'),
     username: z.string().min(1).max(256).optional().describe('The user name for its registry, when that asks for a login. Goes with token.'),
     token: z.string().min(1).max(4096).nullable().optional().describe('The password or access token of username. Never shown again. '
-      + 'Left out, an app keeps the login it has for the same repository. null: it has none any more.'),
-  }),
+      + 'Left out, an app keeps the login it has for the same repository. null: it has none any more; '
+      + 'send { kind: "image", token: null } alone, without image, and the app keeps the image it has.'),
+  }).refine((s) => s.image !== undefined || s.token === null, { path: ['image'], message: 'Required' }),
   z.object({
     kind: z.literal('git'),
     repo: repoSchema.describe('An http(s) git URL, without credentials: a private repository needs connection_id.'),
@@ -853,7 +855,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     description:
       'Without app_id: CREATE an app (slug required, and port unless its source is a git repository) and deploy its source; it bills while it runs. '
       + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, replicas, "
-      + 'sleep_after_minutes, access_mode, access_secret, auto_deploy or watch_paths it is an EDIT: nothing is deployed or started. A '
+      + 'sleep_after_minutes, access_mode, access_secret, auto_deploy, watch_paths or a source that only removes the image login it is an EDIT: nothing is deployed or started. A '
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
       + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
@@ -931,11 +933,16 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         if (a.build_env) patch.build_env = envDelta(a.build_env);
       }
       const given = Object.keys(patch).filter((k) => k !== 'env_mode');
-      const editOnly = given.length > 0 && given.every((k) => NOT_IN_RELEASE.has(k));
+      const onlyLogin = a.source?.kind === 'image' && a.source.image === undefined;
+      const editOnly = given.length > 0 && given.every((k) => NOT_IN_RELEASE.has(k) || (k === 'source' && onlyLogin));
       let deployment: ReturnType<typeof refOf> = null;
       let app: AppInfo | null = null;
       if (Object.keys(patch).length) {
-        const r = await client.apps.update(app_id, patch, wait);
+        const r = await client.apps.update(app_id, patch, wait).catch((e) => {
+          // An API from before asks for the image, and refuses the whole edit.
+          const old = onlyLogin && e instanceof PlatinumError && e.status === 400 && String((e.body as { error?: unknown } | null)?.error).startsWith('source.image:');
+          throw old ? refuse('this API cannot remove an image login without its image yet. Nothing was changed') : e;
+        });
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
         app = r;

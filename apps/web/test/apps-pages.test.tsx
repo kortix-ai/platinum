@@ -578,7 +578,7 @@ test('a chart of several lines names each, says which one has no sample, and bre
 test('the login of an image is asked for behind Private image, kept by its user name, and its password never comes back', async () => {
   const image = 'r.example.com/acme/web:1', sent: any[] = [];
   let app: App = { ...APP, source: { kind: 'image', image } };
-  const patch = async (_: string, body: any) => { sent.push(body.source); const { token, ...s } = body.source; return (app = { ...app, source: s.username ? { ...s, has_token: true } : s }); };
+  const patch = async (_: string, body: any) => { sent.push(body.source); const { token, ...s } = { image: (app.source as any).image, ...body.source }; return (app = { ...app, source: s.username ? { ...s, has_token: true } : s }); };
   const labels = (node: any) => [...node.querySelectorAll('label')].map((l: any) => l.textContent);
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
     assert.ok(!labels(node).some((l) => /^User name/.test(l)), 'closed until it is asked for');
@@ -589,9 +589,13 @@ test('the login of an image is asked for behind Private image, kept by its user 
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
     const secret = node.querySelector('input[type="password"][autocomplete="new-password"][placeholder^="Stored"]');
     assert.equal(secret.value, ''); assert.doesNotMatch(node.innerHTML, /open sesame/);
-    await type('Image', 'r.example.com/acme/web:2'); await press(/^Save/);
+    const offers = () => [!!node.querySelector('input[type="password"][placeholder^="Stored"]'), /Clear it to remove the login/.test(node.textContent)];
+    await type('Image', 'r.example.com/acme/api:1'); assert.deepEqual(offers(), [false, true]);
+    await press(/^Save/); assert.match(node.textContent, /Enter the password or access token/); assert.equal(sent.length, 1);
+    await type('Image', 'r.example.com/acme/web:2'); assert.deepEqual(offers(), [true, true]); await press(/^Save/);
   });
-  assert.deepEqual(sent, [{ kind: 'image', image, username: 'robot', token: 'open sesame' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }]);
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type }) => { await type('User name', ''); await press(/^Save/); });
+  assert.deepEqual(sent, [{ kind: 'image', image, username: 'robot', token: 'open sesame' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }, { kind: 'image', token: null }]);
 });
 
 for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {

@@ -271,7 +271,9 @@ export interface AppCreateOptions {
 
 export interface AppUpdateOptions {
   name?: string | null;
-  source?: AppSource;
+  /** `{ kind: 'image', token: null }` removes the login of the image the app has, whichever that is by then, and deploys
+   *  nothing. An app without one refuses it (400 `no_image_login`). */
+  source?: AppSource | { kind: 'image'; image?: undefined; token: null };
   port?: number;
   runtime_env?: Record<string, AppEnvEdit>;
   build_env?: Record<string, AppEnvEdit>;

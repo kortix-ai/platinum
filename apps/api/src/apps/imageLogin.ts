@@ -37,7 +37,14 @@ type ImageIn = { kind: 'image'; image: string; username?: string; token?: string
 
 /** A login that cannot be stored: the request is wrong, and `hint` says what to send. */
 export class LoginRefused extends Error {
-  constructor(message: string, public hint: string) { super(message); }
+  constructor(message: string, public hint: string, public code: 'bad_source' | 'no_image_login' = 'bad_source') { super(message); }
+}
+
+/** The source an app `had`, whatever its image is by now, without the login. */
+export function removeLogin(had: AppSource | undefined): AppSource {
+  if (had?.kind !== 'image' || !had.token_enc) throw new LoginRefused('this app has no image login, so nothing was changed', 'Only an app that runs an image can have one: source.has_token says whether it does.', 'no_image_login');
+  const { username: _user, token_enc: _password, ...image } = had;
+  return image;
 }
 
 /**

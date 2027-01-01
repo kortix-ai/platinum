@@ -402,16 +402,17 @@ const set = defineCommand({
     const body: Record<string, unknown> = checkSettings({
       ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}),
     });
-    if (args['clear-image-login']) {
-      const { source } = await ctx.client.get(`/v1/apps/${args.id}`);
-      if (source?.kind !== 'image' || !source.has_token) throw new CliError('this app has no image login, so nothing was changed');
-      body.source = { kind: 'image', image: source.image, token: null };
-    }
+    // No image is named: one read here first would undo a deploy of another that comes meanwhile.
+    if (args['clear-image-login']) body.source = { kind: 'image', token: null };
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     // Asked first: one from before one of these would save the rest of the edit, and deploy it without.
     const later = LATER.filter(([k]) => k in body), app = later.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
     for (const [k, what] of later) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, body).catch((e) => {
+      // One from before asks for the image, and refuses the whole edit.
+      throw args['clear-image-login'] && e instanceof ApiError && e.status === 400 && e.message.startsWith('source.image:')
+        ? new CliError('this server does not support --clear-image-login, so nothing was changed', 'update the server') : e;
+    });
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
     if (args['watch-path'] && r?.watch_paths === undefined) throw new CliError('this server does not support --watch-path: every push still deploys the app', 'update the server');

@@ -15,7 +15,8 @@ test('a create, an edit and a deploy send the login as given, and no failure say
   await pt.apps.update('app_1', { source });
   await pt.apps.deploy('app_1', { source });
   await pt.apps.update('app_1', { source: { kind: 'image', image: source.image, token: null } });
-  expect(bodies).toEqual([{ slug: 'a', port: 1, source }, { source }, { source }, { source: { kind: 'image', image: source.image, token: null } }]);
+  await pt.apps.update('app_1', { source: { kind: 'image', token: null } });
+  expect(bodies).toEqual([{ slug: 'a', port: 1, source }, { source }, { source }, { source: { kind: 'image', image: source.image, token: null } }, { source: { kind: 'image', token: null } }]);
   status = 400;
   const e = await pt.apps.update('app_1', { source: { kind: 'image', image: source.image, token } }).catch((x) => x);
   expect(e.status).toBe(400);

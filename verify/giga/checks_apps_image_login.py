@@ -56,6 +56,13 @@ def image_login(ctx):
         ask("PATCH", f"/{a['id']}", {"source": image("2", username="robot", token=word())})
         ask("PATCH", f"/{a['id']}", {"source": image("2", token=None)})
         shows("it was removed")
+        ask("PATCH", f"/{a['id']}", {"source": image("2", username="robot", token=word())})
+        if ask("PATCH", f"/{a['id']}", {"source": {"kind": "image", "token": None}}).get("deployment"):
+            raise Fail("removing the login deployed the app")
+        shows("it was removed without naming the image")
+        if ask("GET", f"/{a['id']}")["source"]["image"] != f"{IMAGE}:2":
+            raise Fail("removing the login changed the image")
+        ask("PATCH", f"/{a['id']}", {"source": {"kind": "image", "token": None}}, want=(400,))
         ask("GET", f"/{a['id']}/deployments")
         ask("GET", "")
     said = sum(any(w in text for w in used) for text in answers)
