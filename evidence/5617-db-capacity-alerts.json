@@ -1,0 +1,135 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "db-capacity-alerts",
+  "pr": 5617,
+  "commit": "cd5a61ab3c42ebef52f041d92794877ba9d93f9e",
+  "claim": "alert-cron now pages a database at 90% of its connection slots (80% held 5 min warns) and one busy on CPU for 15 min; 2026-12-29 raised neither.",
+  "metrics": [
+    {
+      "name": "alerts raised for a database at 90%+ of its usable connection slots",
+      "unit": "alerts",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "before: us-east 2026-12-29 22:02:19Z, the regional database refused a status sample ('remaining connection slots are reserved for roles'); gh/main f42f07d86 scripts/alert-cron.ts has no check that reads max_connections. after: the real cron of this commit (bun --no-env-file scripts/alert-cron.ts) against local Postgres 18 (max_connections 100) with 86 extra connections held open: 'db capacity global: 90/97 connections', payload key db_connections_high:global severity critical"
+    },
+    {
+      "name": "alerts raised for a database whose backends kept its vCPUs busy for 15 min",
+      "unit": "alerts",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "before: the global database (PS-80, 1 vCPU) averaged 97% CPU for 72 h to 2026-12-29 with no alert (provider console, incident notes). after: region_state alert.db_capacity seeded with 7 runs over the last 14 min at 2.0 backends on CPU, 2 CPU-bound queries running, PT_ALERT_DB_VCPUS=global=1, bun --no-env-file scripts/alert-cron.ts: payload key db_busy:global severity critical, 'on average 1.85 backends ... 185% of its 1 vCPU'"
+    },
+    {
+      "name": "connection slots in use on the us-east regional database, as this commit's sampler reads them",
+      "unit": "connections",
+      "after": 59,
+      "n": 5,
+      "where": "prod",
+      "source": "Ashburn CP, read-only (default_transaction_read_only=on), 2026-12-30T03:54Z: this commit's sampleDb + dbCapacityTick on DATABASE_URL from /etc/platinum/node.env: used [60,59,59,59,59] of 97 usable, onCpu [0,0,0,0,0], label us-east, vcpus 0.25, no alert"
+    },
+    {
+      "name": "highest connection slots in use on the us-east regional database in 180 one-second samples",
+      "unit": "connections",
+      "after": 82,
+      "n": 180,
+      "where": "prod",
+      "source": "Ashburn CP, read-only, 2026-12-30 ~03:36Z: SELECT count(*) FILTER (WHERE datid IS NOT NULL AND usesysid IS NOT NULL AND (backend_type IS NULL OR backend_type = 'client backend')) FROM pg_stat_activity, once a second for 180 s: min 53, max 82 of 97 usable (before #5613 removed the script units' pool floors)"
+    },
+    {
+      "name": "mean client backends active on CPU on the us-east regional database",
+      "unit": "backends",
+      "after": 0.033,
+      "n": 180,
+      "where": "prod",
+      "source": "the same 180 samples: count(*) FILTER (WHERE backend_type = 'client backend' AND state = 'active' AND wait_event IS NULL AND pid <> pg_backend_pid()); db_busy's warning line for this PS-20 (0.25 vCPU) is 0.2"
+    },
+    {
+      "name": "p99 of control-plane pool connections on the us-east database over 4 days of alert-cron runs",
+      "unit": "connections",
+      "after": 79,
+      "n": 2770,
+      "where": "prod",
+      "source": "Ashburn CP: journalctl -u platinum-alert-cron --since -4d | grep '[alert-cron] metrics=' | ourDbConns (platinum-cp-% only): p50 59, p99 79, max 86 (2026-12-26 to 2026-12-30)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_alert_cron.py::ops.db_capacity_alerts",
+      "kind": "giga",
+      "command": "the check's registered payload (_DB_CAPACITY_TS) run with Bun 1.4.2 from apps/api against local migrated Postgres 18, the lane's systemd-run transport replaced by a direct bun -e; prints DB_CAPACITY_PASS used=1 usable=97",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same payload from a tree without this change (gh/main at c32fec701): error: Cannot find module './src/dbCapacityAlert'"
+    },
+    {
+      "id": "apps/api/scripts/alert-cron.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test scripts/alert-cron.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with gh/main's scripts/alert-cron.ts: 2 fail, 'a database out of connection slots pages through run()' (no alert: run() never calls dbCapacity) and 'readConfig: production's databases have their vCPUs' (dbVcpus undefined)"
+    },
+    {
+      "id": "apps/api/scripts/alert-cron.e2e.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55432/platinum_test bun --no-env-file test scripts/alert-cron.e2e.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with gh/main's scripts/alert-cron.ts the whole run printed no 'db capacity global: N/M connections' line (Expected substring or pattern /db capacity global/)"
+    },
+    {
+      "id": "apps/api/src/dbCapacityAlert.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/dbCapacityAlert.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/dbCapacityAlert.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55432/platinum_test bun --no-env-file test src/dbCapacityAlert.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-prod",
+      "commit": "cd5a61ab3c42ebef52f041d92794877ba9d93f9e",
+      "result": "pass",
+      "detail": "Read-only: this commit's sampleDb and dbCapacityTick on the us-east regional database and, from us-east's writer role, the global one. 5 samples each, nothing saved: us-east 59 of 97 slots, 0 backends on CPU, no alert; global 59 of 97, no alert.",
+      "source": "Ashburn CP 2026-12-30T03:54Z, bun --no-env-file .pt-dbcap-eval/eval.ts regional|global with /etc/platinum.env and /etc/platinum/node.env loaded, connection default_transaction_read_only=on; the directory removed after"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the two alerts on the lane",
+      "why": "alert-cron is a systemd oneshot on the control plane that posts to a webhook: no API returns its alerts, and filling the lane database's slots or CPU would fail every other check there. alert-cron.e2e.int.test.ts runs the whole cron on the real schema in CI"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "alert-cron is not on any request path the gate measures; it runs on staging's head after a release"
+    },
+    {
+      "what": "real CPU percent from the PlanetScale metrics API",
+      "why": "no PlanetScale service token is configured in any env profile or on the control planes; db_busy reads backends on CPU from pg_stat_activity"
+    },
+    {
+      "what": "an alert delivered from a prod node",
+      "why": "neither condition has occurred since this change"
+    }
+  ],
+  "rollback": "Revert the commit. No migration and no setting; the region_state row alert.db_capacity can stay. PT_ALERT_DB_VCPUS tunes db_busy's denominator.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5613",
+    "https://github.com/kortix-ai/platinum/pull/5604"
+  ]
+}

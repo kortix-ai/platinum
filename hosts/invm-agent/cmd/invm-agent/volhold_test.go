@@ -78,6 +78,30 @@ func TestVolBusyPathDuringTheUnmount(t *testing.T) {
 	}
 }
 
+// A request that read the mount table before a pull, and goes on after the
+// hold is there, must not hide the hold from the requests after it.
+func TestVolBusyPathAfterAnOldLookAtTheMounts(t *testing.T) {
+	root := mountEntry{mountPoint: "/", fsType: "ext4", source: "/dev/vda"}
+	hold := mountEntry{mountPoint: "/data", fsType: "tmpfs", source: volHoldSource}
+	withMountinfo(t, nil)
+	table := []mountEntry{root}
+	first := true
+	volHoldMountinfo = func() ([]mountEntry, error) {
+		read := table
+		if first { // the pull runs between this read and its use
+			first = false
+			volBeginHold("/data")
+			table = []mountEntry{root, hold}
+			volEndHold("/data")
+		}
+		return read, nil
+	}
+	volBusyPath("/other/x")
+	if volBusyPath("/data/x") == "" {
+		t.Fatal("a request under the hold was let through to it")
+	}
+}
+
 // A pull unmounts the volume; a write to the mount point must never land on
 // the root disk underneath, where the remount would hide it (the write was
 // acknowledged and reached no commit). Real mounts: a tmpfs stands in for the
@@ -276,9 +300,16 @@ func TestVolAwaitPath(t *testing.T) {
 	vol := mountEntry{mountPoint: "/data", fsType: "ext4", source: "/dev/vdb"}
 	held := []mountEntry{root, hold}
 	await := func() (chan string, time.Time) {
+		volHoldMu.Lock()
+		delete(volAway, "/data") // a wait that ran out leaves its entry
+		volHoldMu.Unlock()
 		ch := make(chan string, 1)
 		go func() { ch <- volAwaitPath("/data/x") }()
-		time.Sleep(30 * time.Millisecond) // let it reach the wait
+		for end, waits := time.Now().Add(3*time.Second), false; !waits && time.Now().Before(end); time.Sleep(time.Millisecond) {
+			volHoldMu.Lock()
+			waits = volAway["/data"] != nil
+			volHoldMu.Unlock()
+		}
 		return ch, time.Now()
 	}
 	get := func(ch chan string) string {
