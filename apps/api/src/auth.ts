@@ -36,7 +36,7 @@ import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
 import { isInfrastructureDbError } from './dbErrors';
-import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
+import { oauthIssuer, oauthResource, oauthResourceAudiences, platinumScopesFromOAuth } from './oauth';
 import { clientIp } from './rateLimit';
 import { resolveAdminToken } from './bootSecrets';
 
@@ -670,7 +670,7 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
     const resource = oauthResource();
     const payload = await verify(token, {
       jwksUrl: `${oauthIssuer()}/api/auth/jwks`,
-      verifyOptions: { audience: [resource, `${resource}/mcp`] },
+      verifyOptions: { audience: oauthResourceAudiences(resource) },
     });
 
     const userId = typeof payload.sub === 'string' ? payload.sub : null;

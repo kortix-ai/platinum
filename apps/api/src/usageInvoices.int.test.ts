@@ -21,6 +21,10 @@ const AFTER_NOV = Date.UTC(2026, 11, 1, 7);          // Dec 1, 07:00 UTC: past t
 
 const state = {
   flagAll: false,
+  // flags.billing_enforced: on, as in Production; one test turns it off.
+  // null after this file: mock.module is process-wide, and the files that run
+  // after it must read the real flag.
+  enforced: true as boolean | null,
   overrides: {} as Record<string, any>,
   // This region's (eu-west's, in prod) share per org, as getOrgPeriodUsage reports it.
   local: {} as Record<string, Record<string, { units: number; micros: number }>>,
@@ -29,7 +33,8 @@ const state = {
 const cfg = { ...(await import('./config')) };
 mock.module('./config', () => ({
   ...cfg,
-  cfgBool: (k: string) => (k === 'flags.usage_invoices' ? state.flagAll : cfg.cfgBool(k)),
+  cfgBool: (k: string) => (k === 'flags.usage_invoices' ? state.flagAll
+    : k === 'flags.billing_enforced' && state.enforced !== null ? state.enforced : cfg.cfgBool(k)),
   cfgJson: (k: string) => (k === 'limits.org_overrides' ? state.overrides : cfg.cfgJson(k)),
 }));
 
@@ -99,7 +104,7 @@ mock.module('./stripe', () => ({
 }));
 
 const {
-  claimStatement, issueStatement, passMonths, previewStatement, regionalReportPass, reportRegionUsage, statementOrgs, statementPass,
+  CHARGE_LAG_MS, claimStatement, issueStatement, passMonths, previewStatement, regionalReportPass, reportRegionUsage, statementOrgs, statementPass,
 } = await import('./usageInvoices');
 
 let pg: ReturnType<typeof postgres>;
@@ -120,7 +125,7 @@ const US = {
 const EU_MICROS = 154_850_000;
 const US_MICROS = 418_940_000;
 
-async function newOrg(label: string, opts: { customer?: boolean; accrued?: number } = {}): Promise<string> {
+async function newOrg(label: string, opts: { customer?: boolean; accrued?: number; charged?: number } = {}): Promise<string> {
   const id = await makeOrg(pg, { id: `org_usg_${label}_${RUN}` });
   orgs.push(id);
   if (opts.customer !== false) {
@@ -131,8 +136,19 @@ async function newOrg(label: string, opts: { customer?: boolean; accrued?: numbe
   if (accrued > 0) {
     await pg`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count, volume_accrued_micros, updated_at)
              VALUES (${id}, ${new Date(NOV).toISOString()}::timestamptz, ${accrued}, ${accrued}, 1, 0, now())`;
+    await charge(id, opts.charged ?? accrued);
   }
   return id;
+}
+
+let ledgerSeq = 0;
+/** A usage debit in the ledger: what the balance was charged. November's by default, landing Nov 30. */
+async function charge(orgId: string, micros: number, opts: { period?: number; at?: number } = {}) {
+  if (micros <= 0) return;
+  await pg`INSERT INTO credit_ledger (id, org_id, amount_micros, balance_after_micros, type, metadata, created_at)
+           VALUES (${`cl_usg_${RUN}_${++ledgerSeq}`}, ${orgId}, ${-micros}, 0, 'usage',
+                   ${pg.json({ period: new Date(opts.period ?? NOV).toISOString() })},
+                   ${new Date(opts.at ?? Date.UTC(2026, 10, 30, 23)).toISOString()}::timestamptz)`;
 }
 
 /** What the us-east leader's pass writes for its share. */
@@ -151,6 +167,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  state.enforced = null;
   if (!DB_READY) return;
   for (const o of orgs) await cleanupOrg(pg, o);
   await pg.end();
@@ -158,6 +175,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   state.flagAll = false;
+  state.enforced = true;
   state.overrides = {};
   state.local = {};
   stripe.calls = [];
@@ -227,6 +245,75 @@ dbTest('the claim: of five callers racing for one (org, month), exactly one wins
   expect(won.filter(Boolean)).toHaveLength(1);
   expect(await claimStatement(org, NOV, line, 3, 'cus_x')).toBe(false);
   expect((await claim(org)).state).toBe('issuing');
+});
+
+dbTest('no statement for an org whose balance was never debited: an internal org, or billing not enforced', async () => {
+  // Accruals are written whether or not an org is enforced; only the debit
+  // depends on it. Every region reported and the totals match, so without this
+  // check both orgs would get "Charged to your Platinum credit balance".
+  const internal = await newOrg('internal');
+  await pg`UPDATE bauth_organization SET metadata = ${pg.json({ internal: 'true' })} WHERE id = ${internal}`;
+  state.local[internal] = EU;
+  await reportRegionUsage(internal, NOV);
+  await usReports(internal);
+  expect((await previewStatement(internal, NOV)).complete).toBe(true);
+  expect(await issueStatement(internal, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_billed' });
+  expect(stripe.calls).toHaveLength(0);
+  // Not recorded: the answer is read at statement time and may change.
+  expect(await claim(internal)).toBeUndefined();
+
+  // Enforcement off for an hour (billing.mode moved off live): skipped, and
+  // NOT for good. The same org's statement is raised once enforcement is back.
+  state.enforced = false;
+  const org = await newOrg('unenforced');
+  state.local[org] = EU;
+  await reportRegionUsage(org, NOV);
+  await usReports(org);
+  expect(await issueStatement(org, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_billed' });
+  expect(stripe.calls).toHaveLength(0);
+  expect(await claim(org)).toBeUndefined();
+  state.enforced = true;
+  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('issued');
+});
+
+dbTest('no statement for a month the balance was not charged in full: only what the ledger holds for THAT month counts', async () => {
+  // Enforced now, but enforced only from mid-month: metered $573.79, charged
+  // $40.50. Every region reported and the totals match, so without this check
+  // the statement would say all $573.79 was charged to the balance.
+  const org = await newOrg('partial', { charged: 40_500_000 });
+  state.local[org] = EU;
+  await reportRegionUsage(org, NOV);
+  await usReports(org);
+  expect((await previewStatement(org, NOV)).complete).toBe(true);
+  expect(await issueStatement(org, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_charged', charged_usd: 40.5, usage_usd: 573.79 });
+  expect(stripe.calls).toHaveLength(0);
+  // Not recorded while a late debit can still land.
+  expect(await claim(org)).toBeUndefined();
+
+  // Debits that are not November's: October's period, and one stamped November
+  // that landed after the lag window. Neither makes November charged.
+  const rest = EU_MICROS + US_MICROS - 40_500_000;
+  await charge(org, rest, { period: Date.UTC(2026, 9, 1), at: Date.UTC(2026, 10, 2) });
+  await charge(org, rest, { at: Date.UTC(2027, 0, 20) });
+  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('skipped');
+  expect(await claim(org)).toBeUndefined();
+
+  // The rest of November's debit lands (a settlement shipped late): raised.
+  await charge(org, rest, { at: Date.UTC(2026, 11, 1, 3) });
+  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('issued');
+
+  // Once no late debit can land (35 days after the month), the answer is
+  // settled and recorded, so the passes stop asking.
+  const never = await newOrg('never', { charged: 0 });
+  state.local[never] = EU;
+  await reportRegionUsage(never, NOV);
+  await usReports(never);
+  const settled = Date.UTC(2026, 11, 1) + CHARGE_LAG_MS;
+  expect(await claim(never)).toBeUndefined();
+  const calls = stripe.calls.length;
+  expect((await issueStatement(never, NOV, settled)).status).toBe('skipped');
+  expect(await claim(never)).toMatchObject({ state: 'skipped', reason: 'not_charged' });
+  expect(stripe.calls.length).toBe(calls);
 });
 
 dbTest('a region seen this month that has not reported THIS org yet holds the statement, even within tolerance', async () => {
@@ -348,6 +435,7 @@ dbTest('the region pass reports each due org once; the global pass then raises i
   // statement waits, and the next pass REFRESHES this region's share.
   await pg`UPDATE billing_usage_period_org SET accrued_micros = accrued_micros + 2000000
             WHERE org_id = ${org} AND period_start = ${new Date(NOV).toISOString()}::timestamptz`;
+  await charge(org, 2_000_000, { at: Date.UTC(2026, 11, 1, 2) });
   expect((await previewStatement(org, NOV)).complete).toBe(false);
   state.local[org] = { ...EU, 'sandbox.egress/egress_bytes': { units: 5 * 2 ** 30, micros: 2_000_000 } };
   expect((await regionalReportPass(AFTER_NOV)).reported).toBe(1);

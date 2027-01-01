@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "agent-profile-key-failover",
+  "pr": 4660,
+  "commit": "f2264c332f85668999eb5ab3be373b966b81193b",
+  "claim": "When a provider answers 402, the host sends the same request again with the profile's next key: 1 guest request was tried with both of its 2 keys.",
+  "metrics": [
+    {
+      "name": "status the guest gets when its first key is out of credit and a second key is attached",
+      "unit": "HTTP status",
+      "before": 400,
+      "after": 200,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "go test -count=1 -run TestKeyFailoverSendsTheSameRequestWithTheNextKey ./cmd/host-agent/ through the egress proxy with a fake provider; before: failOver() never sees a key as exhausted ('got 400, want 200')"
+    },
+    {
+      "name": "keys tried by one guest request that is answered with 402 (2 keys attached)",
+      "unit": "keys",
+      "before": null,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "profiles.key_order metric keys_tried_by_one_request; private control plane and KVM host, both built from the top of the stack (dd0b8d8c56e6, which contains this commit), in a throwaway sandbox; run 20261221T011018-16d3a7"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/egressfailover_test.go: TestKeyFailoverSendsTheSameRequestWithTheNextKey, TestKeyFailoverBodyTooLargeSwitchesTheNextRequest",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run 'TestKeyFailover|TestReplay|TestSingleKey|TestKeyExhausted|TestKeyEvents' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with failOver() never seeing a key as exhausted, both named tests fail on the status the guest receives (egressfailover_test.go:172 'got 400, want 200', and :234)"
+    },
+    {
+      "id": "verify/giga/checks_agent_profiles.py::profiles.key_order",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match profiles.create_env,profiles.providers_env,profiles.key_order,profiles.chatgpt_login_file --parallel 1: PASS (reorder, one env name for two keys, then a 402; 38.3 s, 1 sandbox)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "dd0b8d8c56e645e95745c9dc53488d59c0de0c95",
+      "result": "pass",
+      "detail": "profiles.key_order passed on a real VM. Two keys of one provider were one variable in the guest, and after a single request answered 402 the host reported both keys as out of credit. Rig: private control plane and KVM host, both built from the top of the stack (dd0b8d8c56e6, which contains this commit), in a throwaway sandbox; run 20261221T011018-16d3a7.",
+      "source": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match profiles.create_env,profiles.providers_env,profiles.key_order,profiles.chatgpt_login_file --parallel 1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an account that is really out of credit",
+      "why": "no such account is available; the 402 comes from an echo host, and provider error shapes come from their docs"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it was not run for this stack; the feature is off by default and the release gate runs the same giga check before prod"
+    }
+  ],
+  "rollback": "attach one key per provider, which never switches; or revert the PR. Migration 0266 only adds 3 nullable columns on sandbox_secret_bindings. Switching starts on a host with its next host-agent roll.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4660"
+  ]
+}

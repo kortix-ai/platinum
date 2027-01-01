@@ -19,10 +19,12 @@ import (
 
 func TestNativeCreateScopePropertiesMatchLaunchLimits(t *testing.T) {
 	for _, tc := range []struct {
-		cpu, ram      int
-		weight, quota uint64
-	}{{4, 8192, 400, 4000000}, {0, 0, 100, 1000000}, {1, 512, 100, 1000000}} {
-		props, err := nativeVMScopeProperties(123, tc.cpu, tc.ram)
+		cpu, cpuMax, ram int
+		weight, quota    uint64
+	}{{4, 4, 8192, 400, 4000000}, {0, 0, 0, 100, 1000000}, {1, 1, 512, 100, 1000000},
+		// A burst VM (cpu_burst.go): weighted as its charge, capped at its threads.
+		{1, 4, 2048, 100, 4000000}} {
+		props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 123, tc.cpu, tc.cpuMax, tc.ram)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -30,7 +32,9 @@ func TestNativeCreateScopePropertiesMatchLaunchLimits(t *testing.T) {
 		for _, p := range props {
 			got[p.Name] = p.Value.Value()
 		}
-		want := map[string]any{"PIDs": []uint32{123}, "Slice": "pt-vms.slice", "CollectMode": "inactive-or-failed", "CPUWeight": tc.weight, "CPUQuotaPerSecUSec": tc.quota, "IOWeight": uint64(100), "TasksMax": uint64(1024)}
+		// Before=: a VM scope stops after the agent when the host goes down (hot_pause.go).
+		want := map[string]any{"PIDs": []uint32{123}, "Slice": "pt-vms.slice", "CollectMode": "inactive-or-failed", "CPUWeight": tc.weight, "CPUQuotaPerSecUSec": tc.quota, "IOWeight": uint64(100), "TasksMax": uint64(1024),
+			"Before": []string{hostAgentUnit}}
 		if tc.ram > 0 {
 			want["MemoryHigh"] = uint64(tc.ram*2+192) * 1024 * 1024
 			want["MemoryMax"] = uint64(tc.ram*2+256) * 1024 * 1024
@@ -60,10 +64,10 @@ func TestNativeCreateGateCannotExecUntilScopeAcceptedAndReleased(t *testing.T) {
 	r, w, f, argv := nativeGateFixture(t)
 	sentinel := filepath.Join(t.TempDir(), "executed")
 	var admittedPID int
-	cmd, err := startNativeCreateGate(argv, r, f, "sbx_native", 4, 8192, func(ctx context.Context, unit string, pid, cpu, ram int) error {
+	cmd, err := startNativeCreateGate(argv, r, f, "sbx_native", 4, 8192, func(ctx context.Context, unit string, pid, cpu, cpuMax, ram int) error {
 		admittedPID = pid
-		if !strings.HasPrefix(unit, "pt-vm-sbx_native-") || !strings.HasSuffix(unit, ".scope") || cpu != 4 || ram != 8192 {
-			t.Fatalf("bad scope inputs %s/%d/%d", unit, cpu, ram)
+		if !strings.HasPrefix(unit, "pt-vm-sbx_native-") || !strings.HasSuffix(unit, ".scope") || cpu != 4 || cpuMax != 4 || ram != 8192 {
+			t.Fatalf("bad scope inputs %s/%d/%d/%d", unit, cpu, cpuMax, ram)
 		}
 		if _, ok := ctx.Deadline(); !ok {
 			t.Fatal("no timeout")
@@ -112,7 +116,7 @@ func TestNativeCreateScopeFailureKillsAndReapsGateBeforeFallback(t *testing.T) {
 		t.Run(why.Error(), func(t *testing.T) {
 			r, w, f, argv := nativeGateFixture(t)
 			var pid int
-			cmd, err := startNativeCreateGate(argv, r, f, "sbx_failure", 2, 2048, func(_ context.Context, _ string, p, cpu, ram int) error { pid = p; return why })
+			cmd, err := startNativeCreateGate(argv, r, f, "sbx_failure", 2, 2048, func(_ context.Context, _ string, p, cpu, cpuMax, ram int) error { pid = p; return why })
 			if cmd != nil || !errors.Is(err, why) {
 				t.Fatalf("cmd=%v err=%v", cmd, err)
 			}
@@ -132,7 +136,7 @@ func TestNativeCreateScopeFailureKillsAndReapsGateBeforeFallback(t *testing.T) {
 func TestNativeCreateGateDoesNotInheritAgentCredentials(t *testing.T) {
 	t.Setenv("GH_TOKEN", "must-not-be-in-child")
 	r, w, f, argv := nativeGateFixture(t)
-	cmd, err := startNativeCreateGate(argv, r, f, "sbx_env", 1, 1024, func(context.Context, string, int, int, int) error { return nil })
+	cmd, err := startNativeCreateGate(argv, r, f, "sbx_env", 1, 1024, func(context.Context, string, int, int, int, int) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +236,7 @@ func TestNativeScopeAdmissionLockRespectsCancellation(t *testing.T) {
 	<-c.token
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := c.admit(ctx, "test.scope", 1, 1, 1); !errors.Is(err, context.Canceled) {
+	if err := c.admit(ctx, "test.scope", 1, 1, 1, 1); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	c.token <- struct{}{}
@@ -279,7 +283,7 @@ func TestNativeScopeSetupBoundsStalledAuthentication(t *testing.T) {
 	}
 }
 func TestNativeScopeDBusPropertySignature(t *testing.T) {
-	props, err := nativeVMScopeProperties(123, 4, 8192)
+	props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 123, 4, 4, 8192)
 	if err != nil {
 		t.Fatal(err)
 	}

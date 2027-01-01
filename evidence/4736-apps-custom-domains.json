@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-custom-domains",
+  "pr": 4736,
+  "commit": "4665a1e05cea8141360edba653516dc94f398a0d",
+  "claim": "An app's owner can add a hostname of their own and verify it by DNS: 1 of 1 verified once its records were right, and 5 of 5 tries before that were refused.",
+  "metrics": [
+    {
+      "name": "hostnames listed after one is added to an app",
+      "unit": "hostnames",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps_domains_listed of apps.domain_added on main b95200395, where the route is a 404, and on 602c84b60, which holds this commit"
+    },
+    {
+      "name": "verify calls refused while a record was missing or wrong",
+      "unit": "calls",
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "POST /v1/apps/:id/domains/:did/verify with no TXT, a wrong TXT, no CNAME, a CNAME elsewhere and a private address: 422 txt_missing or dns_not_pointed; DNS was a test server that only the control plane asked"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.domain_added",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.domain_added",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main b95200395: POST /v1/apps/:id/domains answered HTTP 404, no such route"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "602c84b608e3b08d8b3c75c4f9432cfb568bbf72",
+      "result": "pass",
+      "detail": "Ran on 602c84b60, the head of the change stacked on this one (#4737). It contains this commit unchanged, so of what ran this PR holds adding, verifying, listing and deleting a domain; serving it comes with #4737. By script on the same stack: a hostname with right records verified, and one moved from an A record to the CNAME verified on the next call.",
+      "source": "the command in tests[], and scripted calls to one app with DNS answered by the test server"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the 6-hourly DNS recheck and the 72-hour suspension on a running stack",
+      "why": "it takes days; integration tests move the clock"
+    },
+    {
+      "what": "verifying a domain in public DNS",
+      "why": "no real domain was used"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The table can stay: older code never reads it."
+}

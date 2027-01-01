@@ -7,10 +7,13 @@
 
 import { discoveryApiUrl, publicApiUrl, publicApiUrlForHost } from './publicUrl';
 import { BrowserPool, buildServer, mcpFetch, Platinum, type CdpRoute, type Permission } from '../../../packages/mcp/src/server.ts';
+import { ALL_TOOLSETS, registersAnyTool, type Toolset } from '../../../packages/mcp/src/toolsets.ts';
+import { browsersEnabled, mcpHostedLeanDefaultEnabled } from './config';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { newMcpTransport } from './mcpTransport';
 import { matchSandboxHost } from './sandboxProxy';
+import { MCP_OAUTH_SCOPES } from './oauth';
 
 /**
  * The browser tools' CDP sockets, dialled through this process's own listener.
@@ -40,10 +43,12 @@ const hostedBrowserPool = new BrowserPool({ nearRoute: (url) => loopbackCdpRoute
 
 /**
  * The tool groups a request may name with `?permissions=` (comma-separated). Without it the endpoint
- * registers the server's default groups (read, exec, write). `solve` (browser_captcha_solve) is
- * opt-in here as on stdio. `manage` is not offered on this endpoint.
+ * registers the server's default groups (read, exec, write). `solve` (browser_captcha_solve) and
+ * `manage` (create and delete sandboxes, browsers, volumes and runners; expose ports) are opt-in, as
+ * on stdio. The stdio-only switches stay there: a hosted request cannot pin or confine a sandbox,
+ * and sandbox_expose makes only private, tokenized URLs (no allowPublicExpose).
  */
-export const HOSTED_PERMISSIONS: readonly Permission[] = ['read', 'exec', 'write', 'solve'];
+export const HOSTED_PERMISSIONS: readonly Permission[] = ['read', 'exec', 'write', 'manage', 'solve'];
 
 /** The groups `?permissions=` asks for: undefined for the default, or why the value is refused. */
 export function hostedPermissions(url: URL): { permissions?: Permission[]; error?: string } {
@@ -58,15 +63,71 @@ export function hostedPermissions(url: URL): { permissions?: Permission[]; error
   return { permissions: [...new Set(parts)] as Permission[] };
 }
 
-const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource`;
+/** The toolsets a request without ?toolsets= gets when the lean default is on (config.ts:
+ *  flags.mcp_hosted_lean_default): secret tools load on request, and browser tools are in it only for
+ *  an org that has browsers (the 22 browser tools were 45% of the list, and browsers are off for most). */
+export const LEAN_TOOLSETS: readonly Toolset[] = ['sandbox', 'volumes', 'runners'];
+export function leanToolsets(browsers: boolean): Toolset[] {
+  return browsers ? [...LEAN_TOOLSETS, 'browser'] : [...LEAN_TOOLSETS];
+}
 
-function unauthorized(): Response {
+/**
+ * The product areas `?toolsets=` asks for (comma-separated, or `all` for every area, the opt-in
+ * ones included), or why the value is refused. Without the parameter, `defaults` (undefined: the
+ * server's DEFAULT_TOOLSETS, every area but the opt-in apps).
+ */
+export function hostedToolsets(url: URL, defaults?: Toolset[]): { toolsets?: Toolset[]; error?: string } {
+  const raw = url.searchParams.get('toolsets');
+  if (raw === null) return defaults ? { toolsets: [...defaults] } : {};
+  const parts = raw.split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
+  // Every area by name: a server built without toolsets leaves out the opt-in ones (toolsets.ts DEFAULT_TOOLSETS).
+  if (parts.length === 1 && parts[0] === 'all') return { toolsets: [...ALL_TOOLSETS] };
+  const bad = parts.filter((p) => !(ALL_TOOLSETS as readonly string[]).includes(p));
+  if (!parts.length || bad.length) {
+    return { error: `toolsets=${JSON.stringify(raw.slice(0, 100))} is not valid on this endpoint: `
+      + `name one or more of ${ALL_TOOLSETS.join(', ')}, comma-separated, or all` };
+  }
+  return { toolsets: [...new Set(parts)] as Toolset[] };
+}
+
+// The MCP endpoint's own protected-resource document (RFC 9728 path-inserted
+// form). Its `resource` is "<api>/mcp", a spelling a client sends back
+// unchanged; the API's root document names the bare origin, which clients
+// re-serialise with a trailing slash (oauth.ts: oauthResourceAudiences).
+const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource/mcp`;
+
+/**
+ * The scopes the app tools need when the request's URL names the opt-in apps
+ * toolset (`?toolsets=apps` or `all`): `apps:read`, and `apps:write` when a
+ * group with app changes (write, manage) or app_exec (exec) is granted. None otherwise, or when
+ * either parameter is not valid (that request is a 400 once signed in).
+ */
+export function appScopesFor(url: URL): string[] {
+  const areas = hostedToolsets(url);
+  const groups = hostedPermissions(url);
+  if (areas.error || groups.error || !areas.toolsets?.includes('apps')) return [];
+  const granted = groups.permissions ?? ['read', 'exec', 'write'];
+  return ['apps:read', ...(granted.some((g) => g === 'exec' || g === 'write' || g === 'manage') ? ['apps:write'] : [])];
+}
+
+/**
+ * The 401 challenge an MCP client starts OAuth from. `scope` names what the
+ * default tool groups need plus `offline_access` (oauth.ts: MCP_OAUTH_SCOPES),
+ * so a connector gets a refresh token and outlives its 15-minute access token,
+ * plus the apps scopes when the URL asks for the apps toolset (appScopesFor).
+ */
+export function mcpChallenge(url?: URL): string {
+  const scopes = [...MCP_OAUTH_SCOPES, ...(url ? appScopesFor(url) : [])];
+  return `Bearer resource_metadata="${resourceMetadata()}", scope="${scopes.join(' ')}"`;
+}
+
+function unauthorized(url?: URL): Response {
   return Response.json(
     { error: 'unauthorized', code: 'unauthorized' },
     {
       status: 401,
       headers: {
-        'www-authenticate': `Bearer resource_metadata="${resourceMetadata()}"`,
+        'www-authenticate': mcpChallenge(url),
       },
     },
   );
@@ -85,10 +146,10 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
 
   const authorization = request.headers.get('authorization') ?? undefined;
   const auth = await authenticateRequest(authorization, undefined, request);
-  if (!auth) return unauthorized();
+  if (!auth) return unauthorized(new URL(request.url));
 
   const token = authorization?.replace(/^Bearer\s+/i, '').trim();
-  if (!token) return unauthorized();
+  if (!token) return unauthorized(new URL(request.url));
 
   // Stateless: every message is a POST. A GET used to open the transport's
   // standalone SSE stream, which nothing here ever writes to or closes (a 15 s
@@ -107,6 +168,19 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
   const requestUrl = new URL(request.url);
   const groups = hostedPermissions(requestUrl);
   if (groups.error) return Response.json({ error: groups.error, code: 'invalid_permissions' }, { status: 400 });
+  const lean = mcpHostedLeanDefaultEnabled(auth.orgId)
+    ? leanToolsets(browsersEnabled(auth.orgId ?? '', auth.role === 'admin'))
+    : undefined;
+  const areas = hostedToolsets(requestUrl, lean);
+  if (areas.error) return Response.json({ error: areas.error, code: 'invalid_toolsets' }, { status: 400 });
+  // A combination with no tool (e.g. ?permissions=write&toolsets=runners) would build a server that
+  // answers tools/list with Method not found; say why instead.
+  if (!registersAnyTool(groups.permissions, areas.toolsets)) {
+    return Response.json({
+      error: 'these permissions and toolsets register no tool: add a group or a toolset',
+      code: 'no_tools',
+    }, { status: 400 });
+  }
 
   // The tools call this control plane back at its own public URL. Unset, a
   // production control plane (TLS ends in front of it, so the request reads
@@ -117,7 +191,7 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
     ? publicApiUrlForHost(requestUrl.host)
     : publicApiUrl(requestUrl.origin);
   const client = new Platinum({ apiUrl, token, fetch: mcpFetch() });
-  const server = buildServer(client, { browserPool: hostedBrowserPool, permissions: groups.permissions });
+  const server = buildServer(client, { browserPool: hostedBrowserPool, permissions: groups.permissions, toolsets: areas.toolsets });
   const transport = newMcpTransport();
 
   await server.connect(transport);

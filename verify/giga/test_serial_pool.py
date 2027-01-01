@@ -47,15 +47,17 @@ BROWSER_ONLY_OVERRIDES = frozenset({
     "browserWarmPool", "browserWarmPoolSize", "residentialTargeting", "residentialProvider",
     "browserWarmPoolSizes", "browserWarmPoolFallbackFloor", "browserFastClaim", "browserPreferHosts", "browserExitFilter",
     "browserClipboardPaste", "browserPlatformAuto", "captchaSlide", "captchaCarry", "browserBlockRecovery",
-    "browserBlockLadder", "browserBlockCloudflare",
+    "browserBlockLadder", "browserBlockCloudflare", "browserBlockPerimeterX", "browserFastReady", "captchaHedge",
 })
 # What the launch checks switch, one each, for every browser the org creates (camoWave3: browsers.unlocked's page).
 LAUNCH_OVERRIDES = {"browsers.bfcache": "browserBackForwardCache", "browsers.lean_launch": "browserLeanLaunch",
                     "browsers.unlocked": "browserUnlocked"}
-# The platform chain's switches: POST /v1/sandboxes/:id/fork {"memory": true}, and the agents' stub model.
-PLATFORM_KEYS = frozenset({"flags.memory_clone", "agents.test_model_enabled"})
+# The platform chain's switches: POST /v1/sandboxes/:id/fork {"memory": true}, the agents' stub model, and the warm
+# page cache list (keyed by template id: the check lists only the template it built).
+PLATFORM_KEYS = frozenset({"flags.memory_clone", "agents.test_model_enabled", "flags.restore_attach_fast", "flags.l2_bind_group_commit", "flags.meter_bind_group_commit", "templates.page_cache_warm"})
 # Read for a plain sandbox's stop, an inline image's template and the org's own template captures: never for a browser.
-PLATFORM_OVERRIDES = frozenset({"stopKeepsForkMemory", "inlineStateful", "templateCompact", "templateDensify", "guestSrsoMicrocode"})
+PLATFORM_OVERRIDES = frozenset({"stopKeepsForkMemory", "inlineStateful", "templateCompact", "templateDensify",
+                                "templateZeroHoles", "guestSrsoMicrocode"})
 # The org's per-sandbox caps and placement: every create of the org reads them, whatever chain it is in.
 ORG_CAPS = re.compile(r"\bmaxCpu\b|\bmaxRamMb\b|\bramOvercommit\b|\bmaxTotal")
 # The serial tail of gate b0f9aff20 (2026-12-07 06:27, 1123 s one at a time) in its order, and where each goes now.
@@ -281,7 +283,8 @@ class ChainLists(unittest.TestCase):
                  "browsers.fresh_network_settled", "browsers.fresh_restore_no_link_wait", "browsers.restore_launch_burst",
                  "browsers.proxy_prestart", "browsers.dense_template_clone", "browsers.region_default",
                  "template.delete_during_materialize", "sandbox.delete_answer_frees_pool", "sandbox.org_default_pool",
-                 "sandbox.warm_pool_claim", "placement.compact_reservation_burst", "placement.burst_spread_adaptive"}
+                 "sandbox.warm_pool_claim", "sandbox.warm_pool_batch_claim", "placement.compact_reservation_burst",
+                 "placement.burst_spread_adaptive"}
         for cid in alone:
             self.assertIn(cid, REGISTRY, cid)
         self.assertEqual(sorted(alone & (set(giga.SERIAL_CHAIN_OF) | giga.SERIAL_POOL_SAFE | giga.SERIAL_LAUNCH_TOGETHER)), [])

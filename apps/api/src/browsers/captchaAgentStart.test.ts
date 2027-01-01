@@ -2,6 +2,8 @@
 // front of the API swaps a 502's body for its own HTML page, so the client got Cloudflare's "502: Bad
 // gateway" and no code (Dev 2026-12-06: every mode "auto" create, 17/17, after 23 s).
 import { describe, expect, mock, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const guest = { exit: 4, files: new Map<string, string>() };
 const realInvm = await import('../invmAgent');
@@ -10,7 +12,7 @@ mock.module('../invmAgent', () => ({
   writeFile: async (_sbx: string, path: string, data: Buffer) => { guest.files.set(path, data.toString()); },
   execInvm: async () => ({ ok: true, exit_code: guest.exit, stdout: '' }),
 }));
-const { CaptchaError, installCaptchaAgent } = await import('./captcha');
+const { CaptchaError, installCaptchaAgent, startPreinstalledCaptchaAgent } = await import('./captcha');
 const { autoStart } = await import('./auto');
 const { CAPTCHA_CONFIG } = await import('./image');
 
@@ -77,6 +79,32 @@ describe('the CAPTCHA agent at create', () => {
     // Recovery's: no recovery (or mode "auto"'s own egress ladder), no recover_cf.
     expect('recover_cf' in await config({ recover: false, cf: true })).toBe(false);
     expect('recover_cf' in await config({ recover: true, cf: true }, autoStart('US', false))).toBe(false);
+  });
+  test('PerimeterX\'s challenge reaches the agent only with recovery and its grant (browserBlockPerimeterX); without it the config is as before', async () => {
+    guest.exit = 0;
+    const config = async (opts: { recover?: boolean; px?: boolean; ladder?: boolean }, auto: ReturnType<typeof autoStart> | null = null) => {
+      guest.files.clear();
+      await installCaptchaAgent('sbx_test', 'ptc_test', { solve: 'auto' } as never, auto, opts);
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
+    };
+    const on = await config({ recover: true, px: true });
+    expect(on).toMatchObject({ recover: true, recover_px: true });
+    // One switch a site: the grant is not the ladder.
+    expect('recover_switches' in on).toBe(false);
+    expect('recover_px' in await config({ recover: true })).toBe(false);
+    expect('recover_px' in await config({ recover: true, ladder: true })).toBe(false);
+    // Recovery's: no recovery (or mode "auto"'s own egress ladder), no recover_px.
+    expect('recover_px' in await config({ recover: false, px: true })).toBe(false);
+    expect('recover_px' in await config({ recover: true, px: true }, autoStart('US', false))).toBe(false);
+    // A warm pool's claim writes the same config to the agent that idles there.
+    guest.files.clear();
+    expect(await startPreinstalledCaptchaAgent('sbx_test', 'brw_test', 'ptc_test', { solve: 'auto' } as never, { recover: true, px: true })).toBe('started');
+    expect(JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}')).toMatchObject({ recover: true, recover_px: true });
+    // Every place the create path puts the agent in (a cold create, a claim's idle agent, a claim's install) passes the grant.
+    const service = readFileSync(join(import.meta.dir, 'service.ts'), 'utf8');
+    const calls = [...service.matchAll(/(?:installCaptchaAgent|startPreinstalledCaptchaAgent)\([^;]*?\{ recover, ladder, cf(, px)?, platformAuto \}/g)];
+    expect(calls).toHaveLength(3);
+    expect(calls.every((m) => m[1] === ', px')).toBe(true);
   });
   test('the slide rung reaches the agent only for an auto browser the create turned it on for (captcha.slide)', async () => {
     guest.exit = 0;

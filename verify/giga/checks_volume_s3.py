@@ -151,6 +151,65 @@ def s3_roundtrip(ctx):
         raise Fail("; ".join(bad))
 
 
+def _list_tree(s3, v):
+    """90 keys in 36 nested folders, with names that sort around "/": listed whole, in pages of 7, under a
+    prefix and after a key, each against a plain sort of the keys. Returns what is wrong."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    keys = [f"t/a{i}{sep}b{j}/f{k}" for i in range(6) for sep in ("/", "-", ".") for j in range(2) for k in range(2)]
+    keys += [f"t/a{i}.txt" for i in range(6)] + [f"t/a{i}/z" for i in range(6)] + ["t/a", "t0", "\u00e9/x", "z", "a", "t/a1!/q"]
+    with ThreadPoolExecutor(4) as ex:
+        codes = list(ex.map(lambda k: s3("PUT", f"/{v}/{k}", b"x")[0], keys))
+    if set(codes) != {200}:
+        raise Fail(f"PutObject -> {sorted(set(codes))}")
+    want = sorted(keys, key=lambda k: k.encode())
+
+    def listed(q, size):
+        got, token = [], None
+        for _ in range(len(keys) + 2):
+            code, body, _h = s3("GET", f"/{v}?list-type=2&max-keys={size}{q}" + (f"&continuation-token={token}" if token else ""))
+            if code != 200:
+                raise Fail(f"ListObjectsV2 {q} -> {code} {_code(body)}")
+            got += [k.decode() for k in re.findall(rb"<Key>([^<]*)</Key>", body)]
+            m = re.search(rb"<NextContinuationToken>([^<]+)<", body)
+            if not m:
+                return got
+            token = m.group(1).decode()
+        raise Fail(f"ListObjectsV2 {q} in pages of {size} does not end")
+
+    bad = []
+    for name, q, w in (("all", "", want), ("a prefix", "&prefix=t/a1", [k for k in want if k.startswith("t/a1")]),
+                       ("after a key", "&start-after=t/a3-b1/f0", [k for k in want if k.encode() > b"t/a3-b1/f0"])):
+        for size in (1000, 7):
+            got = listed(q, size)
+            if got != w:
+                bad.append(f"{name} in pages of {size}: {len(got)} keys, want {len(w)}; first difference {next((p for p in zip(got, w) if p[0] != p[1]), None)}")
+    return bad
+
+
+@check("volume.s3.list_tree", "volume", kind="correctness", needs=("fleet",))
+def s3_list_tree(ctx):
+    """A recursive ListObjectsV2 of a tree of small folders gives every key once, in S3 byte order, whole and
+    in small pages. Folders are read side by side, so the order is the thing to hold."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3lt", type=None)
+            bad = _list_tree(s3, v)
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
 @check("volume.s3.block_rehash_past_one_put", "volume", kind="correctness", cost="heavy", needs=("fleet",))
 def s3_block_rehash_past_one_put(ctx):
     """Past one single PUT (64 MiB) on a block volume, a write whose block hashes the server must
@@ -198,6 +257,62 @@ def s3_block_rehash_past_one_put(ctx):
                 bad.append(f"a {len(data) // MIB} MiB CopyObject into another volume -> {code} {_code(body)}")
             elif s3("GET", f"/{b}/copy.bin")[1] != data:
                 bad.append("the copy in the other volume does not read back as its source")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
+def _bulk_delete(s3, v, history):
+    """300 keys in 30 folders of block volume `v`, one DeleteObjects over them with a key that is not
+    there, a folder that keeps a file, and a repeat. Every key is answered, only what was named goes,
+    and the history grows by one commit. `history()` is how many commits it holds. Returns what is wrong."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    bad, keys = [], [f"d{i % 30:02d}/f{i:03d}" for i in range(300)]
+    with ThreadPoolExecutor(4) as ex:
+        codes = list(ex.map(lambda k: s3("PUT", f"/{v}/{k}", k.encode())[0], [*keys, "d00/keep"]))
+    if set(codes) != {200}:
+        raise Fail(f"PutObject -> {sorted(set(codes))}")
+    before = history()
+    named = [*keys, keys[0], "not/there", "d00/"]
+    body = "<Delete>" + "".join(f"<Object><Key>{k}</Key></Object>" for k in named) + "</Delete>"
+    code, out, _ = s3("POST", f"/{v}?delete", body.encode())
+    if code != 200 or b"<Error>" in out or out.count(b"<Deleted>") != len(named):
+        bad.append(f"DeleteObjects of {len(named)} keys -> {code}, {out.count(b'<Deleted>')} deleted: {out[:160]!r}")
+    left = re.findall(rb"<Key>([^<]*)</Key>", s3("GET", f"/{v}?list-type=2")[1])
+    if left != [b"d00/keep"]:
+        bad.append(f"after DeleteObjects the bucket lists {len(left)} keys {left[:3]}, want only d00/keep")
+    grew = history() - before
+    if grew != 1:
+        bad.append(f"one DeleteObjects made {grew} commits, want 1")
+    return bad
+
+
+@check("volume.s3.block_bulk_delete", "volume", kind="correctness", needs=("fleet",))
+def s3_block_bulk_delete(ctx):
+    """DeleteObjects on a Disk takes its keys out in one commit. Before: a commit a key, and a merge
+    for each delete that lost the race to the head, so 1000 keys were 1500 commits."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+
+    def history(v):
+        code, page, _ = ctx.req("GET", f"/v1/volumes/{v}/commits?limit=1")
+        if code != 200 or not page.get("commits"):
+            raise Fail(f"GET commits -> {code} {str(page)[:160]}")
+        return page["commits"][0]["seq"]
+
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3bd")
+            bad = _bulk_delete(s3, v, lambda: history(v))
         finally:
             vols.cleanup()
     if bad:
@@ -284,6 +399,58 @@ def s3_object_store(ctx):
         raise Fail("; ".join(bad))
 
 
+def _multipart_starts(s3, v):
+    """20 uploads opened and left open, then one more completed: every id is new, ListMultipartUploads names
+    each key, the completed one reads back and the rest are aborted. Returns what is wrong."""
+    bad, ids = [], {}
+    for i in range(21):
+        code, body, _ = s3("POST", f"/{v}/up/{i:02d}?uploads")
+        m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
+        if code != 200 or not m:
+            raise Fail(f"CreateMultipartUpload {i} -> {code} {_code(body)}")
+        ids[f"up/{i:02d}"] = m.group(1).decode()
+    if len(set(ids.values())) != len(ids):
+        bad.append("two uploads were given one id")
+    open_now = lambda: sorted(k.decode() for k in re.findall(rb"<Upload><Key>([^<]*)</Key>", s3("GET", f"/{v}?uploads")[1]))
+    if open_now() != sorted(ids):
+        bad.append(f"ListMultipartUploads names {len(open_now())} uploads, want {len(ids)}")
+    uid, data = ids["up/20"], os.urandom(54321)
+    etag = s3("PUT", f"/{v}/up/20?partNumber=1&uploadId={uid}", data)[2].get("etag")
+    done = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    code, body, _ = s3("POST", f"/{v}/up/20?uploadId={uid}", done.encode())
+    if code != 200 or _code(body) or s3("GET", f"/{v}/up/20")[1] != data:
+        bad.append(f"CompleteMultipartUpload beside 20 open ones -> {code} {_code(body)}, or it does not read back")
+    for k, i in ids.items():
+        if k != "up/20" and s3("DELETE", f"/{v}/{k}?uploadId={i}")[0] != 204:
+            bad.append(f"AbortMultipartUpload {k} failed")
+    if open_now():
+        bad.append(f"{len(open_now())} uploads left after every one ended")
+    return bad
+
+
+@check("volume.s3.multipart_starts", "volume", kind="correctness", needs=("fleet",))
+def s3_multipart_starts(ctx):
+    """Starting a multipart upload while many are open on the volume: each is its own, all are listed, and one
+    completes to its bytes. The open ones are counted on every start."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3ms", type=None)
+            bad = _multipart_starts(s3, v)
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
 @check("volume.s3.read_only_keys", "volume", kind="correctness", needs=("fleet",))
 def s3_read_only_keys(ctx):
     """A device credential with read_only_keys: it writes its own folder, reads the account policy
@@ -326,6 +493,65 @@ def s3_read_only_keys(ctx):
                 bad.append("the device could not write its own folder")
             if device("GET", f"/{v}/acct/d2/secret")[0] != 403:
                 bad.append("the device reached a sibling's folder")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
+def _record_of_version(s3, v):
+    """One key written 25 times, each with its own type, metadata and bytes, read all the while. A read that
+    carries metadata carries that of its own bytes, and once a write has answered, the next HEAD has it.
+    Returns what is wrong."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    types, bad, stop = ("image/png", "text/csv", "application/pdf"), [], []
+
+    def read():
+        n = 0
+        while not stop:
+            code, body, h = s3("GET", f"/{v}/k")
+            n += 1
+            i, m = body.decode(errors="replace"), h.get("x-amz-meta-i")
+            if code != 200 or (m is not None and (m != i or h.get("content-type") != types[int(i) % 3])):
+                bad.append(f"GetObject -> {code} bytes of write {i[:20]}, metadata of {m}, {h.get('content-type')}")
+        return n
+
+    put = lambda i: s3("PUT", f"/{v}/k", str(i).encode(), {"content-type": types[i % 3], "x-amz-meta-i": str(i)})[0]
+    if put(0) != 200:
+        raise Fail("PutObject failed")
+    with ThreadPoolExecutor(3) as ex:
+        readers = [ex.submit(read) for _ in range(3)]
+        try:
+            for i in range(1, 26):
+                code = put(i)
+                h = s3("HEAD", f"/{v}/k")[2]
+                if code != 200 or (h.get("x-amz-meta-i"), h.get("content-type")) != (str(i), types[i % 3]):
+                    bad.append(f"after write {i} ({code}) HeadObject has metadata of {h.get('x-amz-meta-i')}, {h.get('content-type')}")
+        finally:
+            stop.append(1)
+    if not all(r.result() for r in readers):
+        bad.append("no read ran beside the writes")
+    return bad[:5]
+
+
+@check("volume.s3.record_of_version", "volume", kind="correctness", needs=("fleet",))
+def s3_record_of_version(ctx):
+    """HeadObject and GetObject answer the Content-Type and metadata of the version they give, while the key is
+    written again and again. The file and its record are read at once, so a mismatch is the thing to catch."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3rv", type=None)
+            bad = _record_of_version(s3, v)
         finally:
             vols.cleanup()
     if bad:

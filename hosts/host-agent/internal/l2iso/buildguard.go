@@ -77,6 +77,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"strings"
 )
 
@@ -185,6 +186,21 @@ const (
 	// 6to4 embeddings of 169.254.169.254 (same set netguard.AlwaysOn blackholes).
 	BuildGuardIPv6Drops = "{ ::1, fc00::/7, fe80::/10, fd00:ec2::/64, 64:ff9b::/96, 2002:a9fe::/32 }"
 )
+
+// BuildCannotReach says whether the chain drops what a build sends to a: an address in
+// the sets above, or one that is only ever this machine or this link.
+func BuildCannotReach(a netip.Addr) bool {
+	a = a.Unmap()
+	if a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() {
+		return true
+	}
+	for _, p := range strings.Split(strings.NewReplacer("{ ", "", " }", "").Replace(BuildGuardIPv4Drops+", "+BuildGuardIPv6Drops), ", ") {
+		if net, err := netip.ParsePrefix(p); err == nil && net.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
 
 // BuildGuard is what the chain is built from.
 type BuildGuard struct {

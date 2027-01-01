@@ -83,6 +83,8 @@ export class MockPlatinum {
   calls: Array<{ method: string; path: string; body?: any; query: string }> = [];
   /** Exit status the next started process reports (per sandbox order). */
   exitCodes: number[] = [];
+  /** Exit codes by job id, for jobs that run at the same time: their VMs come up in any order. */
+  exitCodeOf: Record<string, number> = {};
   /** Respond to POST /v1/sandboxes with this status instead (once each). */
   createFailures: number[] = [];
   /** Make the VM but lose the answer (502) for the next N creates. */
@@ -164,7 +166,7 @@ export class MockPlatinum {
     if (parts[3] === 'processes') {
       if (req.method === 'POST' && parts.length === 4) {
         const h = `p${s.procs.size + 1}`;
-        const exit = this.exitCodes.shift() ?? 0;
+        const exit = this.exitCodeOf[body.env?.BK_JOB_ID] ?? this.exitCodes.shift() ?? 0;
         s.procs.set(h, { cmd: body.cmd, env: body.env, timeout_ms: body.timeout_ms, running: this.holdProcesses, exit_code: exit, stdout: `agent output for ${s.id}\n` });
         return Response.json({ handle: h, pid: 42 });
       }

@@ -35,7 +35,11 @@ def catalogue(ctx):
 
 # Templates other checks create and then patch or delete while this one runs (template.patch*,
 # from_image_build_boots): booting one races its owner ("sandbox not running"), so they are skipped.
-_OTHER_CHECKS_TEMPLATES = ("giga-patch-", "giga-img-", "giga-drv-")
+# Live browser images (live-browser-*, browsers/liveTemplate.ts) are skipped too: a sandbox create from
+# one is refused by design (403 template_reserved, checks_browsers_live_image.py tests that), and each
+# re-bake deletes the previous one, so one listed here can be gone by its create (404 template_not_found,
+# preprod gate fa7ca6741 2026-12-21). The catalogue lists newest first, so they took boot slots too.
+_OTHER_CHECKS_TEMPLATES = ("giga-patch-", "giga-img-", "giga-drv-", "live-browser-")
 
 
 def boot_candidates(rows):

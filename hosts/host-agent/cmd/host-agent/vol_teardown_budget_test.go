@@ -213,7 +213,7 @@ func TestStaleReapWithStuckCommitsFinishesWithinTheBudget(t *testing.T) {
 	withTeardownBudget(t, budget)
 
 	t0 := time.Now()
-	volReapStaleVM(sbx)
+	volReapStaleVM(sbx, reportedVM{})
 	for {
 		if _, running := volReaping.Load(sbx); !running {
 			break

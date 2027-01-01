@@ -9,6 +9,7 @@ package fileapi
 // without delegation leases, so nothing it writes waits in a local journal.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -336,13 +337,32 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if err := checkIf(o.If, cur, path); err != nil {
 		return Entry{}, err
 	}
-	tmp := tmpPrefix + randHex(6) + "-" + name
-	if len(tmp) > 255 {
-		tmp = tmp[:255]
-	}
 	mode := o.Mode
 	if mode == 0 {
 		mode = 0o644
+	}
+	// A small file under a name nothing has needs no temporary one: name,
+	// bytes and attributes commit in one transaction, refused if the name
+	// was taken meanwhile. The whole body is read first.
+	if cur == nil && (o.If == "" || o.If == "absent") && !(o.ModeSet && o.Mode == 0) {
+		head := make([]byte, wire2.InlineMax+1)
+		n, rerr := io.ReadFull(body, head)
+		head = head[:n]
+		if (rerr == io.EOF || rerr == io.ErrUnexpectedEOF) && (o.Size < 0 || int64(n) == o.Size) {
+			in, whole, e := c.LibCreateWhole(dir, name, mode, max(o.MtimeMs, 0)*1e6, head)
+			if whole {
+				c.LibForget(in.Ino)
+				return entryOf(path, in), nil
+			}
+			if e != 0 && !isErr(e, wire2.EEXIST, syscall.EEXIST) {
+				return Entry{}, errnoError(e, path)
+			}
+		}
+		body = io.MultiReader(bytes.NewReader(head), body)
+	}
+	tmp := tmpPrefix + randHex(6) + "-" + name
+	if len(tmp) > 255 {
+		tmp = tmp[:255]
 	}
 	// a small body goes with the create and its mtime: one transaction
 	ino, n, e := c.LibCreateFrom(dir, tmp, mode, max(o.MtimeMs, 0)*1e6, body)
@@ -364,6 +384,15 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	}
 	if o.Size >= 0 && n != o.Size {
 		return Entry{}, aerr(400, "bad_request", fmt.Sprintf("the body was %d bytes, not the %d declared", n, o.Size))
+	}
+	// The reply describes the version this write installs, read while the
+	// inode is still private under its temporary name. The rename does not
+	// change it, but once it lands another writer may replace the name and
+	// free the inode before a read after it, which made a committed write
+	// answer path_not_found.
+	in, e := c.LibGetattr(ino)
+	if e != 0 {
+		return Entry{}, errnoError(e, path)
 	}
 	// the condition is checked in the rename's own transaction: "absent"
 	// as RENAME_NOREPLACE, "*" or a fingerprint as the target's
@@ -396,13 +425,7 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 		return Entry{}, errnoError(e, path)
 	}
 	ok = true
-	// the version this write installed (the name may already be another
-	// writer's): its own inode, which the rename moved into place
-	in, e := c.LibGetattr(ino)
 	c.LibForget(ino) // published: the writer's cache need not keep it
-	if e != 0 {
-		return Entry{}, errnoError(e, path)
-	}
 	return entryOf(path, in), nil
 }
 

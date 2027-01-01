@@ -57,6 +57,7 @@ const state: any = {
   invoiceRows: [] as any[],
   stmtCalls: [] as any[],
   stmtIssued: null as any,
+  stmtCharged: 2_500_000,
   invoiceRetrieve: [] as string[],
   invoiceRetrieveImpl: null as null | ((id: string) => Promise<any>),
 };
@@ -150,6 +151,8 @@ mock.module('../usageInvoices', () => ({
     };
   },
   issuedStatement: async () => state.stmtIssued,
+  chargedMicros: async () => state.stmtCharged,
+  chargedInFull: (charged: number, p: any) => charged >= Math.round(p.reported_usd * 1e6) - 10_000,
 }));
 
 mock.module('../tierUpgrade', () => ({
@@ -318,6 +321,7 @@ beforeEach(() => {
   state.invoiceRows = [];
   state.stmtCalls = [];
   state.stmtIssued = null;
+  state.stmtCharged = 2_500_000;
   state.invoiceRetrieve = [];
   state.invoiceRetrieveImpl = null;
   state.postpaid = false;
@@ -1224,6 +1228,27 @@ test('the usage statement reads this org\'s month, live, as lines that total $0'
   expect(state.stmtCalls).toEqual([['org_a', Date.UTC(2026, 10, 1), true]]);
   // Internal region names never reach a customer.
   expect(JSON.stringify(b)).not.toContain('regions');
+});
+
+test('a month metered but not charged in full shows its usage without the balance line, and is not complete', async () => {
+  // Before billing was enforced: metered $2.50, charged $0.40.
+  state.stmtCharged = 400_000;
+  const b = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(b).toMatchObject({ month: '2026-11', complete: false, usage_usd: 2.5, charged_usd: 0.4 });
+  expect(b.lines.map((l: any) => l.description)).toEqual(['Compute: 10 vCPU-hours', 'Memory: 40 GiB-hours']);
+  state.stmtCharged = 2_500_000;
+  const full = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(full).toMatchObject({ complete: true, charged_usd: 2.5 });
+  expect(full.lines.at(-1).description).toBe('Charged to your Platinum credit balance');
+});
+
+test('a month still running keeps its balance line though the ledger trails the live usage', async () => {
+  // Debits settle after the usage is read live: mid-month the ledger is behind
+  // by design. The lines still total $0, and the month is not complete.
+  state.stmtCharged = 400_000;
+  const b = await (await get('/usage-statement')).json() as any;
+  expect(b).toMatchObject({ complete: false, usage_usd: 2.5, charged_usd: 0.4 });
+  expect(b.lines.map((l: any) => l.amount_cents)).toEqual([200, 50, -250]);
 });
 
 test('the usage statement names the Stripe statement once one was raised', async () => {

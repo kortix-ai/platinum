@@ -80,9 +80,18 @@
 //     answer is the same one. A region served by the default host changes
 //     nothing.
 //   - Only for bodies whose fields cannot move a create (createShape): no
-//     image, volumes, parent, snapshot, runner, pool, worker, runtime or GPUs;
-//     a sandbox create with an Idempotency-Key stays as it is (the key is bound
+//     volumes, parent, snapshot, runner, pool, worker, runtime or GPUs; a
+//     sandbox create with an Idempotency-Key stays as it is (the key is bound
 //     to the body's hash). A client pinned to a regional host never learns.
+//   - A create from an `image` (and no template) is a shape of its own,
+//     "images", whatever the image: the API places it by the organization
+//     alone. Without flags.image_creates_follow_placement it lands on the
+//     control plane that takes it (the default host's region: eu-west), so
+//     what is learned is the default host's own region and nothing moves. With
+//     the flag on for the organization, the default host forwards it to the
+//     region of the organization's default template (apps/api/src/
+//     imageCreateRegion.ts): learned from that answer, later image creates go
+//     straight to that region's host, naming it, as the forward would.
 //   - When LANDED_TTL_MS has passed (LANDED_SESSION_TTL_MS for a token that is
 //     not a pt_live_ key), one create goes to the default host again and learns
 //     afresh: an organization whose default region changed is followed within
@@ -163,6 +172,19 @@
 //   - A learned create refused for its region (learnedCreateFallback `forget`)
 //     also drops what the read said for that kind: the next create asks the
 //     default host, as before.
+//   - Image creates read `image_create_region` (images), which the API names
+//     only while flags.image_creates_follow_placement moves such a create
+//     (apps/api/src/createRegion.ts). Without the field (the flag off, or an API
+//     before it) the read teaches nothing for images: the first image create
+//     goes to the default host, as before, and its answer teaches. As for the
+//     other kinds, a regional answer may release the first burst before the
+//     default host's (whose answer then replaces it): a regional control plane
+//     whose copy of the settings lags (the flag just turned off) can steer that
+//     burst to the region the flag named, a region the org may use and its other
+//     creates land in. And a learned region steers for its landing TTL: turning
+//     the flag off reaches a client within LANDED_TTL_MS (a session token's
+//     LANDED_SESSION_TTL_MS). The first image create of a token waits for the
+//     read, as a template create's does (one read per token per TTL).
 //   - Off with learned creates: `regionalRouting: false`,
 //     PLATINUM_REGIONAL_ROUTING=0, PLATINUM_REGIONAL_CREATES=0, a client pinned
 //     to a regional host, and a create naming a region or another template.
@@ -339,27 +361,41 @@ export function createShape(method: string, path: string, body: unknown, headers
   if (b.region !== undefined) return null;
   if (m[1] === 'browsers') return 'browsers';
   for (const k of Object.keys(headers ?? {})) if (k.toLowerCase() === 'idempotency-key') return null;
+  // An image create (apps/api/src/imageCreateRegion.ts isNeutralImageCreate): an
+  // `image` object and no template; null and undefined fields are absent there.
+  const image = b.image !== undefined && b.image !== null;
+  if (image && (typeof b.image !== 'object' || Array.isArray(b.image))) return null;
   for (const [k, v] of Object.entries(b)) {
-    if (v === undefined || NEUTRAL_SANDBOX_FIELDS.has(k)) continue;
+    if (v === undefined || (image && v === null) || NEUTRAL_SANDBOX_FIELDS.has(k)) continue;
+    if (k === 'image' && image) continue;
     if (k === 'gpus' && v === 0) continue;
     return null;
   }
   const tpl = typeof b.template === 'string' ? b.template : typeof b.templateID === 'string' ? b.templateID : '';
+  if (image) return b.template === undefined && b.templateID === undefined ? IMAGE_SHAPE : null;
   return `sandboxes\u0000${tpl}`;
 }
 
+/** The createShape of a sandbox create from an image (and no template). */
+export const IMAGE_SHAPE = 'images';
+
+/** A kind of create GET /v1/me names a landing region for. */
+export type CreateRegionKind = 'sandboxes' | 'browsers' | 'images';
+
 /** Which of GET /v1/me's create regions a create of `shape` (createShape) may
- *  learn from: 'browsers' (browser_create_region), 'sandboxes' for a sandbox
- *  naming no template or the default alias `pt-base` (create_region), else
- *  null: the API answers for no other template. */
-export function createRegionKind(shape: string): 'sandboxes' | 'browsers' | null {
+ *  learn from: 'browsers' (browser_create_region), 'images' for a create from
+ *  an image (image_create_region), 'sandboxes' for a sandbox naming no
+ *  template or the default alias `pt-base` (create_region), else null: the API
+ *  answers for no other template. */
+export function createRegionKind(shape: string): CreateRegionKind | null {
   if (shape === 'browsers') return 'browsers';
+  if (shape === IMAGE_SHAPE) return 'images';
   if (!shape.startsWith('sandboxes\u0000')) return null;
   const tpl = shape.slice('sandboxes\u0000'.length).trim().toLowerCase();
   return tpl === '' || tpl === 'pt-base' ? 'sandboxes' : null;
 }
 
-const KINDS = ['sandboxes', 'browsers'] as const;
+const KINDS = ['sandboxes', 'browsers', 'images'] as const;
 
 /** One caller's CREATE REGION LOOKUP: until when it steers, the reads while the
  *  creates wait on them, what the answers said, the landings recorded from it
@@ -370,19 +406,22 @@ interface CreateRegionEntry {
   read: Promise<void> | null;
   sandboxes?: string;
   browsers?: string;
-  taught: Map<string, 'sandboxes' | 'browsers'>;
-  refused: Set<'sandboxes' | 'browsers'>;
+  images?: string;
+  taught: Map<string, CreateRegionKind>;
+  refused: Set<CreateRegionKind>;
 }
 
 /** What a GET /v1/me answer says about where region-less creates land:
- *  `create_region` (sandboxes) and `browser_create_region` (browsers), each
- *  only when it is a region name; null when it names neither. */
-export function createRegionsIn(answer: unknown): { sandboxes?: string; browsers?: string } | null {
+ *  `create_region` (sandboxes), `browser_create_region` (browsers) and
+ *  `image_create_region` (images), each only when it is a region name; null
+ *  when it names none. */
+export function createRegionsIn(answer: unknown): { sandboxes?: string; browsers?: string; images?: string } | null {
   const a = answer && typeof answer === 'object' && !Array.isArray(answer) ? answer as Record<string, unknown> : {};
-  const out: { sandboxes?: string; browsers?: string } = {};
+  const out: { sandboxes?: string; browsers?: string; images?: string } = {};
   if (typeof a.create_region === 'string' && REGION_NAME.test(a.create_region)) out.sandboxes = a.create_region;
   if (typeof a.browser_create_region === 'string' && REGION_NAME.test(a.browser_create_region)) out.browsers = a.browser_create_region;
-  return out.sandboxes || out.browsers ? out : null;
+  if (typeof a.image_create_region === 'string' && REGION_NAME.test(a.image_create_region)) out.images = a.image_create_region;
+  return out.sandboxes || out.browsers || out.images ? out : null;
 }
 
 /** A digest of a token, so learned creates are kept per caller without
@@ -673,7 +712,7 @@ export class RegionalRoutes {
    *  hosts were asked too), and a landing taught by a value it changes is
    *  dropped, so the next create of that shape follows the default host. A
    *  kind a learned create was refused for stays unset. */
-  private settleCreateRegions(entry: CreateRegionEntry, got: { sandboxes?: string; browsers?: string }): void {
+  private settleCreateRegions(entry: CreateRegionEntry, got: { sandboxes?: string; browsers?: string; images?: string }): void {
     for (const k of KINDS) {
       const was = entry[k];
       const next = entry.refused.has(k) ? undefined : got[k];
@@ -692,7 +731,7 @@ export class RegionalRoutes {
    *  a host for that region (seed or GET /v1/regions) and nothing is learned
    *  for `key` already. A region the map does not know teaches nothing: the
    *  create goes as before, and its answer teaches. */
-  landedFromCreateRegion(caller: string, kind: 'sandboxes' | 'browsers', key: string): void {
+  landedFromCreateRegion(caller: string, kind: CreateRegionKind, key: string): void {
     const entry = this.createRegions.get(caller);
     const region = entry?.[kind];
     const left = entry ? entry.until - regionalRuntime.now() : 0;
@@ -704,7 +743,7 @@ export class RegionalRoutes {
   /** Drops what GET /v1/me said about creates of `kind` for `caller` (a learned
    *  create was refused for its region), and what a later answer of the same
    *  round would say; the read is not repeated within its TTL. */
-  forgetCreateRegion(caller: string, kind: 'sandboxes' | 'browsers'): void {
+  forgetCreateRegion(caller: string, kind: CreateRegionKind): void {
     const entry = this.createRegions.get(caller);
     if (!entry) return;
     delete entry[kind];

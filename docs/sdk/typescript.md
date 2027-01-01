@@ -295,7 +295,7 @@ await client.browsers.delete(browser.id);
 | `resume(id)` | The browser with a fresh `cdp_url` |
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | `{ cdp_url, expires_at }`. `rotate` stops every earlier URL and live link |
 | `liveUrl(id, { mode?, ttlSeconds?, allowedOrigins?, allowSubdomains? })` / `revokeLiveUrl(id, linkId)` | A [live link](../browsers-manage.md#share-a-live-view) `{ id, url, cdp_url, expires_at }`, [limited to origins](../browsers-manage.md#limit-a-link-to-origins) with `allowedOrigins` / `{ id, revoked: true }` |
-| `handoff.start(id, { instructions?, timeoutSeconds?, block? })` / `handoff.get(id)` / `handoff.complete(id, { result?, note? })` | A control link with its `handoff` / `{ handoff }`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
+| `handoff.start(id, { instructions?, timeoutSeconds?, block?, mode? })` / `handoff.get(id)` / `handoff.complete(id, { result?, note? })` | A live link with its `handoff` / `{ handoff }`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
 | `recordings.list(id, { limit?, before? })` / `recordings.get(id, recordingId)` / `recordings.delete(id, recordingId)` | `{ rows, has_more }`, newest first / the recording with its MP4 `url` / `{ id, deleted }`. See [Record sessions](../browsers-recordings.md) |
 | `delete(id)` | `{ id, status: "deleted" }`. The profile goes too |
 | `saveProfile(id, profileId, { requireOrigins?, minCookies? })` | The saved profile. It holds the browser's cookies and localStorage. `requireOrigins` [guards the save](../browsers-profiles.md#guard-a-save): `ConflictError` `profile_save_refused` when the browser holds too few cookies for them |

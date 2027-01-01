@@ -1,72 +1,54 @@
 ---
 title: Stateful Fork Snapshots
-description: Fork from a fully-warmed memory image (shipped as stateful templates), plus the disk-only one-shot fork API.
+description: Internal map of the three fork paths, which copy disk only and which copy memory too, and the flags and limits behind each.
 ---
 
-Status: **shipped.** This page began as a proposal; the memory-warm path landed
-as **stateful templates**. This page maps the shipped pieces and documents the one-shot
-`/fork` API and its limits.
+Internal engineering note. `apps/web/docs-site-exclude.txt` keeps it off the docs site. The public home of snapshots, restore, clone, fork and backup is [Snapshots & forks](snapshots.md). Do not repeat user-facing behavior here: link to it.
 
-## Two fork primitives — pick the right one
+Platinum has three ways to start a sandbox from another one's state. Only two of them carry memory.
 
-| primitive | carries | use for |
-|---|---|---|
-| stateful-template fork (`capture: 'stateful'` → `restore_clone`) | disk **and** memory — processes resume mid-flight | warm session starts, per-project seeds |
-| `POST /v1/sandboxes/:id/fork` | disk only — the fork **cold-boots**; files survive, processes do not | point-in-time branching of a sandbox's filesystem |
-| `POST /v1/sandboxes/:id/fork` `{"memory": true, "count": N}` on a **stopped** sandbox (`flags.memory_clone`, off) | disk **and** memory of the last stop — processes continue under their PIDs | N warm copies of a prepared sandbox (evals, RL rollouts, parallel agents) |
+## Pick a fork path
 
-Sandbox snapshots — and therefore `/fork`, `/clone`, and `/restore` — are
-disk-only: the hypervisor cannot reliably re-snapshot the memory of a
-running or restored VM. Memory-warm forking exists only on the
-stateful-template path.
+| Path | Carries | Flag | Use it for |
+|---|---|---|---|
+| Stateful template spawn (`capture: 'stateful'`, host op `restore_clone`) | disk and memory: processes continue | `flags.stateful_templates`, on by default | warm session starts, per-project seeds |
+| `POST /v1/sandboxes/:id/fork` | disk only: the fork cold-boots | none | branch a running sandbox's files |
+| `POST /v1/sandboxes/:id/fork` with `{"memory": true, "count": N}` | disk and memory of a stop image: processes continue under their PIDs | `flags.memory_clone`, off by default | N warm copies of a prepared sandbox |
 
-## Memory-warm fork (stateful templates)
+User snapshots (`POST /:id/snapshot`), and the `/restore`, `/clone` and plain `/fork` built on them, are disk only. The user-facing contract is in [Snapshots & forks](snapshots.md).
 
-Set `capture: 'stateful'` on a template. The baker boots a builder VM, waits
-for your readiness condition, snapshots the running VM — memory included — on
-every ready host, and every spawn forks that image (`restore_clone`,
-~0.4 s; ~0.9 s to a fully ready runtime). The feature flag
-(`flags.stateful_templates`) is on by default; cold-boot is always the
-fallback.
+## Spawn from a stateful template
 
-That includes a restore that fails. When the host reports a `restore_clone`
-broken after launch (guest unreachable over vsock, network reconfigure or IP
-verify failed), the control plane re-enqueues the same command once as a cold
-`sandbox.create` of the same sandbox on the same host, with the payload the
-cold path would have sent. The sandbox stays `provisioning`, comes up
-`running` without the warm memory, and goes `failed-start` only if the cold
-boot fails too. A deleted sandbox gets no fallback. Each fallback leaves
-`metadata.restore_fallback` on the sandbox, a `[restore_clone → cold-boot
-fallback]` prefix on the command's `error_message`, and a
-`restore_cold_fallback` host event (`apps/api/src/restoreColdFallback.ts`).
+Set `capture: 'stateful'` on a template. The baker boots a builder sandbox and waits for the readiness condition. It then snapshots the running sandbox, memory included, on every ready host. Each spawn forks that image with `restore_clone` in under a second. Cold boot is always the fallback.
 
-What the shipped design settles:
+A `restore_clone` that breaks after launch also falls back. Examples: the guest does not answer over vsock, or the network reconfigure or IP check fails. The control plane then re-enqueues the command once, as a cold `sandbox.create` of the same sandbox on the same host. The sandbox stays `provisioning` and comes up `running` without the warm memory. It goes to `failed-start` only when the cold boot fails too. A deleted sandbox gets no fallback. Each fallback leaves three marks (`apps/api/src/restoreColdFallback.ts`):
 
-- **Per-project seeds.** `POST /v1/templates/:id/derive` creates an org-scoped
-  child template with its own `capture_condition`/`capture_env` (repo, tokens
-  baked into the warm snapshot). Freshness is content-addressed in the seed
-  name (e.g. `proj-seed-<projectId>-<repoSha12>-<runtimeHash12>`): look up via
-  `GET /v1/templates?name=…`, a miss means derive a new seed, stale seeds are
-  deleted lazily. `derive` is idempotent on the name — an existing ready row
-  returns 200. Staleness is a cache miss, not a correctness bug.
-- **Per-session env and secrets.** At fork time the host writes the sandbox's
-  own `envVars` into the guest's `/etc/pt-env` before boot; processes frozen
-  in the snapshot keep their capture-time environment, so your app reads
-  `/etc/pt-env` (or re-execs) to adopt per-sandbox values.
-- **Process survival.** Proven end-to-end: a process started before capture is
-  alive in the fork (older than the sandbox itself). The restored-VM network
-  stall is fixed (`prefault=on` in `restore_clone`; `flags.ondemand_restore`
-  on by default). Remaining caveat: restore latency degrades under heavy
-  concurrent restores — it does not freeze.
+- `metadata.restore_fallback` on the sandbox;
+- the prefix `[restore_clone → cold-boot fallback]` on the command's `error_message`;
+- a `restore_cold_fallback` host event.
 
-## One-shot fork (disk-only)
+### Derive per-project seeds
 
-```
-POST /v1/sandboxes/:id/fork
-```
+`POST /v1/templates/:id/derive` creates an organization-scoped child template with its own `capture_condition` and `capture_env`. Put the repository and tokens in it, so the warm snapshot holds them.
 
-Snapshots the running sandbox's disk and boots a new sandbox from it in one
-call. The parent keeps running.
+- Name each seed by its content, for example `proj-seed-<projectId>-<repoSha12>-<runtimeHash12>`.
+- Look a seed up with `GET /v1/templates?name=…`. A miss means: derive a new seed.
+- `derive` is idempotent on the name. An existing ready template returns `200`.
+- Delete stale seeds lazily. A stale seed is a cache miss, not a wrong result.
+
+### Pass per-sandbox environment
+
+At fork time the host writes the sandbox's own `envVars` to `/etc/pt-env` in the guest. Processes frozen in the snapshot keep the environment they had at capture. An app that needs per-sandbox values reads `/etc/pt-env`, or starts again.
+
+### Known limits
+
+- A process started before capture is alive in the fork.
+- `restore_clone` loads memory with `prefault=on`, which fixed the restored-network stall. `flags.ondemand_restore` is on by default.
+- Restore latency grows under many concurrent restores on one host. Restores do not freeze.
+
+## Fork a running sandbox's disk
+
+`POST /v1/sandboxes/:id/fork` snapshots the source's disk and boots a new sandbox from it in one call. The source keeps running. The SDK calls, errors and limits are in [Snapshots & forks](snapshots.md#fork-a-sandbox).
 
 ```json
 201 {
@@ -76,79 +58,52 @@ call. The parent keeps running.
 }
 ```
 
-- The source must be `running`; otherwise 409 `code: "sandbox_not_running"`.
-- Poll `GET /v1/sandboxes/:newId` until `state === "running"`.
-- Disk-only: files, installed packages, and repo state survive; running
-  daemons do not — the fork is a fresh boot of the snapshot's disk.
-- The fork lands on the **same host** as the source. If the host is saturated
-  you get 503 `code: "capacity"` — but the snapshot was already taken and the
-  response carries `snapshot_id`; use `POST /v1/sandboxes/:id/clone` with it
-  later. Cross-host fork is not supported; for multi-host fan-out use
-  stateful templates + `derive` (seeds are baked on every ready host).
+Engineering details that the public page leaves out:
 
-## Snapshot operational limits
+- The fork lands on the source's host. A full host answers `503` `capacity` with `retryable: false` and the `snapshot_id` it kept. The SDKs retry a `503` by default, so the body says not to retry: clone `snapshot_id` later. A fork on a different host is not supported. For fan-out across hosts, use a stateful template and `derive`: the baker puts seeds on every ready host.
+- A snapshot is signed with an ed25519 envelope. With `PT_SIG_REQUIRED=1`, `/restore` refuses an unsigned or invalid snapshot.
+- `POST /:id/snapshot` waits up to 180 s for the host. After that it returns `202` with the snapshot id.
 
-- **Rate limit:** burst 5 per sandbox, then 1/s — beyond that, 429.
-- **Sync ceiling:** `POST /:id/snapshot` waits up to 180 s; past that it
-  returns 202 with the snapshot id and you poll
-  `GET /v1/sandboxes/:id/snapshots` for the finished row.
-- **Size:** roughly the sandbox's full RAM — a 2 GiB sandbox produces a
-  ~2 GiB snapshot. Clean up with
-  `DELETE /v1/sandboxes/:id/snapshots/:snapId`.
-- **Signing:** snapshots carry an ed25519 signature envelope; with
-  `PT_SIG_REQUIRED=1`, `/restore` refuses invalid or unsigned snapshots.
-- **Scrub flags:** `POST /:id/snapshot` accepts
-  `{"scrub_env": ["TOKEN"], "clear_tmp": true, "clear_ssh_keys": true}` for
-  publishing a snapshot others will boot. Default is fork-faithful —
-  everything is preserved.
+## Fork a sandbox's memory
 
-Full snapshot/restore/clone semantics: [Snapshots & persistence](snapshots.md).
+`POST /v1/sandboxes/:id/fork` with `{"memory": true, "count": N}` starts N new sandboxes (1 to 8) from a stop image's memory, on the source's host. The host op is `sandbox.memory_clone` (`hosts/host-agent/cmd/host-agent/memclone.go`).
 
-## Lifecycle caveat: warm-origin sandboxes stop disk-only
+**A stopped source** must have `memory_saved: true`.
 
-A sandbox created by `restore_clone` or `/fork` stops **disk-only** — the
-hypervisor cannot re-snapshot a restored VM's memory. `stop` → `start` cold-boots it
-and loses exactly the in-memory state the fork was taken for. If the warm
-state matters, keep the sandbox running or re-fork from the seed. See
-[sandboxes.md](sandboxes.md).
+- **Pin.** Under the source's snapshot lock, the host hard-links the stop image's `config.json`, `state.json` and `memory-ranges` into `<dataRoot>/memfork/<source>-<child>/`, and reflinks the root disk there. The source can then start and stop again while the clone still reads the pinned files. The pin goes when the clone's prefault finishes, or after 30 minutes.
+- **Restore.** The clone uses `restoreCloneFrom`, as a stateful template spawn does. It gets a new IP, MAC and TAP, a reseeded CRNG, and a thawed file system (a stop freezes it).
+- **Isolation.** The clone's bridge port never carries the source's own IP and MAC (`bindBaked: false`). The source keeps that pair and can start again.
 
-## CPU compatibility
+**A running source** (`forkFromRunningMemory`): the API stops it (wait up to 45 s) and forks from that stop image. It waits up to 30 s for every fork to pass `resuming`, and holds the source's start until then. Then it starts the source again. The source's processes pause for that span, and its own start restores the same memory. The answer carries `source_state` (`starting`, or `stopped` when the forks did not pin in time) and `source_paused_ms`.
 
-A memory snapshot bakes vCPU state and the guest's booted CPUID, so it only
-restores on a compatible host. Compatibility is keyed on **microarch**
-(vendor + microarch derived from `hosts.family`), not raw family-string
-equality — two hosts with different family strings but the same microarch are
-compatible; cross-microarch migration is refused. Stateful templates sidestep
-placement pinning entirely by baking the warm snapshot on every ready host.
-(`PT_STOP_SNAP_S3` gates S3 upload of **stop** snapshots — the
-pause/archive/migration path — it plays no part in fork.)
+| Status | `code` | Cause |
+|---|---|---|
+| `400` | `invalid_count` | `count` is not an integer from 1 to 8. |
+| `403` | `memory_clone_not_enabled` | `flags.memory_clone` is off. |
+| `409` | `memory_not_saved` | The last stop saved only the disk. |
+| `409` | `memory_clone_unavailable` | The root disk is a volume, or the sandbox has a network policy. |
+| `409` | `volume_busy` | Volumes are mounted. Detach them first. |
+| `409` | `sandbox_not_stopped` | The stop for a running source did not finish in time. |
 
-## Memory fork of a stopped sandbox (`flags.memory_clone`)
+A refusal that needs no stop comes first, so it never pauses a running source. A refusal after the stop starts the source again.
 
-`POST /v1/sandboxes/:id/fork {"memory": true, "count": N}` (N from 1 to 8) on a sandbox that is
-`stopped` with `memory_saved: true` starts N new sandboxes on the same host from the memory image
-that stop saved. Host op `sandbox.memory_clone` (`hosts/host-agent/cmd/host-agent/memclone.go`):
+## Stop a warm fork
 
-- **Pin:** under the source's snapshot lifecycle lock, the stop-snap's `config.json`, `state.json`
-  and `memory-ranges` are hard-linked into `<dataRoot>/memfork/<source>-<child>/` and the rootfs is
-  reflinked there. The source can then start (consuming its stop-snap) and stop again (removing it)
-  while the clone's on-demand memory keeps reading the pinned inodes. The pin is removed once the
-  clone's prefault completes (its uffd-session marker is gone), or after 30 minutes.
-- **Restore:** the same `restoreCloneFrom` a stateful-template spawn uses: a fresh IP, MAC and TAP,
-  the TAP detached until `reconfigure_net`, mandatory clone hygiene (CRNG reseed), and the guest
-  filesystem thawed (a stop freezes it).
-- **Isolation from the source:** the clone's bridge port never carries the source's own IP/MAC
-  (`bindBaked: false`): the source owns that pair and may start again.
+A sandbox started by `restore_clone` (a stateful template spawn or a memory fork) stops disk-only by default. The host cannot always re-snapshot a restored sandbox's memory. Its next `start` cold-boots the kept disk and loses the warm processes. To keep the warm state, keep the sandbox running, or fork again from the seed.
 
-Refused (API): the flag off (403 `memory_clone_not_enabled`), a disk-only stop
-(409 `memory_not_saved`), a root-volume sandbox, mounted volumes, and a network policy (not carried
-yet).
+Two flags change this, both off by default. The host still stops disk-only when it cannot confirm that the restore finished loading memory.
 
-**A running source** (`forkFromRunningMemory`): the API stops it (`?wait_for_state=stopped`, 45 s),
-forks from that stop image as above, waits until every fork is past `resuming` (30 s; the source's
-start is held until then), and starts the source again. The answer carries `source_state`
-(`starting`, or `stopped` when the forks did not pin in time) and `source_paused_ms`. The source's
-processes pause for that span and continue: its own start restores the same memory. A refusal that
-needs no stop (flag, count, root volume, policy, credits, mounts) comes first and never pauses the
-source; one after the stop (a disk-only stop, capacity, the org pool) starts the source again.
+| Flag | Applies to |
+|---|---|
+| `flags.fork_stop_keeps_memory` | browser sandboxes |
+| `flags.sandbox_fork_stop_keeps_memory` (per organization: `stopKeepsForkMemory`) | other warm forks |
 
+## Match host CPUs
+
+A memory image holds vCPU state and the guest's CPUID. It restores only on a compatible host.
+
+- Placement keys on vendor and microarchitecture, derived from `hosts.family`, not on equal family strings.
+- The kernel also changes what CPUID a host offers. Each host reports the registers cloud-hypervisor checks (`hosts.metadata.cpuFeatures`). A memory resume goes only to a host whose registers cover the source's (`apps/api/src/cpuFeatures.ts`).
+- Stateful templates avoid this pin: the baker builds the warm image on every ready host.
+
+`PT_STOP_SNAP_S3` gates the upload of stop images to object storage, for archive and migration. It plays no part in a fork.

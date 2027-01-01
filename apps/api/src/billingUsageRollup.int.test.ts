@@ -164,6 +164,41 @@ dbTest('the usage chart series reads settled hours from the rollup and answers w
   }
 }, 60_000);
 
+dbTest('the usage chart has the GPU-seconds, priced or not, from raw edges and rollup hours; an hour built before the column has none', async () => {
+  const o = await makeOrg(pg!);
+  ORGS.push(o);
+  let n = 0;
+  const minute = (from: Date, gpus: number, price: number | null) => pg!`
+    INSERT INTO billing_usage_segments (id, sandbox_id, org_id, started_at, ended_at, bill_state, cpu_price_micros, ram_price_micros, cpu_secs, ram_gib_secs,
+      accrued_micros, billed_secs, close_reason, segment_version, period_start, settled_through, settle_count, gpus, gpu_price_micros)
+    VALUES (${`seg_ur_${RUN}_g${n}`}, ${`sbx_ur_${RUN}_g${n++}`}, ${o}, ${from}, ${new Date(from.getTime() + 60_000)}, 'compute', 9, 3, 60, 0,
+      ${60 * 9 + gpus * (price ?? 0) / 60}, 60, 'stop', 1, ${new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), 1))}, ${new Date(from.getTime() + 60_000)}, 1, ${gpus}, ${price})`;
+  await minute(at(0, 40), 2, null);                 // a raw edge
+  await minute(at(2, 10), 1, null);                 // rollup hours
+  await minute(at(2, 20), 8, 3_600_000);
+  await minute(at(3, 10), 0, null);
+  await minute(new Date(NOW - 120_000), 1, 3_600_000);
+  await rebuildUsage(db, H0, Math.floor(NOW / HOUR_MS) * HOUR_MS);
+  await coverage(H0, NOW);
+  const since = at(0, 20).getTime();
+  const of = async (step: 'hour' | 'day') => (await getOrgUsageSeries(o, since, step, db)).points as any[];
+  const hour = (points: any[], h: number) => points.find((p) => p.bucket === at(h, 0).toISOString());
+
+  const hours = await of('hour');
+  expect([0, 2, 3].map((h) => [hour(hours, h).gpu_seconds, hour(hours, h).gpu_hours])).toEqual([[120, 0.0333], [540, 0.15], [0, 0]]);
+  expect(hours.reduce((sum, p) => sum + p.gpu_seconds, 0)).toBeCloseTo(720, 6);
+  const days = await of('day');
+  expect(days.reduce((sum, p) => sum + p.gpu_seconds, 0)).toBeCloseTo(720, 6);
+  for (const p of days) expect(p.gpu_hours).toBeCloseTo(p.gpu_seconds / 3600, 4);
+
+  // An hour the rollup built before the column: not known, neither 0 nor read raw, and so is the day it is in.
+  await pg!`UPDATE admin_usage_hourly SET gpu_seconds = NULL WHERE org_id = ${o} AND bucket = ${at(3, 0)}`;
+  const old = hour(await of('hour'), 3);
+  expect([old.gpu_seconds, old.gpu_hours, old.cpu_seconds]).toEqual([null, null, 60]);
+  const day = (await of('day')).find((p) => p.bucket.slice(0, 10) === at(3, 0).toISOString().slice(0, 10));
+  expect([day.gpu_seconds, day.gpu_hours]).toEqual([null, null]);
+}, 60_000);
+
 dbTest('sandboxes created counts sandbox rows made in the window, deleted ones included', async () => {
   const o = await makeOrg(pg!);
   ORGS.push(o);

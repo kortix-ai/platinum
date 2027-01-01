@@ -84,24 +84,29 @@ export function poolTiers(req: PoolRequest): string[] {
   return req.poolFallback === 'none' ? [pool] : [pool, GENERAL_POOL];
 }
 
+type PoolPlacement = { pool: string | null; poolFallback: PoolFallback; excludeGpuHosts?: true };
+
 /**
  * The pool request of an EXISTING sandbox, for a path that re-places it.
  * Accepts a drizzle row (camelCase) or a raw SQL row (snake_case).
  */
 export function poolPlacementOf(row: {
-  pool?: string | null; poolFallback?: string | null; pool_fallback?: string | null;
-} | null | undefined): { pool: string | null; poolFallback: PoolFallback } {
+  pool?: string | null; poolFallback?: string | null; pool_fallback?: string | null; metadata?: unknown;
+} | null | undefined): PoolPlacement {
   const pool = normalizePool(row?.pool ?? null);
   const fb = row?.poolFallback ?? row?.pool_fallback ?? null;
-  return { pool, poolFallback: fb === 'none' ? 'none' : 'any' };
+  // Still in a warm pool (metadata.pool; a claim takes the mark off): a boot
+  // retry or a failover of it is as speculative as its fill was.
+  const unclaimed = (row?.metadata as { pool?: unknown } | null | undefined)?.pool === true;
+  return { pool, poolFallback: fb === 'none' ? 'none' : 'any', ...(unclaimed ? { excludeGpuHosts: true as const } : {}) };
 }
 
 /** poolPlacementOf for a sandbox only known by id (raw-SQL relocation paths). */
 export async function poolPlacementForSandbox(
   sandboxId: string,
   dbOrTx: { execute: (q: any) => Promise<any> },
-): Promise<{ pool: string | null; poolFallback: PoolFallback }> {
+): Promise<PoolPlacement> {
   const rows = await dbOrTx.execute(sql`
-    SELECT pool, pool_fallback FROM sandboxes WHERE id = ${sandboxId}`) as any[];
+    SELECT pool, pool_fallback, metadata FROM sandboxes WHERE id = ${sandboxId}`) as any[];
   return poolPlacementOf(rows?.[0] ?? null);
 }

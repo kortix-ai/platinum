@@ -71,7 +71,7 @@ const CREATE_BODY_MAX = 1024 * 1024;
 
 /** Fields the shorthand fills: a body with `runner` may not also set them. */
 const FILLED = [
-  'template', 'templateID', 'image', 'cpu', 'ram_mb', 'ramMb', 'disk_gb', 'diskGb', 'gpus', 'pool', 'pool_fallback',
+  'template', 'templateID', 'image', 'cpu', 'ram_mb', 'ramMb', 'disk_gb', 'diskGb', 'gpus', 'gpu_type', 'pool', 'pool_fallback',
   'auto_stop_minutes', 'auto_archive_days', 'auto_delete_days', 'root_volume', 'runtime', 'worker', 'scratch_gb', 'scratch_from',
 ] as const;
 

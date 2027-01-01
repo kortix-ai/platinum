@@ -66,6 +66,8 @@ test('the create handler marks its phases in order and logs before it waits', ()
     "timing.mark('pm_tplcaps');",
     "timing.mark('p_mounts');",
     "timing.mark('pre');",
+    // the wait for a spawn slot, then the wait for a pool connection (BEGIN)
+    "timing.mark('slot_wait');",
     "timing.mark('slot_begin');",
     "timing.mark('lock');",
     "timing.mark('schedule');",
@@ -90,7 +92,8 @@ test('the create handler marks its phases in order and logs before it waits', ()
 // around it (before the enqueue, after the wake) are what the line is for.
 test('the start handler marks its phases in order around its wait', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  const start = src.indexOf("  .post('/:id/start', startClaimGuard(async (c) => {");
+  // Named (startRouteHandler): POST /:id/resume calls it for flags.resume_via_start.
+  const start = src.indexOf("  .post('/:id/start', startClaimGuard(startRouteHandler = async (c) => {");
   const end = src.indexOf("  .post('/:id/resize', async (c) => {", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
@@ -123,7 +126,7 @@ test('the start handler marks its phases in order around its wait', () => {
     "timing.mark('fresh');",
     "timing.mark('owned');",
     "timing.mark('enqueue');",
-    "const audited = audit(auth, 'sandbox.start', id, c);",
+    "const audited = audit(auth, asResume ? 'sandbox.resume' : 'sandbox.start', id, c);",
     "const finalState = await maybeWait(c, id, 'starting'",
     "timing.mark('wait');",
     'await audited;',

@@ -16,6 +16,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import {
   lastSpreadHost, newBurstSpread, pickSpread, reserveHost, reserveHostStatements, settleBurstSpread, uncommittedSpawns,
@@ -27,7 +28,7 @@ import { waitForWork } from './commandWake';
 import { inOrder } from './db/pipeline';
 
 const dialect = new PgDialect();
-const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 };
+const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0, gpuType: null };
 const spreadOn = (s: BurstSpread) => ({ burstSpread: s });
 
 /** mulberry32: the same seed, the same draws. */
@@ -42,7 +43,7 @@ function seeded(seed: number): () => number {
   };
 }
 
-type FakeHost = { id: string; weight: number; room: number; depth: number; kSnapshot?: number };
+type FakeHost = { id: string; weight: number; room: number; depth: number; kSnapshot?: number; kApart?: number };
 
 /**
  * Postgres for the three placement statements, over hosts held here:
@@ -107,8 +108,9 @@ class FakeFleet {
     const open = this.hosts.filter((h) => h.room > 0);
     if (sql.includes(' AS k_snapshot,')) {
       return open.map((h) => ({
-        id: h.id, k_snapshot: h.kSnapshot ?? 0, k_template: 0, k_prefer: 0, k_polling: 0,
+        id: h.id, k_no_gpu: 1, k_snapshot: h.kSnapshot ?? 0, k_template: 0, k_prefer: 0, k_polling: 0,
         depth: h.depth, score: h.weight * this.rnd(),
+        ...(sql.includes(' AS k_apart,') ? { k_apart: h.kApart ?? 0 } : {}),
       }));
     }
     if (!sql.includes('WITH cand AS')) throw new Error(`FakeFleet: not a placement statement: ${sql.slice(0, 80)}`);
@@ -213,16 +215,86 @@ describe('M1: creates sent together spread, though none of their host commands h
   });
 });
 
+// The VMs of one app (KeepApart). apps/apart.int.test.ts deploys such an app, over real Postgres.
+describe('creates kept apart from each other', () => {
+  const group = (name: string) => newBurstSpread({ group: name, hosts: sql`SELECT host_id FROM sandboxes WHERE id = ${name}` });
+  /** The image is on ams-1 alone, as after a build. */
+  const built = (room?: number): FakeHost[] => prodFleet(room).map((h) => (h.id === 'ams-1' ? { ...h, kSnapshot: 1 } : h));
+
+  test('sent together they go to different hosts, though the image is on one; every other create still goes there', async () => {
+    for (const seed of [1, 2, 3, 4, 5]) {
+      const of = ['app-1', 'app-1', null, 'app-2', 'app-1', null, 'app-2'];
+      const spreads = of.map((g) => (g ? group(g) : newBurstSpread()));
+      const { picks } = await burst(new FakeFleet(seed, built()), of.length, (i) => spreadOn(spreads[i]!));
+      const where = (g: string | null) => picks.filter((_, i) => of[i] === g).map((p) => p!.id);
+      expect(new Set(where('app-1')).size, `seed ${seed}: ${where('app-1')}`).toBe(3);
+      expect(new Set(where('app-2')).size, `seed ${seed}: ${where('app-2')}`).toBe(2);
+      expect(where(null)).toEqual(['ams-1', 'ams-1']);
+      for (const s of spreads) settleBurstSpread(s, null);
+    }
+  });
+
+  test('those that are there count as those on their way; with as many on each, the image decides', async () => {
+    const hosts = built();
+    hosts[0]!.kApart = 1; hosts[2]!.kApart = 1;
+    const fleet = new FakeFleet(4, hosts);
+    const spreads = [group('a'), group('a')];
+    expect((await reserveHost({ ...REQ, ...spreadOn(spreads[0]!) }, fleet))!.id).toBe('ams-2');
+    expect((await reserveHost({ ...REQ, ...spreadOn(spreads[1]!) }, fleet))!.id).toBe('ams-1');
+    for (const s of spreads) settleBurstSpread(s, null);
+  });
+
+  test('one is refused only where any other is: what the pick loses in a transaction, the ordinary statement places', async () => {
+    // Four apps at once, all to the host with the image, which has room for one.
+    const run = async (room: number, spreads: BurstSpread[]) => {
+      const hosts = built(room);
+      hosts[0]!.room = 1;
+      const { picks } = await burst(new FakeFleet(9, hosts), spreads.length, (i) => spreadOn(spreads[i]!));
+      for (const s of spreads) settleBurstSpread(s, null);
+      return picks.map((p) => p?.id ?? null);
+    };
+    const placed = await run(1000, ['a', 'b', 'c', 'd'].map(group));
+    expect(placed.filter((h) => h === 'ams-1')).toHaveLength(1);
+    expect(placed).not.toContain(null);
+    expect((await run(1, ['a', 'b', 'c', 'd'].map(group))).filter((h) => h === null)).toHaveLength(1);  // one host each, and no more
+    expect((await run(1000, Array.from({ length: 4 }, () => newBurstSpread()))).filter((h) => h === null)).toHaveLength(3);
+  });
+
+  test('where no host is a candidate it asks no more than any create that spreads', async () => {
+    const asked = async (spread: BurstSpread) => {
+      const fleet = new FakeFleet(3, built(0));
+      expect(await reserveHost({ ...REQ, pool: 'fast', ...spreadOn(spread) }, fleet)).toBeNull();
+      settleBurstSpread(spread, null);
+      return fleet.sent.length;
+    };
+    expect(await asked(group('a'))).toBe(await asked(newBurstSpread()));
+  });
+});
+
 describe('pickSpread ranks as allocationStatement does', () => {
   const c = (id: string, o: Partial<SpreadCandidate> = {}): SpreadCandidate =>
-    ({ id, kSnapshot: 0, kTemplate: 0, kPrefer: 0, kPolling: 0, depth: 0, score: 1, ...o });
+    ({ id, kNoGpu: 1, kApart: 0, kSnapshot: 0, kTemplate: 0, kPrefer: 0, kPolling: 0, depth: 0, score: 1, ...o });
   const none = new Map<string, number>();
+
+  test('no GPU above every other key: a GPU host is picked only when no host without one is a candidate', () => {
+    expect(pickSpread([c('gpu', { kNoGpu: 0, kSnapshot: 1, kTemplate: 1, kPrefer: 1, kPolling: 1 }), c('cpu', { depth: 99, score: 0 })], none)!.id).toBe('cpu');
+    expect(pickSpread([c('gpu', { kNoGpu: 0 })], none)!.id).toBe('gpu');
+  });
 
   test('snapshot, then rootfs, then volume affinity, then polling, each above any depth', () => {
     expect(pickSpread([c('a', { depth: 0 }), c('b', { kSnapshot: 1, depth: 99 })], none)!.id).toBe('b');
     expect(pickSpread([c('a', { kTemplate: 1, depth: 50 }), c('b', { kPrefer: 1 })], none)!.id).toBe('a');
     expect(pickSpread([c('a', { kPrefer: 1, depth: 50 }), c('b', { kPolling: 1 })], none)!.id).toBe('a');
     expect(pickSpread([c('a', { kPolling: 1, depth: 50 }), c('b')], none)!.id).toBe('a');
+  });
+
+  test('for a create kept apart from others, the fewest of them, above all but a GPU host', () => {
+    const near = { kSnapshot: 1, kTemplate: 1, kPrefer: 1, kPolling: 1 };
+    expect(pickSpread([c('a', { kApart: 1, ...near }), c('b', { depth: 99, score: 0 })], none, none)!.id).toBe('b');
+    expect(pickSpread([c('a', { kApart: 3, ...near }), c('b', { kApart: 2 })], none, none)!.id).toBe('b');
+    expect(pickSpread([c('gpu', { kNoGpu: 0 }), c('b', { kApart: 3 })], none, none)!.id).toBe('b');
+    expect(pickSpread([c('a', near), c('b')], none, new Map([['a', 1]]))!.id).toBe('b');
+    expect(pickSpread([c('a', { kApart: 1, ...near }), c('b')], none, new Map([['b', 1]]))!.id).toBe('a');
   });
 
   test('depth, committed plus uncommitted, above the lottery; the lottery breaks a tie', () => {
@@ -294,7 +366,7 @@ function seededRequests(seed: number, n: number): any[] {
   const pick = <T,>(xs: T[]): T => xs[Math.floor(r() * xs.length)]!;
   const maybe = <T,>(v: T): T | undefined => (r() < 0.4 ? v : undefined);
   return Array.from({ length: n }, () => ({
-    cpu: pick([1, 2, 4]), ramMb: pick([512, 4096]), diskGb: pick([5, 20]), gpus: maybe(1),
+    cpu: pick([1, 2, 4]), ramMb: pick([512, 4096]), diskGb: pick([5, 20]), gpus: maybe(1), gpuType: null,
     region: maybe(pick(['eu-west', 'ams'])), preferTemplateDir: maybe('kortix-computer'), preferTemplateId: maybe('tpl_1'),
     excludeHostIds: maybe(['ams-9']), family: maybe('zen4'), preferSnapshotName: maybe('snap-a'),
     requireS3Configured: maybe(true), minSecretPolicyV: maybe(3), minVolV: maybe(1), volFingerprint: maybe('fp'),
@@ -367,7 +439,7 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
     waitForWork('ams-2', 60_000, ac.signal).catch(() => {});
     try {
       const req = {
-        ...REQ, preferSnapshotName: 'snap-a', preferTemplateDir: 'kortix-computer', preferTemplateId: 'tpl_1',
+        ...REQ, preferSnapshotName: 'snap-a', preferSnapshotRestores: true, preferTemplateDir: 'kortix-computer', preferTemplateId: 'tpl_1',
         preferHostIds: ['ams-1'], preferYieldsAtRamLine: true,
       };
       const alloc = uncomment(dialect.sqlToQuery(reserveHostStatements(req)[0]!.reservation.pick));
@@ -376,7 +448,15 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
       await reserveHost({ ...req, ...spreadOn(s) }, { execute: async (q: any) => { seen.push(dialect.sqlToQuery(q)); return []; } });
       settleBurstSpread(s, null);
       const rank = uncomment(seen[0]!);
+      // One kept apart from others reads one column more, and all else alike.
+      await reserveHost({ ...req, burstSpread: newBurstSpread({ group: 'g', hosts: sql`SELECT ${'theirs'}` }) }, { execute: async (q: any) => { seen.push(dialect.sqlToQuery(q)); return []; } }).catch(() => {});
+      const kept = uncomment(seen.find((q) => q.sql.includes(' AS k_apart,'))!);
+      const col = /cardinality\(array_positions\(ARRAY\(SELECT \$(\d+)\), "hosts"\."id"\)\) AS k_apart,\s*/;
+      expect(kept.params[Number(kept.sql.match(col)![1]) - 1]).toBe('theirs');
+      expect(norm(kept.sql.replace(col, ''), kept.params)).toEqual(norm(rank.sql, rank.params));
       expect(rank.sql).toContain(' AS k_snapshot,');
+      // The template key counts a host holding the snapshot (templateLocalityRank), in both statements alike.
+      expect(rank.sql).toMatch(/snapshotTemplates[\s\S]*AS k_snapshot,[\s\S]*snapshotTemplates[\s\S]*AS k_template,/);
 
       const order = alloc.sql.slice(alloc.sql.indexOf('ORDER BY') + 'ORDER BY'.length, alloc.sql.indexOf('LIMIT 1'));
       const fromOrder = topLevel(order).map((k) => norm(k.replace(/\s(DESC|ASC)\s*$/, ''), alloc.params));
@@ -385,7 +465,8 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
         .map((k) => k.replace(/\sAS \w+\s*$/, '').trim())
         .filter((k) => k !== '0')
         .map((k) => norm(k.replace(/::(int|float8)$/, ''), rank.params));
-      expect(fromOrder.length).toBe(6);  // snapshot, rootfs, volume affinity, polling, depth, lottery
+      expect(fromOrder.length).toBe(7);  // no GPU, snapshot, rootfs, volume affinity, polling, depth, lottery
+      expect(fromOrder[0]!.text).toBe('(gpu_total = 0)');
       expect(fromRank).toEqual(fromOrder);
       // ...and the same candidates: the read's WHERE is the statement's.
       const after = (q: { sql: string; params: unknown[] }, from: string, to?: string) => {
@@ -451,12 +532,13 @@ describe('the org setting', () => {
   });
 });
 
-// The create path is the only caller that turns the pick on, and only through
-// the org setting. A source guard, the way the create path's other placement
-// decisions are pinned (scheduler.materialize-locality.test.ts).
+// The create path is the only caller that turns the pick on: through the org
+// setting, or for a sandbox kept apart from others. A source guard, the way the
+// create path's other placement decisions are pinned (scheduler.materialize-locality.test.ts).
 test('the create path asks the org setting, passes the spread to both placements, and settles it', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  expect(src).toContain('const arrival = noteCreateArrival(auth.orgId);\n    const burstSpread = schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread() : null;');
+  expect(src).toContain('const arrival = noteCreateArrival(auth.orgId);\n');
+  expect(src).toContain("const apart = c.get('keepApart') ?? null;\n    const burstSpread = apart || schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread(apart) : null;");
   // in flight until the spawn transaction's finally, on every exit after the decision
   const fin = src.slice(src.indexOf('settleBurstSpread(burstSpread, !spawnTxBegan'), src.indexOf('settleBurstSpread(burstSpread, !spawnTxBegan') + 400);
   expect(fin).toContain('arrival.end();');
@@ -469,11 +551,12 @@ test('the create path asks the org setting, passes the spread to both placements
   expect(src).toContain('settleBurstSpread(burstSpread, !spawnTxBegan || keyOnlyTransaction ? null : lastSpreadHost(burstSpread));');
   const scheduler = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
   expect(scheduler).toContain('if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);');
-  // No other caller passes it.
-  const callers = [...new Bun.Glob('**/*.ts').scanSync(import.meta.dir)]
+  // No other caller passes it, and only an app's VM is kept apart from others.
+  const naming = (word: string) => [...new Bun.Glob('**/*.ts').scanSync(import.meta.dir)]
     .filter((f) => !/\.test\.ts$|^test\//.test(f))
-    .filter((f) => readFileSync(join(import.meta.dir, f), 'utf8').includes('burstSpread'));
-  expect(callers.sort()).toEqual(['api/sandboxes.ts', 'scheduler.ts']);
+    .filter((f) => readFileSync(join(import.meta.dir, f), 'utf8').includes(word)).sort();
+  expect(naming('burstSpread')).toEqual(['api/sandboxes.ts', 'scheduler.ts']);
+  expect(naming('keepApart')).toEqual(['api/sandboxes.ts', 'apps/platform.ts']);
 });
 
 describe('burst detection (noteCreateArrival)', () => {

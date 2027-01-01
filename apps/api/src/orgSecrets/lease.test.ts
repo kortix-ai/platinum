@@ -14,6 +14,7 @@ import {
   type SandboxRow, type SecretRow,
 } from './lease';
 import { SEALING_SOAK_MS } from './sealing';
+import { __setConfigValueForTest } from '../config';
 import { canonicalAllow, secretAad } from './crypto';
 
 const NOW = new Date('2026-07-29T12:00:00.000Z');
@@ -579,5 +580,30 @@ describe('epochFeed', () => {
     );
     expect(epochs).toEqual({ sbx_1: 2 });
     expect(truncated).toBe(false);
+  });
+});
+
+describe('refuseWebsocket', () => {
+  const sent = (mode: 'header' | 'placeholder', envName: string) => {
+    const [item] = plan({
+      bindings: new Map([[SBX.id, [{ ...BINDING, envName }]]]),
+      secrets: new Map([[SECRET.id, { ...SECRET, mode, allow: ['chatgpt.com'] }]]),
+    });
+    return (item as Extract<PlannedItem, { status: 'ok' }>).payload.bindings[0]!.refuseWebsocket;
+  };
+  test('only a ChatGPT login carries it, and only with both flags on', () => {
+    expect(sent('placeholder', 'CHATGPT_PLAN_TOKEN')).toBeUndefined();
+    __setConfigValueForTest('flags.agent_profiles', true);
+    expect(sent('placeholder', 'CHATGPT_PLAN_TOKEN')).toBeUndefined();
+    __setConfigValueForTest('flags.chatgpt_sign_in', true);
+    try {
+      expect(sent('placeholder', 'CHATGPT_PLAN_TOKEN')).toBe(true);
+      expect(sent('placeholder', 'CHATGPT_ACCESS_TOKEN')).toBe(true);
+      expect(sent('placeholder', 'MY_CHATGPT')).toBeUndefined();
+      expect(sent('header', 'CHATGPT_PLAN_TOKEN')).toBeUndefined();
+    } finally {
+      __setConfigValueForTest('flags.chatgpt_sign_in', false);
+      __setConfigValueForTest('flags.agent_profiles', false);
+    }
   });
 });

@@ -1,0 +1,62 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-access-dashboard",
+  "pr": 4748,
+  "commit": "0252b495c2d27ca425f1997ee498092f9fef61df",
+  "claim": "The owner of an app can choose who opens it from the dashboard: 3 of 3 rules saved there held for visitors of a running app, where the page had 0 before.",
+  "metrics": [
+    {
+      "name": "access rules set in the dashboard that a visitor then met",
+      "unit": "rules",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "a browser on this commit's dashboard and a running app on a real VM, with a control plane that has the API of #4720. Password: a visit without it 401. Token: 401 without it, 200 with it, 401 with another. Public again: 200. The page on main has no such control"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 313c9cfb4278: the dashboard lacks ['Who can open it']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0252b495c2d27ca425f1997ee498092f9fef61df",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit. On a running app: pt app set --access token gave a visit 401 without the token and 200 with it, and --access public opened it again. In a browser, in light and dark: the secret was in neither the page nor an answer of the API after it was saved.",
+      "source": "the commands in tests[], and the browser run of metrics[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. An app keeps the rule and the secret it has; PATCH /v1/apps/:id with access_mode public opens it again."
+}

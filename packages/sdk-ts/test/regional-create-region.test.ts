@@ -480,7 +480,8 @@ describe('when it reads, and when it does not', () => {
     const c = hosted(r.fetch);
     await c.sandboxes.create({ region: 'eu-west' });
     await c.sandboxes.create({ template: 'my-template' });
-    await c.sandboxes.create({ image: { base_image: 'node:22' } } as any);
+    // (A region-less create from an image does read: image_create_region, regional-image-creates.test.ts.)
+    await c.request('POST', '/v1/sandboxes', { image: { base_image: 'node:22' }, volumes: [{ name: 'v', path: '/d' }] });
     await c.browsers.create({ region: 'us-east' });
     await c.request('POST', '/v1/sandboxes', {}, { headers: { 'idempotency-key': 'k-12345678' } });
     expect(r.me()).toEqual([]);

@@ -155,6 +155,33 @@ class WebCmQrLink(unittest.TestCase):
             self.assertEqual(len(set(out)), 1)
             self.assertEqual(builds, ["--frozen-lockfile", "build"])   # installed and built once
 
+    def test_a_build_with_its_own_environment_is_built_apart_and_gets_it(self):
+        # web.home_phone_header needs NEXT_PUBLIC_SITE_PHONE_NAV=1 in the build the lane serves; the default build keeps
+        # its key and is not rebuilt.
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d) / "repo"
+            (repo / "apps/web").mkdir(parents=True); (repo / "apps/web/package.json").write_text("{}")
+            envs = []
+            def fake_run(cmd, cwd=None, env=None, **kw):
+                if cmd[-1] == "build":
+                    envs.append((env or {}).get("NEXT_PUBLIC_SITE_PHONE_NAV"))
+                    (pathlib.Path(cwd) / ".next").mkdir(exist_ok=True); (pathlib.Path(cwd) / ".next/BUILD_ID").write_text("x")
+                return Mock(returncode=0, stdout="", stderr="")
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(pathlib.Path(d) / "cache")}), \
+                    patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                    patch.object(c.subprocess, "run", side_effect=fake_run):
+                plain = c._built(repo)
+                on = c._built(repo, build_env={"NEXT_PUBLIC_SITE_PHONE_NAV": "1"})
+                again = c._built(repo)
+            self.assertEqual(plain, again)
+            self.assertNotEqual(plain, on)
+            self.assertEqual(plain.parent.parent.name, c._web_key(repo))
+            self.assertEqual(envs, [None, "1"])   # two builds, each with its own environment; the third reused
+        self.assertEqual(c._env_key(None), "")
+        self.assertEqual(c._env_key({"A": "1", "B": "2"}), c._env_key({"B": "2", "A": "1"}))
+        self.assertNotEqual(c._env_key({"A": "1"}), c._env_key({"A": "0"}))
+
     # Next 16 / Turbopack's output for a missing module, then the import trace: the trace alone is longer than the
     # 300 characters the old message kept, so that message held only the docs link (gate on 3d4bf8355, 2026-11-14).
     TURBO_FAIL = ("$ node scripts/sync-docs.mjs\nsynced 41 docs\n\x1b[1m> Build error occurred\x1b[0m\n"

@@ -48,7 +48,7 @@ import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth } from './_helpers';
 import { CREDIT_MEMO, orgCustomFields, purchaseLine } from '../billingDocText';
-import { monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
+import { BALANCE_LINE, monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -702,18 +702,29 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Loaded on use, like ../billingEvents: the route suites stub ../billing and
     // friends partially, and a static import would fail them at load.
-    const { issuedStatement, previewStatement, STATEMENT_DELAY_MS } = await import('../usageInvoices');
-    const [p, issued] = await Promise.all([
+    const { chargedInFull, chargedMicros, issuedStatement, previewStatement, STATEMENT_DELAY_MS } = await import('../usageInvoices');
+    const [p, issued, charged] = await Promise.all([
       previewStatement(auth.orgId, monthMs, { live: true, ex: usageReadDb() }),
       issuedStatement(auth.orgId, monthMs),
+      chargedMicros(auth.orgId, monthMs),
     ]);
+    // The balance line says the usage was charged. A CLOSED month metered but
+    // not (or only partly) debited, such as one before billing was enforced,
+    // shows the usage without it, and what the ledger did charge. A month still
+    // running keeps it: its debits settle after the usage is read live, so the
+    // ledger trails it by design, and the month is not complete anyway.
+    const closed = Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS;
+    const inFull = chargedInFull(charged, p);
+    const lines = !closed || inFull ? p.lines : p.lines.filter((l) => l.description !== BALANCE_LINE);
     return c.json({
       month: monthKey(monthMs),
-      // The month is closed, settled, and every region's share is in: these
-      // lines are its final word. Never true for a month still running.
-      complete: p.complete && Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS,
+      // The month is closed, settled, every region's share is in and the
+      // balance was charged for it: these lines are its final word. Never true
+      // for a month still running.
+      complete: p.complete && inFull && closed,
       usage_usd: p.usage_cents / 100,
-      lines: p.lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),
+      charged_usd: charged / 1e6,
+      lines: lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),
       // The Stripe statement raised for this month, once there is one.
       invoice_id: issued?.invoice_id ?? null,
       invoice_number: issued?.number ?? null,
@@ -996,15 +1007,17 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return err(c, 429, 'rate_limited', 'too many status checks — slow down');
     }
 
-    // 1) Ledger first — no Stripe call once granted. Time-bounded so the scan
-    // rides the org/created_at index (a pending checkout is never older than
-    // Stripe's 24h session + 72h retry ladder; 7d is generous).
+    // 1) Ledger first — no Stripe call once granted. However old the grant is:
+    // a paid session never stops being paid, so a time bound here made an old
+    // purchase read 'processing' for good and raise a false grant_delayed below.
+    // The partial index on metadata->>'checkout_session' finds the row
+    // (migrations/2026-09-09-credit-ledger-purchase-session-index.sql). No LIMIT:
+    // with one, the planner may walk all purchases by date instead of using it.
     const [row] = await db.execute(sql`
       SELECT amount_micros, created_at FROM credit_ledger
        WHERE org_id = ${auth.orgId} AND type = 'purchase'
          AND metadata->>'checkout_session' = ${id}
-         AND created_at > now() - interval '7 days'
-       ORDER BY created_at DESC LIMIT 1
+       ORDER BY created_at DESC
     `) as any[];
     if (row) {
       return c.json({
@@ -1666,14 +1679,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const raw = c.req.query('cursor');
     const after = raw ? decodeEventCursor(raw) : null;
     if (raw && !after) return err(c, 400, 'invalid_cursor', 'cursor is not one this endpoint returned');
+    // include=app: each event names the app its sandbox is a VM of.
     // include=browser: each event names the browser its sandbox runs. Browser profile accounts
     // (limits.org_overrides[org].browserAccounts); refused without the grant.
-    const include = c.req.query('include');
-    if (include !== undefined && include !== 'browser') return err(c, 400, 'bad_request', 'include takes browser');
-    if (include === 'browser' && !browserAccountsEnabled(auth.orgId, auth.role === 'admin')) {
+    const include = (c.req.queries('include') ?? []).flatMap((s) => s.split(','));
+    if (include.some((s) => s !== 'app' && s !== 'browser')) return err(c, 400, 'bad_request', 'include takes app, browser');
+    const browser = include.includes('browser');
+    if (browser && !browserAccountsEnabled(auth.orgId, auth.role === 'admin')) {
       return err(c, 403, 'browser_accounts_not_enabled', 'include=browser is not enabled for this organization');
     }
-    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after, browser: include === 'browser' }));
+    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after, browser, app: include.includes('app') }));
   })
 
   // ── Automatic tier upgrades ─────────────────────────────────────────────

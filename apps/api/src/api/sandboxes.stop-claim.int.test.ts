@@ -291,6 +291,24 @@ dbTest('a stop asked to discard memory tells the host so; a plain stop does not'
   expect(byId[plain]).not.toHaveProperty('discardMemory');
 });
 
+// Burst RAM (sandboxes.burst_ram_mb): the host writes and prefaults the guest's whole memory, so the stop's deadline
+// is sized from the guest's RAM, never the smaller ram_mb it was billed at.
+dbTest("a burst RAM sandbox's stop deadline is sized from its guest RAM", async () => {
+  const plain = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  const burst = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  sandboxIds.push(plain, burst);
+  await pg!`UPDATE sandboxes SET ram_mb = 1024, burst_ram_mb = NULL WHERE id = ${plain}`;
+  await pg!`UPDATE sandboxes SET ram_mb = 1024, burst_ram_mb = 16384 WHERE id = ${burst}`;
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: burst, hostId })).toBeTruthy();
+  const rows = await pg!`SELECT sandbox_id, visibility_timeout_s FROM host_commands
+                          WHERE op='sandbox.stop' AND sandbox_id IN ${pg!([plain, burst])}`;
+  const s = Object.fromEntries(rows.map((r) => [r.sandbox_id, Number(r.visibility_timeout_s)]));
+  const { stopVisibilityTimeoutS } = await import('../hostCommandPolicy');
+  expect([s[plain], s[burst]]).toEqual([stopVisibilityTimeoutS(1024), stopVisibilityTimeoutS(16384)]);
+  expect(s[burst]).toBeGreaterThan(s[plain]);
+});
+
 dbTest("a browser sandbox's stop leaves its CDP exposure as it is: a URL a client holds keeps working", async () => {
   const make = async (metadata: Record<string, unknown>) => {
     const id = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });

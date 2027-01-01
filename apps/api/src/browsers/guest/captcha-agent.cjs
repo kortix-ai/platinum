@@ -87,6 +87,10 @@
 // recover_budget_ms (each ask names its rung and what is left of that time, and the page's result is reported
 // before the next ask); a rung that found no exit is followed by the next at once. A PerimeterX block on the
 // first request (its press-and-hold frame, on a 403 or on walmart.com's /blocked) is then a switch too.
+// With config.recover_px (the org's browserBlockPerimeterX grant), that PerimeterX block is one switch without the ladder
+// too: its press-and-hold challenge on a first page (a 403 on the page's own URL, Prod us-east 2026-12-16/17: left so for
+// 120 s on exits the site refused), known by its element with its own script, or (with the grant only) its first-party
+// page config (blockFacts px, pxConfig).
 // With config.recover_cf (the org's browserBlockCloudflare grant), Cloudflare's edge refusing the exit outright (its 403
 // with no challenge in it: no cf-mitigated, a bare line such as Glassdoor's 9-byte "Forbidden", or its own "you have been
 // blocked" page) is a switch too (cloudflare_block). The page after a switch may then be Cloudflare's challenge: that is
@@ -256,13 +260,25 @@ function blockFacts() {
   }
   if (document.body) out.text = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
   // PerimeterX's block page: its press-and-hold element and its own script or frame together (an element id alone,
-  // a docs heading "PX Captcha", is never a block).
+  // a docs heading "PX Captcha", is never a block). `px`: a script or frame from its hosts or under /PX<app id>/.
+  // `pxConfig` (counted only where the org has browserBlockPerimeterX, recoverPage): where the site serves PerimeterX
+  // first-party, the page's own config in an inline script (the app id, PX and 4-16 letters or digits, beside where its
+  // client or captcha script comes from). That config is in the page as served, so it is there at the first look; the
+  // captcha script the page then adds from the site's host (/<app id>/captcha/) may load late or never, and the
+  // third-party client after it (Prod us-east, 2026-12-16: a 403 whose frame never drew in 120 s). A page without the
+  // element costs one lookup.
   out.px = false;
+  out.pxConfig = false;
   try {
-    const pxSrc = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
-      try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
-    });
-    out.px = !!document.querySelector('#px-captcha') && pxSrc;
+    if (document.querySelector('#px-captcha')) {
+      out.px = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
+        try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
+      });
+      out.pxConfig = Array.from(document.scripts).some((s) => {
+        const t = s.src ? '' : (s.textContent || '').slice(0, 20000);
+        return /\b_pxAppId\s*=\s*['"]PX[A-Za-z0-9]{4,16}['"]/.test(t) && /\b(_pxJsClientSrc|_pxHostUrl|pxCaptchaSrc)\s*=/.test(t);
+      });
+    }
   } catch (e) { /* a document without selectors: no PerimeterX page */ }
   return out;
 }
@@ -290,7 +306,7 @@ function retryAfterMs(v, now = Date.now()) {
  *     wrong (eBay's) ('switch').
  *   Cloudflare: cf-mitigated: challenge, on every challenge page Cloudflare serves ('solver').
  *   429: rate limited; Retry-After as ms ('retry').
- *   PerimeterX, only with `opts.px` (the exit ladder): its block page (facts.px) on a 403, or on /blocked whatever
+ *   PerimeterX, only with `opts.px` (the exit ladder, or browserBlockPerimeterX): its block page (facts.px) on a 403, or on /blocked whatever
  *     the status (walmart.com redirects the refused request there and answers 200) ('switch').
  *   Cloudflare's edge refusing the exit, only with `opts.cf` (browserBlockCloudflare): a 403 from Cloudflare (server
  *     cloudflare) with no cf-mitigated (every challenge page carries it), whose page is a bare line (no title, at most
@@ -1189,7 +1205,7 @@ function ddCheckFrame(url, pageUrl) {
  */
 class Agent {
   constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
-    recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS, recoverCf = false,
+    recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS, recoverCf = false, recoverPx = false,
     click = false, slide = false, carry = false, platformAuto = null, applyPlatform = null, reportPlatform = null, readFp = null, platformStateFile = null,
     display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random, readyHoldMs = READY_HOLD_MS }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
@@ -1206,6 +1222,8 @@ class Agent {
     this.recoverSwitches = Math.max(1, Math.min(10, Number(recoverSwitches) || 1));
     // Cloudflare's edge refusing the exit outright is a switch too (the org's browserBlockCloudflare).
     this.recoverCf = recoverCf === true;
+    // PerimeterX's challenge on a first page is a switch without the ladder too (the org's browserBlockPerimeterX): one a site.
+    this.recoverPx = recoverPx === true;
     this.recoverBudgetMs = Math.max(0, Number(recoverBudgetMs) || 0);
     this.switched = new Map(); // site → { n: exits asked for, spent: ms the switches took }
     this.retried = new Set(); // sites loaded again after a 429 (once per site)
@@ -1318,7 +1336,14 @@ class Agent {
       // Page events on this session only (a client's sessions do not see them), and this target's
       // own out-of-process frames. Nothing held, nothing run in the page. With recovery, the page's
       // responses too (Network on this session only, no body kept: buffers of 0).
-      Promise.all([q('Page.enable'), q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
+      // Right behind Page.enable, a page's document now: a navigation that committed before the enable took effect sends
+      // no event (one seen meanwhile is newer and wins).
+      Promise.all([q('Page.enable'),
+        t.type === 'page' ? q('Page.getFrameTree').then((r) => {
+          const f = r && r.frameTree && r.frameTree.frame;
+          if (f && f.url && s.nav === 0) { s.url = f.url; s.loaderId = f.loaderId || null; }
+        }) : null,
+        q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
         this.recover && t.type === 'page' ? q('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }) : null])
         .then(async () => {
           // The slide rung reads a frame's URL from its own navigations; one that committed before Page.enable took
@@ -1509,7 +1534,10 @@ class Agent {
     if (!this.firstSite) this.firstSite = site;
     // The response the agent saw for this very document (a later navigation's may have come in).
     const doc = t.doc && t.doc.loaderId === t.loaderId ? t.doc : null;
-    const px = { px: this.recoverSwitches > 1, cf: this.recoverCf };
+    const px = { px: this.recoverSwitches > 1 || this.recoverPx, cf: this.recoverCf };
+    // PerimeterX's first-party page config counts as its own only where the org has browserBlockPerimeterX: the ladder
+    // alone reads the page as it did.
+    if (this.recoverPx && facts.pxConfig && !facts.px) facts.px = true;
     let c = classifyBlock(doc, facts, px);
     if (c && c.signal.startsWith('datadome_')) {
       const fr = await dataDomeFrame(this.c, t.targetId);
@@ -2760,6 +2788,8 @@ async function main(argv) {
     recoverBudgetMs: Number.isInteger(cfg.recover_budget_ms) ? cfg.recover_budget_ms : RECOVER_BUDGET_MS,
     // Cloudflare's edge refusing the exit outright, where the control plane turned it on (browserBlockCloudflare).
     recoverCf: cfg.recover_cf === true,
+    // PerimeterX's press-and-hold challenge on a first page, one switch without the ladder (browserBlockPerimeterX).
+    recoverPx: cfg.recover_px === true,
     // The click rung where the control plane turned it on; a headful browser's display, when its socket is there.
     click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null,
     // The slide rung on DataDome's "slide right" CAPTCHA where the control plane turned it on.

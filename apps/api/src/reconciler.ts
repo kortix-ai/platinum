@@ -34,13 +34,14 @@ import { runSandboxSchedules } from './sandboxScheduleRunner';
 import { billingReadDb } from './billingReadDb';
 import { dbControl as db } from './db/client';
 import { dbGlobal } from './db/global';
+import { purgeGlobalCreateResponses } from './globalCreateReceipt';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
-import { reapExpiredHostCommands } from './hostCommandReaper';
-import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
+import { endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
+import { sandboxes, hostCapacityGivebacks, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
 import { retentionDb } from './retentionDb';
-import { sql, eq, and, isNull, type SQL } from 'drizzle-orm';
+import { sql, eq, and, inArray, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { advanceRestarts, healEnabled, healTick, recoverLostHostBoxes } from './boxRestart';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -48,14 +49,17 @@ import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
-import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
-import { expiredRecentReservations, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { BUILDER_ORG_ID, burstColdPayloadFor, inflightBuilders } from './seedBaker';
+import { GUEST_RAM_SQL, expiredRecentReservations, givebacksTakenFor, guestRamMb, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
-import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
+import { reconcileQueuedBuilds, lineageAvoidHosts, hostNeeds } from './buildScheduler';
+import { failBuildsWithoutHost, waitsForAHost } from './buildVmHosts';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
+import { lockOrgGpus, orgGpuViolation } from './orgPool';
 import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
@@ -64,13 +68,15 @@ import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
+  ENDED_PAYLOAD_SQL,
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
 import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs } from './config';
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
+import { sweepRebuiltTemplates } from './contractRebuild';
 import { auditRaw } from './audit';
-import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
+import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement, noteWriteOff, type FinalizeResult } from './billingFinalize';
 // Re-exported, not redefined: the counters moved to billingFinalize.ts so every
 // call site of the flush can reach them (see the comment there), and server.ts's
 // /metrics keeps importing the same name from the same module it always has.
@@ -81,6 +87,7 @@ import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE, restorable, snapRefsRestorable } from './destruction';
 import { purgeCasTierStats } from './hostCasTierStats';
+import { purgeExpiredTokens } from './auth/tokenPurge';
 
 /**
  * Settle the interval a reconciler transition just ended.
@@ -113,9 +120,9 @@ async function settleTransition(args: {
    * watermark has never moved and a flush here would book its whole life.
    */
   pool?: boolean;
-  /** An open transaction to settle inside, so the claim and its bill are one commit. */
+  /** An open transaction to settle inside, so the claim and its bill are one commit. The result is for noteWriteOff, after it. */
   tx?: any;
-}): Promise<void> {
+}): Promise<FinalizeResult | undefined> {
   // Two skips, and they do NOT share a justification — the earlier wording said
   // the sampler excluded both, and it does not:
   //   pool:true      — genuinely invisible to the sampler (the predicate above),
@@ -146,6 +153,7 @@ async function settleTransition(args: {
       console.log(`[billing] ${args.label} flush ${args.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
                   `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
     }
+    return res;
   } catch (e: any) {
     noteFailedSettlement();
     // Logged, never rethrown. A convergence that cannot be billed must still
@@ -191,7 +199,7 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // SAME threshold both host-loss reapers key off: §1.5 (sandbox failover, below)
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
-const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+export const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
 // How long without a heartbeat before a host is demoted to 'lost'. The SILENT_HOST
 // predicate below reads this; it is named so the listening floor can use it too.
 const HOST_SILENT_MS = 5 * 60 * 1000;
@@ -258,6 +266,12 @@ export function heardSilenceFor(ms: number, nowMs: number = Date.now()): boolean
 }
 /** Test-only: set when this CP "started listening" (null = never gate). */
 export function __setListeningSinceForTest(ms: number | null): void { listeningSinceMs = ms; }
+
+/** Step 1.49, the volumes' half: a lost host gives up the single-writer mounts deleted sandboxes left on it (vol/mounts.ts). */
+export async function endMountsLeftOnLostHosts(): Promise<number> {
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return 0;
+  return (await import('./vol/mounts')).endSoleMountsOnLostHosts(HOST_LOST_GRACE_MS, regionScope(sql`h.region`));
+}
 // How long after creation a running sandbox waits for its FIRST off-host backup.
 //
 // THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
@@ -884,6 +898,77 @@ const RECOVERABLE_MARKS_SQL = sql`(
 const FAILED_START_KEEP_DAYS = 30;
 const FAILED_START_KEEP_MAX = 200;
 
+// THE ORG'S GPU LIMIT (orgPool.ts) ON A RECOVERY. A sandbox the org has no GPU left for is not booted again, and is
+// not asked about on every pass either: its recovery ends there, with the reason on its row, and whoever frees a GPU
+// brings it back. The sandbox's own GPUs are never counted against it: a restoring or lost one still holds them.
+type GpuRow = { id: string; org_id: string; host_id: string | null; gpus: number | null };
+/** Why the org has no room for this sandbox's GPUs, or null. */
+async function gpuLimitReached(row: GpuRow, ex: Parameters<typeof orgGpuViolation>[0] = db): Promise<string | null> {
+  const over = await orgGpuViolation(ex, row.org_id, row.gpus ?? 0, row.id);
+  return over && `this organization is at its GPU limit (${over.used} of ${over.cap} in use, this sandbox needs ${over.adding})`;
+}
+/** The same question, final: first in the transaction that boots a sandbox holding no GPU yet (lockOrgGpus). */
+async function gpuLimitReachedLocked(tx: any, row: GpuRow): Promise<string | null> {
+  if (!((row.gpus ?? 0) > 0)) return null;
+  await lockOrgGpus(tx, row.org_id);
+  return gpuLimitReached(row, tx);
+}
+/**
+ * Which failure a failed-start sandbox `s` has: the claim that started it (lifecycle_claimed_at, stamped by every start,
+ * resize and restore, those of the passes below included) and when it went down. stopped_at alone does not say it: a
+ * failed start keeps the time of the last real stop (hosts.ts), so two starts in a row fail with the same one.
+ * Text, to keep the microseconds; metadata is compared with it and never cast, whatever is in it.
+ */
+const FAILURE_SQL = sql`(COALESCE(extract(epoch from s.lifecycle_claimed_at)::text, '') || '/' || COALESCE(extract(epoch from s.stopped_at)::text, ''))`;
+/** The same in an UPDATE of sandboxes; `at` when that statement writes stopped_at. */
+const failureOf = (at: SQL = sql`${sandboxes.stoppedAt}`) =>
+  sql`(COALESCE(extract(epoch from ${sandboxes.lifecycleClaimedAt})::text, '') || '/' || COALESCE(extract(epoch from ${at})::text, ''))`;
+/** The mark of a recovery that ended at the limit: the failure it was for. A later one is recovered as usual. */
+const gpuLimitEndedMark = (at?: SQL) => sql`jsonb_build_object('gpuLimitEndedFor', ${failureOf(at)}::text)`;
+/** The row `s` of a query has that mark. Asked before a pass's LIMIT, so ended rows never fill it. */
+const GPU_LIMIT_ENDED_SQL = sql`COALESCE(s.metadata->>'gpuLimitEndedFor' = ${FAILURE_SQL}, false)`;
+/** A failed-start sandbox as a recovery pass read it: `failure` is its FAILURE_SQL. */
+type FailedRow = GpuRow & { failure: string; error_message: string | null };
+/**
+ * The sandbox still has the failure the pass read, as it read it: same host and error, not deleted and not ended at
+ * the limit. In the WHERE of whatever a pass does to it: passes overlap (another control plane, a slow placement), and
+ * one that read the row earlier must not undo another's verdict, or answer a later failure with an old plan.
+ */
+const sameFailure = (row: FailedRow) => and(
+  eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'), isNull(sandboxes.deletedAt),
+  sql`${failureOf()} = ${row.failure}`,
+  sql`${sandboxes.hostId} IS NOT DISTINCT FROM ${row.host_id}`,
+  sql`${sandboxes.errorMessage} IS NOT DISTINCT FROM ${row.error_message}`,
+  sql`${sandboxes.metadata}->>'gpuLimitEndedFor' IS DISTINCT FROM ${row.failure}`,
+);
+/**
+ * Its backup is still the one the pass is about to restore, and still fresh enough to. Asked with the row locked, by the
+ * clock and not NOW(): the backup can go stale while the pass places the sandbox or waits for a lock, and NOW() is the
+ * time the transaction began. `oneShot`: does the pass restore a backup taken once, which has no age limit?
+ */
+async function backupStillGood(tx: any, row: { id: string; backup_s3_key: string }, staleMultiplier: number, oneShot: boolean): Promise<boolean> {
+  await tx.select({ id: sandboxes.id }).from(sandboxes).where(eq(sandboxes.id, row.id)).for('update');
+  const good = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+    eq(sandboxes.id, row.id), eq(sandboxes.backupS3Key, row.backup_s3_key),
+    sql`CASE WHEN COALESCE(${sandboxes.backupIntervalMin}, 0) <= 0 THEN ${oneShot}::boolean
+             ELSE ${sandboxes.lastBackupAt} >= clock_timestamp() - ${sandboxes.backupIntervalMin} * ${staleMultiplier}::float8 * INTERVAL '1 minute' END`));
+  return good.length > 0;
+}
+/** End a failed-start sandbox's recovery at the limit. False when that failure is no longer the sandbox's (sameFailure). */
+async function endAtGpuLimit(ex: any, row: FailedRow, errorMessage: string | SQL): Promise<boolean> {
+  const ended = await ex.update(sandboxes).set({
+    errorMessage,
+    metadata: sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb) || ${gpuLimitEndedMark()}`,
+  }).where(sameFailure(row)).returning({ id: sandboxes.id });
+  return ended.length > 0;
+}
+const FREE_A_GPU = 'Stop a sandbox with GPUs, then restore this one with POST /v1/sandboxes/:id/restore-from-backup';
+async function recordGpuLimit(row: GpuRow, message: string): Promise<void> {
+  const { recordHostEvent } = await import('./hostEvents');
+  recordHostEvent({ hostId: row.host_id ?? 'unknown', sandboxId: row.id, kind: 'gpu_org_limit', severity: 'warn', message });
+  console.warn(`[reconciler] ${row.id}: ${message}`);
+}
+
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.
 const phantomMisses = new Map<string, number>();
@@ -1360,7 +1445,10 @@ export function startReconciler(): void {
   // is a fenced UPDATE, so another CP running the same loop cannot double-move.
   (async () => {
     while (true) {
-      try { await reconcileQueuedBuilds(); }
+      try {
+        await reconcileQueuedBuilds();
+        if (heardSilenceFor(HOST_LOST_GRACE_MS)) await failBuildsWithoutHost();
+      }
       catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
       await Bun.sleep(BUILD_QUEUE_LOOP_MS);
     }
@@ -1568,7 +1656,10 @@ export async function cordonUnhealthyHosts(): Promise<void> {
                       FROM ${hostCommands} hc
                      WHERE hc.sandbox_id = s.id
                        AND hc.status IN ('pending','in_progress')),
-                   s.created_at) < NOW() - INTERVAL '90 seconds')::int`;
+                   s.created_at) < NOW() - INTERVAL '90 seconds'
+                     -- Once the host is at a boot with GPUs, it pins all of the RAM first (hostCommandPolicy.ts gpuPinS).
+                     - make_interval(secs => CASE WHEN s.gpus > 0 AND EXISTS (SELECT 1 FROM ${hostCommands} p
+                         WHERE p.sandbox_id = s.id AND p.status = 'in_progress') THEN s.ram_mb / 1024 ELSE 0 END))::int`;
   const stuckBootsExpr = stuckBootsFor(sql`h.id`);
 
   // GUARD 1 — the symptom has to be that work is not FINISHING here.
@@ -1983,6 +2074,8 @@ async function cycle(): Promise<void> {
   // leave it failed-start behind mounts its dead host can never release.
   try { if (heardSilenceFor(HOST_LOST_GRACE_MS)) await recoverLostHostBoxes(HOST_LOST_GRACE_MS, regionScope(sql`s.region`)); }
   catch (e: any) { console.warn(`[reconciler] lost-host boxes: ${e?.message ?? e}`); }
+  try { await endMountsLeftOnLostHosts(); }
+  catch (e: any) { console.warn(`[reconciler] mounts left on lost hosts: ${e?.message ?? e}`); }
   // 1.5) Host-loss auto-failover — see reconcileLostHostSandboxes().
   await reconcileLostHostSandboxes();
 
@@ -2481,6 +2574,9 @@ async function cycle(): Promise<void> {
         if ((reapedKeys as any[]).length > 0) {
           console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
         }
+        // Webhook receipts are global and contain no second copy of the
+        // signing secret. Expiry is enforced by lookup even before this sweep.
+        if (isHomeRegion()) await purgeGlobalCreateResponses(dbGlobal);
         // The process start keys (procIdempotency.ts): the same 24 h.
         const reapedProc = await db.execute(sql`
           DELETE FROM sandbox_process_idempotency_keys
@@ -2518,6 +2614,13 @@ async function cycle(): Promise<void> {
       } catch (e: any) {
         console.warn(`[reconciler] in-flight admission purge err: ${e?.message ?? e}`);
       }
+      // Sign-in tokens, 30 days after they expired (auth/tokenPurge.ts).
+      try {
+        const tokens = await purgeExpiredTokens();
+        if (tokens > 0) console.log(`[reconciler] purged ${tokens} sign-in tokens (expired >30d)`);
+      } catch (e: any) {
+        console.warn(`[reconciler] sign-in token purge err: ${e?.message ?? e}`);
+      }
     }
 
     // templates: hard-delete deprecated rows no sandbox references — hourly,
@@ -2538,6 +2641,7 @@ async function cycle(): Promise<void> {
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
   await reapSupersededTemplates();
+  await sweepRebuiltTemplates();
   await enforceAutoDelete();
 
   // 3.52a) Suspension cleanup. A suspended org whose optional cleanup grace has
@@ -3051,45 +3155,65 @@ async function cycle(): Promise<void> {
   // here, otherwise the reconciler undoes the release on its next tick
   // (verified bug: cap=21 → /stop releases → cap=17 → reconciler tick →
   // cap=21 again. Stopped sandboxes became permanent capacity ghosts.)
+  await recomputeRegionHostCapacity();
+}
+
+/**
+ * The cycle's capacity step (4 above): every host of this region's *_allocated counters from the live sandboxes on it
+ * and its recent reservations, taking the room its delete reports gave back and no fold took yet (givebacksTakenFor,
+ * hosts.capacity_giveback_setwise) in the same statements. Exported for its tests.
+ */
+export async function recomputeRegionHostCapacity(): Promise<void> {
   await db.execute(sql`
     WITH live AS (
       SELECT host_id,
              COALESCE(SUM(cpu), 0)::int      AS cpu,
-             COALESCE(SUM(ram_mb), 0)::int   AS ram_mb,
+             -- Its guest RAM: a burst RAM sandbox holds more than it asked for (scheduler.ts GUEST_RAM_SQL).
+             COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int   AS ram_mb,
              COALESCE(SUM(disk_gb), 0)::int  AS disk_gb,
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
        WHERE deleted_at IS NULL
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        GROUP BY host_id
-    )
+    ), ${givebacksTakenFor(sql`SELECT h1.id FROM hosts h1 JOIN live l1 ON l1.host_id = h1.id WHERE ${regionScope(sql`h1.region`)}`)}
     UPDATE hosts h
-       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
-           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
-           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
-           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
-      FROM live l
+       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM live l LEFT JOIN gs ON gs.host_id = l.host_id
      WHERE h.id = l.host_id
        AND ${regionScope(sql`h.region`)}
   `);
   // Hosts with zero live sandboxes need to be zeroed too.
   await db.execute(sql`
+    WITH idle AS (
+      SELECT h0.id FROM hosts h0
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h0.id
+            AND s.deleted_at IS NULL
+            AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+       )
+         -- A host with given-back rows is taken too, whatever its counters: a row left behind would otherwise be
+         -- folded later into counters that have taken new reservations since (givebacksTakenFor).
+         AND (h0.cpu_allocated > 0 OR h0.ram_allocated_mb > 0 OR h0.disk_allocated_gb > 0 OR h0.gpu_allocated > 0
+              OR EXISTS (SELECT 1 FROM ${hostCapacityGivebacks} gb0 WHERE gb0.host_id = h0.id))
+         AND ${regionScope(sql`h0.region`)}
+    ), ${givebacksTakenFor(sql`SELECT id FROM idle`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ${sandboxes} s
-        WHERE s.host_id = h.id
-          AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-     )
-       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
-       AND ${regionScope(sql`h.region`)}
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM idle i LEFT JOIN gs ON gs.host_id = i.id
+     WHERE h.id = i.id
   `);
   // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
   await db.execute(expiredRecentReservations());
+  // Given-back rows of a host no longer in the fleet: nothing would take them.
+  await db.execute(sql`DELETE FROM ${hostCapacityGivebacks} g WHERE NOT EXISTS (SELECT 1 FROM ${hosts} h WHERE h.id = g.host_id)`);
 }
 
 // How many stopped sandboxes to evacuate per draining host per cycle. Rate-
@@ -4428,8 +4552,9 @@ async function reconcileProvisioningRows(): Promise<void> {
 const DISK_PRESSURE_ARCHIVE_FRAC = 0.80;
 
 // Max sandbox.delete rows the auto_delete_days sweep may have outstanding per
-// host. 4x the host's ?max=4 poll batch — see enforceAutoDelete for why an
-// unbounded sweep tombstones rows whose deletes then rot in the queue.
+// host. 4x the host's ?max=4 poll batch (hosts.poll_claim_max, when set, only
+// drains it in fewer polls) — see enforceAutoDelete for why an unbounded sweep
+// tombstones rows whose deletes then rot in the queue.
 const AUTO_DELETE_PER_HOST = 16;
 
 /** How long after the reap a phantom stays eligible for automatic restore. */
@@ -4462,9 +4587,10 @@ const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 export async function restorePhantomReaped(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.runtime,
            s.backup_s3_key,
-           s.last_backup_at, s.backup_interval_min, s.stopped_at
+           s.last_backup_at, s.backup_interval_min, s.error_message,
+           ${FAILURE_SQL} AS failure
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -4483,11 +4609,14 @@ export async function restorePhantomReaped(): Promise<void> {
        -- re-check below is what keeps 'backup too stale' rows for an operator.
        AND ${RECOVERABLE_MARKS_SQL}
        AND s.stopped_at > NOW() - (${PHANTOM_RESTORE_WINDOW_MS / 1000} || ' seconds')::INTERVAL
+       AND NOT ${GPU_LIMIT_ENDED_SQL}
        -- One attempt per reap: re-armed when a later reap moves stopped_at.
        AND (s.metadata->>'autoRestoredAt' IS NULL
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
        AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 20
   `);
 
@@ -4501,6 +4630,14 @@ export async function restorePhantomReaped(): Promise<void> {
         console.log(`[reconciler] phantom-restore ${sbxId}: backup ${Math.floor(ageMs / 60_000)} min stale — leaving for an operator`);
         continue;
       }
+    }
+    // The mark stays in front: what reads the marks still knows it.
+    const endAtLimit = (ex: any, why: string) => endAtGpuLimit(ex, row,
+      sql`${sandboxes.errorMessage} || ${`; its backup was not restored: ${why}. ${FREE_A_GPU}`}`);
+    let atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      if (await endAtLimit(db, atLimit)) await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
+      continue;
     }
     const { schedule } = await import('./scheduler');
     // The template first: its guest kernel bounds the hosts this can go to.
@@ -4516,7 +4653,7 @@ export async function restorePhantomReaped(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(sbxId, db)),
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -4528,43 +4665,37 @@ export async function restorePhantomReaped(): Promise<void> {
       console.warn(`[reconciler] phantom-restore ${sbxId}: no capacity — will retry`);
       continue;
     }
-    let claimed = false;
+    let claimed = false, ended = false;
     try {
       await db.transaction(async (tx) => {
-        const locked = await tx.execute(sql`
-          SELECT state, host_id, stopped_at
-            FROM ${sandboxes}
-           WHERE id = ${sbxId} AND deleted_at IS NULL
-           FOR UPDATE
-        `) as any[];
-        const current = locked[0];
-        if (!current || current.state !== 'failed-start'
-          || new Date(current.stopped_at).getTime() !== new Date(row.stopped_at).getTime()) return;
-        if (current.host_id) {
-          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
-        }
-        await tx.update(sandboxes).set({
-          state: 'restoring', prevHostId: current.host_id, hostId: sched.hostId,
+        atLimit = await gpuLimitReachedLocked(tx, row); // the last GPU can be taken since the check above
+        if (atLimit) { ended = await endAtLimit(tx, atLimit); return; }
+        if (!await backupStillGood(tx, row, BACKUP_STALE_MULTIPLIER, true)) return;
+        // Nothing to release: what made it 'failed-start' gave its room back.
+        const moved = await tx.update(sandboxes).set({
+          state: 'restoring', prevHostId: row.host_id, hostId: sched.hostId,
           vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
-          metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
-        }).where(eq(sandboxes.id, sbxId));
+          lifecycleClaimedAt: sql`NOW()`, metadata: sql`(${freshRestoreMetadata()}) || jsonb_build_object('autoRestoredAt', NOW())`,
+        }).where(sameFailure(row)).returning({ id: sandboxes.id });
+        if (!moved.length) return;
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
         claimed = true;
       });
     } catch (error: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] phantom-restore ${sbxId}: admission failed — ${error?.message ?? error}`);
       continue;
     }
     if (!claimed) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
+      if (ended) await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
       continue;
     }
     wakeHost(sched.hostId);
@@ -4624,7 +4755,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
       : sql``;
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.region, s.runtime, s.worker, s.stopped_at
+           s.gpus, s.gpu_type, s.region, s.runtime, s.worker, s.stopped_at
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -4678,7 +4809,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
     }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const shape = {
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       runtime: row.runtime,
       minSecretPolicyV,
       guestKernel: boot.guestKernel,
@@ -4983,7 +5114,8 @@ export async function enforceAutoArchive(): Promise<void> {
 // holding one in-flight command each.
 //
 // That queue does not merely drain slowly, it rots. The host claims 4 per poll
-// (?max=4, hosts.ts), while the stuck-command reaper measures the visibility
+// (?max=4, hosts.ts; hosts.poll_claim_max can raise that, which only drains
+// faster), while the stuck-command reaper measures the visibility
 // window from COALESCE(picked_at, created_at) — created_at for a row still
 // pending. So a sandbox.delete that waits longer than its 120 s visibility is
 // reaped BEFORE the host ever sees it, and with maxAttempts 2 the tail of a
@@ -5256,7 +5388,10 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            -- A claim is also fresh while its relocation fetch_snap is still open:
            -- /start keeps the claim for a copy that outlives the inline wait
            -- (startWhenRelocated), and fetch_snap is not a lifecycle op, so
-           -- nothing else would explain a claim older than the grace.
+           -- nothing else would explain a claim older than the grace. And for 15
+           -- seconds after its end: the waiter looks once a second, and moves the
+           -- row on then. Without one (a control-plane restart) the claim goes
+           -- back after them.
            -- No upper bound. NOW() is when this statement began and its snapshot
            -- comes after planning, so a claim can be visible here with a later
            -- timestamp than NOW(). That is the freshest claim there is: read as
@@ -5268,7 +5403,8 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
             OR (s.lifecycle_claimed_at IS NOT NULL AND EXISTS (
                   SELECT 1 FROM ${hostCommands} f
                    WHERE f.sandbox_id = s.id AND f.op = 'sandbox.fetch_snap'
-                     AND f.status IN ('pending', 'in_progress') AND f.created_at >= s.lifecycle_claimed_at))) AS claim_fresh,
+                     AND (f.status IN ('pending', 'in_progress') OR f.finished_at >= NOW() - INTERVAL '15 seconds')
+                     AND f.created_at >= s.lifecycle_claimed_at))) AS claim_fresh,
            (s.lifecycle_claimed_at IS NOT NULL AND l.created_at < s.lifecycle_claimed_at) AS cmd_predates_claim,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
@@ -5705,28 +5841,42 @@ export async function reconcileDriftedTombstones(): Promise<void> {
   // DESTROY(reconciler-drifted-tombstone): UNSAFE, tracked. It authors no
   // tombstone, but it is the step that turns ANY tombstone — however wrongly
   // minted upstream — into an irreversible on-disk purge.
-  const del = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
-     WHERE s.deleted_at IS NOT NULL
+  const drifted = sql`s.deleted_at IS NOT NULL
        AND s.state <> 'deleted'
        AND NOT EXISTS (
              SELECT 1 FROM ${hostCommands} hc
               WHERE hc.sandbox_id = s.id
                 AND hc.finished_at IS NULL)
        AND (s.host_id IS NULL OR EXISTS (
-             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-    RETURNING s.id, s.host_id
-  `) as any[];
-  for (const row of del) {
-    if (row.host_id) {
-      await enqueueHostCommand({
-        destroys: 'reconciler-drifted-tombstone',
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
-        payload: { sandboxId: row.id },
-      }).catch(() => {});
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))`;
+  const rows = await db.execute(sql`SELECT s.id FROM ${sandboxes} s WHERE ${drifted}`) as Array<{ id: string }>;
+  for (const { id } of rows) {
+    // Both or neither: no pass looks at a row that is 'deleted' already, so one
+    // whose command was lost would stay without. One transaction a row: one that
+    // fails holds back no other, and is tried again in the next cycle.
+    try {
+      const row = await db.transaction(async (tx) => {
+        const [r] = await tx.execute(sql`
+          UPDATE ${sandboxes} s
+             SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
+           WHERE s.id = ${id} AND ${drifted}
+          RETURNING s.host_id
+        `) as Array<{ host_id: string | null }>;
+        if (r?.host_id) {
+          await enqueueHostCommand({
+            destroys: 'reconciler-drifted-tombstone',
+            hostId: r.host_id, sandboxId: id, op: 'sandbox.delete',
+            payload: { sandboxId: id },
+          }, tx);
+        }
+        return r;
+      });
+      if (!row) continue;
+      if (row.host_id) wakeHost(row.host_id);
+      console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${id}`);
+    } catch (e: any) {
+      console.warn(`[reconciler] drift: ${id} is still to be set to deleted: ${e?.message ?? e}`);
     }
-    console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${row.id}`);
   }
   // A failed resume may have run and written its disk before readiness failed.
   // An old archive key does not make that local disk disposable. Keep failed-start
@@ -5739,15 +5889,34 @@ export async function reconcileDriftedTombstones(): Promise<void> {
 // PT_RESTORE_MAX_ATTEMPTS (default 3), pick a different host and re-enqueue;
 // once exhausted, flip to terminal failed-start so the row stops occupying
 // scheduler capacity and surfaces clearly to the user.
+//
+// EVERY RESTORE ENDS. A retry needs a host that has not failed it, and a region
+// with one eligible host has none: the row kept its capacity, its 'restoring'
+// refused every new restore, and once the failed command aged out of
+// host_commands (7 days) this pass no longer saw it at all. So the retries also
+// have RESTORE_RETRY_WINDOW_MS from the first failure (metadata.restoreFailedSince,
+// cleared with the host list by the next restore), and a restore whose command is
+// gone counts as failed. So does one its host has not picked up in
+// RESTORE_PICKUP_MS, lost or heartbeating without polling. Only a command still
+// 'pending': one a host has claimed may be running, whatever the host's
+// heartbeat says, and ends by its report or its visibility timeout.
+const RESTORE_RETRY_WINDOW_MS = 30 * 60 * 1000;
+const RESTORE_PICKUP_MS = 10 * 60 * 1000;
+/** `metadata` without the last restore's failures: what a new restore starts from. */
+const freshRestoreMetadata = () => sql`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`;
+
 export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
-    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['status', 'error_message'])})
-    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['id', 'status', 'error_message', 'created_at'])})
+    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.runtime,
            s.template_id, s.backup_s3_key,
-           s.metadata, l.error_message
+           s.metadata, extract(epoch from s.lifecycle_claimed_at)::text AS claim, l.id AS cmd_id, l.status AS cmd_status,
+           CASE WHEN l.id IS NULL THEN 'its restore command is no longer recorded'
+                WHEN l.status = 'pending' THEN ${`its host did not pick the restore up in ${RESTORE_PICKUP_MS / 60_000} minutes`}
+                ELSE l.error_message END AS error_message
       FROM ${sandboxes} s
-      JOIN latest l ON l.sandbox_id = s.id
+      LEFT JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'restoring'
        AND s.deleted_at IS NULL
        -- Region scope: the retarget UPDATE below is NOT state-guarded, so two
@@ -5756,7 +5925,10 @@ export async function reconcileRestoringFailures(): Promise<void> {
        -- the failover placed it in-region. Single-region → regionScope=true.
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-       AND l.status IN ${TERMINAL_STATUS_SQL}
+       AND (l.id IS NULL OR l.status IN ${TERMINAL_STATUS_SQL}
+            -- No verdict on a host's silence this process was not up to hear (heardSilenceFor).
+            OR (${heardSilenceFor(RESTORE_PICKUP_MS)} AND l.status = 'pending'
+                AND l.created_at < NOW() - (${RESTORE_PICKUP_MS / 1000} || ' seconds')::INTERVAL))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -5766,7 +5938,22 @@ export async function reconcileRestoringFailures(): Promise<void> {
   const { templates: tpl } = await import('./db/schema');
 
   for (const row of (rows as any[])) {
+    // This restore, not a later one of the same sandbox.
+    const sameRestore = and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'restoring'), isNull(sandboxes.deletedAt),
+      sql`${sandboxes.hostId} IS NOT DISTINCT FROM ${row.host_id}`,
+      sql`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text IS NOT DISTINCT FROM ${row.claim}`);
+    // A command read as 'pending' is taken from its host in the transaction that acts on it, and only while it still
+    // is: a host that polled since is running the restore, so nothing here may move the sandbox.
+    const takeUnclaimed = async (tx: any) => {
+      if (row.cmd_status !== 'pending') return;
+      const taken = await tx.execute(sql`
+        UPDATE ${hostCommands} SET status = 'failed', finished_at = NOW(), error_message = ${row.error_message}
+         WHERE id = ${row.cmd_id} AND status = 'pending' RETURNING id`) as any[];
+      if (!taken.length) throw new Error('its host has picked the restore up meanwhile');
+    };
     const md = (row.metadata ?? {}) as any;
+    const failedSince = Number(md.restoreFailedSince) || Date.now();
+    const expired = Date.now() - failedSince >= RESTORE_RETRY_WINDOW_MS;
     const failedHosts: string[] = Array.isArray(md.restoreFailedHosts) ? md.restoreFailedHosts : [];
     if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
     const lastError = row.error_message ?? '(no error_message)';
@@ -5774,11 +5961,20 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // other fields a concurrent writer set on this row (tags, last_activity,
     // pool flags, etc.) while we overwrite only restoreFailedHosts. Read-
     // mutate-write would clobber those concurrent writes silently.
-    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts });
+    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts, restoreFailedSince: failedSince });
+    // An org whose GPU access ended starts nothing: the restore ends here, its GPU free for others.
+    const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    // Nor does one past its GPU limit, which was lowered under the restore: this one holds its GPU already.
+    const atLimit = noGpuAccess || expired || failedHosts.length >= maxAttempts ? null : await gpuLimitReached(row);
+    const why = noGpuAccess ? 'stopped, GPU access is off for this organization'
+      : atLimit ? `stopped, ${atLimit}`
+      : failedHosts.length >= maxAttempts ? `exhausted ${failedHosts.length} hosts`
+      : `found no other host in ${RESTORE_RETRY_WINDOW_MS / 60_000} minutes`;
 
-    if (failedHosts.length >= maxAttempts) {
+    if (failedHosts.length >= maxAttempts || expired || noGpuAccess || atLimit) {
       let flipped = false;
       try {
+        const endedAt = new Date();
         await db.transaction(async (tx) => {
           // NO deletedAt. Three hosts failing one restore is far more often one
           // bad S3 object / kernel / CAS condition than three independent
@@ -5793,17 +5989,16 @@ export async function reconcileRestoringFailures(): Promise<void> {
           // went on elsewhere owns the row (and its capacity) from then on.
           const moved = await tx.update(sandboxes).set({
             state: 'failed-start',
-            errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`
+            errorMessage: (failedHosts.length >= maxAttempts && !noGpuAccess
+              ? `restore_from_backup exhausted ${failedHosts.length} hosts` : `restore_from_backup ${why}`) + `; last error: ${lastError}`
               + ' (backup KEPT in S3 — retry with POST /v1/sandboxes/:id/restore-from-backup)',
-            stoppedAt: new Date(),
-            metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
-          }).where(and(
-            eq(sandboxes.id, row.id), eq(sandboxes.state, 'restoring'), isNull(sandboxes.deletedAt),
-            row.host_id ? eq(sandboxes.hostId, row.host_id) : isNull(sandboxes.hostId),
-          )).returning({ id: sandboxes.id });
+            stoppedAt: endedAt,
+            metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb ${atLimit ? sql`|| ${gpuLimitEndedMark(sql`${endedAt.toISOString()}::timestamptz`)}` : sql``}`,
+          }).where(sameRestore).returning({ id: sandboxes.id });
           flipped = moved.length > 0;
+          if (flipped) await takeUnclaimed(tx);
           if (flipped && row.host_id) {
-            await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+            await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
           }
         });
       } catch (e: any) {
@@ -5811,18 +6006,26 @@ export async function reconcileRestoringFailures(): Promise<void> {
         continue;
       }
       if (!flipped) continue;
+      if (atLimit) {
+        await recordGpuLimit(row, `restore ${why}`);
+        continue;
+      }
       recordHostEvent({
         hostId: row.host_id ?? 'unknown',
         sandboxId: row.id,
         kind: 'restore_failed_terminal',
         severity: 'error',
-        message: `restore exhausted ${failedHosts.length} hosts`,
+        message: `restore ${why}`,
         context: { failedHosts, lastError },
       });
       continue;
     }
 
-    // Pick a fresh host. Skip if none available; we'll try next cycle.
+    // The window opens at the first failure, not at the first retry that finds a host.
+    if (!md.restoreFailedSince) await db.execute(sql`
+      UPDATE ${sandboxes} SET metadata = COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb
+       WHERE ${sameRestore}`);
+    // Pick a fresh host. Skip if none available; we'll try next cycle, until the window closes.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
@@ -5831,7 +6034,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -5848,11 +6051,13 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // it; or a pending cmd on a host the row no longer references).
     try {
       await db.transaction(async (tx) => {
-        const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
-          .from(sandboxes).where(eq(sandboxes.id, row.id)).for('update');
-        if (!locked || locked.state !== 'restoring' || locked.hostId !== prevHostId) {
+        // Of the backup it was read with: a newer one is restored by the next pass, which reads it.
+        const [locked] = await tx.select({ id: sandboxes.id }).from(sandboxes)
+          .where(and(sameRestore, sql`${sandboxes.backupS3Key} IS NOT DISTINCT FROM ${row.backup_s3_key}`)).for('update');
+        if (!locked) {
           throw new Error('sandbox restore generation changed before retry admission');
         }
+        await takeUnclaimed(tx);
         if (prevHostId) {
           await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         }
@@ -5861,6 +6066,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
           vsockCid: sched.vsockCid,
           internalIp: null,
           errorMessage: null,
+          lifecycleClaimedAt: sql`NOW()`,
           metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
         }).where(eq(sandboxes.id, row.id));
         await enqueueHostCommand({
@@ -5869,7 +6075,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
           op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: row.id, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
@@ -5878,7 +6084,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
       // enqueueHostCommand stays silent (the row is invisible until COMMIT). Signal here.
       wakeHost(sched.hostId);
     } catch (e: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] restore-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
     }
@@ -5925,7 +6131,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
 // template clones in ~2 s on a host that is not saturated. Retrying is the whole
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
-const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
+const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted|gpu_host_unsupported|gpu_type_mismatch/i;
 export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;
@@ -5935,9 +6141,10 @@ export async function reconcileFailedColdBoots(): Promise<void> {
   // and we scan a bounded recent window so we never resurrect an old row).
   const rows = await db.execute(sql`
     WITH latest AS (${latestCmdCte(sql`('failed-start')`, sql`('sandbox.create','sandbox.restore_clone')`, ['op', 'status', 'error_message'])})
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
-           s.template_id, s.env_vars, s.metadata, s.error_message,
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.vsock_cid, s.runtime,
+           s.org_id, s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
+           ${FAILURE_SQL} AS failure,
            l.op AS cmd_op, l.error_message AS cmd_error
       FROM ${sandboxes} s
       JOIN latest l ON l.sandbox_id = s.id
@@ -5948,6 +6155,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
        AND l.op = 'sandbox.create'
        AND l.status IN ${TERMINAL_STATUS_SQL}
        AND s.stopped_at > NOW() - INTERVAL '10 minutes'
+       AND NOT ${GPU_LIMIT_ENDED_SQL}
        -- Only a sandbox that never ran. The latest CREATE is not the latest
        -- command: a box created hours ago whose resume or unarchive just
        -- failed matched too, and was cold-booted from its template on another
@@ -5956,6 +6164,11 @@ export async function reconcileFailedColdBoots(): Promise<void> {
        AND s.started_at IS NULL
        AND s.archive_s3_key IS NULL
        AND s.snap_refs_rootfs_key IS NULL
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
+       -- A create with a gpu_type was admitted for the host its template is pinned to, and goes to no other.
+       AND (s.gpu_type IS NULL OR NOT EXISTS (
+             SELECT 1 FROM templates t WHERE t.id = s.template_id AND t.host_id IS NOT NULL))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -5985,12 +6198,12 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       // DESTROY(reconciler-coldboot-exhausted): gated on neverHeldData — the
       // tombstone is only stamped on a row with no backup, no archive, no snap
       // ref and no started_at.
-      await db.update(sandboxes).set({
+      const ended = await db.update(sandboxes).set({
         errorMessage: `cold-boot exhausted ${failedHosts.length} host(s); last error: ${String(lastError).slice(0, 300)}`,
         ...(neverHeldData(row) ? { deletedAt: new Date() } : {}),
         metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
-      }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'))).catch(() => {});
-      recordHostEvent({
+      }).where(sameFailure(row)).returning({ id: sandboxes.id }).catch(() => []);
+      if (ended.length) recordHostEvent({
         hostId: row.host_id ?? 'unknown', sandboxId: row.id,
         kind: 'boot_failed_terminal', severity: 'error',
         message: `cold-boot exhausted ${failedHosts.length} host(s)`,
@@ -5999,16 +6212,26 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       continue;
     }
 
+    const endAtLimit = (ex: any, why: string) => endAtGpuLimit(ex, row,
+      `not booted on another host: ${why}. Stop a sandbox with GPUs, then create this one again`);
+    let atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      if (await endAtLimit(db, atLimit)) await recordGpuLimit(row, `failed boot not retried on another host: ${atLimit}`);
+      continue;
+    }
+
     // Pick a host that hasn't already failed this boot.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
+    // The guest's RAM: a burst RAM create's retry boots at its burst_ram_mb again (scheduler.ts guestRamMb).
+    const guestRam = guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null });
     const sched = await schedule({
       // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -6020,8 +6243,11 @@ export async function reconcileFailedColdBoots(): Promise<void> {
     });
     if (!sched) continue; // no other host free this cycle — try again next cycle
     const prevHostId = row.host_id;
+    let claimed = false, ended = false;
     try {
-      await db.transaction(async (tx) => {
+      claimed = await db.transaction(async (tx) => {
+        atLimit = await gpuLimitReachedLocked(tx, row); // the last GPU can be taken since the check above
+        if (atLimit) { ended = await endAtLimit(tx, atLimit); return false; }
         // Flip state so a stale duplicate completion from the OLD host can't
         // win against the retry (the state WHERE guards the update).
         const moved = await tx.update(sandboxes).set({
@@ -6031,15 +6257,18 @@ export async function reconcileFailedColdBoots(): Promise<void> {
           internalIp: null,
           errorMessage: null,
           stoppedAt: null,
+          lifecycleClaimedAt: sql`NOW()`,
           metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
-        }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'))).returning({ id: sandboxes.id });
-        if (!moved.length) return; // someone else moved it — skip enqueue
+        }).where(sameFailure(row)).returning({ id: sandboxes.id });
+        if (!moved.length) return false; // someone else moved it, or it failed again — skip enqueue
         await enqueueHostCommand({
           hostId: sched.hostId,
           sandboxId: row.id,
           op: 'sandbox.create',
           payload: {
-            sandboxId: row.id, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            sandboxId: row.id, cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            // The retry is the create's cold boot again: the org's burst vCPUs for its template (seedBaker.ts).
+            ...burstColdPayloadFor(row.org_id, tplRow, row.cpu, row.gpus, row.runtime),
             vsockCid: sched.vsockCid,
             kernelPath: (tplRow as any).kernelPath, rootfsPath: (tplRow as any).rootfsPath,
             envVars: row.env_vars ?? {},
@@ -6048,14 +6277,19 @@ export async function reconcileFailedColdBoots(): Promise<void> {
             totalSizeBytes: (tplRow as any).totalSizeBytes ?? undefined,
           },
         }, tx);
+        return true;
       });
-      // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
-      // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
-      wakeHost(sched.hostId);
     } catch (e: any) {
       console.warn(`[reconciler] boot-retry for ${row.id} failed: ${e?.message ?? e}`);
+    }
+    if (!claimed) {
+      await releaseCapacity(sched.hostId, row.cpu, guestRam, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      if (ended) await recordGpuLimit(row, `failed boot not retried on another host: ${atLimit}`);
       continue;
     }
+    // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
+    // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
+    wakeHost(sched.hostId);
     recordHostEvent({
       hostId: sched.hostId, sandboxId: row.id,
       kind: 'boot_retry', severity: 'warn',
@@ -6204,6 +6438,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
        AND hc.status = 'pending'
        AND t.state = 'building'
        AND h.state = 'lost'
+       AND NOT ${waitsForAHost('h')} -- reconcileQueuedBuilds' and failBuildsWithoutHost's
        AND ${regionScope(sql`h.region`)}
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
      LIMIT 50
@@ -6239,7 +6474,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     // terminalized command's payload below). A public build has no secret.
     const carriedSecret = BUILD_SECRET_PAYLOAD_FIELDS.some((f) => {
       const v = (row.payload as Record<string, unknown> | null)?.[f];
-      return typeof v === 'string' && v.length > 0;
+      return typeof v === 'string' ? v.length > 0 : !!v && Object.keys(v).length > 0;
     });
 
     // Region scope for the replacement pick (control-plane boundary). NEVER fall
@@ -6251,9 +6486,10 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     // scoped h.region to this CP's datacenters).
     const replacementRegion = row.template_region ?? row.dead_host_region ?? undefined;
     const budgetLeft = attemptsSoFar < maxTotal;
+    const needs = hostNeeds(row.payload);
     const host = budgetLeft && !carriedSecret
       ? await pickHealthyBuildHost(replacementRegion, deadHostId, {
-          avoidHostIds: await lineageAvoidHosts(row.org_id, row.template_name),
+          ...needs, avoidHostIds: [...needs.avoidHostIds, ...await lineageAvoidHosts(row.org_id, row.template_name)],
         })
       : null;
 
@@ -6674,7 +6910,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // can win this UPDATE. A lost race just `continue`s (idempotent).
     const claimed = await db.execute(sql`
       UPDATE ${hostCommands}
-         SET status = 'failed', finished_at = NOW(),
+         SET status = 'failed', finished_at = NOW(), payload = ${ENDED_PAYLOAD_SQL},
              error_message = COALESCE(error_message || ' ', '') || ${row.never_started ? neverStartedNote : `[reconcile: build produced no output for > ${graceMin} min on a live host — stalled/wedged build]`}
        WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
        RETURNING id
@@ -6773,9 +7009,10 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 export async function restoreLostStopSnap(): Promise<void> {
   const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.runtime,
            s.region, s.backup_s3_key,
-           s.last_backup_at, s.backup_interval_min, s.snap_refs_generation
+           s.last_backup_at, s.backup_interval_min, s.snap_refs_generation, s.error_message,
+           ${FAILURE_SQL} AS failure
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -6796,8 +7033,11 @@ export async function restoreLostStopSnap(): Promise<void> {
        -- only it.
        AND (s.error_message LIKE '%stop-meta%'
             OR s.error_message LIKE '%A backup exists but is%')
+       AND NOT ${GPU_LIMIT_ENDED_SQL}
        AND ${regionScope(sql`s.region`)}
        AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 20
   `);
   if (!(rows as any[]).length) return;
@@ -6825,8 +7065,15 @@ export async function restoreLostStopSnap(): Promise<void> {
           `stop snapshot was lost (the stop could not snapshot this VM), so this sandbox cannot resume ` +
           `where it left off. A backup exists but is ${age} — restoring it would discard everything since. ` +
           `Not done automatically: restore explicitly if that trade-off is acceptable.`,
-      }).where(and(eq(sandboxes.id, sbxId), eq(sandboxes.state, 'failed-start')));
+      }).where(sameFailure(row));
       console.warn(`[reconciler] lost stop-snap ${sbxId}: backup ${age} — refusing to auto-restore`);
+      continue;
+    }
+    const endAtLimit = (ex: any, why: string) => endAtGpuLimit(ex, row,
+      `stop snapshot was lost, so this sandbox cannot resume where it left off. Its backup was not restored: ${why}. ${FREE_A_GPU}`);
+    let atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      if (await endAtLimit(db, atLimit)) await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
       continue;
     }
 
@@ -6842,7 +7089,7 @@ export async function restoreLostStopSnap(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(sbxId, db)),
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -6853,36 +7100,36 @@ export async function restoreLostStopSnap(): Promise<void> {
       console.warn(`[reconciler] lost stop-snap ${sbxId}: no capacity — will retry`);
       continue;
     }
-    let claimed = false;
+    let claimed = false, ended = false;
     try {
       await db.transaction(async (tx) => {
-        const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
-          .from(sandboxes).where(and(eq(sandboxes.id, sbxId), sql`${sandboxes.deletedAt} IS NULL`)).for('update');
-        if (!locked || locked.state !== 'failed-start') return;
-        if (locked.hostId) {
-          await releaseCapacity(locked.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
-        }
-        await tx.update(sandboxes).set({
-          state: 'restoring', errorMessage: null, prevHostId: locked.hostId,
-          hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null,
-        }).where(eq(sandboxes.id, sbxId));
+        atLimit = await gpuLimitReachedLocked(tx, row); // the last GPU can be taken since the check above
+        if (atLimit) { ended = await endAtLimit(tx, atLimit); return; }
+        if (!await backupStillGood(tx, row, STALE_MULTIPLIER, false)) return;
+        // Nothing to release: what made it 'failed-start' gave its room back.
+        const moved = await tx.update(sandboxes).set({
+          state: 'restoring', errorMessage: null, prevHostId: row.host_id, metadata: freshRestoreMetadata(),
+          hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null, lifecycleClaimedAt: sql`NOW()`,
+        }).where(sameFailure(row)).returning({ id: sandboxes.id });
+        if (!moved.length) return;
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
         claimed = true;
       });
     } catch (error: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] lost stop-snap ${sbxId}: admission failed — ${error?.message ?? error}`);
       continue;
     }
     if (!claimed) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
+      if (ended) await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
       continue;
     }
     wakeHost(sched.hostId);
@@ -6900,6 +7147,33 @@ export async function restoreLostStopSnap(): Promise<void> {
 }
 
 
+/** The host `h` is lost, in this region, for longer than a blip. */
+const lostHostSql = () => sql`h.state = 'lost' AND ${regionScope(sql`h.region`)}
+       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL`;
+/** The host of sandbox `id` is given up: the verdict on which reconcileLostHostSandboxes takes its sandboxes off it. */
+export const onLostHostSql = (id: SQL): SQL<boolean> => (heardSilenceFor(HOST_LOST_GRACE_MS)
+  ? sql<boolean>`EXISTS (SELECT 1 FROM sandboxes ls JOIN hosts h ON h.id = ls.host_id WHERE ls.id = ${id} AND ${lostHostSql()})` : sql<boolean>`false`);
+
+/** Run `take`, which moves the sandbox off its lost host and answers the rows it took, with the end of the boots that
+ *  host still held (endBootsOnLostHost). A take that found the row moved by something else, or the host back by the
+ *  time it held the locks, changes nothing. The host last: a completion locks command, sandbox, host. */
+async function takeOffLostHost(row: { id: string; host_id: string; gpus: number | null }, take: (tx: any) => Promise<any>): Promise<any[]> {
+  const notOurs = new Error('row moved');
+  try {
+    return await db.transaction(async (tx) => {
+      await endBootsOnLostHost(tx, row);
+      const rows = await take(tx) as any[];
+      if (!rows.length) throw notOurs;
+      const lost = await tx.execute(sql`SELECT 1 FROM hosts h WHERE h.id = ${row.host_id} AND ${lostHostSql()} FOR SHARE`) as any[];
+      if (!lost.length) throw notOurs;
+      return rows;
+    });
+  } catch (e) {
+    if (e === notOurs) return [];
+    throw e;
+  }
+}
+
 // §1.5 Host-loss auto-failover, extracted from cycle() so the settlement it
 // now performs can be driven directly by a test. Behaviour is unchanged: the
 // cycle calls it in the same place, and everything it touches was already
@@ -6916,6 +7190,9 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
   // satisfied by any row in the CP's own region, which is where a shared dev
   // database's foreign fixtures live too.
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
+  const lostHost = lostHostSql();
+  const ended = await reapBootsOnLostHosts(sandboxId ? sql`${lostHost} ${onlySandbox}` : lostHost);
+  if (ended.length) console.warn(`[reconciler] ended ${ended.length} GPU boot(s) their lost host never answered: ${ended.slice(0, 5).join(', ')}`);
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
   // be recovered locally. Two paths:
@@ -6938,15 +7215,15 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
   // message so the user/SDK can react.
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const lostSbx = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb,
            -- created_by: billing attribution for the residual flush each branch
            -- below now performs. Without it the per-user accumulators would be
            -- blank for every host-loss settlement.
            -- A sandbox with a volume mounted exclusively is never restored from
            -- a backup: the image holds the volume as it was then, and the one
            -- writer may not go back in time. It takes the no-backup branch.
-           s.gpus, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
-           s.last_backup_at, s.backup_interval_min,
+           s.gpus, s.gpu_type, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
+           s.last_backup_at, s.backup_interval_min, extract(epoch from s.lifecycle_claimed_at)::text AS claim,
            -- Which backend to re-place onto. schedule() gates the host on it.
            s.runtime
       FROM ${sandboxes} s
@@ -6954,15 +7231,18 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
      WHERE s.state IN ('running', 'starting', 'resuming')
        AND s.deleted_at IS NULL
        AND s.org_id <> ${BUILDER_ORG_ID}
-       AND h.state = 'lost'
-       AND ${regionScope(sql`h.region`)}
-       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+       AND ${lostHost}
        ${onlySandbox}
      LIMIT 50
   `);
   for (const row of (lostSbx as any[])) {
     const sbxId = row.id as string;
     const hasBackup = !!row.backup_s3_key;
+    // The selection is stale by the time a branch writes: a DELETE, a stop, a move to another host or a later start
+    // in between owns the row.
+    const asSelected = and(eq(sandboxes.id, sbxId), isNull(sandboxes.deletedAt), eq(sandboxes.hostId, row.host_id),
+      inArray(sandboxes.state, ['running', 'starting', 'resuming']),
+      sql`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text IS NOT DISTINCT FROM ${row.claim}`);
     // THE METER STOPS HERE, ON EVERY BRANCH BELOW.
     //
     // A lost host's sandboxes were still in a compute state when this pass found
@@ -7005,21 +7285,19 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // about S3, not about the host: the rootfs is sitting on the unreachable
         // machine, intact, and a stale backup is strictly MORE data than none.
         // Tombstoning it deleted both copies the moment the host came back.
-        const upd = await db.execute(sql`
+        const upd = await takeOffLostHost(row, (tx) => tx.execute(sql`
           WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
           UPDATE ${sandboxes}
              SET state = 'failed-start',
                  error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min) — disk left INTACT on that host, backup still in S3`},
                  stopped_at = NOW()
-           WHERE id = ${sbxId}
-             AND state IN ('running', 'starting', 'resuming')
-             AND deleted_at IS NULL
+           WHERE ${asSelected}
              AND (
                last_backup_at IS NULL
                OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
              )
            RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
-        `);
+        `));
         const stale = (upd as any[])[0];
         if (!stale) continue; // concurrent backup landed; let next cycle decide
         await settleTransition({
@@ -7043,7 +7321,12 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         continue;
       }
     }
-    if (hasBackup) {
+    // An org whose GPU access ended starts nothing. The branch below marks the box and settles what it ran, all the
+    // same; restorePhantomReaped brings it back from its backup if access does.
+    const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    // Nor does one past its GPU limit. That is final (gpuLimitEndedMark below): only the org can free a GPU.
+    const atLimit = hasBackup && !noGpuAccess ? await gpuLimitReached(row) : null;
+    if (hasBackup && !noGpuAccess && !atLimit) {
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
@@ -7060,7 +7343,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // within its pool (spilling only if its fallback allows), an unpooled one
         // never lands on a dedicated host.
         ...(await poolPlacementForSandbox(sbxId, db)),
-        cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
         // Re-place onto a host that can RUN this backend, not merely fit it.
         runtime: row.runtime,
         // Keep the box IN its region — failover never crosses regions (S3 CAS is
@@ -7076,15 +7359,12 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       }
       // Retarget the sandbox and the restore command as one commit.
       let claimed = false;
+      let settled: FinalizeResult | undefined;
       try {
-        claimed = await db.transaction(async (tx) => {
-          const [locked] = await tx.select({
-            hostId: sandboxes.hostId,
-            state: sandboxes.state,
-            deletedAt: sandboxes.deletedAt,
-          })
-            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
-          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return false;
+        claimed = (await takeOffLostHost(row, async (tx) => {
+          settled = undefined; // a re-run transaction settles again
+          const [locked] = await tx.select({ state: sandboxes.state }).from(sandboxes).where(asSelected).limit(1).for('update');
+          if (!locked || !await backupStillGood(tx, row, BACKUP_STALE_MULTIPLIER, true)) return [];
           await tx.update(sandboxes).set({
             prevHostId: row.host_id,
             hostId: sched.hostId,
@@ -7092,6 +7372,8 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
             internalIp: null,
             state: 'restoring',
             errorMessage: null,
+            lifecycleClaimedAt: sql`NOW()`,
+            metadata: freshRestoreMetadata(),
           }).where(eq(sandboxes.id, sbxId));
           // Settle in THIS transaction, so the retarget and the bill for what
           // ran before it commit together. `locked.state` was read FOR UPDATE
@@ -7099,7 +7381,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           // pre-transition state — the one fact a later re-read can no longer
           // recover, since 'restoring' is not a compute state and the restore
           // re-anchors started_at when the guest comes up on the new host.
-          await settleTransition({
+          settled = await settleTransition({
             id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
             cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
             endAt: lostAt, computeUntil: isComputeState(locked.state),
@@ -7109,21 +7391,22 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
             hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
             payload: {
               sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-              cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+              cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
               kernelPath: (tplRow as any).kernelPath,
             },
           }, tx);
-          return true;
-        });
+          return [sbxId];
+        })).length > 0;
       } catch (error: any) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         console.warn(`[reconciler] auto-failover ${sbxId}: admission failed — ${error?.message ?? error}`);
         continue;
       }
       if (!claimed) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         continue;
       }
+      noteWriteOff(settled);
       // The previous host is past its loss grace, so release only after the
       // target claim committed. The target reservation belongs to the restore.
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
@@ -7158,21 +7441,19 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       // rootfs still occupied. It only ever moves the retention clock
       // (COALESCE(deleted_at, stopped_at, created_at)) FORWARD, so nothing is
       // aged out sooner by it.
-      const lost = (await db.execute(sql`
+      const lost = (await takeOffLostHost(row, (tx) => tx.execute(sql`
         WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
         UPDATE ${sandboxes}
            SET state = 'failed-start',
                stopped_at = NOW(),
-               error_message = ${'host hardware unreachable > 10 min; no backup configured to restore '
+               error_message = ${(noGpuAccess ? 'host hardware unreachable > 10 min; its backup was not restored: GPU access is off for this organization '
+                 : atLimit ? `host hardware unreachable > 10 min; its backup was not restored: ${atLimit}. ${FREE_A_GPU} `
+                 : 'host hardware unreachable > 10 min; no backup configured to restore ')
                  + '(disk left INTACT on that host — recoverable if it returns)'}
-         WHERE id = ${sbxId}
-           -- The selection above is stale by now: a DELETE, a stop or a move
-           -- in between owns the row, as in the stale-backup branch.
-           AND state IN ('running', 'starting', 'resuming')
-           AND deleted_at IS NULL
-           AND host_id = ${row.host_id}
+               ${atLimit ? sql`, metadata = COALESCE(metadata, '{}'::jsonb) || ${gpuLimitEndedMark(sql`NOW()`)}` : sql``}
+         WHERE ${asSelected}
         RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
-      `) as any[])[0];
+      `)))[0];
       if (!lost) continue;
       if (lost) {
         await settleTransition({
@@ -7180,11 +7461,12 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
           endAt: new Date(lost.stopped_at),
           computeUntil: isComputeState(lost.prev_state),
-          label: 'host-loss (no backup)',
+          label: noGpuAccess ? 'host-loss (no GPU access)' : atLimit ? 'host-loss (GPU limit)' : 'host-loss (no backup)',
         });
       }
+      if (atLimit) await recordGpuLimit(row, `not restored from its backup after its host was lost: ${atLimit}`);
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
+      console.log(`[reconciler] auto-failover ${sbxId}: ${noGpuAccess ? 'NO GPU ACCESS' : atLimit ? 'GPU LIMIT' : 'NO BACKUP'} — flipped to failed-start`);
     }
   }
 }

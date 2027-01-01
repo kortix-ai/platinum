@@ -7,7 +7,7 @@
 // records every request, so "refused" means the other site was never asked.
 // Skipped where no Chromium is found (PT_TEST_CHROME, or Playwright's cache).
 
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -31,6 +31,9 @@ function findChrome(): string | null {
   return null;
 }
 const chrome = findChrome();
+// Real page loads, up to eight in one test: 4.8-5.0 s on a CI runner, at bun's 5 s default. A test over the
+// limit also has bun kill both Chromiums, and every test after it then fails with "no connection".
+setDefaultTimeout(60_000);
 const FILTER = join(import.meta.dir, 'guest/cdp-filter.cjs');
 const GOOD = 'good-site.test', SSO = 'sso.good-site.test', OTHER = 'other-site.test';
 const procs: { kill: (s?: number) => void }[] = [];
@@ -129,7 +132,7 @@ const cp = Bun.serve<any>({
     if (link && q.get('unguarded') !== '1') limitUpstream(up, link);
     try {
       data.prepared = await prepareGuestWebSocket({ hostname: '127.0.0.1', port, pathAndQs: up.pathname + up.search, headers: {} },
-        { maxMessageBytes: 64 << 20, pendingBufferBytes: 16 << 20 }, { log: () => {} });
+        { maxMessageBytes: 64 << 20, answerMs: 10_000 }, { log: () => {} });
     } catch (e: any) {
       return new Response('edge refused the upgrade', { status: e?.status ?? 502 });
     }
@@ -207,6 +210,14 @@ async function cdp(as: 'drive' | 'control' | 'agent', o: Opts = {}) {
 type Client = Awaited<ReturnType<typeof cdp>>;
 const attach = async (c: Client, targetId: string) => (await c.call('Target.attachToTarget', { targetId, flatten: true })).result?.sessionId as string;
 const urlOf = async (agent: Client, targetId: string) => (await agent.call('Target.getTargetInfo', { targetId })).result?.targetInfo?.url as string;
+/** Waits until the tab's page is `url`, committed and loaded. urlOf is not enough before a click or another navigation: it already
+ *  names the address a tab is still going to, and a navigation sent then replaces that load, which never gets a history entry. */
+async function loaded(agent: Client, targetId: string, url: string, ms = 15000) {
+  const s = await attach(agent, targetId);
+  const there = await until(async () => (await agent.call('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.href' }, s, 2000)).result?.result?.value === url, ms);
+  await agent.call('Target.detachFromTarget', { sessionId: s });
+  return there;
+}
 const pageCount = async (agent: Client) => ((await agent.call('Target.getTargets')).result?.targetInfos ?? []).filter((t: any) => t.type === 'page').length;
 const blockedUrls = (c: Client) => c.events.filter((e) => e.method === 'Platinum.navigationBlocked').map((e) => e.params.url as string);
 async function until(f: () => Promise<boolean> | boolean, ms = 8000) {
@@ -259,7 +270,7 @@ test.skipIf(!chrome)('a navigation the page starts to another origin is refused 
   const n = otherHits().length, pages0 = await pageCount(agent);
   for (const path of ['/link', '/blank', '/open', '/noopener', '/post', '/download', '/js', '/meta']) {
     const { result: { targetId } } = await drive.call('Target.createTarget', { url: at(GOOD, path) });
-    await until(async () => (await urlOf(agent, targetId)) === at(GOOD, path));
+    expect(await loaded(agent, targetId, at(GOOD, path))).toBe(true);
     await Bun.sleep(150);
     if (!['/js', '/meta'].includes(path)) await click(drive, await attach(drive, targetId));
     const went = await until(() => blockedUrls(drive).some((u) => u.startsWith(at(OTHER, '/'))), 3000);
@@ -289,7 +300,7 @@ test.skipIf(!chrome)('a redirect chain from the allowed origin to another is ref
   expect(exact.events.find((e) => e.method === 'Platinum.navigationBlocked')?.params.redirect).toBe(true);
   // Through a link click on the allowed page: the same chain, the same refusal.
   await exact.call('Page.navigate', { url: at(GOOD, '/link-redirect') }, s);
-  await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/link-redirect'));
+  expect(await loaded(agent, targetId, at(GOOD, '/link-redirect'))).toBe(true);
   exact.events.length = 0;
   await click(exact, s);
   expect(await until(() => blockedUrls(exact).includes(at(OTHER, '/landed')))).toBe(true);
@@ -361,7 +372,7 @@ test.skipIf(!chrome)('in a restricted browser the guard works behind the filter'
   const n = otherHits().length;
   for (const path of ['/link', '/open']) {
     const { result: { targetId } } = await drive.call('Target.createTarget', { url: at(GOOD, path) });
-    expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, path))).toBe(true);
+    expect(await loaded(agent, targetId, at(GOOD, path))).toBe(true);
     await Bun.sleep(150);
     await click(drive, await attach(drive, targetId));
     expect(await until(() => blockedUrls(drive).some((u) => u.startsWith(at(OTHER, '/'))))).toBe(true);
@@ -443,9 +454,9 @@ test.skipIf(!chrome)('an agent history step that keeps the URL leaves nothing fo
   expect(await urlOf(agent, targetId)).toBe(at(GOOD, '/link'));
   // The agent is not limited: its step back to an entry on another origin goes, and stays.
   expect((await agent.call('Page.navigate', { url: at(OTHER, '/plain') }, a)).result?.errorText).toBeUndefined();
-  expect(await until(async () => (await urlOf(agent, targetId)) === at(OTHER, '/plain'), 15000)).toBe(true);
+  expect(await loaded(agent, targetId, at(OTHER, '/plain'))).toBe(true);
   expect((await agent.call('Page.navigate', { url: at(GOOD, '/link') }, a)).result?.errorText).toBeUndefined();
-  expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/link'), 15000)).toBe(true);
+  expect(await loaded(agent, targetId, at(GOOD, '/link'))).toBe(true);
   hist = (await agent.call('Page.getNavigationHistory', {}, a)).result;
   expect(hist.entries[hist.currentIndex - 1].url).toBe(at(OTHER, '/plain'));
   drive.events.length = 0;
@@ -550,7 +561,7 @@ afterAll(() => { if (Object.keys(bypass).length) console.log(`[origins e2e] bypa
 /** A page on the allowed origin, a click where its control is, and what became of the tab. */
 async function tryClick(drive: Client, agent: Client, path: string, opts: { button?: 'left' | 'middle' } = {}) {
   const { result: { targetId } } = await drive.call('Target.createTarget', { url: at(GOOD, path) });
-  await until(async () => (await urlOf(agent, targetId)) === at(GOOD, path));
+  expect(await loaded(agent, targetId, at(GOOD, path))).toBe(true);
   await Bun.sleep(200);
   const s = await attach(drive, targetId);
   await drive.call('Page.bringToFront', {}, s);
@@ -621,9 +632,9 @@ test.skipIf(!chrome)('adversarial: a service worker of another origin, history e
   const { result: { targetId } } = await agent.call('Target.createTarget', { url: at(OTHER, '/plain') });
   const a = await attach(agent, targetId);
   // Waits are long: a loaded CI box commits these pages seconds late, and the history below needs both.
-  expect(await until(async () => (await urlOf(agent, targetId)) === at(OTHER, '/plain'), 15000)).toBe(true);
+  expect(await loaded(agent, targetId, at(OTHER, '/plain'))).toBe(true);
   await agent.call('Page.navigate', { url: at(GOOD, '/back') }, a);
-  expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/back'), 15000)).toBe(true);
+  expect(await loaded(agent, targetId, at(GOOD, '/back'))).toBe(true);
   const drive = await cdp('drive', { origins: GOOD_ONLY() });
   const s = await attach(drive, targetId);
   // History: the entry on the other origin is refused, by the relay.
@@ -667,8 +678,9 @@ test.skipIf(!chrome)('adversarial: a service worker of another origin, history e
 /** No service worker left on the other origin (the adversarial pass installs one): unregistered by a page of that origin. */
 async function noWorkers(agent: Client) {
   const { result: { targetId } } = await agent.call('Target.createTarget', { url: at(OTHER, '/plain') });
+  // On the new tab's first, empty page there is no worker to remove.
+  expect(await loaded(agent, targetId, at(OTHER, '/plain'))).toBe(true);
   const a = await attach(agent, targetId);
-  await until(async () => (await agent.call('Runtime.evaluate', { expression: 'document.readyState' }, a)).result?.result?.value === 'complete', 10000);
   const gone = await agent.call('Runtime.evaluate', { expression: 'navigator.serviceWorker.getRegistrations().then((rs) => Promise.all(rs.map((r) => r.unregister()))).then((x) => x.length)', awaitPromise: true, returnByValue: true }, a);
   expect(gone.error).toBeUndefined();
   await agent.call('Target.closeTarget', { targetId });
@@ -685,7 +697,7 @@ test.skipIf(!chrome)('a tab the agent opens with a URL: its ticket is that tab\'
   // The person's tab, on the allowed page, links to the URL the agent is about to open.
   const linkPage = at(GOOD, '/link-to-agent?k=1');
   const { result: { targetId: personTab } } = await drive.call('Target.createTarget', { url: linkPage });
-  expect(await until(async () => (await urlOf(agent, personTab)) === linkPage, 15000)).toBe(true);
+  expect(await loaded(agent, personTab, linkPage)).toBe(true);
   const ps = await attach(drive, personTab);
   await Bun.sleep(300);
   // The agent's own new tab there: the worker answers it, so no request takes its ticket. It goes and stays.

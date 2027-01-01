@@ -22,6 +22,10 @@ def pytest_pycollect_makeitem(collector: pytest.Collector, name: str, obj: Any) 
         return
     if any(mark.name == "asyncio" for mark in getattr(obj, "pytestmark", [])):
         return
+    # A module that runs its tests under anyio (Inspect's self-check) keeps them there.
+    module_marks = getattr(getattr(collector, "module", None), "pytestmark", [])
+    if any(mark.name == "anyio" for mark in (module_marks if isinstance(module_marks, list) else [module_marks])):
+        return
     try:
         import pytest_asyncio  # noqa: F401
     except ImportError:

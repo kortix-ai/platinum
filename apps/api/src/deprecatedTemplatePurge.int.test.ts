@@ -26,7 +26,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-const CONTROL = `platinum-cp-ctl-${process.pid}`;
+const CONTROL = `platinum-cp-ctl-vms-${process.pid}`;
 
 async function tpl(state: string): Promise<string> {
   const id = await makeTemplate(pg!, { state });

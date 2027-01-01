@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-list-name-filter",
+  "pr": 4892,
+  "commit": "fc53840625807597ff8a78e7e06f71edbda46e52",
+  "claim": "GET /v1/sandboxes?name= returns the one sandbox of that name: 1 request instead of 26 in an organization of 5,001 sandboxes, on a local API.",
+  "metrics": [
+    {
+      "name": "list requests to find one sandbox by its name among 5,001, and know there is no second",
+      "unit": "requests",
+      "before": 26,
+      "after": 1,
+      "n_before": 5,
+      "n_after": 20,
+      "where": "local",
+      "source": "this commit's apps/api/src/server.ts on loopback, Postgres 16; before: GET /v1/sandboxes?paginated=true&limit=200&offset=... until has_more is false; after: the same path with name=box-5000"
+    },
+    {
+      "name": "the same search, all its requests together",
+      "unit": "ms p50",
+      "before": 629.5,
+      "after": 4.7,
+      "n_before": 5,
+      "n_after": 20,
+      "where": "local",
+      "source": "the same runs, wall time of a Python client on the same machine; no network between client, API and database"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/listsandboxes.name.int.test.ts: exact match, case, both shapes, a deleted sandbox and another organization's of the same name, the other filters, a confined key, refused names, the forwarded regional query, a region that does not filter, the query plan",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/listsandboxes.name.int.test.ts (DATABASE_URL: a migrated Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/sandboxes.ts from main 5 of the first 6 fail: name=web returns all 5 live sandboxes of the organization, a blank name answers 200. At c88b7e21df81 the later test fails: a region that ignores name adds a sandbox of another name. The query plan passes either way"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_list_name.py::sandbox.list_by_name",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target local --check sandbox.list_by_name --cost light (GIGA_TARGETS: this commit's API on loopback, not a deployed one)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/sandboxes.ts from main: the name in upper case, which no sandbox has, returns the sandbox; run 20261223T122424-8eebbb"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "fc53840625807597ff8a78e7e06f71edbda46e52",
+      "result": "pass",
+      "detail": "on a local API of this commit, not a deployed one: the created sandbox came back alone in both response shapes, three near names returned nothing, a blank and a 64-character name were refused with 400 invalid_name",
+      "source": "python3 verify/giga/giga.py run --target local --check sandbox.list_by_name --cost light, run 20261223T125518-d46c6c; the host was a database row, so the sandbox was listed and never booted"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the filter on a deployed API",
+      "why": "Dev has it only after this merges; the release gate then runs sandbox.list_by_name on staging's head"
+    },
+    {
+      "what": "two regions with their own databases",
+      "why": "the integration test serves the forwarded request from a second organization's rows in the same database"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. There is no migration; the parameter is ignored again."
+}

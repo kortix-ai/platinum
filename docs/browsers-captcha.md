@@ -6,26 +6,32 @@ description: Let a browser get past the CAPTCHAs it meets, automatically or on r
 
 A browser created with `captcha: { solve: "auto" }` gets past the CAPTCHAs it meets by itself. Your code opens a page and carries on: it makes no CAPTCHA call, and it does not need to know a CAPTCHA was there. You pay for each solve that works. A solve that fails costs nothing.
 
-Solving is off until your organization is granted it. Without the grant, a create with `captcha` answers `403 captcha_solving_not_enabled`. Ask for the grant, then set the mode per browser.
+Solving is off until your organization is granted it. Without the grant, a create with `captcha` answers `403 captcha_solving_not_enabled`.
 
-Use it only where the site allows automated access. Many sites' terms forbid solving their CAPTCHAs, and you are responsible for using it where it is allowed.
+> **Warning:** Use solving only where the site allows automated access. Many sites' terms forbid solving their CAPTCHAs, and you are responsible for where you use it.
 
 ## Turn it on
 
+Pass `captcha` at create. A [managed proxy](browsers-identity.md#use-the-managed-residential-proxy) gives the browser a residential address, so fewer CAPTCHAs need a solve.
+
 ```ts
-const b = await pt.browsers.create({
-  proxy: { type: 'managed', country: 'US' },
-  captcha: { solve: 'auto', max_solves: 20, max_spend_usd: 0.05 },
+const browser = await client.browsers.create({
+  proxy: { type: "managed", country: "US" },
+  captcha: { solve: "auto", max_solves: 20, max_spend_usd: 0.05 },
 });
 ```
-
 ```python
-b = pt.browsers.create(proxy={"type": "managed", "country": "US"},
-                       captcha={"solve": "auto", "max_solves": 20, "max_spend_usd": 0.05})
+browser = client.browsers.create(proxy={"type": "managed", "country": "US"},
+                                 captcha={"solve": "auto", "max_solves": 20, "max_spend_usd": 0.05})
 ```
-
 ```bash
-pt browser create --captcha auto --captcha-max-solves 20 --captcha-max-spend 0.05
+# Without a proxy: pt browser create --captcha auto --captcha-max-solves 20 --captcha-max-spend 0.05
+pt api POST /v1/browsers -d '{"proxy": {"type": "managed", "country": "US"}, "captcha": {"solve": "auto", "max_solves": 20, "max_spend_usd": 0.05}}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"proxy": {"type": "managed", "country": "US"}, "captcha": {"solve": "auto", "max_solves": 20, "max_spend_usd": 0.05}}'
 ```
 
 | Field | Meaning |
@@ -33,24 +39,36 @@ pt browser create --captcha auto --captcha-max-solves 20 --captcha-max-spend 0.0
 | `solve` | `auto` (recommended), `manual` or `off`. |
 | `max_solves` | At most this many solves in the browser's life. |
 | `max_spend_usd` | At most this much spent on solves in the browser's life. |
-| `share_custom_proxy` | With a [proxy of your own](browsers-identity.md): let CAPTCHAs bound to the browser's address be solved through it. The solver then receives that proxy's address and credentials. Default `false`. A managed proxy is never shared with the solver. |
+| `share_custom_proxy` | With a [proxy of your own](browsers-identity.md#route-through-your-own-proxy): let CAPTCHAs bound to the browser's address be solved through it. The solver then receives that proxy's address and credentials. Default `false`. A managed proxy is never shared with the solver. |
 
-`captcha` cannot be combined with `web_bot_auth`: a browser that tells sites it is an agent should not solve the challenges they put up for agents. It is fixed when the browser is created.
+`captcha` is fixed at create. It cannot be combined with `web_bot_auth`: a browser that tells sites it is an agent should not solve the challenges they put up for agents.
 
 ## What `auto` does
 
-The browser's own agent watches every page. For each CAPTCHA it finds, it climbs a ladder and stops at the first rung that works:
+The browser's own agent watches every page. For each CAPTCHA it finds, it tries these steps in order and stops at the first that works. Steps 1 to 4 are free.
 
-1. **The browser's identity alone.** Many widgets pass without being asked anything. The fingerprint is on by default, and a [managed proxy](browsers-identity.md) gives the browser a residential address.
-2. **A short wait for that pass.** Per type, at most: Cloudflare's challenge page 10 s, AWS WAF 3 s, GeeTest 1.5 s. reCAPTCHA v2 never passes by itself, so it gets no wait. Turnstile gets none either: where it passes on the browser's identity, it takes 6.5 to 13 s after its sitekey is in the page, and the solver answers in about 1.5 s, so the solve is asked for as soon as the agent finds the widget. That is faster (on a demo sign-in page, the token is accepted about 2 s after the widget shows instead of about 7 s), and it is billed where a wait would sometimes have passed for free (4 of 20 times on that page). A solve the agent asked for is billed even if you leave the page before it answers. Where Platinum turns it on for an organization, a page that loads itself again while its widget is solved (a reload, or the site sending you back to the same form) gets that solve on the new page: one solve, not two. A Turnstile or reCAPTCHA v2 token is bound to the widget's sitekey and the site's host, not to the page, and it was never used; it goes only into the same widget on a page of the exact same host, within 8 s. Where Platinum turns the click on for an organization (step 3), a Turnstile widget is waited on up to 6 s for that free click first. A challenge page that shows its checkbox will not pass by itself, so its wait ends as soon as the checkbox shows. Nothing is solved before the wait ends. A pass here costs nothing.
-3. **A click on a checkbox.** Where Platinum turns it on for an organization, the browser clicks a checkbox the CAPTCHA shows, as a person would. It clicks Cloudflare's challenge page ("Just a moment...") once it shows its checkbox, and a Turnstile widget whose checkbox shows within 6 s of the agent finding it; a field you were typing into keeps the focus. A headful browser clicks with its display's pointer, a headless one with Chromium's input. A pass this way is free, as the wait is. At most 2 clicks a page, 10 an hour per browser and 5 per site, and none while a person has the browser.
-4. **DataDome's slider, dragged in the browser.** Where Platinum turns it on for an organization, the browser drags DataDome's "slide right" CAPTCHA itself, as a person drags it. DataDome sends it when it doubts a visitor: a page answered 403, its device check, then a slider with no picture ("Slide right to secure your access"). DataDome's clearance only holds from the address it was earned from, so no solver elsewhere can earn it for your browser; the browser earns it through its own exit, and nothing about it leaves the browser. A pass is free (`browser.captcha_solved`, `type` `datadome`, `rung` `slide`). A slide the site does not take reports `browser.captcha_failed` with `slide_rejected`. One slide a page, at most 6 an hour per browser and 3 per site, none while a person has the browser. A picture puzzle, or a visitor DataDome has banned outright (no slider), is left to the next rung.
-5. **The solver.** The agent sends what it found to the control plane, which asks the solver, keeps the caps and bills. The solver's key never enters the browser. The token goes into the page's response field and the callback the site registered runs. reCAPTCHA's script draws a widget's response field a moment after the widget's markup is in the page; a token that comes back before that field exists waits for it on the same page instead of being lost (up to 20 s; 8 s where Platinum turns on the carry above).
-6. **A new exit.** A site that keeps challenging the browser is rejecting its address, and more solves there only cost. After three hard challenges (ones the wait did not pass) on one site within 10 minutes, or one Cloudflare or AWS WAF clearance the site rejected, the browser reports `browser.captcha_failed` with `captcha_repeats`: start a new browser on another exit. A widget already on the page is still solved; a challenge page the site keeps rejecting is left alone for 10 minutes. The browser does not switch its own exit: automatic exit moves are off by default. Where Platinum turns them on for an organization, a managed browser may instead be moved to another residential exit in the same country and timezone offset, once per site (`browser.captcha_exit_moved` reports it); a browser created from a saved profile is never moved.
+1. **The browser's identity alone.** Many widgets pass without asking anything. The fingerprint is on by default, and a managed proxy gives the browser a residential address.
+2. **A short wait for that pass.** At most 10 s for Cloudflare's challenge page, 3 s for AWS WAF and 1.5 s for GeeTest. A challenge page that shows its checkbox will not pass by itself, so its wait ends when the checkbox shows. reCAPTCHA v2 and Turnstile get no wait (see [Why Turnstile is not waited on](#why-turnstile-is-not-waited-on)).
+3. **A click on a checkbox.** Enabled per organization. The browser clicks the checkbox as a person would: Cloudflare's challenge page once its checkbox shows, and a Turnstile widget whose checkbox shows within 6 s. A field you were typing into keeps the focus. At most 2 clicks a page, 10 an hour per browser and 5 per site.
+4. **DataDome's slider, dragged in the browser.** Enabled per organization. DataDome sends a "Slide right to secure your access" slider when it doubts a visitor. Its clearance holds only from the address it was earned from, so the browser drags it itself, through its own exit. One slide a page, at most 6 an hour per browser and 3 per site. A picture puzzle, or a visitor DataDome bans outright, goes to the next step.
+5. **The solver.** Billed per success. The agent sends what it found to the control plane, which asks the solver, keeps the caps and bills. The solver's key never enters the browser. The token goes into the page's response field, and the callback the site registered runs.
+6. **A new exit.** A site that keeps challenging the browser is rejecting its address, and more solves there only cost. After three hard challenges on one site within 10 minutes, or one rejected Cloudflare or AWS WAF clearance, the browser reports `browser.captcha_failed` with `captcha_repeats`. Start a new browser on another exit.
+
+The browser clicks and drags nothing while a person has it. A widget already on the page is still solved after `captcha_repeats`, but a challenge page the site keeps rejecting is left alone for 10 minutes.
+
+The browser does not switch its own exit by default. Where Platinum turns exit moves on for an organization, a managed browser may move to another residential exit in the same country and timezone offset, once per site (`browser.captcha_exit_moved`). A browser from a saved profile is never moved.
 
 Your client sees none of it. A reCAPTCHA v3 score has no widget to find and needs the site's action name, so `auto` leaves it to `manual`. In our runs the browser's identity alone scored 0.9, so asking is rarely needed.
 
 The agent reads the page through the browser's DevTools port from a separate session and an isolated world. It never enables `Runtime` on a client's session, clicks nothing but a CAPTCHA's checkbox (where that click is on), drags nothing but DataDome's slider (where the slide is on), and never changes a page that has no CAPTCHA. A page without a CAPTCHA costs no network request: the agent calls the control plane only when it finds a widget.
+
+### Why Turnstile is not waited on
+
+Where Turnstile passes on the browser's identity, it takes 6.5 to 13 s after its sitekey is in the page. The solver answers in about 1.5 s, so the agent asks it as soon as it finds the widget. On a demo sign-in page, the token was accepted about 2 s after the widget showed, instead of about 7 s. The cost is a solve billed where a wait would sometimes have passed for free (4 of 20 times on that page). Where the click is on, a Turnstile widget is waited on up to 6 s for that free click first.
+
+Where Platinum turns it on for an organization, a solved token carries over a reload. A page that loads itself again while its widget is solved gets that solve on the new page: one solve, not two. The token goes only into the same widget, on a page of the exact same host, within 8 s.
+
+A solve the agent asked for is billed even if you leave the page before it answers. reCAPTCHA's script draws a widget's response field a moment after the widget. A token that comes back first waits for the field on the same page, up to 20 s (8 s where the carry is on).
 
 ### What it measured
 
@@ -65,7 +83,7 @@ Without a solver, on Dev through the managed US proxy:
 
 So reCAPTCHA v2 and a real site's challenge page need the solver, while Turnstile and reCAPTCHA v3 mostly pass on the browser's identity. A Turnstile pass takes its time, though: with no agent at all, 13 passes on three sites came 6.5 to 13 s after the sitekey was in the page. The solver answers sooner, so `auto` asks it at once for Turnstile, and waits first only for the types where a free pass comes early.
 
-With `auto`, on Dev, through the managed proxy, with pages that always show a CAPTCHA (a demo of each type). "Free" is a pass in the wait rung with no solver. "Solved" is a solver success; "Site accepted" is the site's own check where the page has one.
+With `auto`, on Dev, through the managed proxy, with pages that always show a CAPTCHA (a demo of each type). "Free" is a pass in the wait step, with no solver. "Solved" is a solver success; "Site accepted" is the site's own check where the page has one.
 
 | Type | Runs | Passed free | Solved | Median solve time | Site accepted |
 | --- | --- | --- | --- | --- | --- |
@@ -77,29 +95,32 @@ With `auto`, on Dev, through the managed proxy, with pages that always show a CA
 
 On the demo challenge page, a headless browser with the fingerprint off passed free 0 of 8 times, with the fingerprint on 5 of 8, and a headful browser 8 of 16 either way. A real site's challenge page passed 0 of 36 times (above), so the demo is the easy case. The solver did not solve that page in our runs (it refuses a browser that does not present Windows Chrome), so treat solving it as best effort, prefer a headful browser or the fingerprint, and start a new browser on another exit when the page keeps coming back. Widgets that always ask (demo keys) never pass free. Real sites often do, which is why the wait comes first.
 
-## Ask on request: `manual`
+## Solve on request with `manual`
 
-With `solve: "manual"` the browser solves nothing by itself. Ask for a pass over the pages it has open:
+With `solve: "manual"` the browser solves nothing by itself. Ask for a pass over the pages it has open.
 
 ```ts
-const r = await pt.browsers.captcha.solve(b.id, { type: 'recaptcha_v3', action: 'login' });
-// { captchas: [{ type, outcome: 'solved' | 'passed' | 'failed', code?, ms, solve_id, token? }] }
-const report = await pt.browsers.captcha.get(b.id);   // what it solved, passed and spent
+const r = await client.browsers.captcha.solve(browser.id, { type: "recaptcha_v3", action: "login" });
+// { captchas: [{ type, outcome: "solved" | "passed" | "failed", code?, ms, solve_id, token? }] }
+const report = await client.browsers.captcha.get(browser.id); // what it solved, passed and spent
 ```
-
 ```python
-pt.browsers.captcha_solve(b["id"], type="recaptcha_v3", action="login")
-pt.browsers.captcha(b["id"])
+r = client.browsers.captcha_solve(browser["id"], type="recaptcha_v3", action="login")
+report = client.browsers.captcha(browser["id"])
 ```
-
 ```bash
-pt browser captcha solve brw_… --type recaptcha_v3 --action login
-pt browser captcha show brw_…
+pt browser captcha solve brw_01... --type recaptcha_v3 --action login
+pt browser captcha show brw_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/captcha/solve" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"type": "recaptcha_v3", "action": "login"}'
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID/captcha" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`POST /v1/browsers/{id}/captcha/solve` takes `type` (one kind only) and `action` (reCAPTCHA v3). A reCAPTCHA v3 pass returns the token, for the site's own call. MCP agents have `browser_captcha_solve_billed` in the opt-in `solve` group, and `captcha` on `browser_create`.
+`type` picks one kind, and `action` is the action name for reCAPTCHA v3. A reCAPTCHA v3 pass returns the token, for the site's own call. On the [MCP server](agents.md), agents get `browser_captcha_solve_billed` in the opt-in `solve` group, and `captcha` on `browser_create`.
 
-The older `solve_captchas: true` option, which clicks Cloudflare Turnstile checkboxes with no solver and no charge, still works and is independent. Both can be on. Its click can pass Cloudflare's challenge page during that page's wait; a Turnstile widget goes to the solver as soon as `auto` finds it, without waiting for that click. With `solve_captchas` on, the agent's own click is off: that option's click does it.
+The older [`solve_captchas: true`](browsers-identity.md#let-the-browser-click-turnstile) option clicks Cloudflare Turnstile checkboxes with no solver and no charge. It still works, and it is independent of `captcha`. Both can be on. Its click can pass Cloudflare's challenge page during that page's wait; a Turnstile widget goes to the solver as soon as `auto` finds it, without waiting for that click. With `solve_captchas` on, the agent's own click is off: that option's click does it.
 
 ## Addresses and tokens
 
@@ -109,7 +130,7 @@ Cloudflare's challenge page and AWS WAF issue a clearance cookie that holds only
 
 By default a browser never changes its own exit for a CAPTCHA, so a sign-in keeps the address it was made from. A browser from a [saved profile](browsers-profiles.md) keeps the profile's exit in every case, even where automatic exit moves are turned on.
 
-## Events and what you can read
+## Follow solves
 
 Webhook events (subscribe like any other):
 

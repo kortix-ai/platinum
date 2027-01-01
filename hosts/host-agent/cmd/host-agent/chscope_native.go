@@ -36,6 +36,10 @@ type nativeScopeConnection struct {
 type nativeScopeClient struct {
 	token chan struct{}
 	bus   *nativeScopeConnection
+	// dial opens the PID 1 connection and verify proves a pid is in its scope;
+	// nil means /run/systemd/private and /proc. Tests point both at a fake PID 1.
+	dial   func(context.Context) (*nativeScopeConnection, error)
+	verify func(pid int, unit string) error
 }
 
 func newNativeScopeClient() *nativeScopeClient {
@@ -95,25 +99,18 @@ func dialCreateScopeBus(ctx context.Context, path string) (*nativeScopeConnectio
 }
 func (c *nativeScopeConnection) Close() { c.conn.Close() }
 
-func nativeCreateScope(ctx context.Context, unit string, pid, cpu, ramMb int) error {
-	return createScopeBus.admit(ctx, unit, pid, cpu, ramMb)
+func nativeCreateScope(ctx context.Context, unit string, pid, cpu, cpuMax, ramMb int) error {
+	return createScopeBus.admit(ctx, unit, pid, cpu, cpuMax, ramMb)
 }
-func (client *nativeScopeClient) admit(ctx context.Context, unit string, pid, cpu, ramMb int) (err error) {
+func (client *nativeScopeClient) admit(ctx context.Context, unit string, pid, cpu, cpuMax, ramMb int) (err error) {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-client.token:
 	}
 	defer func() { client.token <- struct{}{} }()
-	if client.bus == nil || !client.bus.conn.Connected() {
-		if client.bus != nil {
-			client.bus.Close()
-			client.bus = nil
-		}
-		client.bus, err = newCreateScopeBus(ctx)
-		if err != nil {
-			return err
-		}
+	if _, err = client.connectLocked(ctx); err != nil {
+		return err
 	}
 	// A failed/ambiguous RPC, closed signal stream or failed containment proof
 	// poisons the connection. Never reuse its queued late job notifications.
@@ -123,15 +120,13 @@ func (client *nativeScopeClient) admit(ctx context.Context, unit string, pid, cp
 			client.bus = nil
 		}
 	}()
-	props, err := nativeVMScopeProperties(pid, cpu, ramMb)
+	props, err := nativeVMScopeProperties(unit, pid, cpu, cpuMax, ramMb)
 	if err != nil {
 		return err
 	}
 	// Discard other jobs completed while idle; the queueing RPC below has not
 	// happened yet, so none can be the new job. Concurrent requests are serialized.
-	for len(client.bus.signals) > 0 {
-		<-client.bus.signals
-	}
+	client.drainLocked()
 	var job dbus.ObjectPath
 	err = client.bus.conn.Object("org.freedesktop.systemd1", scopeManagerPath).CallWithContext(ctx, scopeManager+"StartTransientUnit", 0,
 		unit, "fail", props, []nativeScopeAux{}).Store(&job)
@@ -141,7 +136,43 @@ func (client *nativeScopeClient) admit(ctx context.Context, unit string, pid, cp
 	if err = awaitNativeScopeJob(ctx, client.bus.signals, job, unit); err != nil {
 		return err
 	}
+	if client.verify != nil {
+		return client.verify(pid, unit)
+	}
 	return verifyNativeScopePID(pid, unit)
+}
+
+// connectLocked opens the connection unless a live one is held, and says whether
+// it dialed. The caller holds the token.
+func (client *nativeScopeClient) connectLocked(ctx context.Context) (bool, error) {
+	if client.bus != nil && client.bus.conn.Connected() {
+		return false, nil
+	}
+	if client.bus != nil {
+		client.bus.Close()
+		client.bus = nil
+	}
+	dial := client.dial
+	if dial == nil {
+		dial = newCreateScopeBus
+	}
+	bus, err := dial(ctx)
+	if err != nil {
+		return true, err
+	}
+	client.bus = bus
+	return true, nil
+}
+
+// drainLocked drops the unit signals PID 1 sent while no admission ran. The
+// caller holds the token.
+func (client *nativeScopeClient) drainLocked() {
+	if client.bus == nil {
+		return
+	}
+	for len(client.bus.signals) > 0 {
+		<-client.bus.signals
+	}
 }
 
 func awaitNativeScopeJob(ctx context.Context, signals <-chan *dbus.Signal, job dbus.ObjectPath, unit string) error {
@@ -173,11 +204,12 @@ func awaitNativeScopeJob(ctx context.Context, signals <-chan *dbus.Signal, job d
 	}
 }
 
-// vmScopeArgs is the shared source of limits; unknown properties fail closed.
-func nativeVMScopeProperties(pid, cpu, ramMb int) ([]nativeScopeProperty, error) {
+// vmScopeArgsCap is the shared source of limits; unknown properties fail closed.
+// cpuMax is a burst VM's threads (cpu_burst.go), cpu for every other VM.
+func nativeVMScopeProperties(unit string, pid, cpu, cpuMax, ramMb int) ([]nativeScopeProperty, error) {
 	prop := func(name string, v any) nativeScopeProperty { return nativeScopeProperty{name, dbus.MakeVariant(v)} }
 	p := []nativeScopeProperty{prop("PIDs", []uint32{uint32(pid)}), prop("CollectMode", "inactive-or-failed")}
-	for _, arg := range vmScopeArgs("native", cpu, ramMb) {
+	for _, arg := range vmScopeArgsCap(unit, cpu, cpuMax, ramMb) {
 		if strings.HasPrefix(arg, "--slice=") {
 			p = append(p, prop("Slice", strings.TrimPrefix(arg, "--slice=")))
 			continue
@@ -186,6 +218,11 @@ func nativeVMScopeProperties(pid, cpu, ramMb int) ([]nativeScopeProperty, error)
 			continue
 		}
 		name, value, _ := strings.Cut(strings.TrimPrefix(arg, "--property="), "=")
+		if name == "Before" {
+			// An ordering dependency, not a limit: the unit names it orders before.
+			p = append(p, prop(name, strings.Fields(value)))
+			continue
+		}
 		scale := uint64(1)
 		switch name {
 		case "CPUWeight", "IOWeight", "TasksMax":
@@ -217,14 +254,14 @@ func verifyNativeScopePID(pid int, unit string) error {
 		return err
 	}
 	for _, line := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(line, "0::/") && strings.HasSuffix(line, "/pt-vms.slice/"+unit) {
+		if strings.HasPrefix(line, "0::/") && strings.HasSuffix(line, "/"+vmSliceOfUnit(unit)+"/"+unit) {
 			return nil
 		}
 	}
 	return fmt.Errorf("pid %d not in confirmed VM scope %s", pid, unit)
 }
 func startNativeCreateGate(argv []string, r *os.File, chLog *os.File, sandboxID string, cpu, ramMb int,
-	admit func(context.Context, string, int, int, int) error) (*exec.Cmd, error) {
+	admit func(context.Context, string, int, int, int, int) error) (*exec.Cmd, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = sandboxChildProcessEnv()
 	cmd.ExtraFiles = []*os.File{r}
@@ -236,7 +273,8 @@ func startNativeCreateGate(argv []string, r *os.File, chLog *os.File, sandboxID 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	unit := fmt.Sprintf("pt-vm-%s-%d.scope", sandboxID, time.Now().UnixNano())
-	if err := admit(ctx, unit, cmd.Process.Pid, cpu, ramMb); err != nil {
+	// A burst VM (cpu_burst.go) is capped at its threads, as scopedCmd does.
+	if err := admit(ctx, unit, cmd.Process.Pid, cpu, vmCPUMaxFor(sandboxID, cpu), ramMb); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, err

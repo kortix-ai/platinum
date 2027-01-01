@@ -33,8 +33,12 @@ import {
 } from './defaultSandbox.js';
 import { registerBrowserTools } from './browserTools.js';
 import { registerRunnerTools } from './runnerTools.js';
+import { registerAppTools } from './appTools.js';
+import { registerAppDomainTools } from './appDomainTools.js';
 import { BrowserPool, defaultBrowserPool } from './browserPool.js';
 export { BrowserPool };
+import { ALL_TOOLSETS, DEFAULT_TOOLSETS, toolsetOf, type Toolset } from './toolsets.js';
+export { ALL_TOOLSETS, DEFAULT_TOOLSETS, toolsetOf, type Toolset };
 export type { CdpRoute } from './browserPool.js';
 
 export const VERSION = '0.3.0';
@@ -67,7 +71,7 @@ export const SANDBOX_BOUND_TOOLS: string[] = [
 
 export interface BuildServerOpts {
   /** Template for the auto-created default sandbox. Unset → resolve a usable
-   *  one at create time (a ready pt-base, else the first ready template). */
+   *  one at create time (a ready pt-base, else the first ready template that is not a GPU one). */
   defaultTemplate?: string;
   /** auto_stop_minutes for the auto-created default sandbox (default: 15). */
   autoStopMinutes?: number;
@@ -92,6 +96,10 @@ export interface BuildServerOpts {
    *  process, shared by every server built in it; entries are keyed by the
    *  client's API URL + key, so callers never share a connection. */
   browserPool?: BrowserPool;
+  /** Which product areas' tools to register (toolsets.ts). Default:
+   *  DEFAULT_TOOLSETS, every area but apps. Orthogonal to `permissions`: a tool needs its group granted AND its
+   *  area chosen. */
+  toolsets?: Toolset[];
 }
 
 /** Wrap fetch so every control-plane call is attributable to the MCP surface
@@ -312,6 +320,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
   const perms = new Set<Permission>(opts.permissions ?? DEFAULT_PERMISSIONS);
   const enabled = (p: Permission) => perms.has(p);
+  // Toolsets filter at the one place every tool passes through, this server's
+  // registerTool (browserTools.ts registers through it too), so no tool can be
+  // added outside an area. A tool outside the chosen areas is never registered;
+  // nothing reads registerTool's handle, so a skipped one returns an inert stub.
+  {
+    const areas = new Set<Toolset>(opts.toolsets ?? DEFAULT_TOOLSETS);
+    const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+    const skipped = { enabled: false, enable() {}, disable() {}, remove() {}, update() {} };
+    server.registerTool = ((name: string, ...rest: unknown[]) =>
+      areas.has(toolsetOf(name)) ? register(name, ...rest) : skipped) as typeof server.registerTool;
+  }
   // Hard confinement (--confine-sandbox) implies the soft pin at the same id.
   const confined = opts.confinedSandboxId;
   const pinned = confined ?? opts.pinnedSandboxId;
@@ -1018,10 +1037,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       type: z.enum(['persistent', 'ephemeral']).default('ephemeral')
         .describe('Lifecycle shorthand, expanded client-side into the auto-archive/auto-delete windows below. '
           + "'ephemeral' self-deletes; 'persistent' never does and is yours to delete."),
-      cpu: z.number().int().min(1).max(16).default(1),
+      cpu: z.number().int().min(1).max(64).default(1).describe('vCPUs: at most 16, or up to 64 (within the plan) with gpus'),
       // Default 512: the pt-base template rejects less (template minimum).
-      ram_mb: z.number().int().min(128).max(65_536).default(512).describe("RAM MB: at most 32768, or up to 65536 (within the plan) for a sandbox whose root disk is a volume"),
+      ram_mb: z.number().int().min(128).max(262_144).default(512).describe("RAM MB: at most 32768, or up to 65536 (within the plan) for a sandbox whose root disk is a volume, or up to 262144 with gpus"),
       disk_gb: z.number().int().min(1).max(1000).default(2).describe("Disk GB: at most 100, or up to 1000 (within the plan) for a sandbox whose root disk is a volume"),
+      gpus: z.number().int().min(0).max(8).optional().describe('Whole GPUs to attach; only for organizations with GPU access.'),
+      gpu_type: z.string().min(1).max(32).optional()
+        .describe("With gpus: the GPU model, e.g. 'h100', 'l40s', 'rtx-4090', or a PCI id like '10de:2330'. Omit for any. An unavailable one errors and lists the valid types."),
       env: z.record(z.string().max(128), z.string().max(4096))
         .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars')
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
@@ -1088,6 +1110,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
         ...LIFECYCLE[a.type],
+        ...(a.gpus ? { gpus: a.gpus } : {}),
+        ...(a.gpu_type ? { gpu_type: a.gpu_type } : {}),
         ...(a.pool ? { pool: a.pool } : {}),
         ...(a.ssh_keys ? { ssh_keys: a.ssh_keys } : {}),
         ...(a.ttl_seconds !== undefined ? { ttl_seconds: a.ttl_seconds } : {}),
@@ -2331,6 +2355,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // ═══ Runners ═════════════════════════════════════════════════════════════
   // See runnerTools.ts. A runner VM is outside the confined sandbox too.
   if (!confined) registerRunnerTools(server, client, { can: enabled });
+
+  // ═══ Apps ════════════════════════════════════════════════════════════════
+  // See appTools.ts. An app is outside the confined sandbox too.
+  if (!confined) {
+    registerAppTools(server, client, { can: enabled });
+    registerAppDomainTools(server, client, { can: enabled });
+  }
 
   return server;
 }

@@ -1,0 +1,145 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "burst-ram-restore-only",
+  "pr": 4636,
+  "commit": "e3e8a7c514137d4b7752f853e9057672fd352d69",
+  "claim": "Burst RAM only on a restore of the capture taken at it: a granted cold boot books 2048 not 8192 MB, and a disk copy boots at its ask (Dev 1618 vs 1347 ms p50).",
+  "metrics": [
+    {
+      "name": "host RAM booked: granted lone 2048 MB create on a host with only the plain capture, 8192 MB grant",
+      "unit": "MB",
+      "before": 8192,
+      "after": 2048,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/sandboxes.burstRamMb.int.test.ts case 'granted, host has only the plain capture' (Postgres 16, bun 1.4.2), hosts.ram_allocated_mb after the create: on gh/main 8192 with a cold sandbox.create at 8192 and burst_ram_mb 8192; with the change a restore_clone of the plain capture at 2048 and burst_ram_mb null"
+    },
+    {
+      "name": "Dev: disk copy of a burst guest, create to running: at 16 GiB (main + grant) vs at 512 MB (its ask)",
+      "unit": "ms p50",
+      "before": 1618,
+      "after": 1347,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "measure.py before 5 / nogrant 5 (POST /v1/sandboxes/:id/fork, then POST /v1/sandboxes/:id/clone {snapshot_id} x5, GET polled every 25 ms to running), bench-node22-warm (1 vCPU / 512 MB stateful) in the Dev bench org, 2026-12-17 04:16-04:19Z under flock ~/dev/sbx-bench/runs/dev-burst.lock; before 1556/1596/1618/1778/2742, after 1311/1332/1347/1355/1401"
+    },
+    {
+      "name": "Dev: guest kernel time to init of that disk copy, 16 GiB vs 512 MB",
+      "unit": "s p50",
+      "before": 0.862,
+      "after": 0.607,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "the same measure.py runs: exec dmesg | grep -m1 'Run /' in each copy; MemTotal 15994 MiB (5/5) before, 459 MiB (5/5) after; nproc 1 in all 10 (a disk copy never bursts vCPUs)"
+    },
+    {
+      "name": "Dev: granted lone cold boot (ram_mb 1024): 16 GiB + 8 vCPU (main) vs 1024 MB (no grant)",
+      "unit": "ms p50",
+      "before": 1896,
+      "after": 1226,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "measure.py before (first run, 04:13Z) and nogrant (04:18Z): POST /v1/sandboxes?wait_for_state=running {template, ram_mb: 1024}; MemTotal 15992 vs 961 MiB; before 1844/1871/1896/1929/1956, after 1128/1205/1226/1227/1288"
+    },
+    {
+      "name": "bytes a template restore's sync warm reads: cold 32 MiB image, 100-page wake-up list",
+      "unit": "bytes",
+      "before": 33554432,
+      "after": 409600,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -run TestTemplateRestoreWarmReadsTheTemplatesWakeUpList ./cmd/host-agent/: with the template's list 409600 (the 100 pages); with the stop-snap name gh/main reads (memory-hot, absent in a template dir) 33554432, every data byte"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.burstRamMb.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/api/sandboxes.burstRamMb.int.test.ts (bun 1.4.2): 8 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "gh/main's api/sandboxes.ts: both collapse_spawn_tx cases fail: only the plain capture -> sandbox.create at 8192, burst_ram_mb 8192, host 8192 (want restore of the plain capture at 2048, null, 2048); no capture size -> 8192 (want 4096). Placement ranking only the burst capture: the placement case fails (the other host is picked)"
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.burstRamCopy.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/api/sandboxes.burstRamCopy.int.test.ts (bun 1.4.2): 3 pass (from-snapshot, clone, fork)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with gh/main's api/sandboxes.ts: 0 pass 3 fail: on a host with diskCloneRamV the copy's row burst_ram_mb 8192 (want null), host booked 8192 (want 2048), sandbox.clone ramMb undefined (want 2048)"
+    },
+    {
+      "id": "apps/api/src/sandboxBurstRamMb.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxBurstRamMb.test.ts ./src/sandboxBurstVcpus.test.ts ./src/api/sandboxes.pool-recheck.test.ts ./src/api/sandboxes.clone-collision.test.ts (bun 1.4.2): 26 pass (9 in sandboxBurstRamMb.test.ts)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on gh/main the file fails to load: seedBaker.ts exports no hostHasBurstCapture or hostBootsDiskCopyAtRam, and hosts.ts never drops diskCloneRamV at register"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/disk_clone_ram_test.go::TestDiskOnlyCloneBootsAtTheCommandsRAM",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=1 -run 'TestDiskOnlyCloneBootsAtTheCommandsRAM|TestRegisterAdvertisesDiskCloneRam' ./cmd/host-agent/: ok",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "restoreVM ignoring the command's ramMb: FAIL the disk booted with 1 vCPU and 16384 MiB, want 1 vCPU and 1024 MiB"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/resume_warm_template_hot_linux_test.go::TestTemplateRestoreWarmReadsTheTemplatesWakeUpList",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=1 -run 'TestTemplateRestoreWarmReadsTheTemplatesWakeUpList|TestTemplateHotListIsNotReadThroughASymlink|TestRestoreCloneWarmsTheTemplateImageBeforeTheRestore' ./cmd/host-agent/: ok",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "warmTemplateMemorySync reading the stop-snap name (gh/main's plan): FAIL read 33554432 bytes of a 32 MiB image, want exactly the list's 100 pages (409600)"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_kvm_capture_test.go::TestSnapshotTemplateLoadsKVMBeforeTheCapture",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=1 -run 'TestTemplateCaptureLoadsTheKVMModuleFirst|TestSnapshotTemplateLoadsKVMBeforeTheCapture' ./cmd/host-agent/: ok",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the call in snapshotTemplate: FAIL templateCaptureKVM (at -1) must come before prepTemplateGuest; with the step a no-op: FAIL flag on: want one sh -c step, got []"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_burst_ram.py::sandbox.burst_ram",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_ram: 15 pass (a restore of the capture at the grant bursts, its fork boots at the ask, a cold boot keeps its RAM, a fork at the burst RAM noted, not failed, before a host roll; waits for the capture's bake, the grant put back with a retried undo; Skip on production or without the operator key). Live: the pre-prod gate's heavy tier.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the new tests against gh/main's check: FAILED (failures=5, errors=1); test_a_cold_boot_that_bursts_fails models gh/main's control plane (every lone create bursts) and the check fails it: must keep the RAM it asked for"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "e3e8a7c514137d4b7752f853e9057672fd352d69",
+      "result": "pass",
+      "detail": "On this commit: tsc --noEmit exits 0; 68 related api-int files pass on Postgres 16 but delete-releases-capacity, which fails the same on gh/main here; api-unit 1034 files pass but 4 that fail on gh/main here (browser/runner images); infra/ci 141 pass; every verify/giga module OK; host-agent go vet clean, its suite passes but 2 tests that fail on gh/main here.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit; scripts/test-files.sh as tests.yml api-int/api-unit run it; cd hosts/host-agent && go vet ./... && go test -timeout 18m ./cmd/host-agent/"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Dev with this change: a granted lone default create's MemTotal and restore, a disk copy's MemTotal and boot time, and the burst capture's template-hot replay",
+      "why": "Dev's control plane and hosts run main until this merges; measured right after merge and added to the PR"
+    },
+    {
+      "what": "Prod: the snapshot bench's restore and the template restores' warm with the change",
+      "why": "needs a Production release and a host roll, the owner's"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "the release gate runs it on the release; the giga check sandbox.burst_ram is in its heavy tier"
+    }
+  ],
+  "rollback": "Revert the PR. No migration and no new flag: the grant limits.org_overrides[org].sandboxBurstRamMb stays as it is, and an agent without diskCloneRamV boots copies as before.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4636",
+    "https://github.com/kortix-ai/platinum/pull/4629",
+    "apps/api/src/api/sandboxes.ts",
+    "hosts/host-agent/cmd/host-agent/resume_warm_sync_linux.go"
+  ]
+}

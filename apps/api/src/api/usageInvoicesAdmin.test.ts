@@ -23,6 +23,8 @@ mock.module('../usageInvoices', () => ({
   },
   reportRegionUsage: async (org: string, month: number) => { state.calls.push(['report', org, month]); return { region: 'home', total_micros: 1_500_000, usage: {} }; },
   issueStatement: async (org: string, month: number) => { state.calls.push(['issue', org, month]); return state.issue; },
+  chargedMicros: async (org: string, month: number) => { state.calls.push(['charged', org, month]); return 40_500_000; },
+  chargedInFull: (charged: number, p: any) => charged >= Math.round(p.reported_usd * 1e6),
 }));
 mock.module('../stripe', () => ({ billingConfigured: () => true, getStripe: () => { throw new Error('no Stripe in this test'); } }));
 mock.module('../audit', () => ({ auditRaw: async (row: any) => { state.audits.push(row); } }));
@@ -57,8 +59,12 @@ test('only an admin credential reaches either lever', async () => {
 test('a dry run previews with THIS region read live, and touches nothing', async () => {
   const r = await post('/billing/usage-invoices', { org_id: 'org_a', month: '2026-11', dry_run: true });
   expect(r.status).toBe(200);
-  expect((await r.json() as any).dry_run).toBe(true);
-  expect(state.calls).toEqual([['preview', 'org_a', Date.UTC(2026, 10, 1), { live: true }]]);
+  const b = await r.json() as any;
+  expect(b.dry_run).toBe(true);
+  // What the ledger charged, beside the lines: a statement is raised only when it covers them.
+  expect(b.charged_usd).toBe(40.5);
+  expect(b.charged_in_full).toBe(true);
+  expect(state.calls).toEqual([['preview', 'org_a', Date.UTC(2026, 10, 1), { live: true }], ['charged', 'org_a', Date.UTC(2026, 10, 1)]]);
   expect(state.audits).toEqual([]);
 });
 

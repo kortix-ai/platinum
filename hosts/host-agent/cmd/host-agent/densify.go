@@ -82,6 +82,12 @@ const (
 	densifySrcName = ".rootfs-template.densify.src"
 	// The data root keeps at least this fraction free after the dense copy.
 	densifyMinFreeFrac = 0.20
+	// A compact copy (allocated data only, about 1.6 GiB for a node template) keeps at least this fraction free.
+	// Prod us-east OVH 2026-12-25 04:23Z: the page-cache re-bake of node22-us left the data root 83% used, the 20%
+	// floor skipped all three compactions, the new images kept 1,810 extents, and the 09:00Z burst of 50 restores
+	// queued on their extent maps: restoreClone p90 850 -> 1,576 ms (clone 2 -> 471 ms). The host cordons at 90%
+	// used (disk_pressure), so 10% still leaves the host's own floor intact.
+	densifyCompactMinFreeFrac = 0.10
 	// A compact copy may have one extent per data run, plus one per 32 MiB of
 	// data (the mean extent the dense copy's lane check allows, extent_limit in
 	// checks_browsers_dense_template.py: fragmented free space can split a run),
@@ -398,13 +404,13 @@ func densifyRootfs(templateName, path string, compactOnly bool) (bool, error) {
 	// The whole copy counts against the floor, not just the holes: clones still
 	// share the old extents, so they are not freed by the swap. A compact copy
 	// allocates only what the rootfs has allocated.
-	need := apparent
+	need, floor := apparent, densifyMinFreeFrac
 	if compact {
-		need = allocated
+		need, floor = allocated, densifyCompactMinFreeFrac
 	}
-	if float64(free)-float64(need) < densifyMinFreeFrac*float64(total) {
+	if float64(free)-float64(need) < floor*float64(total) {
 		log.Printf("[host-agent] densify %s skipped: %d MiB more would leave the data root under %.0f%% free (%d of %d MiB free)",
-			templateName, need>>20, densifyMinFreeFrac*100, free>>20, total>>20)
+			templateName, need>>20, floor*100, free>>20, total>>20)
 		return false, nil
 	}
 	// The original's times, read before the copy reads the file and may bump them.

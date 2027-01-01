@@ -640,6 +640,49 @@ dbTest('Postgres per S3 write: the files API takes the volume the S3 call read; 
   // again), CopyObject 9, DeleteObject 3, DeleteObjects 2 a key, Complete 5.
 }, 60_000);
 
+dbTest('a GET or HEAD asks for the file and its S3 record at once, and answers the record of the version it gives', async () => {
+  if (!hasGo) return;
+  const { sql } = await import('../db/client');
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3pair-${process.pid}`);
+  expect((await call(o.s3, 'PUT', `/${b}/k`, { body: 'one', headers: { 'content-type': 'image/png', 'x-amz-meta-v': '1' } })).status).toBe(200);
+  const realFetch = globalThis.fetch;
+  const opts = (sql as unknown as { options: { debug?: unknown } }).options;
+  const was = opts.debug;
+  const events: string[] = [];
+  let beforeStat: (() => Promise<unknown>) | null = null;
+  opts.debug = (_c: number, q: string) => { if (/^\s*select .* from "volume_s3_objects"/s.test(q)) events.push('record asked'); };
+  globalThis.fetch = (async (u: any, init: any) => {
+    const stat = /\/stat\?/.test(String(u?.url ?? u));
+    if (stat) { const f = beforeStat; beforeStat = null; await Bun.sleep(30); await f?.(); }
+    const r = await realFetch(u, init);
+    if (stat) events.push('stat answered');
+    return r;
+  }) as typeof fetch;
+  try {
+    for (const method of ['HEAD', 'GET']) {
+      events.length = 0;
+      const r = await call(o.s3, method, `/${b}/k`);
+      expect([r.status, r.headers.get('content-type'), r.headers.get('x-amz-meta-v')]).toEqual([200, 'image/png', '1']);
+      // Before: the record was asked for only once the stat had answered, one round trip more.
+      expect(events).toEqual(['record asked', 'stat answered']);
+    }
+    // The key is written again after its record was read and before its stat: the record is read again for the file that is there.
+    events.length = 0;
+    beforeStat = () => call(o.s3, 'PUT', `/${b}/k`, { body: 'two!', headers: { 'content-type': 'text/csv', 'x-amz-meta-v': '2' } });
+    const r = await call(o.s3, 'GET', `/${b}/k`);
+    expect([r.status, r.headers.get('content-type'), r.headers.get('x-amz-meta-v'), await r.text()]).toEqual([200, 'text/csv', '2', 'two!']);
+    // A file S3 did not write, and a key that is not there.
+    expect((await o.writeFile(b, '/k', 'three')).status).toBe(201);
+    const plain = await call(o.s3, 'GET', `/${b}/k`);
+    expect([plain.headers.get('content-type'), plain.headers.get('x-amz-meta-v'), await plain.text()]).toEqual(['application/octet-stream', null, 'three']);
+    expect((await call(o.s3, 'HEAD', `/${b}/none`)).status).toBe(404);
+  } finally {
+    globalThis.fetch = realFetch;
+    opts.debug = was;
+  }
+}, 60_000);
+
 dbTest('a DeleteObjects keeps the record of a key written again after its delete', async () => {
   if (!hasGo) return;
   const { forgetDeleted } = await import('../vol/s3Objects');

@@ -205,6 +205,10 @@ export function landingRegionFor(requested: string | null | undefined, cpRegion:
   return publicRegionForDatacenter(cpRegion) ?? cpRegion;
 }
 
+/** The API origins the live region map names outright: hostnames of ours that no other setting knows. */
+export const regionalApiOrigins = (): string[] =>
+  Object.values(getRegions()).map((d) => d.api_origin?.trim()).filter((o): o is string => !!o);
+
 export function apiOriginForRegion(publicRegion: string | null | undefined): string {
   // A single-region lane already publishes its reachable origin. Falling back
   // to Production here sends Development/Staging SDK handles (and their bearer

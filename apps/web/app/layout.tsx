@@ -18,11 +18,11 @@ export const metadata: Metadata = {
   // domain the docs use throughout.
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? SITE_ORIGIN),
   title: {
-    default: "Platinum: the sandbox cloud for AI agents",
+    default: "Platinum: the full-stack agent cloud",
     template: "%s — Platinum",
   },
   description:
-    "MicroVM sandboxes for AI agents: running in 0.6 s, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
+    "MicroVM sandboxes for AI agents: running in under a second, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
   keywords: [
     "AI agent sandbox", "code execution sandbox", "microVM sandbox", "code interpreter API",
     "AI sandbox cloud", "run AI-generated code", "agent infrastructure", "E2B alternative",
@@ -41,16 +41,16 @@ export const metadata: Metadata = {
       "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230a0a0a'/%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
   },
   openGraph: {
-    title: "Platinum: the sandbox cloud for AI agents",
+    title: "Platinum: the full-stack agent cloud",
     description:
-      "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+      "Running in under a second, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
     images: [OG_MASTER_IMAGE],
   },
   twitter: {
     card: "summary_large_image",
-    title: "Platinum: the sandbox cloud for AI agents",
-    description: "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+    title: "Platinum: the full-stack agent cloud",
+    description: "Running in under a second, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     images: [OG_MASTER_IMAGE],
   },
 };

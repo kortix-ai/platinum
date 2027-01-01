@@ -11,6 +11,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { evaluate, gather, readConfig, run } from '../scripts/alert-cron';
 
+const cfg = readConfig({ PT_ENV: 'production' }); // production evaluates the guest unreachable check
 const pg = intPg();
 let ORG = '', HOST = '', TPL = '';
 
@@ -30,7 +31,7 @@ async function box(f: Fixture): Promise<string> {
 }
 
 const unreachable = async () => {
-  const g = await gather(pg, readConfig({}));
+  const g = await gather(pg, cfg);
   expect(g.failed).not.toContain('guestUnreachable');
   return g.metrics.guestUnreachable;
 };
@@ -80,7 +81,7 @@ dbTest('a running box unreachable for over a minute pages, critical, and says to
   await box({ ready: false, misses: 3 });
   await box({ ready: false, misses: 40 }); // main2 at 17:22
   expect(await unreachable()).toBe(before + 2);
-  const a = evaluate((await gather(pg, readConfig({}))).metrics, readConfig({})).find((x) => x.key === 'guest_unreachable');
+  const a = evaluate((await gather(pg, cfg)).metrics, cfg).find((x) => x.key === 'guest_unreachable');
   expect(a?.severity).toBe('critical');
   expect(a?.count).toBe(before + 2);
   expect(a?.message).toContain('ch_fd_table');
@@ -110,7 +111,7 @@ dbTest('run delivers probe evidence only when opted in, without names or arbitra
   const sent: any[] = [];
   const deliver = async () => {
     await pg`DELETE FROM region_state WHERE key = 'alert.last_delivered'`;
-    await run(pg, readConfig({}), { post: async () => {}, raise: async (a) => { sent.push(...a); return true; } });
+    await run(pg, cfg, { post: async () => {}, raise: async (a) => { sent.push(...a); return true; } });
     const alert = sent.find((a) => a.key === 'guest_unreachable');
     sent.length = 0;
     expect(alert?.severity).toBe('critical');

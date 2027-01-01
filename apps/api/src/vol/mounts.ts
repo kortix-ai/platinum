@@ -228,6 +228,8 @@ export type PreparedMount = {
   behindHead?: boolean;
   /** The caller marked it required: false (MountSpec.required): its row and its boot entry say so. */
   optional?: boolean;
+  /** Writable, and only while the volume is shared (the create's sharedWrites). */
+  needsShared?: true;
   /**
    * A shared volume's mount (vol/sharedfs.ts): no commit, no image, no
    * device. `commit` is SHAREDFS_NO_COMMIT and the row gets no commit ids;
@@ -670,15 +672,15 @@ export const EXCLUSIVE_RELEASE_RETRY_S = 10;
 /**
  * The refusal of a mount next to an exclusive mount. A deleted sandbox's is
  * on its way out: its row ends when its host reports the close (the final
- * save landed or is kept for its host to drain), or, with that host silent,
- * 10 minutes after the delete (gc.ts reapDeletedSandboxMounts; up to an hour
- * while the delete command itself is still queued). The caller is told to
- * retry. A live sandbox's holds until it is deleted.
+ * save landed or is kept for its host to drain), answers that it holds
+ * nothing of it (rootVolume.ts endDeletedSoleMounts), or is lost
+ * (endSoleMountsOnLostHosts). The caller is told to retry. A live sandbox's
+ * holds until it is deleted.
  */
 function exclusiveHolderRefusal(vol: { name: string }, holder: LiveHolder): VolConflict {
   if (holder.sandbox_deleted) {
     return new VolConflict(409, 'volume_in_use',
-      `volume ${vol.name} is still mounted exclusively by sandbox ${holder.sandbox_id}, which was deleted; it is released once that sandbox's host has closed it (its last save lands first), or 10 minutes after the delete if the host is gone; retry shortly`,
+      `volume ${vol.name} is still mounted exclusively by sandbox ${holder.sandbox_id}, which was deleted; it is released once that sandbox's host has closed it (its last save lands first), or once that host is given up for lost; retry shortly`,
       { sandbox_id: holder.sandbox_id, holder_deleted: true, retry_after: EXCLUSIVE_RELEASE_RETRY_S });
   }
   return new VolConflict(409, 'volume_in_use',
@@ -1636,7 +1638,7 @@ export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string
     id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
     readOnly: p.readOnly, generation: 1, baseCommitId: p.sharedfs ? null : p.baseCommitId, mountedCommitId: p.sharedfs ? null : p.commit.commitId, state: 'pending',
     pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
-    ...(p.optional ? { required: false } : {}), ...share,
+    ...(p.optional ? { required: false } : {}), ...(p.needsShared ? { needsShared: true } : {}), ...share,
   };
 }
 
@@ -1715,6 +1717,21 @@ export async function assertMountedImagesCurrent(tx: Tx, refs: Array<{ commitId:
   if (q) mountedImagesCheck(refs, await tx.execute(q) as Array<{ id: string; image_sha: string }>);
 }
 
+export const notShared = (volume: string): VolConflict =>
+  new VolConflict(409, 'volume_not_shared', `volume ${volume} is not a shared volume, and this mount writes to it`, { volume });
+
+/**
+ * Refuse a needs_shared mount of a volume that was moved to block since it was
+ * prepared. The lock the row's foreign key takes anyway, taken first: a move
+ * (vol/driveToShared.ts, FOR UPDATE) is either seen here or finds the row.
+ */
+async function assertStillShared(tx: Tx, ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  const rows = await tx.execute(sql`SELECT id, fs_type FROM volumes WHERE id IN (${sql.join([...new Set(ids)].sort().map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR KEY SHARE`) as Array<{ id: string; fs_type: string }>;
+  const block = rows.find((r) => r.fs_type !== 'sharedfs');
+  if (block) throw notShared(block.id);
+}
+
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
   // Create only: called once after all INSERTs are queued, even for empty input.
@@ -1726,6 +1743,7 @@ export async function insertMountRows(
   onInserted?: () => void,
 ): Promise<MountRow[]> {
   if (!prepared.length && !held.length && !afterInsertQueued) return [];
+  await assertStillShared(tx, prepared.filter((p) => p.needsShared).map((p) => p.vol.id));
   const holds = [...held];
   const values = [];
   for (const p of prepared) {
@@ -2465,14 +2483,19 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // A detach in flight owns the row (its completion ends it): re-pointed
     // here, the detach was undone and the volume booted again.
     if (row.state === 'unmounting') continue;
+    if (row.needsShared && vinfo?.fsType !== 'sharedfs') throw notShared(row.volumeId);
     if (row.shareEffective === 'node' && vinfo?.fsType === 'sharedfs') {
       // A shared volume: always a share, from this host's client mount.
       // Placement only picks hosts that report sharedfsV for a required one
       // (mountPlacement minSharedfsV); this is the backstop for a host that
       // stopped reporting it after placement.
       if (hostSharedfsV(await hostMetadata(ex, hostId)) < 1) {
-        if (row.required === false) continue; // optional: the boot goes on without it
-        throw new VolConflict(503, 'sharedfs_unavailable', `host ${hostId} does not run the shared-volume client`, { volume: row.volumeId, retry_after: 5 });
+        if (row.required !== false) throw new VolConflict(503, 'sharedfs_unavailable', `host ${hostId} does not run the shared-volume client`, { volume: row.volumeId, retry_after: 5 });
+        // Optional: the boot goes on without it, and its row says that no host has it (driveToShared.ts deviceless).
+        repoints.push(startQuery(guardedMountUpdate(ex, row.id, [row.state as MountState], { state: 'parked', hostId: null, updatedAt: new Date() },
+          { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(() => {}));
+        repoints[repoints.length - 1]!.catch(() => {});
+        continue;
       }
       // Its state stays as it is (a parked row until the host reports it
       // mounted), but a boot on another host (a start re-placed from its
@@ -3116,6 +3139,8 @@ export async function findSandboxMount(sandboxId: string, mount: string): Promis
 
 /** The in-VM agent capability that serves vol_mount (contract section 9). */
 export const GUEST_VOL_CAP = 'vol1';
+/** This VM's image starts its program once the volumes named in PT_APP_AFTER are mounted (invm-agent volwait.go). */
+export const GUEST_AWAIT_CAP = 'vol1.await';
 
 /**
  * How long an observation that a template's guest lacks 'vol1' is believed.
@@ -3388,31 +3413,72 @@ export const HOST_LOST_ERROR = 'its host stopped answering; the mount is lost un
 export async function markHostMountsLost(hostId: string): Promise<number> {
   // One transaction: a record that fails leaves the rows as they were, and
   // the next reaper pass marks them (and records them) again.
-  const rows = await db.transaction(async (tx: any) => {
-    const got = await tx.execute(sql`
-      WITH prev AS MATERIALIZED (
-        SELECT id, state FROM volume_mounts
-         WHERE host_id = ${hostId} AND unmounted_at IS NULL
-           AND state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
-         ORDER BY id FOR NO KEY UPDATE)
-      UPDATE volume_mounts m SET state = 'lost', error = ${HOST_LOST_ERROR}, updated_at = now()
-        FROM prev WHERE m.id = prev.id
-      RETURNING m.id, m.volume_id AS "volumeId", m.sandbox_id AS "sandboxId", m.mount_path AS "mountPath", m.generation,
-                m.read_only AS "readOnly", prev.state AS "prevState", m.opened_durability AS "openedDurability",
-                m.dirty_bytes AS "dirtyBytes", m.unsaved_since AS "unsavedSince", m.last_commit_id AS "lastCommitId",
-                m.last_commit_at AS "lastCommitAt"`) as any[];
-    const lost: LostMountRow[] = got.map((r) => ({
-      ...r, generation: Number(r.generation), dirtyBytes: Number(r.dirtyBytes ?? 0), readOnly: r.readOnly === true,
-      unsavedSince: r.unsavedSince ? new Date(r.unsavedSince) : null, lastCommitAt: r.lastCommitAt ? new Date(r.lastCommitAt) : null,
-    }));
-    if (lost.some(heldUnsavedWrites)) {
-      const [h] = await tx.execute(sql`SELECT last_heartbeat FROM hosts WHERE id = ${hostId}`) as any[];
-      await recordHostLostWrites(hostId, h?.last_heartbeat ? new Date(h.last_heartbeat) : null, lost, tx);
-    }
-    return lost;
-  });
+  const rows = await db.transaction((tx: any) => takeLostHostMounts(tx, hostId,
+    sql`m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})`,
+    sql`state = 'lost', error = ${HOST_LOST_ERROR}, updated_at = now()`));
   for (const r of rows) notifyVol(mountKey(r.id));
   return rows.length;
+}
+
+/** Writes `set` on the open mounts `which` (of `m`) of a lost host, and records what their last report held unsaved. */
+async function takeLostHostMounts(tx: any, hostId: string, which: SQL, set: SQL): Promise<LostMountRow[]> {
+  const got = await tx.execute(sql`
+    WITH prev AS MATERIALIZED (
+      SELECT m.id, m.state FROM volume_mounts m
+       WHERE m.host_id = ${hostId} AND m.unmounted_at IS NULL AND ${which}
+       ORDER BY m.id FOR NO KEY UPDATE)
+    UPDATE volume_mounts m SET ${set}
+      FROM prev WHERE m.id = prev.id
+    RETURNING m.id, m.volume_id AS "volumeId", m.sandbox_id AS "sandboxId", m.mount_path AS "mountPath", m.generation,
+              m.read_only AS "readOnly", prev.state AS "prevState", m.opened_durability AS "openedDurability",
+              m.dirty_bytes AS "dirtyBytes", m.unsaved_since AS "unsavedSince", m.last_commit_id AS "lastCommitId",
+              m.last_commit_at AS "lastCommitAt"`) as any[];
+  const lost: LostMountRow[] = got.map((r) => ({
+    ...r, generation: Number(r.generation), dirtyBytes: Number(r.dirtyBytes ?? 0), readOnly: r.readOnly === true,
+    unsavedSince: r.unsavedSince ? new Date(r.unsavedSince) : null, lastCommitAt: r.lastCommitAt ? new Date(r.lastCommitAt) : null,
+  }));
+  if (lost.some(heldUnsavedWrites)) {
+    const [h] = await tx.execute(sql`SELECT last_heartbeat FROM hosts WHERE id = ${hostId}`) as any[];
+    await recordHostLostWrites(hostId, h?.last_heartbeat ? new Date(h.last_heartbeat) : null, lost, tx);
+  }
+  return lost;
+}
+
+/** The error a deleted sandbox's root disk or exclusive mount ends with when its host is lost. */
+const ENDED_ON_LOST_HOST = 'its host was lost; what it had not saved by then is gone, and the volume is at its last commit';
+
+/**
+ * Ends the root disks and exclusive mounts of deleted sandboxes whose host is
+ * lost: silent for longer than `graceMs`, the verdict that moves its sandboxes
+ * elsewhere (reconciler.ts, which asks only once it has itself heard that much
+ * silence). An unflushed one too, and one whose delete is still queued to that
+ * host: nobody waits for the machine any longer, and until the row ends the
+ * volume has no writer. Should the host come back, the save it still sends is
+ * never merged over a later writer's (commits.ts endedSoleWriter).
+ */
+export async function endSoleMountsOnLostHosts(graceMs: number, scope: SQL = sql`TRUE`): Promise<number> {
+  const lost = sql`h.state IN ('lost', 'gone') AND ${scope}
+    AND (h.last_heartbeat IS NULL OR h.last_heartbeat < now() - make_interval(secs => ${graceMs / 1000}))`;
+  const sole = sql`(m.mount_path = '/' OR m.exclusive) AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = m.sandbox_id AND s.deleted_at IS NULL)`;
+  const found = await db.execute(sql`
+    SELECT h.id FROM hosts h
+     WHERE ${lost} AND EXISTS (SELECT 1 FROM volume_mounts m WHERE m.host_id = h.id AND m.unmounted_at IS NULL AND ${sole})`) as unknown as Array<{ id: string }>;
+  let ended = 0;
+  for (const { id } of found) {
+    const rows = await db.transaction(async (tx: any) => {
+      // The verdict again, with the host's row held: a heartbeat writes that
+      // row, so one that came meanwhile is seen here, and the next one waits.
+      const [still] = await tx.execute(sql`SELECT 1 FROM hosts h WHERE h.id = ${id} AND ${lost} FOR SHARE`) as any[];
+      return still ? takeLostHostMounts(tx, id, sole, sql`state = 'unmounted', unmounted_at = now(), error = ${ENDED_ON_LOST_HOST}, updated_at = now()`) : [];
+    });
+    for (const r of rows) {
+      console.warn(`[vol] mount ${r.id} (${r.mountPath}, volume ${r.volumeId}, deleted sandbox ${r.sandboxId}) ended: host ${id} is lost`);
+      notifyVol(mountKey(r.id));
+      notifyVol(headKey(r.volumeId));
+    }
+    ended += rows.length;
+  }
+  return ended;
 }
 
 /**

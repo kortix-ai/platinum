@@ -44,7 +44,7 @@ func withRestoreSeams(t *testing.T, flag string) *restoreSeams {
 	useSystemdRunV.Store(true) // a host whose VMs get pt-vms.slice scopes
 	dataRoot = t.TempDir()
 	s := &restoreSeams{t: t}
-	prelaunchVia.admit = func(ctx context.Context, unit string, pid, cpu, ramMb int) error {
+	prelaunchVia.admit = func(ctx context.Context, unit string, pid, cpu, cpuMax, ramMb int) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.admitted = append(s.admitted, pid)

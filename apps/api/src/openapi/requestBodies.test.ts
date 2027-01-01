@@ -33,6 +33,7 @@ const snake = (k: string) => !/[A-Z]/.test(k);
 const UNPUBLISHED_CREATE: Record<string, string> = {
   worker: 'Platinum Workers cells, behind a per-org flag',
   volume_ids: 'legacy array form of volumes',
+  profile: 'agent profiles, behind flags.agent_profiles',
   root_volume: 'PTXP root disks, not a public feature',
   runtime: 'only microvm is implemented',
   wait: 'legacy spelling of ?wait_for_state=running',
@@ -49,15 +50,15 @@ test('POST /v1/sandboxes publishes every field CreateBody takes, and none it dro
   expect({ missing, ignored }).toEqual({ missing: [], ignored: [] });
 });
 
-test('PATCH /v1/volumes/{v} publishes name, sync_mode, durability and retention, none required', () => {
+test('PATCH /v1/volumes/{v} publishes name, sync_mode, durability, retention and s3_config, none required', () => {
   const volumes = src('api/volumes.ts');
   const at = volumes.indexOf(".patch('/:v',");
   expect(at, 'found the PATCH /v1/volumes/:v handler').toBeGreaterThan(-1);
   const handler = volumes.slice(at, volumes.indexOf('\n  }))', at));
-  const read = [...handler.matchAll(/body\.(\w+) === undefined/g)].map((m) => m[1]);
-  expect(read.sort()).toEqual(['durability', 'name', 'retention', 'sync_mode']);
+  const read = [...new Set([...handler.matchAll(/body\.(\w+) [!=]== undefined|body\.(s3_config)/g)].map((m) => m[1] ?? m[2]))];
+  expect(read.sort()).toEqual(['durability', 'name', 'retention', 's3_config', 'sync_mode']);
   const { fields, required } = published('PATCH /v1/volumes/{v}');
-  expect(fields).toEqual(['durability', 'name', 'retention', 'sync_mode']);
+  expect(fields).toEqual(['durability', 'name', 'retention', 's3_config', 'sync_mode']);
   expect(required).toEqual([]);
 });
 
@@ -69,7 +70,8 @@ test('POST and PUT /v1/volumes publish sync_mode (deprecated, accepted and ignor
   // Naming a mode also asks POST for a block volume.
   expect(src('vol/sharedfs.ts')).toContain('body?.sync_mode');
   expect(volumes.match(/parseRetention\(body\.retention\)/g)?.length).toBe(2);
-  expect(published('POST /v1/volumes').fields).toEqual(['name', 'region', 'retention', 'source', 'sync_mode', 'temporary', 'type']);
+  expect(published('POST /v1/volumes').fields).toEqual(['if_exists', 'name', 'region', 'retention', 'source', 'sync_mode', 'temporary', 'type']);
+  expect(volumes).toContain("early.if_exists === 'open'");
   expect(published('PUT /v1/volumes/{v}').fields).toEqual(['retention', 'sync_mode']);
 });
 

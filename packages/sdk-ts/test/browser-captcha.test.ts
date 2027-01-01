@@ -22,6 +22,12 @@ test('browsers.create sends captcha when given, and nothing when not', async () 
   expect(calls.map((c) => c.body)).toEqual([{ captcha: { solve: 'auto', max_solves: 10, max_spend_usd: 0.05 } }, {}]);
 });
 
+test('browsers.create sends mode when given', async () => {
+  const { pt, calls } = client();
+  await pt.browsers.create({ mode: 'auto' });
+  expect(calls[0].body).toEqual({ mode: 'auto' });
+});
+
 test('browsers.captcha.solve posts type and action; get reads the report', async () => {
   const { pt, calls } = client();
   const r = await pt.browsers.captcha.solve('brw_1', { type: 'recaptcha_v3', action: 'login' });

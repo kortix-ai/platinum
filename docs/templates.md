@@ -1,10 +1,10 @@
 ---
 icon: Layers
 title: Templates
-description: Build the image a sandbox boots from, from a Docker image or from steps in code.
+description: Build what a sandbox boots from, from a Docker image or from steps in code.
 ---
 
-A template is the image a sandbox boots from, with its default CPU, RAM and disk. Build one from a Docker image, or from a base image plus steps in code, then create sandboxes from it by name.
+A template is what a sandbox boots from: a root filesystem with default CPU, RAM and disk. Build one from a Docker image, or from a base image plus steps in code, then create sandboxes from it by name.
 
 Manage templates in the **Templates** tab of the [dashboard](https://www.platinum.dev/dashboard#templates). A create that names no template boots the default template, `pt-base`.
 
@@ -36,7 +36,7 @@ print(sbx.exec("python3 --version").stdout)  # Python 3.13.x
 sbx.delete()
 ```
 
-`build` waits until the template is `ready`. Every sandbox created from `py313` boots a fresh copy of it, and the template itself never changes.
+`build` waits until the build ends `ready` or `failed`. Every sandbox created from `py313` boots a fresh copy of it, and the template itself never changes.
 
 Build **from an image** when the image already holds what the sandbox needs. Build **from steps** to add packages and files on top of a base image, as a named template or inline at sandbox create.
 
@@ -78,7 +78,7 @@ A build ends `ready` or `failed`. The SDK `build` waits up to 5 minutes. A faile
 
 A sandbox can ask for other CPU, RAM and disk at create. Its tier limits still apply: see [Sandboxes](sandboxes.md).
 
-A build with a name your organization already has builds nothing. It returns that template with `existing: true`. To rebuild, delete the template first or use a new name.
+A build with a name your organization already has builds nothing. It returns that template with `existing: true`. A `failed` template with that name does not count. To rebuild, delete the template first or use a new name.
 
 ## Build a template from steps
 
@@ -112,7 +112,7 @@ curl -X POST "$PT_API_URL/v1/templates/from-spec" \
   }'
 ```
 
-A failed build does not throw. It returns `state: "failed"` with the end of its `build_logs`, so check `state`. A build with a name your organization already has returns that template and builds nothing.
+A failed build does not throw. It returns `state: "failed"` with its `build_logs`, so check `state`.
 
 ### Choose a base image
 
@@ -144,6 +144,7 @@ Every step returns the builder, so calls chain. TypeScript names are camelCase a
 | `.copy(src, dst, mode?)` | `copy` | Puts a local file in the template, at most 256 KiB |
 | `.containerRuntime()` / `.container_runtime()` | `kernel_modules` | Adds the full guest kernel module tree, so the sandbox can run dockerd or Podman |
 | `.entrypoint(cmd)` | `entrypoint` field | The command the sandbox runs at boot |
+| `.readyCmd(cmd)` / `.ready_cmd` | `ready_cmd` field | A check that runs after the entrypoint starts. The sandbox reports ready only when it exits 0. |
 
 Write files larger than 256 KiB after create with the [filesystem API](filesystem.md). A spec takes at most 500 steps and 2 MiB of steps in all.
 
@@ -197,17 +198,22 @@ The first create with a spec builds it. Later creates with the same spec boot th
 | Cache key | `base_image`, `steps`, `entrypoint` and `ready_cmd`. A change to `size_mb` or a `default_*` reuses the cached build. |
 | Cache scope | Your organization and region. Another organization builds its own copy. |
 | Failed build | The next create with the same spec builds again. |
-| Build time | At most 240 seconds. For a slower image, `build` a named template first. |
+| `size_mb` | At most 20480. |
+| Slow build | A create waits about 70 seconds for a new build. After that it returns `503 image_build_pending`, and the build keeps running. The SDKs retry, and the retry joins the same build. |
 
 ## Start sandboxes with processes running
 
 Mark a template stateful to capture it while it runs, memory included, once a condition passes. Every sandbox created from it starts from that capture, with its processes already running.
 
 ```ts
-// The TypeScript SDK has no stateful option. Use POST /v1/templates/from-image with "capture" (cURL tab).
+const tpl = await Template.fromImage("ghcr.io/acme/api:1.4.2")
+  .stateful({ http: { port: 8000, path: "/health" } })
+  .build(client, { name: "warm-api" });
 ```
 ```python
-# The Python SDK has no stateful option. Use POST /v1/templates/from-image with "capture" (cURL tab).
+tpl = (Template.from_image("ghcr.io/acme/api:1.4.2")
+       .stateful({"http": {"port": 8000, "path": "/health"}})
+       .build(client, "warm-api"))
 ```
 ```bash
 # No CLI flag for a stateful template. Use the API (cURL tab).
@@ -228,9 +234,9 @@ curl -X POST "$PT_API_URL/v1/templates/from-image" \
 
 Platinum captures a `ready` template in the background, on each host that runs it. The create response says how the sandbox started: `via: "restore"` from the capture, or `via: "cold-boot"`. A create boots cold on a host with no capture yet, and when it mounts volumes.
 
-`capture_env` sets variables while the template is captured, and every sandbox inherits them. Do not put a credential there that every sandbox should not hold.
+`capture_env` (SDK: the second argument of `stateful`) sets variables while the template is captured. Every sandbox inherits them. Do not put a credential there that every sandbox should not hold.
 
-When the condition never passes, Platinum stops after three tries. The template stays `ready` and every sandbox boots cold. Its build logs say `stateful capture unmet`.
+A stateful template needs `build`: an inline `image` cannot be captured. When the condition never passes, Platinum stops after three tries. The template stays `ready` and every sandbox boots cold. Its build logs say `stateful capture unmet`.
 
 ### Derive a warm copy
 
@@ -284,7 +290,7 @@ curl "$PT_API_URL/v1/templates/tpl_01K…" -H "Authorization: Bearer $PT_TOKEN"
 
 ### Update a template
 
-Update a template's version, default CPU, RAM and disk, or entrypoint. To change the image, build a new template.
+Update a template's version, default CPU, RAM and disk, entrypoint, or `ready_cmd`. To change the image, build a new template.
 
 ```ts
 await client.request("PATCH", "/v1/templates/tpl_01K…", { version: "1.1.0", default_ram_mb: 2048 });
@@ -345,7 +351,7 @@ Delete the sandboxes that use it first. To stop a running build, call `POST /v1/
 | `template_prepare_unavailable` | 503 | That region cannot take the image now. |
 | `image_build_failed` | 422 | A step failed. The body carries `template_id` and the last 4,000 characters of `build_logs`. Fix the step the log names. |
 | `image_build_unavailable` | 503 | The build lost its host. With `retryable: true`, the SDKs retry. |
-| | 502 | An inline build was still running after 240 seconds. `build` a named template first. |
+| `image_build_pending` | 503 | An inline build is still running. Retry the create after `retry_after` seconds. The SDKs retry for you. |
 
 ## Billing
 

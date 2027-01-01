@@ -108,6 +108,35 @@ describe('an agent started again after a switch', () => {
   });
 });
 
+describe('a page whose navigation the agent was not told about', () => {
+  /** A tab attached at about:blank; `after` runs once the agent asked for the page's document, before the answer. */
+  const attach = async (after?: (a: any) => void) => {
+    const r = make({ platform: 'linux', facts: cfBlock, frame: false });
+    const send = r.a.c.send;
+    r.a.auto = false; // the looks are the test's
+    r.a.c = { send: async (m: string) => {
+      if (m !== 'Page.getFrameTree') return send(m);
+      after?.(r.a);
+      return { frameTree: { frame: { id: 'P2', url: cfBlock.url, loaderId: 'L1' } } };
+    } };
+    r.a.onEvent({ method: 'Target.attachedToTarget', params: { sessionId: 'S2', targetInfo: { targetId: 'P2', type: 'page', url: 'about:blank' } } });
+    await Bun.sleep(5);
+    return { ...r, t: r.a.targets.get('S2') };
+  };
+  test('it committed before Page.enable took effect: the page is read, and the refused document switched', async () => {
+    const r = await attach();
+    expect([r.t.url, r.t.loaderId]).toEqual([cfBlock.url, 'L1']);
+    r.t.navAt -= 60_000;
+    await r.a.pass('S2');
+    expect(r.applied).toEqual([`windows:${ID.windows.userAgent}`]);
+  });
+  test('a navigation seen before the answer is newer: it stays', async () => {
+    const url = 'https://next.example/';
+    const r = await attach((a) => a.onEvent({ method: 'Page.frameNavigated', sessionId: 'S2', params: { frame: { id: 'P2', url, loaderId: 'L2' } } }));
+    expect([r.t.url, r.t.loaderId]).toEqual([url, 'L2']);
+  });
+});
+
 describe('DataDome\'s device check, as the rung reads it', () => {
   test('ddCheckFrame: its /interstitial/ frame on DataDome\'s host over https, or loopback under a loopback page', () => {
     expect(ddCheckFrame(`https://${DD}/interstitial/?cid=x`, 'https://www.yelp.com/')).toBe(true);

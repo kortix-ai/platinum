@@ -63,31 +63,20 @@ func TestScratchForLaunchGivesTheCHUserTheFileAndTraverse(t *testing.T) {
 	}
 }
 
-// PT_CH_UID removed (or a VFIO launch, which keeps uid 0): a capability-free
+// PT_CH_UID removed: a capability-free
 // uid 0 CH cannot open a platinum-vmm 0600 file, so it goes back to root. The
 // dir is root's already: left alone.
 func TestScratchForLaunchHandsTheFileBackToRootForAUID0CH(t *testing.T) {
 	const sbx = "sbx_SCRATCHPERM2"
-	for _, tc := range []struct {
-		name, chUID string
-		extra       []string
-	}{
-		{"no dedicated user", "", nil},
-		{"vfio launch", "platinum-vmm", []string{"--device", "path=/sys/bus/pci/devices/0000:01:00.0"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sp, args, calls := scratchLaunch(t, sbx, tc.chUID, "")
-			args = append(args, tc.extra...)
-			if err := chScratchForLaunch(sbx, args); err != nil {
-				t.Fatal(err)
-			}
-			if len(*calls) != 1 || (*calls)[0] != [3]any{sp, 0, 0} {
-				t.Fatalf("lchowns = %v, want only the file to root", *calls)
-			}
-			if got := dirPerm(t, scratchDir()); got != 0o700 {
-				t.Fatalf("scratch dir mode = %o, want 700 untouched", got)
-			}
-		})
+	sp, args, calls := scratchLaunch(t, sbx, "", "")
+	if err := chScratchForLaunch(sbx, args); err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != 1 || (*calls)[0] != [3]any{sp, 0, 0} {
+		t.Fatalf("lchowns = %v, want only the file to root", *calls)
+	}
+	if got := dirPerm(t, scratchDir()); got != 0o700 {
+		t.Fatalf("scratch dir mode = %o, want 700 untouched", got)
 	}
 }
 

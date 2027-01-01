@@ -339,6 +339,34 @@ dbTest('handoff: one at a time, shown on GET, the agent is held, and the person\
   expect(twice.body.code).toBe('no_active_handoff');
 });
 
+dbTest('handoff mode: a control link unless "drive" is asked for; the drive link is the handoff\'s own, and ends with it', async () => {
+  const claims = (url: string) => readLiveToken(new URL(url.replace(/^ws/, 'http')).searchParams.get('t')!)!;
+  const start = (body: unknown) => call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, body);
+  // Nothing asked: control, as before.
+  const plain = await start({ timeout_seconds: 60 });
+  expect(plain.status).toBe(200);
+  expect(plain.body.mode).toBe('control');
+  expect(claims(plain.body.cdp_url)).toMatchObject({ m: 'control', h: plain.body.handoff.id });
+  await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+  // A handoff's link acts: view is not one of its modes.
+  for (const mode of ['view', 'admin', null]) expect((await start({ mode })).status).toBe(400);
+  const h = await start({ mode: 'drive', timeout_seconds: 60 });
+  expect(h.status).toBe(200);
+  expect(h.body.mode).toBe('drive');
+  expect(claims(h.body.cdp_url)).toMatchObject({ m: 'drive', h: h.body.handoff.id, b: browserId, o: orgA });
+  await _test.pollOnce();
+  const up = await upgrade(h.body.cdp_url) as { link: any };
+  expect(verdict(up)).toBe('through');
+  expect(up.link).toMatchObject({ m: 'drive', h: h.body.handoff.id });
+  // Ended, it opens nothing: a drive link of a handoff lives no longer than a control one.
+  await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+  await _test.pollOnce();
+  expect(verdict(await upgrade(h.body.cdp_url))).toBe('live-handoff-ended');
+  await flushAudit();
+  const starts = await pg`SELECT metadata FROM audit_events WHERE org_id = ${orgA} AND action = 'browser.handoff' AND metadata->>'handoff_id' IN (${plain.body.handoff.id}, ${h.body.handoff.id}) ORDER BY created_at`;
+  expect(starts.map((r: any) => r.metadata.mode)).toEqual(['control', 'drive']);
+});
+
 dbTest('handoff: complete by the API with a result, and a timeout ends one by itself; each is audited', async () => {
   _test.reset();
   const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { block: 'all', timeout_seconds: 30 });

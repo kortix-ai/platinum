@@ -17,7 +17,8 @@ import { Platinum } from '@platinum-dev/sdk';
 import { buildServer, mcpFetch, ALL_PERMISSIONS, DEFAULT_PERMISSIONS, VERSION as MCP_VERSION, type Permission } from '@platinum-dev/mcp';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { GLOBAL_ARGS, handler, note } from '../util';
-import { CliError } from '../context';
+import { getToken } from '../auth';
+import { CliError, refuseOtherKey } from '../context';
 import { paint } from '../output';
 
 // The stdio server entry every agent points at. Auth is intentionally absent —
@@ -132,7 +133,8 @@ const config = defineCommand({
   run: handler(async (ctx, args) => {
     let entry: ServerEntry;
     if (args['with-token']) {
-      if (!ctx.token) {
+      refuseOtherKey(args.profile);
+      if (!getToken(ctx.profile)) {   // not ctx.token: keys that cannot be read are an error here
         throw new CliError('not authenticated — nothing to embed', 'run `pt login`, or set PLATINUM_API_KEY');
       }
       // Loud, on stderr so it never lands in the piped JSON.

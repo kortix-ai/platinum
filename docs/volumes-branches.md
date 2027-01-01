@@ -5,7 +5,7 @@ sidebarTitle: Branches
 description: Start a new volume from another volume's latest files or a saved version, without copying the data.
 ---
 
-A branch is a new volume that starts with the files of another volume. It is ready without copying the data. Try a change, run an experiment or give each agent its own copy, and the original stays as it was.
+A branch is a new volume that starts with the files of another volume. It is ready at once, because no data is copied. Try a change, run an experiment or give each agent its own copy, and the original stays as it was.
 
 The SDKs, the CLI and the API call this operation `fork`.
 
@@ -87,8 +87,16 @@ To switch to the branch instead, mount it in place of the original.
 
 Call `fork` on a branch to make a branch of it. A Drive's branches go up to 7 levels below the original. A Disk's branches have no depth limit.
 
-Read a volume to see where it came from and how deep it is:
+Read a volume to see where it came from and how deep it is.
 
+```ts
+const exp = await client.volumes.get("data-experiment");
+console.log(exp.forkedFrom); // { volume_id: "vol_…", commit_id: "…" }
+```
+```python
+exp = client.volumes.get("data-experiment")
+print(exp.data["forked_from"], exp.data.get("branch"))
+```
 ```bash
 pt api GET /v1/volumes/data-experiment
 ```

@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-exec",
+  "pr": 4738,
+  "commit": "c7adde33d2233bb51ebb51f20d99bdf86cb0584b",
+  "claim": "POST /v1/apps/:id/exec runs a command in an app's live VM; 64 MiB of output is refused with a 413 and costs the guest agent 17 MiB, not 290.",
+  "metrics": [
+    {
+      "name": "commands run in a live app through its own API route",
+      "unit": "commands",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.exec on main b95200395, where the route is a 404, and on this commit"
+    },
+    {
+      "name": "growth of the guest agent's peak memory for a command printing 64 MiB",
+      "unit": "MiB",
+      "before": 289.5,
+      "after": 17.1,
+      "n": 1,
+      "where": "local",
+      "source": "VmHWM of invm-agent in a fresh app's 512 MB VM before and after: 81280 to 377728 KiB through the sandbox exec route, which gives the guest no cap; 81536 to 99072 KiB through this route"
+    },
+    {
+      "name": "visits lost by the app while that command ran in it",
+      "unit": "visits",
+      "after": 0,
+      "n": 131,
+      "where": "local",
+      "source": "GET / to the app every 50 ms during the call"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.exec",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.exec",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main b95200395: POST /v1/apps/:id/exec answered HTTP 404, no such route"
+    },
+    {
+      "id": "verify/giga/checks_apps.py::apps.scale_to_zero",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.scale_to_zero",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "c7adde33d2233bb51ebb51f20d99bdf86cb0584b",
+      "result": "pass",
+      "detail": "Both checks passed on a local stack of this commit with a real host agent in a KVM VM. By script on real apps: stdout, stderr and exit code; cwd and env, also for a program named like a shell builtin; a timeout after 508 ms of 500 asked; a missing program; 1 MiB whole, 15 MiB cut to 1 MiB; an 80 s command in an app that sleeps after 1 minute, with 0 stops queued; 409 on a sleeping and on a stopped app.",
+      "source": "the commands in tests[], and scripted calls to three apps on the same stack"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    },
+    {
+      "what": "a guest agent from before max_output_bytes",
+      "why": "the local stack's agent is built from this commit; an older one ignores the cap and the host's 16 MiB limit alone holds"
+    }
+  ],
+  "rollback": "Revert the commit. There is no schema change and nothing else calls the route."
+}

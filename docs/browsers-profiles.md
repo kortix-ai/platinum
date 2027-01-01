@@ -25,7 +25,10 @@ Save a login by creating an empty profile, signing in through a running browser,
 4. Pick a profile, or **New profile** with a name, then click **Save**.
 
 ```ts
-// POST /v1/browsers/profiles, then POST /v1/browsers/{id}/save-profile (see the curl tab).
+const profile = await client.browsers.profiles.create("work");
+// ... sign in through the browser's CDP URL ...
+const saved = await client.browsers.saveProfile(browser.id, profile.id);
+console.log(saved.cookie_count, saved.origins); // 1 [ 'https://example.com' ]
 ```
 ```python
 profile = client.browsers.profiles.create("work")
@@ -34,8 +37,8 @@ saved = client.browsers.save_profile(browser["id"], profile["id"])
 print(saved["cookie_count"], saved["origins"])  # 1 ['https://example.com']
 ```
 ```bash
-pt api POST /v1/browsers/profiles -d '{"name": "work"}'
-pt api POST /v1/browsers/brw_01.../save-profile -d '{"profile_id": "bpf_01..."}'
+pt browser profile create work
+pt browser save-profile brw_01... bpf_01...
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
@@ -57,13 +60,13 @@ Start a signed-in browser by passing `profile_id` to `create`. The state is load
 3. Click **Create**.
 
 ```ts
-// POST /v1/browsers with "profile_id" in the body (see the curl tab).
+const signedIn = await client.browsers.create({ profile_id: profile.id });
 ```
 ```python
 signed_in = client.browsers.create(profile_id=profile["id"])
 ```
 ```bash
-pt api POST /v1/browsers -d '{"profile_id": "bpf_01..."}'
+pt browser create --browser-profile bpf_01...
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
@@ -98,11 +101,18 @@ A persist browser presents the machine the profile is [pinned to](#keep-a-profil
 
 To take a profile back from its holder, for example one lost with its region, release it. The holder keeps running and saves nothing more into the profile.
 
+```ts
+await client.browsers.profiles.releaseLease(profile.id);
+```
+```python
+client.browsers.profiles.release_lease(profile["id"])
+```
 ```bash
+pt browser profile release bpf_01...
+```
+```curl
 curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/lease" -H "Authorization: Bearer $PT_TOKEN"
 ```
-
-The SDKs call it `profiles.releaseLease` and `profiles.release_lease`, and the CLI `pt browser profile release`.
 
 A browser saves once per stop. A second `pause` or `delete` while a save runs waits for it, then stops the browser without saving again; if it is still running after 45 s, the stop goes on and `last_persist_error` says `save_in_progress`. A `pause` or `delete` gives the save 45 s, and the idle timeout and `max_duration_minutes` give it 240 s.
 
@@ -190,7 +200,10 @@ The Python SDK's [browser-use adapter](frameworks/browser-use.md) guards the sav
 Upload a `storageState` file into a profile, or download a profile's state.
 
 ```ts
-// PUT and GET /v1/browsers/profiles/{id}/state (see the curl tab).
+import { readFile } from "node:fs/promises";
+
+await client.browsers.profiles.upload(profile.id, JSON.parse(await readFile("state.json", "utf8")));
+const state = await client.browsers.profiles.download(profile.id);
 ```
 ```python
 import json
@@ -200,8 +213,8 @@ with open("state.json") as f:
 state = client.browsers.profiles.download(profile["id"])
 ```
 ```bash
-pt api PUT /v1/browsers/profiles/bpf_01.../state -d @state.json
-pt api /v1/browsers/profiles/bpf_01.../state > state.json
+pt browser profile upload bpf_01... state.json
+pt browser profile download bpf_01... state.json
 ```
 ```curl
 curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" \
@@ -225,14 +238,18 @@ Many web apps keep their login in IndexedDB or a service worker, which a storage
 Create a profile with `format: "full"`, then save a running browser into it.
 
 ```ts
-// POST /v1/browsers/profiles with "format": "full", then POST /v1/browsers/{id}/save-profile (see the curl tab).
+const profile = await client.browsers.profiles.create("work", { format: "full" });
+const saved = await client.browsers.saveProfile(browser.id, profile.id, { format: "full" });
+console.log(saved.chromium_restarted); // true
 ```
 ```python
-# POST /v1/browsers/profiles with "format": "full", then POST /v1/browsers/{id}/save-profile (see the curl tab).
+profile = client.browsers.profiles.create("work", format="full")
+saved = client.browsers.save_profile(browser["id"], profile["id"], format="full")
+print(saved["chromium_restarted"])  # True
 ```
 ```bash
-pt api POST /v1/browsers/profiles -d '{"name": "work", "format": "full"}'
-pt api POST /v1/browsers/brw_01.../save-profile -d '{"profile_id": "bpf_01...", "format": "full"}'
+pt browser profile create work --full
+pt browser save-profile brw_01... bpf_01... --full
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
@@ -254,14 +271,16 @@ Reads of a full profile show `format: "full"` and its current version in `archiv
 Each full save or upload adds a version. A profile keeps its last 3 versions, the current one included. Make any kept version current again.
 
 ```ts
-// GET /v1/browsers/profiles/{id}/versions and POST /v1/browsers/profiles/{id}/rollback (see the curl tab).
+const { versions } = await client.browsers.profiles.versions(profile.id);
+await client.browsers.profiles.rollback(profile.id, 2);
 ```
 ```python
-# GET /v1/browsers/profiles/{id}/versions and POST /v1/browsers/profiles/{id}/rollback (see the curl tab).
+versions = client.browsers.profiles.versions(profile["id"])["versions"]
+client.browsers.profiles.rollback(profile["id"], 2)
 ```
 ```bash
-pt api /v1/browsers/profiles/bpf_01.../versions
-pt api POST /v1/browsers/profiles/bpf_01.../rollback -d '{"version": 2}'
+pt browser profile versions bpf_01...
+pt browser profile rollback bpf_01... 2
 ```
 ```curl
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/versions" -H "Authorization: Bearer $PT_TOKEN"
@@ -276,13 +295,20 @@ Two browsers can save into one profile at the same time. Each save becomes its o
 A full profile's archive is a tar of a Chromium user-data-dir, compressed with zstd. An upload adds a version.
 
 ```ts
-// PUT and GET /v1/browsers/profiles/{id}/archive (see the curl tab).
+import { readFile, writeFile } from "node:fs/promises";
+
+await client.browsers.profiles.uploadArchive(profile.id, await readFile("profile.tar.zst"));
+await writeFile("copy.tar.zst", await client.browsers.profiles.downloadArchive(profile.id));
 ```
 ```python
-# PUT and GET /v1/browsers/profiles/{id}/archive (see the curl tab).
+with open("profile.tar.zst", "rb") as f:
+    client.browsers.profiles.upload_archive(profile["id"], f.read())
+with open("copy.tar.zst", "wb") as f:
+    f.write(client.browsers.profiles.download_archive(profile["id"]))
 ```
 ```bash
-# PUT and GET /v1/browsers/profiles/{id}/archive (see the curl tab).
+pt browser profile upload bpf_01... profile.tar.zst --archive
+pt browser profile download bpf_01... copy.tar.zst --archive
 ```
 ```curl
 curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/archive" -H "Authorization: Bearer $PT_TOKEN" \
@@ -313,15 +339,16 @@ Downloading an archive needs `browsers:write`. No key can download a sealed full
 List your profiles, or delete one.
 
 ```ts
-// GET /v1/browsers/profiles and DELETE /v1/browsers/profiles/{id} (see the curl tab).
+const { rows } = await client.browsers.profiles.list();
+await client.browsers.profiles.delete(profile.id); // { id: "bpf_01…", deleted: true }
 ```
 ```python
 rows = client.browsers.profiles.list()["rows"]
 client.browsers.profiles.delete(profile["id"])  # {'id': 'bpf_01…', 'deleted': True}
 ```
 ```bash
-pt api /v1/browsers/profiles
-pt api DELETE /v1/browsers/profiles/bpf_01...
+pt browser profile list
+pt browser profile rm bpf_01...
 ```
 ```curl
 curl "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN"
@@ -471,6 +498,9 @@ browser = client.browsers.create(credentials=["shop"])
 r = client.browsers.login(browser["id"], "shop")
 print(r["status"])  # logged_in
 ```
+```bash
+# The CLI has no saved-login commands, and a password never belongs in a command argument. Use an SDK.
+```
 ```curl
 curl -X POST "$PT_API_URL/v1/browsers/credentials" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
@@ -541,6 +571,20 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 - A `browsers:read` key sees profile metadata only. Reading the state needs `browsers:write`.
 - No key can download a [sealed profile](#seal-a-profile).
 - Keep downloaded state files out of source control.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Saved state | 4 MiB of JSON |
+| Sites with `localStorage` in a saved state | 400 |
+| Full profile archive | 256 MiB compressed, 1 GiB unpacked, 200,000 files |
+| Full profile upload through `api.platinum.dev` | 100 MiB |
+| Full profile versions kept | 3, the current one included |
+| Full profile uploads and saves at once | 2 per organization on each API node |
+| `require_origins` | 1 to 20 origins |
+| `external_id` | 1 to 128 characters |
+| Logins with one saved login | 1 at a time, 10 in 10 minutes |
 
 ## Errors
 

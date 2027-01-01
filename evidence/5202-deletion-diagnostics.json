@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "deletion-diagnostics",
+  "pr": 5202,
+  "commit": "34554354dc7de99709818f99b2ab89c9d6b90107",
+  "claim": "Admin diagnostics classify 6 deletion statement categories without returning raw ledger evidence, capped at 1000 rows.",
+  "metrics": [
+    {
+      "name": "classified categories in synthetic PostgreSQL fixture",
+      "unit": "categories",
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "DIAGNOSTICS_TEST_DATABASE_URL set to local platinum_test; bun 1.4.2 test src/api/adminDeletionDiagnostics.int.test.ts"
+    },
+    {
+      "name": "bounded sample rows",
+      "unit": "rows",
+      "after": 1000,
+      "n": 1001,
+      "where": "local",
+      "source": "same integration test inserts 1001 newer ledger rows and asserts count 1000"
+    },
+    {
+      "name": "authorized diagnostic HTTP response status with flag disabled then enabled",
+      "unit": "HTTP status",
+      "before": 404,
+      "after": 200,
+      "n": 2,
+      "where": "local",
+      "source": "Real server.ts local caller proof at localhost:3184; diagnostics3.mp4 demonstrates enabled 200 and disabled 404; flag restored enabled locally."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/adminDeletionDiagnostics.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DIAGNOSTICS_TEST_DATABASE_URL=local-platinum_test bun test src/api/adminDeletionDiagnostics.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Replacing the failed-start TTL category with unattributed fails the six-category assertion: 0 pass, 1 fail. Restoring the implementation passes 1 test."
+    },
+    {
+      "id": "verify/giga/checks_deletion_diagnostics.py::admin.deletion_diagnostics",
+      "kind": "giga",
+      "command": "Python Ctx(Target(local API, operator key file)); deletion_diagnostics(ctx)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "34554354dc7de99709818f99b2ab89c9d6b90107",
+      "result": "pass",
+      "detail": "Real local server.ts boundary returned anonymous 401, org 403, admin 200 with four sanitized aggregate rows, invalid 169-hour window 400; flag off 404. Registered dynamic check passed.",
+      "source": "Local API port 3184; output/pr/diagnostics3.mp4 and output/pr/callers.png"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev and preprod-gate",
+      "why": "Unmerged code exercised on local API with migrated disposable PostgreSQL; no remote deployment performed."
+    },
+    {
+      "what": "prior alert cause",
+      "why": "Historical evidence inaccessible; this adds future diagnostics only."
+    }
+  ],
+  "rollback": "Disable flags.deletion_diagnostics via PUT /internal/admin/config/flags.deletion_diagnostics with value false; revert code and drop only sbx_del_recorded_idx if rolling back the additive index."
+}

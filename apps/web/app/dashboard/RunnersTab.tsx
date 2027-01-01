@@ -1466,6 +1466,10 @@ function LabelsPage({ api, ui }) {
 
 // ── repositories ───────────────────────────────────────────────────────────
 
+/** What a sync says of the installations it left as they were: how many, and each reason once. */
+export const notSynced = (errors) =>
+  `${errors.length} ${errors.length === 1 ? 'installation' : 'installations'} not synced: ${[...new Set(errors.map((e) => e.error))].join('; ')}`;
+
 function ReposPage({ api, ui, canManage, linked }) {
   const [tick, setTick] = useState(0);
   const [q, setQ] = useState('');
@@ -1476,7 +1480,7 @@ function ReposPage({ api, ui, canManage, linked }) {
   if (repos.err) return h(Failed, { err: repos.err });
   const connect = () => { setBusy('connect'); api.post('/v1/runners/installations/start').then((r) => { window.location.href = r.url; }).catch(() => setBusy('')); };
   const sync = () => { setBusy('sync'); api.post('/v1/runners/repos/sync').then((r) => {
-    if (r.errors?.length) ui.toast.error(`GitHub did not answer for ${r.errors.length} installation(s)`);
+    if (r.errors?.length) ui.toast.error(notSynced(r.errors));
     setTick((x) => x + 1);
   }).catch(() => {}).finally(() => setBusy('')); };
   const patch = (r, body) => { setBusy(r.full_name); api.patch(`/v1/runners/repos/${r.full_name}`, body).then(() => setTick((x) => x + 1)).catch(() => {}).finally(() => setBusy('')); };

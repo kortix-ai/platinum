@@ -1,5 +1,109 @@
 # @platinum-dev/sdk changelog
 
+## Unreleased
+
+### Added
+- `health_cmd` on `apps.create` and `apps.update`: a command that says whether the app is well, in place of its health path. With
+  neither (`health_path: null`) it is well while its program runs. `port` is optional with `access_mode: 'none'`.
+- `access_mode: 'none'` on `apps.create` and `apps.update`: the app has no address, for a worker, a bot or a database. Its `url`
+  is then an empty string.
+- `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.
+  The default stays `control`.
+- `apps.logs` answers `truncated`: the app printed more than the lines returned.
+- `apps.logsSearch` and `apps.logsSummary`: find and count an app's saved lines, also of VMs that are gone. `apps.requests`:
+  its visits, how they were answered and how long they waited. `apps.traces` and `apps.trace`: the requests it sent traces of,
+  and one step by step. `apps.telemetry`: how long that is kept and how much of the day's room is used.
+- `vm` on `apps.logs` and `apps.exec`: which of the app's VMs. Both answers say the VM they are of, and how many more there are.
+- `apps.previews`: list the pull requests that have a preview of an app or wait for one (`list`), and deploy one by its
+  number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
+- `apps.alerts`: what an app's owner is alerted about and what set an alert off (`list`), change one (`set`), and put one
+  back to its default (`reset`).
+- `apps.domains.update(id, domainId, { redirect_to })` sends visitors of one hostname of an app to another, `null` ends it;
+  `apps.domains.list` shows it.
+- `apps.logTargets`: send the log lines of your apps, or of one, to a service of yours (`create`, `update`, `delete`), see how that
+  goes (`list`), and send one line now (`test`). The address and the headers can hold a token, so no answer has them.
+- `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
+  command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
+- `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.
+- `size` in an app's answer: the CPU, memory and disk each of its VMs gets, also where its owner set none.
+- `apps.get` types `vms`, the VMs that serve an app. Each says why it is unhealthy (`detail`).
+- `watch_paths` on `apps.create` and `apps.update`: the folders and files that a push has to change to be deployed. `apps.get`
+  shows them, and in `skipped_push` the last push that was left out.
+- `apps.deployHook`: make the secret address that deploys an app (`create`, which shows its key this once), and remove it
+  (`remove`). `apps.get` says when it was made.
+- `apps.create` needs no `port` for an app from a git repository: it takes the one its Dockerfile exposes, else 3000.
+- `ports` on `apps.create` and `apps.update`: a port beside the main one, by name (`{ admin: 9000 }`). The app answers on it at
+  an address of its own, which `apps.get` shows in `port_urls`. `null` takes it off. An API that cannot set it yet refuses it with a 400.
+- `username` and `token` on an `image` source of `apps.create`, `apps.update` and `apps.deploy`: the login of a registry that
+  asks for one. It is kept while the image stays in its repository, and `token: null` removes it: on `apps.update` also without
+  an `image`, which keeps the one the app has and deploys nothing. `apps.get` shows `username`
+  and `has_token`, never the token.
+
+### Fixed
+- `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
+- `apps.metrics` refuses an empty `vm`. It was dropped, and the answer was of all the app's VMs.
+- `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at
+  once. It used to reconnect five times and then say that the stream kept dropping. Other 5xx answers are still retried.
+
+## 0.14.0
+
+### Added
+- `client.apps`: create, list, edit, deploy, roll back, stop, start, restart and delete apps (`/v1/apps`), run a command
+  in one (`exec`), read their releases, build logs (`deploymentLogs`, by cursor), runtime logs and metrics, cancel a
+  release, list the organization's latest releases (`listDeployments`), and manage saved git credentials
+  (`apps.connections`, `githubInstall`). An app can sleep when idle (`sleep_after_minutes`) and ask for a password or
+  token (`access_mode`, `access_secret`).
+  `waitForLive` on create, update, deploy and rollback answers once the queued release has ended
+  (`?wait_for_state=live`); one that does not go live (failed, cancelled, superseded, or still under way when the API
+  stopped waiting) throws `AppDeploymentNotLiveError` (`release_not_live`).
+  An environment value may be a bare string or `{ value, secret }`; an edit also takes `{ keep: true }` and `null`
+  (remove), and with `env_mode: 'merge'` changes only the keys it names. Every id is checked before the request is sent,
+  as are the env maps (plain objects only: a `Map` would arrive as `{}`, which removes every plain variable). An edit
+  that names nothing is refused. A change is sent once and never resent on its own, and no Apps request follows a
+  redirect.
+- Apps can mount shared volumes (`volumes`), run a command before each release serves (`release_cmd`; an answer that ended
+  one says `release_cmd_may_have_run`) and serve hostnames of your own (`apps.domains`).
+- `RequestOptions.redirect`: Fetch's redirect mode for one request.
+
+## 0.13.7
+
+### Changed
+- A sandbox create from an `image` object that names no region and no template (and nothing else that places it:
+  no volume, pool, runtime, Idempotency-Key…) is now a learned create of its own, and it reads `image_create_region`
+  from the `GET /v1/me` read the client already makes for template creates (one per token every 10 minutes; the first
+  image create waits for it, as a template create does). The API names that field only while it moves such creates
+  to the region of the organization's default template (`flags.image_creates_follow_placement`, per organization);
+  the client then sends the create itself straight to that region's API host, naming the region, instead of through
+  `https://api.platinum.dev` (its exec and delete already followed the sandbox's `api_url`). On Prod from a US-East
+  client, create plus first exec took 539 ms with the image sandbox in eu-west, 476 ms when the API forwarded it to
+  us-east, and 258 ms when sent straight to us-east (5 rounds each, 2026-12-15). Without the field (the flag off, or
+  an API before it) the first image create goes to the default host as before; when its answer shows it landed in
+  another region, later ones go there directly. A region learned this way steers for 10 minutes (1 minute for a
+  session token), so turning the flag off reaches a client within that time. Off with `PLATINUM_REGIONAL_CREATES=0`,
+  `PLATINUM_REGIONAL_ROUTING=0`, `regionalRouting: false`, another `apiUrl`, or a create that names its region.
+
+## 0.13.6
+
+### Changed
+- In Node.js 20.16+ / 22.3+, every call of the process goes through one connection pool whose new connections share
+  one DNS lookup per host name (kept 30 s), and each call waits one event-loop turn first, so a call made as another
+  call's answer arrives goes out on the connection that answer freed. Before, Node's fetch resolved the host name once
+  per new connection, through getaddrinfo on libuv's 4-thread pool: a fresh process creating 100 sandboxes at once
+  made 102-104 lookups of the same name. On Prod from a US-East client whose resolver keeps no cache, the creates
+  reached the API 127-200 ms (p50) after they were released; with this change it is 82-86 ms, with 2 lookups
+  (3 runs each, 2026-12-15). A sandbox's first exec after its create also opened a second connection: undici frees a
+  connection one event-loop turn after its answer. Through `https://api.platinum.dev`, whose CDN path to the API is
+  cold on about half of new connections (390-455 ms to the first byte, against 99-127 ms on a kept one), that first
+  exec took 163-415 ms. With this change it is 145-153 ms, on the create's connection.
+  - Only where Node's fetch uses undici's default dispatcher: an `Agent` with no options, or undici 8's wrapper of
+    one. A proxy, an Agent with options or its own factory, one composed with interceptors, and a dispatcher
+    installed later are left alone, as are Bun, Deno and a client given `fetch`.
+  - `PLATINUM_HTTP_POOL=0` turns it off.
+
+### Fixed
+- `browsers.create({ mode: 'auto' })` sends `mode`. Before, the option was typed but never put in the request body,
+  so auto mode stayed off from TypeScript.
+
 ## 0.13.5
 
 ### Changed

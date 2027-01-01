@@ -13,7 +13,7 @@ import { dbTest, intPg, DB_READY } from '../src/test/integration';
 import { cleanupOrg, makeOrg } from '../src/test/factories';
 import { evaluate, gather, readConfig, type Metrics } from './alert-cron';
 
-const cfg = readConfig({});
+const cfg = readConfig({ PT_ENV: 'production' }); // production evaluates the webhook silence check
 const SRC = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
 
 /** The check `key`'s SQL from alert-cron.ts, its ${cfg.x} bound to the defaults. */

@@ -1,0 +1,178 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sdk-inspect-smolagents-deepagents-cli",
+  "pr": 4849,
+  "commit": "c8e127c72c80a371817ff863eab4ed1e1629f87a",
+  "claim": "Inspect AI, smolagents and the Deep Agents CLI run their tools on Platinum: Inspect's self-check passes 97 of 100 checks on Dev, 0 before.",
+  "metrics": [
+    {
+      "name": "Inspect provider self-check checks passing on Dev (inspect-ai 0.3.298, root and non-root configs)",
+      "unit": "checks",
+      "before": 0,
+      "after": 97,
+      "n": 100,
+      "where": "dev",
+      "source": "PT_E2E=1 PT_API_URL=https://api-dev.platinum.dev PT_TOKEN_FILE=~/.config/pt-climb/dev.key pytest tests/live/test_inspect_ai_self_check.py on a666ee90f (inspect_ai.py unchanged at the measured commit): 98 passed, 1 skipped, 2 xfailed; root 47 passed + 2 xfail (root writes read-only files) + 1 skip (root reads unreadable files), as Inspect marks docker-root; nonroot 50 of 50. Before: with platinum-sdk 0.11.1, registry_find_sandboxenv('platinum') raises \"SandboxEnvironment type 'platinum' not recognized\""
+    },
+    {
+      "name": "real-model Inspect eval samples scored correct with sandbox=platinum (entry point, AI Gateway model)",
+      "unit": "samples",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "PTXP box, scratch /home/dev/.local/state/geo-tools/sdk-int-work/scripts/run_eval.py on a666ee90f (platinum not imported by the script): accuracy 1.000; bash tool output 'Linux', 'ID=debian', 'platinum-42' (the sample file); sandbox events write_file 1, exec 4; log inspect_eval/logs/*platinum-hello*.eval"
+    },
+    {
+      "name": "Inspect tool calls through its tools server (text_editor, bash_session) succeeding in Platinum",
+      "unit": "tool calls",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "dev",
+      "source": "scripts/run_eval_tools.py (mockllm with use_tools(text_editor(), bash_session()), sandbox='platinum') on a666ee90f: 'File created successfully at: /root/hello.py', the file viewed, bash_session 'root@aec-sandbox:/# from text_editor'; on 7f4a7d200, before commands ran in a session of their own, bash_session failed with RuntimeError KeyError('BashSession') because Platinum stops a call's process group when it returns and the tools server died with it"
+    },
+    {
+      "name": "Deep Agents CLI (deepagents-code 0.2.30) sandbox providers listing platinum",
+      "unit": "providers",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "dcode -n x --sandbox nope: with platinum-sdk 0.11.1 'Available providers: agentcore, daytona, langsmith, modal, openshell, runloop, vercel.'; with this branch '... openshell, platinum, runloop, vercel.'"
+    },
+    {
+      "name": "headless dcode --sandbox platinum runs whose execute tool ran in a Platinum sandbox",
+      "unit": "runs",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "PTXP box, scratch /home/dev/.local/state/geo-tools/sdk-int-work/scripts/dcode_run.sh on a666ee90f: 'Platinum sandbox ready: sbx_01MAGBQAW64M2RBSE16WYTQFG1', execute output 'ID=debian', '/workspace', 'Linux', 'Task completed', sandbox terminated; before (0.11.1): 'Unknown sandbox provider platinum'"
+    },
+    {
+      "name": "smolagents CodeAgent runs whose code ran in Platinum through executor=PlatinumExecutor()",
+      "unit": "runs",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "dev",
+      "source": "PTXP box, scratch /home/dev/.local/state/geo-tools/sdk-int-work/scripts/smol_live.py on a666ee90f: scripted model answered 'ID=debian ...' (the local machine is ubuntu); scripts/smol_offline.py on c8e127c72: real model (deepseek-v4.1-flash) answered 6765 for F20 in 2 steps; sandboxes deleted. Before (0.11.1): No module named 'platinum.smolagents'; executor_type='platinum' raises Unsupported executor type"
+    },
+    {
+      "name": "compat giga checks passing on Dev (inspect_ai_sandbox, smolagents_executor, deepagents_cli_provider)",
+      "unit": "checks",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "dev",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json (dev, key_file) GIGA_INSPECT_PY, GIGA_SMOLAGENTS_PY, GIGA_DEEPAGENTS_PY set to venvs built from the committed requirements-*.txt with --require-hashes python3 -I giga.py run --target dev --match compat.inspect_ai_sandbox,compat.smolagents_executor,compat.deepagents_cli_provider: run 20261223T023529-aef495 on c8e127c72: 3 pass, 0 fail (inspect_exec 217 ms, smolagents_step 102 ms, deepagents_cli_execute 67 ms); without the change run 20261223T020008-9af33a: 0 pass, 3 fail at import"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_compat_inspect_ai.py::compat.inspect_ai_sandbox",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_INSPECT_PY=/opt/giga-sdk/inspect-ai/bin/python GIGA_TARGETS=targets.json (dev, key_file) python3 -I giga.py run --target dev --check compat.inspect_ai_sandbox (the venv built from the committed requirements file with --require-hashes)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T020008-9af33a with platinum/inspect_ai.py removed: FAIL, Inspect flow exit 1 at 'from platinum.inspect_ai import ...'"
+    },
+    {
+      "id": "verify/giga/checks_compat_smolagents.py::compat.smolagents_executor",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_SMOLAGENTS_PY=/opt/giga-sdk/smolagents/bin/python GIGA_TARGETS=targets.json (dev, key_file) python3 -I giga.py run --target dev --check compat.smolagents_executor (the venv built from the committed requirements file with --require-hashes)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T020008-9af33a with platinum/smolagents.py removed: FAIL, smolagents flow exit 1 at 'from platinum.smolagents import PlatinumExecutor'"
+    },
+    {
+      "id": "verify/giga/checks_compat_deepagents.py::compat.deepagents_cli_provider",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_DEEPAGENTS_PY=/opt/giga-sdk/deepagents/bin/python GIGA_TARGETS=targets.json (dev, key_file) python3 -I giga.py run --target dev --check compat.deepagents_cli_provider (the venv built from the committed requirements file with --require-hashes)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T020008-9af33a with gh/main's platinum/deepagents.py: FAIL, CLI provider flow exit 1 at 'from platinum.deepagents import CLI_WORKDIR, PlatinumSandboxProvider'"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_inspect_ai.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_inspect_ai.py tests/test_smolagents.py tests/test_deepagents.py (Python 3.12, inspect-ai 0.3.298, smolagents 1.26.1, deepagents 0.7.56): 61 passed, 1 skipped; the full package suite with every CI extra: 660 passed, 109 skipped (the live suites)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "same command, PYTHONPATH tree with the two modules removed and gh/main's deepagents.py: 2 errors during collection (test_inspect_ai, test_smolagents); test_deepagents.py alone 4 failed (the CLI provider tests), 30 passed"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_inspect_ai.py::test_a_background_server_outlives_its_command_and_a_timeout_stops_the_group",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q 'tests/test_inspect_ai.py::test_a_background_server_outlives_its_command_and_a_timeout_stops_the_group' (the fake guest stops the call's process group on return, as Platinum does): 1 passed",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the command not run in a session of its own (setsid path None, scripts/no_setsid.py): 1 failed, the background 'sleep 31.731' was gone when the call returned (AssertionError at alive)"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_deepagents.py::test_dcode_registry_lists_and_builds_the_provider",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python3.14 -m pytest -q tests/test_deepagents.py -k 'cli_provider or dcode' with deepagents-code 0.2.30 installed: 5 passed (the CLI's own SandboxRegistry finds, builds and describes the provider)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-py/tests/live/test_inspect_ai_self_check.py",
+      "kind": "e2e",
+      "command": "PT_E2E=1 PT_API_URL=https://api-dev.platinum.dev PT_TOKEN_FILE=~/.config/pt-climb/dev.key pytest tests/live/test_inspect_ai_self_check.py tests/live/test_smolagents_live.py tests/live/test_deepagents_cli_provider.py: 98 passed, 1 skipped, 2 xfailed; 3 passed; and under Python 3.14 with deepagents-code 2 passed (the CLI's create_sandbox)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_compat_inspect_ai.py",
+      "kind": "unit",
+      "command": "python3 -m pytest -q verify/giga (1886 passed), including test_compat_inspect_ai.py, test_compat_smolagents.py and test_compat_deepagents.py (23 passed)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "a666ee90fede",
+      "result": "pass",
+      "detail": "Self-check 98 passed, 1 skipped, 2 xfailed; a real-model Inspect eval scored 1.000; text_editor and bash_session ran via Inspect's tools server; a compose eval (python:3.12-slim, network_mode none) had no route out; dcode --sandbox platinum ran execute in Platinum; a real-model CodeAgent answered 6765; 0 sandboxes left on Dev.",
+      "source": "/home/dev/.local/state/geo-tools/sdk-int-work: selfcheck-final2.txt, eval-final2.log, tools-final2.log, dcode-final2.log, smol-final2.log, smol-offline.log, scripts/leaks.py"
+    },
+    {
+      "kind": "giga",
+      "commit": "c8e127c72c80a371817ff863eab4ed1e1629f87a",
+      "result": "pass",
+      "detail": "compat.inspect_ai_sandbox, compat.smolagents_executor, compat.deepagents_cli_provider on target dev: run 20261223T023529-aef495 on c8e127c72: 3 pass, 0 fail (inspect_exec 217 ms, smolagents_step 102 ms, deepagents_cli_execute 67 ms)",
+      "source": "verify/giga/giga.py run --target dev, venvs from the committed requirements-*.txt with --require-hashes"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the Deep Agents CLI binary itself on the lane",
+      "why": "deepagents-code 0.2.30 requires Python 3.14 and the lane's giga venvs are 3.12; compat.deepagents_cli_provider drives the provider the CLI loads, and the CLI was run by hand on Dev (metric above)"
+    },
+    {
+      "what": "the released package",
+      "why": "not published to PyPI in this PR: the entry points exist for users once the next platinum-sdk release ships"
+    },
+    {
+      "what": "a live build of an uncached inline image (a translated Dockerfile's steps, PlatinumExecutor(image=...))",
+      "why": "the test key's Dev org is at its template quota (40/40), where an inline-image create answers a bare 502 (fix in #3783); its templates are not this change's to delete. A cached image booted live from a compose file, and the translation is unit tested."
+    },
+    {
+      "what": "a default ttl_seconds for Inspect sandboxes",
+      "why": "left unset on purpose: a hard lifetime deletes a long sample's sandbox under it; leaks are caught by sample and task cleanup, the run-tag sweep, and inspect sandbox cleanup platinum"
+    }
+  ],
+  "rollback": "Revert this PR. The change is client-side only: no API, flag or migration; nothing is enabled until a user installs the new extras or the next SDK release.",
+  "links": [
+    "https://github.com/huggingface/smolagents/issues/2722",
+    "packages/sdk-py/platinum/inspect_ai.py",
+    "packages/sdk-py/platinum/smolagents.py",
+    "packages/sdk-py/platinum/deepagents.py",
+    "docs/frameworks/inspect-ai.md",
+    "docs/frameworks/smolagents.md"
+  ]
+}

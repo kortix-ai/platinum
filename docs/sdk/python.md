@@ -22,6 +22,8 @@ Optional extras run other frameworks' agent tools in a sandbox:
 | LangChain Deep Agents | `pip install 'platinum-sdk[deepagents]'` | [LangChain Deep Agents](../frameworks/deepagents.md) |
 | Pydantic AI | `pip install 'platinum-sdk[pydantic-ai]'` | [Pydantic AI](../frameworks/pydantic-ai.md) |
 | Google ADK | `pip install 'platinum-sdk[adk]'` | [Google ADK](../frameworks/adk.md) |
+| Inspect AI | `pip install 'platinum-sdk[inspect-ai]'` | [Inspect AI](../frameworks/inspect-ai.md) |
+| smolagents | `pip install 'platinum-sdk[smolagents]'` | [smolagents](../frameworks/smolagents.md) |
 
 ## Create a client
 
@@ -318,7 +320,7 @@ client.browsers.delete(browser["id"])
 | `resume(browser_id)` | The browser with a fresh `cdp_url` |
 | `cdp_url(browser_id, ttl_seconds=None, rotate=None)` | `{cdp_url, expires_at}`. `rotate` stops every earlier URL and live link |
 | `live_url(browser_id, mode=None, ttl_seconds=None, allowed_origins=None, allow_subdomains=None)` / `revoke_live_url(browser_id, link_id)` | A [live link](../browsers-manage.md#share-a-live-view) `{id, url, cdp_url, expires_at}`, [limited to origins](../browsers-manage.md#limit-a-link-to-origins) with `allowed_origins` / `{id, revoked: True}` |
-| `handoff.start(browser_id, instructions=None, timeout_seconds=None, block=None)` / `handoff.get(browser_id)` / `handoff.complete(browser_id, result=None, note=None)` | A control link with its `handoff` / `{handoff}`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
+| `handoff.start(browser_id, instructions=None, timeout_seconds=None, block=None, mode=None)` / `handoff.get(browser_id)` / `handoff.complete(browser_id, result=None, note=None)` | A live link with its `handoff` / `{handoff}`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
 | `recordings.list(browser_id, limit=None, before=None)` / `recordings.get(browser_id, recording_id)` / `recordings.delete(browser_id, recording_id)` | `{rows, has_more}`, newest first / the recording with its MP4 `url` / `{id, deleted}`. See [Record sessions](../browsers-recordings.md) |
 | `delete(browser_id)` | `{id, status: "deleted"}`. The profile goes too |
 | `save_profile(browser_id, profile_id, require_origins=None, min_cookies=None)` | The saved profile. It holds the browser's cookies and localStorage. `require_origins` [guards the save](../browsers-profiles.md#guard-a-save): `ConflictError` `profile_save_refused` when the browser holds too few cookies for them |

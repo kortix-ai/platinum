@@ -13,7 +13,7 @@ const GROUP_TITLES: Record<string, string> = {
   browsers: 'Browsers',
   templates: 'Templates',
   runners: 'Runners',
-  inference: 'Inference',
+  inference: 'AI Gateway',
   secrets: 'Secrets',
   webhooks: 'Webhooks',
   billing: 'Billing',

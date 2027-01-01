@@ -38,12 +38,13 @@ import { reapRecipeBundles, volBundleReapIO } from './bundles';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, parkArchivedSandboxMounts, subimageDerives, syncSubimageServed } from './mounts';
+import type { AskHost } from './rootVolume';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type BrokenRoot, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { platformSweepIO } from './platformSweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, verifyHeldMeta, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
-import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
+import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck, settledUploads } from './fastack';
 import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
@@ -140,11 +141,14 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 // on a request connection at 11:05. On the sweep client only the sweep waits (see
 // sweepDb).
 
+/** What one-writer mounts left is pinned this long after each ended (pinnedCommitIds), and for this many of a volume's at most. */
+export const LEFT_PIN_DAYS = 7, LEFT_PINS = 20;
+
 export async function pinnedCommitIds(volumeId: string, opts: { subimages?: boolean; ex?: typeof db } = {}): Promise<Set<string>> {
   const ex = opts.ex ?? db;
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
-  const [tags, mounts, jobs, subs, intents] = await Promise.all([
+  const [tags, mounts, left, jobs, subs, intents] = await Promise.all([
     ex.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
     // Every row not ended, whatever its state: a mount marked lost with its
     // host (markHostMountsLost) is not ended, and the host may come back with
@@ -162,6 +166,13 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
         OR ${volumeMounts.state} NOT IN ('unmounted','lost','failed')
         OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days')
         OR (${volumeMounts.lastCommitAt} > ${volumeMounts.unmountedAt} AND ${volumeMounts.lastCommitAt} > now() - interval '14 days'))`)),
+    // The save an ended one-writer mount left the volume at: the way back from
+    // what the next writer makes of it. That one can save every few seconds, so
+    // within the hour the save is neither among the newest nor the newest of its
+    // ten minutes. An ended row is never re-pointed, and names it for good.
+    ex.execute(sql`SELECT base_commit_id AS c FROM volume_mounts
+        WHERE volume_id = ${volumeId} AND exclusive AND unmounted_at > now() - make_interval(days => ${LEFT_PIN_DAYS})
+        GROUP BY base_commit_id ORDER BY max(unmounted_at) DESC LIMIT ${LEFT_PINS}`) as unknown as Promise<Array<{ c: string | null }>>,
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it or the job
     // row reaches its end of life (reapEndedRows). Superseded included: the
@@ -195,6 +206,7 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
   // prev_*: what a generation a memory resume may still run was given; its
   // commits are merged against them (commits.ts givenBase).
   for (const m of mounts) { add(m.b); add(m.m); add(m.pb); add(m.pm); }
+  for (const l of left) add(l.c);
   for (const j of jobs) { add(j.c); add(j.b); add(resubmitOf({ resubmit_of: j.o })); add(j.g); }
   if (opts.subimages !== false) for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
@@ -1675,14 +1687,34 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       res.deletedMissing = out.deletedMissing;
       console.warn(`[vol-gc] sweep ${org}: ${out.deletedMissing} object(s) of recently deleted volumes are already gone; skipped`);
     }
-    if (out.brokenRoots?.length) {
+    const fenced = out.brokenRoots?.filter((b) => !b.held) ?? [];
+    if (out.brokenRoots?.length) res.brokenRoots = out.brokenRoots;
+    if (fenced.length) {
       // Old versions (never a head) that name a map segment no store holds:
       // fenced, so the org's sweep went on. That version cannot be read back
       // whole; the volume's head and every other version are unaffected.
-      res.brokenRoots = out.brokenRoots;
-      const list = out.brokenRoots.slice(0, 10).map((b) => `${b.volumeId} commit ${b.commitId} maps/${b.segment}`).join('; ');
-      console.warn(`[vol-gc] sweep ${org}: ${out.brokenRoots.length} retained old version(s) name a missing map segment, fenced (the rest of what they reach is kept): ${list}`);
-      captureMessage('volume block sweep fenced a broken old version', 'warning', { alertKey: 'vol_sweep_broken_root', org, count: out.brokenRoots.length, broken: out.brokenRoots.slice(0, 10) });
+      const list = fenced.slice(0, 10).map((b) => `${b.volumeId} commit ${b.commitId} maps/${b.segment}`).join('; ');
+      console.warn(`[vol-gc] sweep ${org}: ${fenced.length} retained old version(s) name a missing map segment, fenced (the rest of what they reach is kept): ${list}`);
+      captureMessage('volume block sweep fenced a broken old version', 'warning', { alertKey: 'vol_sweep_broken_root', org, count: fenced.length, broken: fenced.slice(0, 10) });
+    }
+    /** Volumes this run could not walk whole: their bill is not recorded from it. */
+    const unmeasured = new Set([...(out.brokenRoots ?? []).filter((b) => b.held).map((b) => b.volumeId), ...(out.heldVolumes ?? [])]);
+    if (out.held) {
+      // A live volume that cannot be walked whole (its head names a map
+      // segment no store holds, or a commit root is gone), or a store that
+      // failed more candidate copies than sweep.ts allows. Either used to abort
+      // the org's whole sweep, every run: no volume of the org was measured,
+      // so every volume's stored-bytes estimate kept adding raw uploads until
+      // writes were refused (prod 2026-12-15: Kortix, unmeasured since 12-01,
+      // a ~82 GiB volume counted at 400 GiB). Now the org is still walked and
+      // billed and nothing more of it is deleted from that point (a store hold
+      // comes mid-pass, after what it had already moved); the broken volumes
+      // keep their last measurement (never billed from a partial walk) until
+      // repaired.
+      res.kept = res.kept ? `${res.kept}; held: ${out.held}` : `held: ${out.held}`;
+      const vols = [...unmeasured];
+      console.warn(`[vol-gc] sweep ${org}: ${out.held}; billing as usual, deleting nothing more this run`);
+      captureMessage(`volume block sweep held its deletes: ${vols.length ? 'a live volume cannot be walked whole' : 'the object store failed too many candidate copies'}`, 'error', { alertKey: 'vol_sweep_held', org, reason: out.held, volumes: vols.slice(0, 10) });
     }
     if (!out.complete) {
       res.paused = true;
@@ -1724,7 +1756,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       let held: PendingBill[] = [];
       for await (const page of io.volumes()) {
         for (let at = 0; at < page.length; at += RECORD_PAGE) {
-          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs && !unmeasured.has(v.id)).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
           if (!part.length) continue; // shared volumes: billed by their own meter (sharedfsMeter.ts)
           const busy = new Set<string>();
           try {
@@ -2341,6 +2373,11 @@ async function reapAll(): Promise<void> {
  * Waited on for an hour: a delete queued to a host that never polls again
  * must not keep the rows open for good.
  *
+ * A root disk or an exclusive mount never ends by its age: its open row is
+ * what keeps a second writer off the volume, and a delete that failed leaves
+ * the first one running. Its host is asked (rootVolume.ts
+ * endDeletedSoleMounts), or is lost (mounts.ts endSoleMountsOnLostHosts).
+ *
  * Each minute reads only the sandboxes deleted in the last 3 hours
  * (sandboxes_deleted_at_idx), then their mounts: the hour's wait for a
  * queued delete fits in that with room. Walking every open mount instead,
@@ -2351,7 +2388,7 @@ async function reapAll(): Promise<void> {
  */
 const DELETED_MOUNTS_FULL_MS = 60 * 60_000;
 let deletedMountsFullAt = 0;
-export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): Promise<void> {
+export async function reapDeletedSandboxMounts(opts: { full?: boolean; ask?: AskHost } = {}): Promise<void> {
   const full = opts.full ?? Date.now() - deletedMountsFullAt >= DELETED_MOUNTS_FULL_MS;
   const pending = sql`NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
                          AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')`;
@@ -2360,7 +2397,7 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): P
       UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
         FROM sandboxes s
        WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-         AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+         AND m.unmounted_at IS NULL AND m.state <> 'unflushed' AND m.mount_path <> '/' AND NOT m.exclusive
          AND ${pending}
     `);
   } else {
@@ -2373,9 +2410,10 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): P
            AND ${pending})
       UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
         FROM gone g
-       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed' AND m.mount_path <> '/' AND NOT m.exclusive
     `);
   }
+  await (await import('./rootVolume')).endDeletedSoleMounts({ full, ask: opts.ask });
   if (full) deletedMountsFullAt = Date.now();
 }
 
@@ -3156,6 +3194,9 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_subimage_derive_enqueued_total', 'sub_path image derivations enqueued (this process)', subimageDerives.enqueued),
     ...counter('aec_vol_subimage_derive_coalesced_total', 'Head reads that waited on a derivation of the folder already in flight instead of enqueuing one (this process)', subimageDerives.coalesced),
     ...counter('aec_vol_sync_subimage_behind_total', 'Drive syncs of sub_path mounts that caught up to an earlier head\'s image while the head\'s was derived (this process)', syncSubimageServed.behind),
+    ...counter('aec_vol_settled_commits_total', 'Commits stored behind their ack whose stored-bytes count became what they uploaded (this process; volSettleUploads)', settledUploads.settled),
+    ...counter('aec_vol_settled_freed_bytes_total', 'Bytes those commits no longer count against the stored-bytes budgets before the next sweep (this process)', settledUploads.freedBytes),
+    ...counter('aec_vol_settle_kept_whole_total', 'Commits that could settle and kept every changed block counted whole: their last report carried no certain figure (this process)', settledUploads.keptWhole),
     ...counter('aec_vol_mount_fenced_drops_total', 'Mount generations a takeover fenced that reported dropping unsaved writes (this process)', fencedDrops.reports),
     ...counter('aec_vol_mount_fenced_dropped_bytes_total', 'Unsaved bytes those fenced generations dropped (this process)', fencedDrops.bytes),
     ...rpo,

@@ -480,11 +480,20 @@ export function stopVisibilityTimeoutSql(ramMb: SQL): SQL {
   END)`;
 }
 
+/** What a boot with GPUs may take on top of any other: the host pins and zeroes
+ *  all of its RAM before the guest's first instruction, and waits a second per
+ *  GiB more for it (gpuReadyTimeout, host-agent gpu.go). 0 without GPUs. */
+export function gpuPinS(row: { gpus?: number | null; ramMb?: number | null } | null | undefined): number {
+  return Number(row?.gpus) > 0 ? Math.ceil(Number(row?.ramMb ?? 0) / 1024) : 0;
+}
+
 /** Visibility timeout for sandbox.start on a sandbox with a `diskGb` rootfs: the
  *  op table's value for the resume itself, plus the staging clone this start may
- *  have to wait out (awaitSnapStaging, pause.go) when it races its own stop. */
-export function startVisibilityTimeoutS(diskGb: number | null | undefined): number {
-  return POLICIES['sandbox.start'].visibilityTimeoutS + stageCloneBudgetS(diskGb);
+ *  have to wait out (awaitSnapStaging, pause.go) when it races its own stop.
+ *  With GPUs (`box`), plus the pinning of each of the host's two boot attempts
+ *  (bootWithoutVolumesIfNotReady, pause.go). */
+export function startVisibilityTimeoutS(diskGb: number | null | undefined, box?: Parameters<typeof gpuPinS>[0]): number {
+  return POLICIES['sandbox.start'].visibilityTimeoutS + stageCloneBudgetS(diskGb) + 2 * gpuPinS(box);
 }
 
 // ── Backup deadline (sandbox.backup) ────────────────────────────────────────
@@ -852,8 +861,8 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
 export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
 
 /** Every op that brings a sandbox's VM up, the host agent's vmLifecycleOps
- *  (recovery_pending.go): each carries the org's own disk limits when it has
- *  them (withDiskLimits), so every disk of every boot and restore gets them. */
+ *  (recovery_pending.go): each carries the org's own disk limits and NIC cap when
+ *  it has them (withVmLimits), so every disk and NIC of every boot and restore gets them. */
 export const DISK_LIMIT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone']);
 /** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
  *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
@@ -887,7 +896,7 @@ import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import type { DestroyReason } from './destruction';
-import { anyOrgDiskLimits, orgDiskLimits, cfgBool, guestSrsoMicrocodeEnabled, K } from './config';
+import { anyOrgVmLimits, orgDiskLimits, orgNetMbps, cfgBool, guestSrsoMicrocodeEnabled, K } from './config';
 
 /**
  * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
@@ -1084,7 +1093,7 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { r
   `);
   const target = (rows as any[])[0];
   const volMounts = target?.hasVolMounts === true;
-  // The sandbox's org rides on the same row (withDiskLimits); undefined from a hint that has none.
+  // The sandbox's org rides on the same row (withVmLimits); undefined from a hint that has none.
   const orgId = typeof target?.orgId === 'string' && target.orgId ? target.orgId as string : undefined;
   if (target?.hasLiveSecrets && Number(target.secretPolicyV ?? 0) < SECRETS_WIRE_VERSION) {
     throw new Error(
@@ -1131,13 +1140,16 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
   const forOffload = S3_OFFLOAD_OPS.has(op);
   try {
     const rows = await dbOrTx.execute(sql`
-      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
+      SELECT ram_mb AS "ramMb", burst_ram_mb AS "burstRamMb", disk_gb AS "diskGb", cpu, gpus, vsock_cid AS "vsockCid",
              backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes",
              EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id
                        AND m.unmounted_at IS NULL AND NOT m.read_only) AS "volRw"
         FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
     `);
     const row = (rows as any[])[0];
+    // Every use below is of the guest's memory (its stop image, its archive, a start's recovered shape): a burst
+    // RAM sandbox's is its burst_ram_mb (scheduler.ts guestRamMb).
+    if (row && Number(row.burstRamMb) > Number(row.ramMb)) row.ramMb = Number(row.burstRamMb);
     if (forOffload) {
       // Each op is sized by the object IT writes: a backup by the last backup
       // tarball, an archive by the last archive. They compress differently and
@@ -1148,7 +1160,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
       return { s: s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb,
         op === 'sandbox.archive' ? row?.ramMb : null) };
     }
-    return forStart ? { s: startVisibilityTimeoutS(row?.diskGb), row } : { s: stopVisibilityTimeoutS(row?.ramMb), row };
+    return forStart ? { s: startVisibilityTimeoutS(row?.diskGb, row), row } : { s: stopVisibilityTimeoutS(row?.ramMb), row };
   } catch (e: any) {
     // Say so. A degrade that is silent is a degrade nobody fixes: if this query
     // ever breaks outright (renamed column, permissions) every stop would quietly
@@ -1162,7 +1174,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
 }
 
 /**
- * Splice the sandbox's shape (cpu, ramMb, vsockCid) into a sandbox.start payload.
+ * Splice the sandbox's shape (cpu, ramMb, gpus, vsockCid) into a sandbox.start payload.
  *
  * The host needs it when a jail has a kept rootfs but no stop-meta — a stop
  * whose hypervisor wedged, taken by an agent from before the disk-only fix. The
@@ -1179,6 +1191,7 @@ function withStartShape(payload: unknown, row: any): unknown {
   const shape: Record<string, number> = {};
   if (Number(row.cpu) > 0) shape.cpu = Number(row.cpu);
   if (Number(row.ramMb) > 0) shape.ramMb = Number(row.ramMb);
+  if (Number(row.gpus) > 0) shape.gpus = Number(row.gpus);
   if (Number(row.vsockCid) > 0) shape.vsockCid = Number(row.vsockCid);
   return { ...shape, ...(payload as Record<string, unknown>) };
 }
@@ -1248,8 +1261,11 @@ export async function enqueueDeleteWithTombstone(
   // Optional late handler admission sets a transaction-local ID fence. Both
   // the caller's revoke/tombstone and this INSERT must check it. On refusal
   // nothing is written; the handler receives the original admission response.
+  // capacityFreed: the tombstone found a sandbox whose room was already given back (its SET, api/sandboxes.ts),
+  // so this command's completion does not give it back again (api/hosts.ts).
   const payload = args.admission
-    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)`
+    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)
+        || CASE WHEN current_setting('pt.delete_capacity_freed', true) = s.id THEN jsonb_build_object('capacityFreed', true) ELSE '{}'::jsonb END`
     : sql`${JSON.stringify(command.payload)}::jsonb`;
   const fence = args.admission
     ? sql`AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}` : sql``;
@@ -1259,7 +1275,7 @@ export async function enqueueDeleteWithTombstone(
            ${command.status}, ${visibility}, ${command.maxAttempts}
       FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL ${fence}
   `, ...(args.billingFacts ? [sql`
-    SELECT 1 AS ok, billable_since,
+    SELECT 1 AS ok, billable_since, gpus, gpu_model,
       EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.mount_path = '/') AS root_volume
       FROM sandboxes s WHERE s.id = ${args.sandboxId}
         AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}
@@ -1346,7 +1362,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
   if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || (snapshot.hasVolMounts && !atomicHeld) || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
   const buildArgs = snapshot ? { ...args,
     replayKnown: { ...snapshot, hasLiveSecrets: false, hasVolMounts: false },
-    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb),
+    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb, snapshot),
     payload: withStartShape(args.payload, snapshot),
   } : args;
   if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
@@ -1370,8 +1386,8 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
     const id = `cmd_${ulid()}`;
     noteBootCommand(args.sandboxId, args.op, id); // bootOrgHint.ts, as commandRow
     return { id, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
-      payload: withGuestSrso(args, withDiskLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId), replay),
-      visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
+      payload: withGuestSrso(args, withVmLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId), replay),
+      visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb, atomicHeld) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
       status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
   })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
     opts.speculativeHeldStart ? (ctx) => { heldSnapshot = ctx; } : undefined);
@@ -1423,10 +1439,13 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
     // The caller supplies the post-COMMIT owner/pool/input guards. Held
     // context uses the same NOWAIT layout validation and atomic repoints as
     // insertStartIfClaim; preparing it never writes or wakes the host.
-    terminalStartSQL: async (claimWhere: SQL, reserve: CapacityReservation, prefix?: SQL): Promise<SQL> => {
+    // reserve null: a start that books nothing (a hot-paused box's resume: its pause still holds its room,
+    // hotPause.ts). Its caller's prefix carries every guard the booking's eligibility would have.
+    terminalStartSQL: async (claimWhere: SQL, reserve: CapacityReservation | null, prefix?: SQL): Promise<SQL> => {
       if (!snapshot || !opts.readOnlyStart || args.op !== 'sandbox.start') throw new Error('invalid terminal START');
+      if (!reserve && (atomicHeld || !prefix)) throw new Error('an unbooked terminal START needs its own guard and no held mounts');
       const command = (await ready())!;
-      return publicationSQL(command, claimWhere, reserve, atomicHeld ? heldSnapshot : undefined, prefix, true);
+      return publicationSQL(command, claimWhere, reserve ?? undefined, atomicHeld ? heldSnapshot : undefined, prefix, true);
     },
     insert: async () => {
       if (atomicHeld) throw new Error('atomic held preparation requires booking and claim');
@@ -1478,26 +1497,28 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
 type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: string; payload: unknown; status: string; visibilityTimeoutS: number; maxAttempts: number };
 
 /**
- * The org's own disk limits on a command that brings a VM up (DISK_LIMIT_OPS),
- * as `diskLimits: {mbps?, iops?}` (host-agent vm_disklimits.go), and on no other
- * payload. Recomputed on every enqueue, so a retry that copies an older payload
- * follows the org's current setting. It reads nothing: the org is the
- * payload's (create, restore_clone) or the one the replay read already
- * returned (withEgressReplay, the resident and mounted start rows). An org it
- * cannot name, or any failure here, sends the command without limits (the
- * host's), never fails it.
+ * The org's own disk limits and NIC cap on a command that brings a VM up
+ * (DISK_LIMIT_OPS), as `diskLimits: {mbps?, iops?}` and `netLimits: {mbps}`
+ * (host-agent vm_disklimits.go), and on no other payload. Recomputed on every
+ * enqueue, so a retry that copies an older payload follows the org's current
+ * setting. It reads nothing: the org is the payload's (create, restore_clone)
+ * or the one the replay read already returned (withEgressReplay, the resident
+ * and mounted start rows). An org it cannot name, or any failure here, sends
+ * the command without limits (the host's), never fails it.
  */
-function withDiskLimits(args: EnqueueArgs, payload: unknown, rowOrgId: string | undefined): unknown {
+function withVmLimits(args: EnqueueArgs, payload: unknown, rowOrgId: string | undefined): unknown {
   if (!args.sandboxId || !DISK_LIMIT_OPS.has(args.op)) return payload;
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
   const p = payload as Record<string, unknown>;
-  const { diskLimits: _previous, ...rest } = p;
-  const unchanged = 'diskLimits' in p ? rest : payload;
+  const { diskLimits: _disk, netLimits: _net, ...rest } = p;
+  const unchanged = 'diskLimits' in p || 'netLimits' in p ? rest : payload;
   try {
-    if (!anyOrgDiskLimits()) return unchanged;
+    if (!anyOrgVmLimits()) return unchanged;
     const orgId = typeof p.orgId === 'string' && p.orgId ? p.orgId : rowOrgId;
-    const limits = orgDiskLimits(orgId);
-    return limits ? { ...rest, diskLimits: limits } : unchanged;
+    const disk = orgDiskLimits(orgId);
+    const net = orgNetMbps(orgId);
+    if (!disk && net === undefined) return unchanged;
+    return { ...rest, ...(disk ? { diskLimits: disk } : {}), ...(net !== undefined ? { netLimits: { mbps: net } } : {}) };
   } catch {
     return unchanged;
   }
@@ -1613,6 +1634,8 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     visibilityTimeoutS = sized.s;
     volRw = sized.row ? sized.row.volRw === true : undefined;
     if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
+    // The stops that do not go through sandboxStopAdmission.ts (a stop sent again, a duplicate address): the same rule.
+    if (args.op === 'sandbox.stop' && Number(sized.row?.gpus) > 0) payload = { ...(payload as object), discardMemory: true };
   }
   // Volume mounts. Boot ops carry the sandbox's VolMounts (re-pointed at the
   // head) and ops that run a final commit get time for it — here, for the same
@@ -1648,7 +1671,30 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     }
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
-  payload = withDiskLimits(args, payload, replay.orgId);
+  // Host data moved from dnah to platinum (infra/_migrate_steps.sh), but
+  // persisted templates still carry the old absolute paths. Translate only
+  // these two template fields at the common enqueue boundary, including the nested cold-boot fallback.
+  if (cfgBool('flags.legacy_template_paths') && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const fields = { ...payload } as Record<string, unknown>;
+    const targets = [fields];
+    const cold = fields.coldFallback;
+    if (cold !== null && typeof cold === 'object' && !Array.isArray(cold)) {
+      fields.coldFallback = { ...cold };
+      targets.push(fields.coldFallback as Record<string, unknown>);
+    }
+    for (const target of targets) {
+      for (const key of ['kernelPath', 'rootfsPath']) {
+        const path = target[key];
+        const prefix = '/var/dnah/data/templates/';
+        if (typeof path !== 'string' || !path.startsWith(prefix)) continue;
+        const suffix = path.slice(prefix.length);
+        if (suffix.split('/').some(part => !part || part === '.' || part === '..')) continue;
+        target[key] = '/var/platinum/data/templates/' + suffix;
+      }
+    }
+    payload = fields;
+  }
+  payload = withVmLimits(args, payload, replay.orgId);
   payload = withGuestSrso(args, payload, replay);
   return {
     id,

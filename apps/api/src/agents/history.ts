@@ -146,11 +146,29 @@ export async function messagesChangedSince(s: SessionRow, after: number): Promis
   return (await messageView(s)).changedSince(after).sort((a, b) => a.rev - b.rev);
 }
 
-/** A deleted session's history: its journaled events, its blobs and their bytes. */
+type Tx = Parameters<Parameters<typeof dbGlobal.transaction>[0]>[0];
+
+/**
+ * Gives a fork the history of the session it was made from, up to `atSeq`. The
+ * blobs' bytes are shared, not copied: the last session that names an object
+ * removes it (deleteHistory). The caller holds the source's row, so a delete
+ * of the source sees the fork's claim on them.
+ */
+export async function copyHistory(tx: Tx, from: string, to: string, atSeq: number) {
+  await tx.execute(sql`INSERT INTO agent_session_events (session_id, seq, type, event, created_at)
+    SELECT ${to}, seq, type, event, created_at FROM agent_session_events WHERE session_id = ${from} AND seq <= ${atSeq}`);
+  await tx.execute(sql`INSERT INTO agent_session_blobs (session_id, blob, mime_type, size, storage_key, created_at)
+    SELECT ${to}, blob, mime_type, size, storage_key, created_at FROM agent_session_blobs WHERE session_id = ${from}`);
+}
+
+/** A deleted session's history: its journaled events, its blobs, and the bytes no fork of it still names. */
 export async function deleteHistory(sessionId: string) {
   views.delete(sessionId);
   const blobs = await dbGlobal.select({ key: agentSessionBlobs.storageKey }).from(agentSessionBlobs).where(eq(agentSessionBlobs.sessionId, sessionId));
-  for (const b of blobs) await agentBlobStore().remove(b.key).catch(() => {});
   await dbGlobal.delete(agentSessionBlobs).where(eq(agentSessionBlobs.sessionId, sessionId));
+  for (const b of blobs) {
+    const [kept] = await dbGlobal.select({ id: agentSessionBlobs.sessionId }).from(agentSessionBlobs).where(eq(agentSessionBlobs.storageKey, b.key)).limit(1);
+    if (!kept) await agentBlobStore().remove(b.key).catch((e) => console.error(`[agents] ${sessionId}: the bytes at ${b.key} are not deleted:`, e?.message ?? e));
+  }
   await dbGlobal.delete(agentSessionEvents).where(eq(agentSessionEvents.sessionId, sessionId));
 }

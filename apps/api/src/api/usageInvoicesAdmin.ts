@@ -1,7 +1,8 @@
 // Operator levers for monthly usage statements (usageInvoices.ts).
 //
 //   POST /internal/admin/billing/usage-invoices          { org_id, month, dry_run? }
-//     dry_run:true  → the statement's lines, regions and completeness. No Stripe
+//     dry_run:true  → the statement's lines, regions, completeness and what the
+//                     ledger charged (charged_usd, charged_in_full). No Stripe
 //                     call, no write. THIS region is read live, so a month no
 //                     pass has reported yet can still be previewed.
 //     dry_run:false → records this region's share, then raises the statement
@@ -18,7 +19,7 @@ import type { AuthCtx } from '../auth';
 import { auditRaw } from '../audit';
 import { billingConfigured } from '../stripe';
 import {
-  STATEMENT_DELAY_MS, issueStatement, previewStatement, reportRegionUsage, usageInvoicesEnabled,
+  STATEMENT_DELAY_MS, chargedInFull, chargedMicros, issueStatement, previewStatement, reportRegionUsage, usageInvoicesEnabled,
 } from '../usageInvoices';
 import { monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
 
@@ -59,7 +60,10 @@ export const usageInvoicesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }
 
     if (p.dryRun) {
       const preview = await previewStatement(p.orgId, p.monthMs, { live: true });
-      return c.json({ dry_run: true, ...preview });
+      // What the ledger says the balance was charged: a statement is raised only
+      // when it covers the usage (issueStatement's not_charged).
+      const charged = await chargedMicros(p.orgId, p.monthMs);
+      return c.json({ dry_run: true, ...preview, charged_usd: charged / 1e6, charged_in_full: chargedInFull(charged, preview) });
     }
     if (!billingConfigured()) return c.json({ error: 'billing is not configured', code: 'billing_unavailable' }, 503);
     // The passes wait STATEMENT_DELAY_MS for the month's last settlements to
