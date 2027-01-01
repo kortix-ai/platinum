@@ -38,7 +38,7 @@ import { purgeGlobalCreateResponses } from './globalCreateReceipt';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
-import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
+import { sandboxes, hostCapacityGivebacks, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
 import { retentionDb } from './retentionDb';
 import { sql, eq, and, inArray, isNull, type SQL } from 'drizzle-orm';
@@ -50,12 +50,13 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, burstColdPayloadFor, inflightBuilders } from './seedBaker';
-import { GUEST_RAM_SQL, expiredRecentReservations, guestRamMb, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { GUEST_RAM_SQL, expiredRecentReservations, givebacksTakenFor, guestRamMb, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
-import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
+import { reconcileQueuedBuilds, lineageAvoidHosts, hostNeeds } from './buildScheduler';
+import { failBuildsWithoutHost, waitsForAHost } from './buildVmHosts';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
 import { lockOrgGpus, orgGpuViolation } from './orgPool';
@@ -67,6 +68,7 @@ import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
+  ENDED_PAYLOAD_SQL,
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
@@ -197,7 +199,7 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // SAME threshold both host-loss reapers key off: §1.5 (sandbox failover, below)
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
-const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+export const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
 // How long without a heartbeat before a host is demoted to 'lost'. The SILENT_HOST
 // predicate below reads this; it is named so the listening floor can use it too.
 const HOST_SILENT_MS = 5 * 60 * 1000;
@@ -1443,7 +1445,10 @@ export function startReconciler(): void {
   // is a fenced UPDATE, so another CP running the same loop cannot double-move.
   (async () => {
     while (true) {
-      try { await reconcileQueuedBuilds(); }
+      try {
+        await reconcileQueuedBuilds();
+        if (heardSilenceFor(HOST_LOST_GRACE_MS)) await failBuildsWithoutHost();
+      }
       catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
       await Bun.sleep(BUILD_QUEUE_LOOP_MS);
     }
@@ -3150,6 +3155,15 @@ async function cycle(): Promise<void> {
   // here, otherwise the reconciler undoes the release on its next tick
   // (verified bug: cap=21 → /stop releases → cap=17 → reconciler tick →
   // cap=21 again. Stopped sandboxes became permanent capacity ghosts.)
+  await recomputeRegionHostCapacity();
+}
+
+/**
+ * The cycle's capacity step (4 above): every host of this region's *_allocated counters from the live sandboxes on it
+ * and its recent reservations, taking the room its delete reports gave back and no fold took yet (givebacksTakenFor,
+ * hosts.capacity_giveback_setwise) in the same statements. Exported for its tests.
+ */
+export async function recomputeRegionHostCapacity(): Promise<void> {
   await db.execute(sql`
     WITH live AS (
       SELECT host_id,
@@ -3162,34 +3176,44 @@ async function cycle(): Promise<void> {
        WHERE deleted_at IS NULL
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        GROUP BY host_id
-    )
+    ), ${givebacksTakenFor(sql`SELECT h1.id FROM hosts h1 JOIN live l1 ON l1.host_id = h1.id WHERE ${regionScope(sql`h1.region`)}`)}
     UPDATE hosts h
-       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
-           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
-           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
-           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
-      FROM live l
+       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM live l LEFT JOIN gs ON gs.host_id = l.host_id
      WHERE h.id = l.host_id
        AND ${regionScope(sql`h.region`)}
   `);
   // Hosts with zero live sandboxes need to be zeroed too.
   await db.execute(sql`
+    WITH idle AS (
+      SELECT h0.id FROM hosts h0
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h0.id
+            AND s.deleted_at IS NULL
+            AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+       )
+         -- A host with given-back rows is taken too, whatever its counters: a row left behind would otherwise be
+         -- folded later into counters that have taken new reservations since (givebacksTakenFor).
+         AND (h0.cpu_allocated > 0 OR h0.ram_allocated_mb > 0 OR h0.disk_allocated_gb > 0 OR h0.gpu_allocated > 0
+              OR EXISTS (SELECT 1 FROM ${hostCapacityGivebacks} gb0 WHERE gb0.host_id = h0.id))
+         AND ${regionScope(sql`h0.region`)}
+    ), ${givebacksTakenFor(sql`SELECT id FROM idle`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ${sandboxes} s
-        WHERE s.host_id = h.id
-          AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-     )
-       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
-       AND ${regionScope(sql`h.region`)}
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM idle i LEFT JOIN gs ON gs.host_id = i.id
+     WHERE h.id = i.id
   `);
   // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
   await db.execute(expiredRecentReservations());
+  // Given-back rows of a host no longer in the fleet: nothing would take them.
+  await db.execute(sql`DELETE FROM ${hostCapacityGivebacks} g WHERE NOT EXISTS (SELECT 1 FROM ${hosts} h WHERE h.id = g.host_id)`);
 }
 
 // How many stopped sandboxes to evacuate per draining host per cycle. Rate-
@@ -5813,28 +5837,42 @@ export async function reconcileDriftedTombstones(): Promise<void> {
   // DESTROY(reconciler-drifted-tombstone): UNSAFE, tracked. It authors no
   // tombstone, but it is the step that turns ANY tombstone — however wrongly
   // minted upstream — into an irreversible on-disk purge.
-  const del = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
-     WHERE s.deleted_at IS NOT NULL
+  const drifted = sql`s.deleted_at IS NOT NULL
        AND s.state <> 'deleted'
        AND NOT EXISTS (
              SELECT 1 FROM ${hostCommands} hc
               WHERE hc.sandbox_id = s.id
                 AND hc.finished_at IS NULL)
        AND (s.host_id IS NULL OR EXISTS (
-             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-    RETURNING s.id, s.host_id
-  `) as any[];
-  for (const row of del) {
-    if (row.host_id) {
-      await enqueueHostCommand({
-        destroys: 'reconciler-drifted-tombstone',
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
-        payload: { sandboxId: row.id },
-      }).catch(() => {});
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))`;
+  const rows = await db.execute(sql`SELECT s.id FROM ${sandboxes} s WHERE ${drifted}`) as Array<{ id: string }>;
+  for (const { id } of rows) {
+    // Both or neither: no pass looks at a row that is 'deleted' already, so one
+    // whose command was lost would stay without. One transaction a row: one that
+    // fails holds back no other, and is tried again in the next cycle.
+    try {
+      const row = await db.transaction(async (tx) => {
+        const [r] = await tx.execute(sql`
+          UPDATE ${sandboxes} s
+             SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
+           WHERE s.id = ${id} AND ${drifted}
+          RETURNING s.host_id
+        `) as Array<{ host_id: string | null }>;
+        if (r?.host_id) {
+          await enqueueHostCommand({
+            destroys: 'reconciler-drifted-tombstone',
+            hostId: r.host_id, sandboxId: id, op: 'sandbox.delete',
+            payload: { sandboxId: id },
+          }, tx);
+        }
+        return r;
+      });
+      if (!row) continue;
+      if (row.host_id) wakeHost(row.host_id);
+      console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${id}`);
+    } catch (e: any) {
+      console.warn(`[reconciler] drift: ${id} is still to be set to deleted: ${e?.message ?? e}`);
     }
-    console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${row.id}`);
   }
   // A failed resume may have run and written its disk before readiness failed.
   // An old archive key does not make that local disk disposable. Keep failed-start
@@ -6396,6 +6434,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
        AND hc.status = 'pending'
        AND t.state = 'building'
        AND h.state = 'lost'
+       AND NOT ${waitsForAHost('h')} -- reconcileQueuedBuilds' and failBuildsWithoutHost's
        AND ${regionScope(sql`h.region`)}
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
      LIMIT 50
@@ -6443,10 +6482,10 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     // scoped h.region to this CP's datacenters).
     const replacementRegion = row.template_region ?? row.dead_host_region ?? undefined;
     const budgetLeft = attemptsSoFar < maxTotal;
+    const needs = hostNeeds(row.payload);
     const host = budgetLeft && !carriedSecret
       ? await pickHealthyBuildHost(replacementRegion, deadHostId, {
-          avoidHostIds: await lineageAvoidHosts(row.org_id, row.template_name),
-          railpack: (row.payload as Record<string, unknown> | null)?.builder === 'railpack' ? 'require' : undefined,
+          ...needs, avoidHostIds: [...needs.avoidHostIds, ...await lineageAvoidHosts(row.org_id, row.template_name)],
         })
       : null;
 
@@ -6867,7 +6906,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // can win this UPDATE. A lost race just `continue`s (idempotent).
     const claimed = await db.execute(sql`
       UPDATE ${hostCommands}
-         SET status = 'failed', finished_at = NOW(),
+         SET status = 'failed', finished_at = NOW(), payload = ${ENDED_PAYLOAD_SQL},
              error_message = COALESCE(error_message || ' ', '') || ${row.never_started ? neverStartedNote : `[reconcile: build produced no output for > ${graceMin} min on a live host — stalled/wedged build]`}
        WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
        RETURNING id

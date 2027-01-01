@@ -35,7 +35,7 @@ describe('where it starts', () => {
   });
   test('at / for an image that names no WORKDIR', () => { expect(run(['pwd'])).toEqual({ out: '/\n', err: '', code: 0 }); });
   test('nowhere else: with that folder missing, or not named, the command is not run, and it says why', () => {
-    const gone = { out: '', err: `pt-release: the image's working folder ${root}/nowhere is not there, and a deploy by hand builds the image again; the release command was not run\n`, code: 126 };
+    const gone = { out: '', err: `pt-release: the image's working folder ${root}/nowhere is not there, and a deploy by hand builds the image again; the command was not run\n`, code: 126 };
     file('sbin/pt-app', PT_APP(`${root}/nowhere`));
     expect(run(['pwd'])).toEqual(gone);
     file('etc/pt-app-workdir', `${root}/nowhere\n`);
@@ -43,7 +43,7 @@ describe('where it starts', () => {
     expect(run(['pwd'])).toEqual(gone);
     // An image with nothing to start has no pt-app.
     rmSync(join(root, 'etc/pt-app-workdir')); rmSync(join(root, 'sbin/pt-app'));
-    const unsaid = { out: '', err: 'pt-release: this image does not say which folder it runs in: it names no command to start; the release command was not run\n', code: 126 };
+    const unsaid = { out: '', err: 'pt-release: this image does not say which folder it runs in: it names no command to start; the command was not run\n', code: 126 };
     expect(run(['pwd'])).toEqual(unsaid);
     file('etc/pt-app-workdir', '\n');
     expect(run(['pwd'])).toEqual(unsaid);
@@ -103,6 +103,16 @@ describe('as whom', () => {
     expect([who('node'), who('42424:42425')]).toEqual(['1000:1001 su node a b', '42424:42425 su pt-release a b']);
   });
   const beforeEntries = () => file('etc/passwd', 'root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1001::/home/node:/bin/sh');
+  test('a user without an entry is given one once, however often a command is run', () => {
+    runuser();
+    const entries = () => readFileSync(join(root, 'etc/passwd'), 'utf8').split('\n').filter((l) => l.startsWith('pt-release:'));
+    expect([who('42424:42425'), entries()]).toEqual(['42424:42425 runuser pt-release a b', ['pt-release:x:42424:42425::/:/bin/sh']]);
+    const once = readFileSync(join(root, 'etc/passwd'), 'utf8');
+    expect([who('42424:42425'), readFileSync(join(root, 'etc/passwd'), 'utf8')]).toEqual(['42424:42425 runuser pt-release a b', once]);
+    // Nor where nothing can become it.
+    tool('runuser', 'exit 1');
+    expect([who('42424:42425').slice(0, 4), readFileSync(join(root, 'etc/passwd'), 'utf8')]).toEqual(['126 ', once]);
+  });
   test('as root only when the image names root, or has no such file', () => {
     expect(['root', '0', '0:0', 'root:root'].map(who)).toEqual(Array(4).fill('0:0  a b'));
     rmSync(join(root, 'etc/pt-app-user'));
@@ -130,7 +140,7 @@ describe('as whom', () => {
     }
   });
   test('anyone else it cannot become: the command is not run at all', () => {
-    expect(who('42424:42425')).toBe('126 pt-release: nothing in this image can run a command as 42424:42425 (setpriv, runuser and su were tried); the release command was not run');
+    expect(who('42424:42425')).toBe('126 pt-release: nothing in this image can run a command as 42424:42425 (setpriv, runuser and su were tried); the command was not run');
     setpriv();
     expect(who('ghost')).toContain("126 pt-release: the image's user ghost is not in its");
     expect(who('node:ghosts')).toContain("126 pt-release: the image's group ghosts is not in its");

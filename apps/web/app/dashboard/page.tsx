@@ -7292,7 +7292,7 @@ const WEBHOOK_EVENT_GROUPS = [
   { group: 'Snapshot', events: ['snapshot.created', 'snapshot.removed'] },
   { group: 'Template', events: ['template.state_updated'] },
   { group: 'Org', events: ['org.usage_alert', 'org.usage_limit_reached'] },
-  { group: 'App', events: ['app.alert_fired', 'app.alert_resolved'] },
+  { group: 'App', events: ['app.deploy_succeeded', 'app.deploy_failed', 'app.alert_fired', 'app.alert_resolved'] },
 ];
 const ALL_WEBHOOK_EVENTS = WEBHOOK_EVENT_GROUPS.flatMap(g => g.events);
 

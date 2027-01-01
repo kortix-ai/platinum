@@ -41,6 +41,13 @@ beforeAll(async () => {
   app.use('/v1/*', async (c, next) => { c.set('auth', auth); await next(); });
   app.route('/v1/agents', agentsRoute);
   app.route('/v1/sessions', sessionsRoute);
+  // As the egress proxy does when a session's secret is bound to this host: a
+  // worker's `authorization` never arrives as it was sent. The tests' own calls,
+  // which name themselves by it alone as an older worker does, are left as they are.
+  app.use('/agent-worker/*', async (c, next) => {
+    if (c.req.header('x-agent-token')) c.req.raw.headers.set('authorization', 'Bearer a-bound-secret');
+    await next();
+  });
   app.use('/agent-worker/v1/journal', async (c, next) => (journalHeld ? c.json({ error: 'held' }, 503) : next()));
   app.route('/agent-worker/v1', agentWorkerRoute);
   server = Bun.serve({ port: 0, idleTimeout: 0, fetch: app.fetch });
@@ -909,4 +916,42 @@ describe('a session of its own: overrides, start, client ids, fork', () => {
       expect([full.status, full.body.code]).toEqual([409, 'session_limit']);
     } finally { await pg`DELETE FROM agent_sessions WHERE id LIKE 'ses_cap_%'`; }
   }, 60_000);
+});
+
+describe('through the TypeScript SDK', () => {
+  dbTest('run() answers approvals and custom tools on a real worker, and a second run goes on with the same files', async () => {
+    // By a name tsc does not follow: the SDK is typed by its own tsconfig, not this one.
+    const sdk: string = '../../../../packages/sdk-ts/src/index';
+    const { Platinum } = await import(sdk);
+    const pt = new Platinum({ token: 'unused', apiUrl: base });
+    const agent = await pt.agents.create({
+      name: 'sdk', model: { provider: 'platinum-test', id: 'scripted' },
+      tools: [
+        { type: 'agent_toolset', configs: [{ name: 'bash', permission_policy: 'always_ask' }] },
+        { type: 'custom', name: 'price', description: 'A price', input_schema: { type: 'object' }, permission_policy: 'always_ask' },
+      ],
+    });
+    const session = await pt.sessions.create({ agent: agent.id });
+    const asked: string[] = [];
+    let ran = 0;
+    let streamed = '';
+    const first = await session.run('/tool price {"sku":"a"}', {
+      approve: (c: any) => { asked.push(c.name); return true; },
+      tools: { price: ({ sku }: any) => { ran++; return `3 EUR for ${sku}`; } },
+      onText: (t: string) => { streamed += t; },
+    });
+    expect(first).toMatchObject({ text: 'done: 3 EUR for a', stop_reason: { type: 'end_turn' }, pending: [] });
+    expect({ asked, ran, streamed }).toEqual({ asked: ['price'], ran: 1, streamed: 'done: 3 EUR for a' });
+
+    const waiting = await session.run('/bash echo hi > note.txt');
+    expect(waiting.pending.map((c: any) => c.name)).toEqual(['bash']);
+    await session.confirm(waiting.pending[0]!, true);
+    for await (const e of session.events({ after: waiting.last_event_seq })) if (e.type === 'session.status_idle') break;
+    expect(new TextDecoder().decode(await session.files.read('note.txt'))).toBe('hi\n');
+
+    const denied = await session.run('/bash rm note.txt', { approve: () => 'keep it' });
+    expect(denied.text).toBe('done: keep it');
+    expect((await session.files.list()).map((f: any) => f.name)).toContain('note.txt');
+    await session.delete();
+  });
 });

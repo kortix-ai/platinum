@@ -150,12 +150,26 @@ export function refusalDetail(e: unknown): string | null {
  * own replies. A body whose COMMIT was not acknowledged (or that sent none)
  * resolves or rejects exactly as without the option.
  */
-export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promise<T>, opts: { answerAtCommit?: boolean } = {}): Promise<T> {
-  if (!opts.answerAtCommit) return pipelinedTransactionWhole(db, run);
+export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promise<T>, opts: { answerAtCommit?: boolean; slot?: () => Promise<() => void> } = {}): Promise<T> {
+  // `slot`: taken before the transaction asks the pool for a connection and given back once the transaction is over,
+  // its tail drained included (deletePoolShare.ts).
+  if (opts.slot) return opts.slot().then((release) => pipelinedTransactionOnce(db, run, opts.answerAtCommit, release));
+  return pipelinedTransactionOnce(db, run, opts.answerAtCommit);
+}
+
+function pipelinedTransactionOnce<T>(db: any, run: (tx: PipelinedTx) => Promise<T>, answerAtCommitOpt?: boolean, onEnd?: () => void): Promise<T> {
+  if (!answerAtCommitOpt) {
+    let whole: Promise<T>;
+    try { whole = pipelinedTransactionWhole(db, run); } catch (e) { onEnd?.(); throw e; }
+    if (onEnd) whole.then(onEnd, onEnd);
+    return whole;
+  }
   let answer!: (v: T) => void;
   let answered = false;
   const atCommit = new Promise<T>((r) => { answer = r; });
-  const whole = pipelinedTransactionWhole(db, run, (v) => { answered = true; answer(v); });
+  let whole: Promise<T>;
+  try { whole = pipelinedTransactionWhole(db, run, (v) => { answered = true; answer(v); }); } catch (e) { onEnd?.(); throw e; }
+  if (onEnd) whole.then(onEnd, onEnd);
   // Once answered at COMMIT, the drain's own outcome changes nothing for the caller (the
   // transaction ended with an acknowledged COMMIT, which the patched `begin` never rejects).
   // Said if it happens anyway; before an answer the race already hands the caller the error.
