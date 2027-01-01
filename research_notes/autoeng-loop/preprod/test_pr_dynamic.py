@@ -736,9 +736,9 @@ class StageGigaWebInputs(unittest.TestCase):
         with patch.object(prd, "run", side_effect=fake_run), patch.object(prd.subprocess, "run", side_effect=fake_sub):
             prd.stage_giga(SHA, base="/tmp/x", owner="giga-pr")
         paths = archived[0][archived[0].index(SHA) + 1:]
-        for w in ("verify/giga", "apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "reports/experience"):
+        for w in ("verify/giga", "apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "reports/experience", "infra/templates"):
             self.assertIn(w, paths)
-        self.assertIn("for d in apps docs skills ptxp reports hosts; do", scripts[0])
+        self.assertIn("for d in apps docs skills ptxp reports hosts infra; do", scripts[0])
 
 
 class RelevantRoundsAtOnce(unittest.TestCase):
@@ -926,6 +926,10 @@ class FullSuiteOrgB(unittest.TestCase):
         main_heavy = next(l for l in lines if "--cost heavy" in l and "--target lane " in l)
         main_destr = next(l for l in lines if "--cost destructive" in l and "--target lane " in l)
         self.assertIn("$EXC", main_heavy); self.assertIn("$EXC", main_destr)
+        # Room for every destructive check: one past the budget is skipped, and that fails the gate. Both scripts agree.
+        self.assertIn("--max-sandboxes 150 ", main_destr)
+        gate = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "preprod-gate.sh")).read()
+        self.assertIn("--cost destructive --parallel 1 --max-sandboxes ${PT_GATE_DESTRUCTIVE_SANDBOXES:-150} ", gate)
         orgb = [l for l in lines if "--target lane-ns" in l]
         self.assertEqual(len(orgb), 2)
         self.assertTrue(all("--match " + ",".join(prd.FEATURE_ORG_CHECKS) in l and 'if [ -n "$EXC" ]' in l for l in orgb))

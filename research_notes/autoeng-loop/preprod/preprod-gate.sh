@@ -163,13 +163,18 @@ if [ -z "${GIGA_DIR:-}" ]; then
   # FileNotFoundError (hosts/host-agent) and failed Tests and Features. ~15 MB; an older tree is staged again.
   HA=""
   git -C "$REPO" cat-file -e "$GIGA_TREE:hosts/host-agent" 2>/dev/null && HA=" hosts/host-agent"
+  # The files of a template that a check builds from (checks_stateful_template.py reads infra/templates/docker-on-demand/
+  # pt-on-demand, #5200). 2026-12-27: without them template.stateful_daemon_on_demand errored on the lane with
+  # FileNotFoundError. ~70 KB; a tree staged before this is staged again.
+  TPL=""
+  git -C "$REPO" cat-file -e "$GIGA_TREE:infra/templates" 2>/dev/null && TPL=" infra/templates"
   EDGE=""; case "$APIPKG" in *apps/edge/src*) EDGE=1;; esac  # a tree staged without it is staged again
-  GIGA_PATHS="$GIGA_PATHS$WEB$API$APIPKG$PTXP$HA"
+  GIGA_PATHS="$GIGA_PATHS$WEB$API$APIPKG$PTXP$HA$TPL"
   git -C "$REPO" archive --format=tar "$GIGA_TREE" $GIGA_PATHS | bench "set -e; T=$GIGA_ROOT; G=$GIGA_DIR
-    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; } || { [ -n '$APIPKG' ] && [ ! -f \$T/apps/api/package.json ]; } || { [ -n '$EDGE' ] && [ ! -d \$T/apps/edge/src ]; } || { [ -n '$PTXP' ] && [ ! -d \$T/ptxp/crates/ptxp/src ]; } || { [ -n '$HA' ] && [ ! -d \$T/hosts/host-agent ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
+    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; } || { [ -n '$APIPKG' ] && [ ! -f \$T/apps/api/package.json ]; } || { [ -n '$EDGE' ] && [ ! -d \$T/apps/edge/src ]; } || { [ -n '$PTXP' ] && [ ! -d \$T/ptxp/crates/ptxp/src ]; } || { [ -n '$HA' ] && [ ! -d \$T/hosts/host-agent ]; } || { [ -n '$TPL' ] && [ ! -d \$T/infra/templates ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
       rm -rf \$T && mkdir -p \$T/verify && mv \$T.stage/verify/giga \$G && mv \$T.stage/verify/compat \$G/compat
       [ ! -d \$T.stage/packages ] || mv \$T.stage/packages \$T/packages
-      for d in apps docs skills ptxp reports hosts tests; do [ ! -e \$T.stage/\$d ] || mv \$T.stage/\$d \$T/\$d; done
+      for d in apps docs skills ptxp reports hosts tests infra; do [ ! -e \$T.stage/\$d ] || mv \$T.stage/\$d \$T/\$d; done
       # The SDK's one runtime dependency (packages/sdk-py pyproject: httpx), for checks that drive it.
       [ ! -d \$T/packages/sdk-py ] || python3 -I -c 'import httpx' 2>/dev/null || apt-get install -y -qq python3-httpx >/dev/null 2>&1 || pip3 install -q --break-system-packages httpx >/dev/null 2>&1 || true
       rm -rf \$T.stage; else cat > /dev/null; fi
@@ -240,7 +245,9 @@ if [ "$SUITE" = full ]; then
   # 0 failures; the reference already had 5) as checks were added. PT_GATE_HEAVY_SANDBOXES, default 450.
   rc=0; \$G --cost heavy --parallel $GATE_HEAVY_PARALLEL --max-sandboxes ${PT_GATE_HEAVY_SANDBOXES:-450} \$LF \$SP \$EXC >> $RUN/giga-full.log 2>&1 || rc=\$?
   if [ -n "\$EXC" ]; then \$GB --cost heavy --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc=\$?; fi
-  rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes 60 \$EXC >> $RUN/giga-full.log 2>&1 || rc2=\$?
+  # Destructive: 33 of its 60 were used before sandbox.create_beside_teardowns (22) moved here from the heavy run, and
+  # the two preferred-host checks take 18 each. A check past the budget is skipped, which fails the gate.
+  rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes ${PT_GATE_DESTRUCTIVE_SANDBOXES:-150} \$EXC >> $RUN/giga-full.log 2>&1 || rc2=\$?
   if [ -n "\$EXC" ]; then \$GB --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc2=\$?; fi
   [ "\$rc" != 0 ] || rc=\$rc2
   # A heavy or destructive check that failed runs once more on its own (at most 4 of them: more is a broken run,
