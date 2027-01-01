@@ -612,10 +612,10 @@ test('a password typed before its user name stays, the bar says a login alone de
   });
   assert.deepEqual(sent, [{ source: { kind: 'image', image, username: 'robot', token: 'open sesame' } }]);
   app = { ...app, source: { kind: 'image', image } };
-  await mount({ get: reads(() => app), patch }, page('settings'), async ({ settle, polls, node, field }) => {
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ settle, node, field }) => {
     await settle(); assert.equal(node.querySelector('input[type="password"]'), null);
     app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } };
-    await act(async () => polls.splice(0).forEach((poll) => poll())); await settle();
+    await act(async () => { const { document: page, Event } = (globalThis as any).window; page.dispatchEvent(new Event('visibilitychange')); }); await settle();
     assert.equal(field('User name').value, 'robot');
   });
   await mount({ get: async () => [] }, <NewApp />, async ({ press, type, field }) => {
