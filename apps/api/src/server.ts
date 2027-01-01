@@ -186,6 +186,7 @@ import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { startDbWaitSampler, stopDbWaitSampler } from './dbWaitRuntime';
 import { isHomeRegion, PT_REGION } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
@@ -4039,6 +4040,7 @@ startUsageStatementLoops(() => regionLeader.isLeader(), () => globalLeader.isLea
 // loop has to keep its own leadership check so a lost lease stops the scans
 // rather than leaving two processes asking the same question.
 startBoundarySentinel(() => globalLeader.isLeader());
+startDbWaitSampler(() => regionLeader.isLeader());
 // Metering that resumed into 'dual' (segment writers not seen recently) moves
 // on to 'accumulators' as soon as the readiness gate accepts it. Leader-only;
 // a no-op without a read of the database unless the mode is 'dual'.
@@ -5001,6 +5003,7 @@ async function gracefulShutdown(signal: string) {
   try { stopTcpIngress(); } catch {}
   // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
   stopStatusSampler();
+  stopDbWaitSampler();
   // No follower resolve pass from here on: the pools close at the end of the drain.
   stopSnapshotResolveFollower('shutdown');
   shuttingDown = true;

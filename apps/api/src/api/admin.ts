@@ -65,6 +65,7 @@ import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { hostGpus } from '../gpuModels';
 import { adminUserAgentsRoute } from './adminUserAgents';
 import { adminDeletionDiagnosticsRoute } from './adminDeletionDiagnostics';
+import { dbWaitMetrics } from './adminDbWaitMetrics';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
 import { adminBrowsersRoute } from './adminBrowsers';
@@ -1934,6 +1935,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Daily avg/p99 per host-command op, for the Metrics tab. See adminMetrics.ts.
   .get('/metrics.json', async (c) => {
+    if (c.req.query('dbWait') === '1') return dbWaitMetrics(c);
     const days = Math.min(Math.max(parseInt(c.req.query('days') ?? '30') || 30, 1), 90);
     return c.json({ days, ops: await cachedOpLatencySeries(days) });
   })
