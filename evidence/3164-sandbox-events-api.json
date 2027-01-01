@@ -1,0 +1,84 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-events-api",
+  "pr": 3164,
+  "commit": "7301fe1ff127bb75d831bf370104e2215df2856f",
+  "claim": "A sandbox's owner can read its event timeline at GET /v1/sandboxes/:id/events, 200 where main answers 404, with host ids, addresses and raw messages removed.",
+  "metrics": [
+    {
+      "name": "owner GET /v1/sandboxes/:id/events response status",
+      "unit": "HTTP status",
+      "before": 404,
+      "after": 200,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/sandboxes.events.int.test.ts against a migrated local Postgres: with the route path renamed the owner request returned 404 and the shape test failed; with the route it returned 200."
+    },
+    {
+      "name": "internal fields in the customer response (host id, guest address, raw message, operator-only kind)",
+      "unit": "occurrences",
+      "after": 0,
+      "n": 5,
+      "where": "local",
+      "source": "Same test file: five host_events rows seeded for one sandbox (two customer kinds, two operator-only kinds, one carrying a host id, a 10.42.x.y address and a stack-like note in message and context); the raw response text contains none of them."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.events.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_events_api_test bun test src/api/sandboxes.events.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the route path renamed so GET /v1/sandboxes/:id/events was not served, 2 of 5 tests failed (the owner's shape and paging tests got a 404 instead of 200)."
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.events_timeline",
+      "kind": "giga",
+      "command": "Imported the committed check and ran it over real HTTP against this branch's control plane (PT_ALLOW_UNSUPPORTED_BUN=1 bun src/server.ts, migrated local Postgres, one seeded sandbox and one host event).",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On a control plane without the route the first request, GET /v1/sandboxes/:id/events, answers 404 and the check raises Fail at its status assertion."
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/unit.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-py/tests/test_unit.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python3 -m pytest tests/test_unit.py",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "7301fe1ff127bb75d831bf370104e2215df2856f",
+      "result": "pass",
+      "detail": "Local runs on this commit: apps/api openapi tests and emit-openapi --check, sandboxes.events.int, admin.sandbox-columns.int (19 pass), tsc --noEmit with 0 errors; sdk-ts 227 pass, cli 255 pass, sdk-py test_unit 144 pass.",
+      "source": "bun test src/openapi src/api/admin.sandbox-columns.int.test.ts src/api/sandboxes.events.int.test.ts; bunx tsc --noEmit; bun test in packages/sdk-ts and packages/cli; pytest tests/test_unit.py in packages/sdk-py"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the load lane: verify/giga/checks_lifecycle.py::lifecycle.events_timeline",
+      "why": "It ran here only against a local control plane with a seeded sandbox; the lane worker runs it on a real sandbox and posts Benchmaxxer / dynamic."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "The gate runs on the bench, not from this checkout."
+    }
+  ],
+  "rollback": "Revert the commit; the admin route keeps its response, no migration or data change is involved.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3164",
+    "docs/sandboxes.md",
+    "verify/giga/checks_lifecycle.py"
+  ]
+}

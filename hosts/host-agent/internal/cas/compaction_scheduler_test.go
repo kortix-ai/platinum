@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // The compaction tests exercise the feature itself; production enables it per host.
@@ -179,5 +181,60 @@ func TestTemplateCompactionIsOffUnlessEnabled(t *testing.T) {
 	m.ScheduleTemplateCompaction("tpl_off", "/nonexistent/rootfs.ext4")
 	if len(m.compacting) != 0 {
 		t.Fatalf("scheduling with the feature off queued work: %v", m.compacting)
+	}
+}
+
+// Only a template's own cached rootfs is compacted. template.patch rewrites its
+// scratch copy in place right after materializing it, so that file must never be
+// queued: compacting it races debugfs and e2fsck (see compactsAfterPublish).
+func TestCompactsAfterPublishOnlyTemplateCache(t *testing.T) {
+	for _, c := range []struct {
+		labels chunkclass.Labels
+		want   bool
+	}{
+		{chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseCreate}, true},
+		{chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseWarm}, true},
+		{chunkclass.Labels{Class: chunkclass.Template}, true},
+		{chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CausePatch}, false},
+		{chunkclass.Labels{Class: chunkclass.SnapRootfs, Cause: chunkclass.CauseCreate}, false},
+		{chunkclass.Labels{}, false},
+	} {
+		if got := compactsAfterPublish(chunkclass.With(context.Background(), c.labels)); got != c.want {
+			t.Errorf("compactsAfterPublish(%+v) = %v, want %v", c.labels, got, c.want)
+		}
+	}
+}
+
+// End to end through a real materialize: the patch's scratch publish queues
+// nothing and never reaches compactFile. The same publish for a create does
+// (TestMaterializeCompactsTemplateInBackgroundAtomically), so this is the cause
+// label alone deciding.
+func TestPatchScratchMaterializeIsNeverCompacted(t *testing.T) {
+	r := newRig(t, "tpl_patch_scratch")
+	blob, _ := zeroChunkContent()
+	r.publish(blob)
+	r.stub.fn = alwaysETag(r.fake.etagOf(r.manifest))
+	var calls atomic.Int32
+	r.m.fileExtents = func(string) (int, error) { return compactionExtentThreshold + 1, nil }
+	r.m.compactFile = func(context.Context, string, func() (bool, func())) (compactionResult, error) {
+		calls.Add(1)
+		return compactionResult{extentsBefore: compactionExtentThreshold + 1, extentsAfter: 1}, nil
+	}
+
+	ctx := chunkclass.With(context.Background(), chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CausePatch})
+	if err := r.m.MaterializeFrom(ctx, r.bucket, r.tplID, r.manifest, r.rootfs, int64(len(blob))); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	// The enqueue runs in materializeFrom's defer, before it returns, so an entry
+	// would already be here.
+	r.m.compactionMu.Lock()
+	queued := len(r.m.compacting)
+	r.m.compactionMu.Unlock()
+	if queued != 0 {
+		t.Fatalf("patch scratch publish queued %d compaction job(s), want 0", queued)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("compactFile ran %d time(s) on the patch scratch file, want 0", got)
 	}
 }

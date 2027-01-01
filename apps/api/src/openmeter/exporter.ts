@@ -20,7 +20,6 @@ const LEASE_MS = 60_000;
 // a dead aggregator about once a minute instead of the flat once a second the
 // un-escalating version managed.
 const BACKOFF_CAP_MS = 60_000;
-const SAMPLE_MS = 30_000;
 // Margin under the aggregator's deduplication window. Inside it a resend is
 // idempotent; past it the aggregator has forgotten the id and a resend is a
 // silent double count, so the row is held back for a human instead.
@@ -40,7 +39,7 @@ export type ExporterDeps = {
  *  unknown to us). Only definitive per-row rejections may ever advance
  *  `attempt` toward quarantine; treating an outage as a row's fault would
  *  quarantine an entire backlog for something no row did wrong. */
-export type SendOutcome =
+type SendOutcome =
   | { kind: 'accepted' }
   | { kind: 'rejected'; status: number; detail: string }
   | { kind: 'unknown'; detail: string }
@@ -77,13 +76,13 @@ function idList(ids: string[]): SQL {
   return sql.join(ids.map(id => sql`${id}`), sql`, `);
 }
 
-export function backoffMs(attempt: number): number {
+function backoffMs(attempt: number): number {
   const base = Math.min(BACKOFF_CAP_MS, 1000 * 2 ** Math.min(attempt, 9));
   // Jitter, so a fleet that failed together does not retry together.
   return Math.round(base / 2 + Math.random() * (base / 2));
 }
 
-export type OutboxRow = {
+type OutboxRow = {
   id: string; org_id: string; quantity: number; attempt: number;
   /** How many times an UNKNOWN outcome has handed this row back. Separate from
    *  `attempt`, which counts definitive rejections and drives quarantine: an
@@ -169,7 +168,7 @@ export async function sendBatch(deps: ExporterDeps, events: any[]): Promise<Send
   } finally { clearTimeout(timer); }
 }
 
-export async function markDelivered(deps: ExporterDeps, owner: string, ids: string[]): Promise<number> {
+async function markDelivered(deps: ExporterDeps, owner: string, ids: string[]): Promise<number> {
   if (!ids.length) return 0;
   // Conditional on still holding the lease. A slow acceptance that arrives
   // after takeover must not mark rows another worker is mid-flight on.
@@ -197,7 +196,7 @@ export async function markDelivered(deps: ExporterDeps, owner: string, ids: stri
  *
  * Grouped by counter rather than issued per row: the counter saturates at 9, so
  * this is at most ten statements for any batch size. */
-export async function releaseUnknown(deps: ExporterDeps, owner: string, rows: OutboxRow[], detail: string): Promise<void> {
+async function releaseUnknown(deps: ExporterDeps, owner: string, rows: OutboxRow[], detail: string): Promise<void> {
   if (!rows.length) return;
   const byCount = new Map<number, string[]>();
   for (const r of rows) {
@@ -220,7 +219,7 @@ export async function releaseUnknown(deps: ExporterDeps, owner: string, rows: Ou
 
 /** A payload the aggregator will never accept. Retained and replayable; never
  *  deleted, and never allowed to block the tenants around it. */
-export async function quarantine(deps: ExporterDeps, owner: string, id: string, reason: string): Promise<void> {
+async function quarantine(deps: ExporterDeps, owner: string, id: string, reason: string): Promise<void> {
   await deps.db.execute(sql`UPDATE billing_usage_outbox
     SET state = 'quarantined', attempt = attempt + 1, last_error = ${reason.slice(0, 500)},
         lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
@@ -235,7 +234,7 @@ const PROBE_CAP = 1_000_000;
  *  state; past this many rows the exact number stops changing the answer. */
 const QUARANTINE_PROBE_CAP = 10_000;
 
-export type BacklogSample = {
+type BacklogSample = {
   /** Undelivered rows, or the probe cap when the real number is at least that. */
   pending: number;
   /** True when `pending` is a floor rather than the exact count. */
@@ -250,28 +249,6 @@ export type BacklogSample = {
   sampleMs: number;
 };
 
-/** Refresh THIS PROCESS's backlog gauge. Never runs on the settlement
- *  connection and never inside the settlement transaction.
- *
- * ── WHY IT IS A LIMITED SUBQUERY AND NOT A COUNT ───────────────────────────
- *
- * `count(*) WHERE state <> 'delivered'` has to visit every row that matches,
- * and with delivered rows retained the planner has no partial index to reach
- * for -- so the cost of the gauge grew with the history of the table rather
- * than with the backlog it measures. Under the partial index on exactly that
- * predicate the scan is index-only over undelivered rows alone, and the LIMIT
- * stops it at the only number the ceiling decision needs: whether there are at
- * least `ceiling` of them. In steady state that is a handful of index entries.
- * The cost is therefore bounded by the operator's own ceiling, which is the
- * one number they can reason about.
- *
- * The oldest-row age is a separate statement on purpose: taken over the capped
- * subset it would be the oldest of an arbitrary million rows rather than the
- * oldest overall, and would under-report exactly when the backlog is deepest.
- * Ordered on the same partial index, it is one seek. */
-export async function sampleBacklog(deps: ExporterDeps): Promise<number> {
-  return (await sampleBacklogDetailed(deps)).pending;
-}
 
 export async function sampleBacklogDetailed(deps: ExporterDeps): Promise<BacklogSample> {
   const started = deps.now();
@@ -300,7 +277,7 @@ export async function sampleBacklogDetailed(deps: ExporterDeps): Promise<Backlog
   };
 }
 
-export function beyondDedupWindow(deps: ExporterDeps, row: OutboxRow): boolean {
+function beyondDedupWindow(deps: ExporterDeps, row: OutboxRow): boolean {
   if (!row.first_sent_at) return false;
   const age = deps.now() - new Date(row.first_sent_at).getTime();
   return age > deps.dedupWindowMs() - DEDUP_MARGIN_MS;

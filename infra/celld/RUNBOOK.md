@@ -6,7 +6,7 @@ first, which is rarely the same as the cause.
 
 **The runtime is OFF by default** (`flags.cell_runtime_enabled`). A create with
 `runtime: 'cell'` is refused `501 runtime_not_enabled` until it is turned on for
-an environment. Nothing below applies to a fleet that has not done that.
+an environment, or for one org by its `cell` override (`limits.org_overrides`). Nothing below applies to a fleet that has not done that.
 
 ---
 
@@ -79,10 +79,44 @@ If it happens again, check in this order:
    once, atomically, `0600`. **Back it up with the host, and never copy it
    between hosts**: two hosts sharing it means one host's secret mints the
    other's credentials.
-2. `<data root>/vms/<id>/cell-org` — the marker recovery reads. No marker means
-   the agent does not know that sandbox is a cell and will not restore it.
+2. `<data root>/cell-fleet/<id>` — the marker recovery reads: JSON naming the
+   cell's org AND Worker. Root-only (`0700` directory, `0600` file) and outside
+   the jail on purpose: the per-VM uid allocator chowns the whole jail to that
+   VM's cloud-hypervisor uid, so a marker in the jail could be rewritten by a
+   guest that escaped into its VMM, and recovery would re-mint its credential in
+   whatever org the file named. No marker means the agent does not know that
+   sandbox is a cell and will not restore it.
 3. `[cell-s3] restored N cell credential(s) after restart` in the agent log at
    boot. Absent with cells running is the bug.
+4. `[cell-s3] ERROR <id> was spawned before the fleet fence` — a cell an older
+   agent started, which recorded only its org, in `<jail>/cell-org`. It is
+   deliberately NOT restored: its Worker was never written down, and its org
+   came from a file the VM could rewrite. Its storage stays closed (it serves
+   from memory and stops replicating) until it is stopped and started, which
+   re-mints from the sandbox row. Expected exactly once per such cell, on the
+   first roll of the fleet-fence agent.
+
+---
+
+## A cell's storage reaches exactly one Worker
+
+The gateway fences every key at `orgs/<org>/workers/<worker>/` — the fleet's
+folder — not at the org. celld's own model is that the fleet bucket is the root
+of authority (deployments, cell state, ownership leases, the shared
+`fleet/peer-auth.json`), and "a holder of the bucket credentials controls the
+fleet" (`docs/security.md` at v0.6.2). An org-wide fence handed every cell the
+credential to every sibling Worker in its org.
+
+- A key outside the folder (`deploy/current.json` at the org root,
+  `workers/<sibling>/…`) answers `AccessDenied` and never reaches the provider.
+  The agent log names it: `[cell-s3] refused GET … key is outside the cell's
+  fleet org_…/workers/<name>`.
+- A LIST whose prefix is an ancestor of the folder (`""`, `workers/`, or a
+  partial segment such as `workers/pi` for `pi-agent`) is answered from the
+  folder alone. A prefix that diverges from it is refused.
+- A cell with no Worker is refused at spawn and at start (`no worker on the
+  payload`). The control plane has refused to create one since 2026-09-05; on
+  2026-11-13 neither prod nor Dev had one.
 
 ---
 
@@ -384,6 +418,40 @@ stopped folder, never an old binary on an upgraded one.
 **Template:** bump the tag, the sha256 and the `--version` assertion in
 `pt-celld.spec.json` together (`test/boot_test.sh` fails if any is dropped),
 then rebuild. Re-run `verify/workers-parity/live.sh` against the environment.
+
+### Moving an existing cell onto the new template, same id
+
+A cell keeps the template it was created from: a stop is disk-only and a start
+boots that same disk. So a rebuilt template reaches only NEW cells, until each
+existing one is recreated:
+
+```sh
+pt sandbox stop <id>
+pt api POST /v1/sandboxes/<id>/recreate      # ?wait_for_state=running to hold
+```
+
+Recreate boots the cell fresh from the template `POST /v1/sandboxes` would give
+a new cell of its org (the org's own `pt-celld` ahead of the global one), under
+the same id. Its preview URLs, their tokens, its Worker and its env stay. It
+lands where its Worker's live cells run, else on its own last host. The answer
+names `template_id` and `previous_template_id`. It refuses a running cell
+(`sandbox_not_stopped`), anything that is not a cell (501), and a cell below the
+template's minimum shape (`below_template_minimum`: a cell cannot be resized).
+
+**Swapping the global `pt-celld` under live cells.** The schema allows one live
+global row per name (`templates_global_name_live_idx`), and a tenant cannot
+build its own `pt-celld` beside a global one (the build answers with the global
+row, `existing: true`). So the global runner is replaced in place:
+
+1. `DELETE /v1/templates/<old id>` as admin. Cells do not count as users of a
+   template (`SANDBOX_PINS_TEMPLATE_AGAINST_DELETE`, templatePins.ts): they keep
+   running on their own disks, and any fresh boot takes the current runner.
+   A microVM on it still refuses the delete. The retention sweep still counts
+   cells, so nothing automatic ever does this.
+2. Build the new one from the spec: `POST /v1/templates/from-spec` with
+   `global: true`, as admin. Until it is ready, new cells have no runner.
+3. Stop and recreate each cell (above). A cell lost with its host in the
+   meantime is recreated from the new runner by the reconciler.
 
 ## Would the L1/L2 CAS cache make cell spawns faster? No.
 

@@ -42,6 +42,26 @@
 #    transactions without blocking reads or writes, and a lock timeout would
 #    cancel them every time.
 #
+# 5. A file that takes a table lock runs ONCE per database, then is skipped
+#    while its content is unchanged. The ledger, public.hand_migrations_applied,
+#    holds each such file's sha256 after it applied cleanly. Re-running an
+#    applied file only re-takes its lock: `ALTER TABLE … ADD COLUMN IF NOT EXISTS`
+#    takes ACCESS EXCLUSIVE even when the column exists, and a plain
+#    `CREATE INDEX IF NOT EXISTS` takes SHARE before it finds the index, so
+#    behind any open transaction every query on the table queued for up to
+#    PT_MIGRATE_LOCK_TIMEOUT per try. Prod 2026-11-23 13:46 (deploy-cp
+#    45186868875, eu-west): hosts once and sandboxes twice, a 1 s stall of every
+#    hosts or sandboxes query each time, inside the window where the public API
+#    day turned yellow. Merged migrations are immutable (db-migrations.yml
+#    immutability job), so a recorded hash stays true; a changed file runs again.
+#    CONCURRENTLY files still run every deploy (they block nothing, and their
+#    re-run is what rebuilds a dropped INVALID index). The ledger is best-effort:
+#    a database where it cannot be created or read runs every file, as before.
+#    PT_MIGRATE_REAPPLY=1 runs every file regardless (db-migrations.yml uses it
+#    to keep proving that each file re-applies cleanly).
+#    infra/test/hand-migrations-steady-state.test.sh proves a steady-state run
+#    takes no lock that blocks reads or writes.
+#
 # bauth_cutover.sql is a one-shot legacy data cutover that intentionally drops
 # its source tables; it is skipped, as it always was. Every other file is held
 # to idempotency by db-migrations.yml.
@@ -97,6 +117,30 @@ SQL
   done
 fi
 
+# ── 5. the ledger of lock-taking files already applied ───────────────────────
+# CREATE TABLE IF NOT EXISTS on an existing table takes no lock on it.
+# "<file> <sha256>" per line. No associative array: macOS bash 3.2 runs this
+# script too (infra/scripts/migrate-all.sh on a laptop).
+applied=""
+ledger=1
+if ! q -c 'CREATE TABLE IF NOT EXISTS hand_migrations_applied (
+             file       text PRIMARY KEY,
+             sha256     text NOT NULL,
+             applied_at timestamptz NOT NULL DEFAULT now())' 2>/dev/null; then
+  ledger=0
+  echo "  ledger: hand_migrations_applied unavailable here; every file runs" >&2
+elif ! applied=$(q -F ' ' -c 'SELECT file, sha256 FROM hand_migrations_applied' 2>/dev/null); then
+  ledger=0; applied=""
+  echo "  ledger: hand_migrations_applied unreadable here; every file runs" >&2
+fi
+record() {   # <file name> <sha256>; best-effort, never fails the run
+  [ "$ledger" = 1 ] || return 0
+  q -v f="$1" -v h="$2" >/dev/null 2>&1 <<'SQL' || echo "  ledger: could not record $1 (it runs again next deploy)" >&2
+INSERT INTO hand_migrations_applied (file, sha256) VALUES (:'f', :'h')
+ON CONFLICT (file) DO UPDATE SET sha256 = EXCLUDED.sha256, applied_at = now();
+SQL
+}
+
 # ── apply ────────────────────────────────────────────────────────────────────
 LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-1s}"
 LOCK_TRIES="${PT_MIGRATE_LOCK_TRIES:-8}"
@@ -110,10 +154,18 @@ for migration in "${files[@]}"; do
     "${PSQL[@]}" -X -v ON_ERROR_STOP=1 -c 'SET statement_timeout = 0' -f "$migration"
     continue
   fi
-  echo "  apply $(basename "$migration") (lock_timeout=$LOCK_TIMEOUT)"
+  name=$(basename "$migration")
+  # shasum -a 256 where sha256sum is missing (macOS): same digest, same format.
+  sha=$( { sha256sum "$migration" 2>/dev/null || shasum -a 256 "$migration"; } | cut -d' ' -f1)
+  if [ "${PT_MIGRATE_REAPPLY:-}" != "1" ] && printf '%s\n' "$applied" | grep -Fxq -- "$name $sha"; then
+    echo "  skip $name (applied, unchanged: no table lock)"
+    continue
+  fi
+  echo "  apply $name (lock_timeout=$LOCK_TIMEOUT)"
   for try in $(seq 1 "$LOCK_TRIES"); do
     if out=$("${PSQL[@]}" -X -v ON_ERROR_STOP=1 -c 'SET statement_timeout = 0' -c "SET lock_timeout = '$LOCK_TIMEOUT'" -f "$migration" 2>&1); then
       [ -n "$out" ] && printf '%s\n' "$out"
+      record "$name" "$sha"
       break
     fi
     printf '%s\n' "$out" >&2

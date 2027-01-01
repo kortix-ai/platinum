@@ -9,6 +9,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { dbControl } from './db/client';
 import { FakeBucket } from './test/fakeBucket';
+import { mintBuildContextKey } from './buildContextKey';
 import {
   __setLeakReapS3ForTest, __setPagePaceForTest, __resetMemoryCursorsForTest, FOREIGN_OBJECT_KEY,
   reapUnrestorableTombstones, reapArchivedBackupsBehindTarball, reapSnapshotGenerations, reapBuildContexts,
@@ -393,6 +394,36 @@ describe('build contexts', () => {
     await reapBuildContexts(apply);
     expect(bucket.has(old)).toBe(false);
     for (const k of [young, building, appSource, deploySource]) expect(bucket.has(k)).toBe(true);
+  });
+
+  // Presign mints build-contexts/<ulid>-<tag>.tar.gz now (buildContextKey.ts).
+  const tagged = (ageMs: number) => {
+    const key = mintBuildContextKey(ORG, ulidAt(Date.now() - ageMs));
+    bucket.put(key, { ageMs, size: 80e6 });
+    return key;
+  };
+
+  dbTest('org-tagged keys: old and unreferenced goes; one a build or a patch still names stays', async () => {
+    const old = tagged(20 * DAY);
+    const building = tagged(20 * DAY);
+    const patching = tagged(20 * DAY);
+    const appSource = tagged(20 * DAY);
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, max_attempts)
+              VALUES (${'cmd_bct_' + Date.now()}, ${HOST}, NULL, 'template.build_from_context',
+                      ${pg!.json({ contextS3Key: building })}, 'in_progress', now(), 1)`;
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, max_attempts)
+              VALUES (${'cmd_bcp_' + Date.now()}, ${HOST}, NULL, 'template.patch',
+                      ${pg!.json({ files: [{ s3Key: patching, guestPath: '/opt/x' }] })}, 'pending', now(), 1)`;
+    const appId = `app_test_t_${Date.now().toString(36)}`;
+    await pg!`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${appId}, ${ORG}, ${appId}, ${pg!.json({ kind: 'source', context_s3_key: appSource })}, 8080)`;
+
+    const dr = await reapBuildContexts(dry);
+    expect(dr.samples).toContain(old);
+    for (const k of [building, patching, appSource]) expect(dr.samples).not.toContain(k);
+
+    await reapBuildContexts(apply);
+    expect(bucket.has(old)).toBe(false);
+    for (const k of [building, patching, appSource]) expect(bucket.has(k)).toBe(true);
   });
 });
 

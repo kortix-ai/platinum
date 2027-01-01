@@ -201,9 +201,9 @@ func (d *Daemon) lingerBytes() int64 {
 
 // stageOK reports whether the write-behind stages this mount's blocks
 // instead of storing them: a format 2 mount whose saves go behind the ack.
-func (m *Mount) stageOK(st mountState) bool {
-	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
-	return m.behindEligible(st, chunked, st.Policy.Format == FormatPacked)
+func (m *Mount) stageOK(p Policy) bool {
+	chunked := p.Format >= FormatChunked && m.d.cfg.Chunks != nil
+	return m.behindEligible(p, chunked)
 }
 
 // stagedBytes is what this mount has staged.
@@ -290,7 +290,10 @@ func (w *writeBehind) stage(ctx context.Context, m *Mount, epoch int, blk int64,
 		return false, true
 	}
 	now := time.Now()
-	node, ok := m.d.fastAckBlockUntil(ctx, org, key, buf, stageUntil(now))
+	// Staging is ahead of any commit: it yields the node's pinned-write
+	// gate to the commits' own waves.
+	node, err := m.d.fastAckBlockUntil(regionalcache.PinInBackground(ctx), org, key, buf, stageUntil(now))
+	ok := err == nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reserved--
@@ -531,6 +534,9 @@ func (w *writeBehind) seedStaged(m *Mount) {
 		todo = todo[:seedMax]
 	}
 	shas := map[int64]string{}
+	if act := m.ls.Load().active; act != nil {
+		s.wholeThrough = max(s.wholeThrough, act.id)
+	}
 	for _, p := range todo {
 		p.seeding = true
 		shas[p.blk] = p.key

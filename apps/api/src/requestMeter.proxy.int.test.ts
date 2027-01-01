@@ -1,4 +1,5 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { ulid } from 'ulid';
 import type postgres from 'postgres';
 process.env.PT_SBX_DOMAIN = 'sbx-test.example';
 import { dbTest, intPg, DB_READY } from './test/integration';
@@ -42,7 +43,7 @@ beforeAll(async () => {
   orgId = await makeOrg(pg); templateId = await makeTemplate(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET public_ip = '127.0.0.1' WHERE id = ${hostId}`;
-  sbxId = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'running', id: 'sbx_01' + Date.now().toString(36).toUpperCase() + 'PROXY' });
+  sbxId = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'running', id: `sbx_${ulid()}` });
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.proxy.int');
 });
 afterAll(async () => {

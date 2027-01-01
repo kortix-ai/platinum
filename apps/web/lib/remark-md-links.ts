@@ -14,6 +14,11 @@ import path from 'node:path'
  * resolved from the current file's directory under content/docs so bare sibling
  * links in `sdk/` (`python.md`) and `../` links up to root both land right.
  *
+ * A link to a folder's `index.md` lands on the folder's page: Fumadocs serves
+ * `self-hosting/architecture/index.md` at `/docs/self-hosting/architecture`, and
+ * `/docs/self-hosting/architecture/index` is a 404 (three "Architecture overview"
+ * links were, until 2026-11-14).
+ *
  * External URLs, site-absolute links (`/docs/api`), and pure anchors are left
  * untouched. Keeps the source markdown portable — it still renders as plain .md.
  */
@@ -34,7 +39,8 @@ export default function remarkMdLinks() {
       const m = url.match(/^([^#?]*?)\.md(#.*)?$/)
       if (!m) return
       const resolved = path.posix.normalize(path.posix.join(dir, m[1]))
-      node.url = '/docs/' + resolved.replace(/^\.?\//, '') + (m[2] ?? '')
+      const page = resolved.replace(/^\.?\//, '').replace(/(^|\/)index$/, '')
+      node.url = '/docs' + (page ? '/' + page : '') + (m[2] ?? '')
     })
   }
 }

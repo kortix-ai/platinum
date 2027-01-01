@@ -468,7 +468,7 @@ followed, applied to the bucket: a live test hands back what it borrowed.
 
 ## The agent's own ceiling, which is not the control plane's
 
-`peerGroups.ts` caps membership at 8 and groups at 32. That cap is a POLICY
+`peerGroups.ts` caps membership at 8, and a host's groups by what they cost the agent: an element budget of 4096 (half the agent's 8192, costed 2·n·(n−1)) and 512 groups, shared round-robin across orgs. That cap is a POLICY
 decision about what peering should mean. It is not a limit on what this host
 will spend, and the agent does not get to assume the CP applied it — a
 regression there, or a CP newer than the agent, arrives as a number.
@@ -489,8 +489,8 @@ peering for one org — it stalls source validation for every other tenant on th
 box, cell or not. That blast radius is why there is a ceiling here rather than
 trust in the sender.
 
-`maxPeerElemsPerHost = 8192` is ~4.4x the CP's worst case (32 × 8 resolves to
-1,848 elements), so a legitimate widening of policy will not trip it.
+`maxPeerElemsPerHost = 8192` is 2x the CP's element budget (4096), so a
+legitimate widening of policy will not trip it.
 
 Two details that matter:
 

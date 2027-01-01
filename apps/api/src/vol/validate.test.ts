@@ -55,6 +55,24 @@ describe('boolean body fields', () => {
   });
 });
 
+describe('legacy mounted CREATE defaults', () => {
+  test('one drive at two subpaths stays required, private and read/write', () => {
+    const specs = parseSandboxVolumes([
+      { volume_id: 'drive', mount_path: '/drive/company', subpath: '/Company' },
+      { volume_id: 'drive', mount_path: '/drive/me', subpath: '/Users/probe' },
+    ]);
+    expect(specs.map(({ mountPath, volume, subdir, readOnly }) => ({ mountPath, volume, subdir, readOnly }))).toEqual([
+      { mountPath: '/drive/company', volume: 'drive', subdir: 'Company', readOnly: false },
+      { mountPath: '/drive/me', volume: 'drive', subdir: 'Users/probe', readOnly: false },
+    ]);
+    for (const spec of specs) {
+      expect(spec.required).toBeUndefined(); // absent means required, never optional
+      expect(spec.share).toBeUndefined(); // absent means private, never node-share
+      expect(spec.shareFallback).toBeUndefined();
+    }
+  });
+});
+
 describe('JSON bodies', () => {
   const req = (text: string) => ({ text: async () => text });
   test('an object, or empty when allowed', async () => {

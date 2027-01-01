@@ -1,0 +1,135 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-live-image",
+  "pr": 4060,
+  "commit": "6c09eaff6c716ab7a97a834d315b22716b7c8509",
+  "claim": "With browsers.live_image on (off by default; Intel with RDRAND only), an in-class headless create resumes a running Chromium: Dev prototype first CDP 2985 to 1509 ms.",
+  "rollback": "Leave browsers.live_image off (the default) or set limits.org_overrides[org].browserLiveImage false: creates take the regular template, and the keeper deletes the live templates once an hour old and unused. Or revert this PR on main.",
+  "metrics": [
+    {
+      "name": "first CDP after POST, managed US headless, p50: served template vs prototype live image with the kills",
+      "unit": "ms",
+      "before": 2985,
+      "after": 1509,
+      "n_before": 20,
+      "n_after": 8,
+      "where": "dev",
+      "source": "scratchpad boot-speed/livebench.mjs on https://api-dev.platinum.dev, 2026-12-04 18:50-18:59 UTC: control arm ctl (tpl_01M901D6AYM040GA73HGEGZHCC, ab5.jsonl, n 20) and arm livekill (bootlive-v5 from mklive.ts, PT_BROWSER_LIVE_KILL=renderer,network, extra.jsonl, n 8); livean.py (reports/Browser boot speed 2026-12-04.md, section 5.1)"
+    },
+    {
+      "name": "DOMContentLoaded after POST, managed US headless, p50: served template vs prototype live image with kills",
+      "unit": "ms",
+      "before": 4822,
+      "after": 3034,
+      "n_before": 20,
+      "n_after": 8,
+      "where": "dev",
+      "source": "same runs: ab5.jsonl (ctl) and extra.jsonl (livekill), livean.py (reports/Browser boot speed 2026-12-04.md, Headline and section 5.1)"
+    },
+    {
+      "name": "client's Browser.getVersion through the CDP proxy, p50: regular Chromium start vs live release, this head",
+      "unit": "ms",
+      "before": 924,
+      "after": 343,
+      "n": 21,
+      "where": "local",
+      "source": "PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test scratchpad live-image/measure.test.ts three times at 7a2ca466d's proxy (unchanged since), 7 interleaved pairs each, bun 1.4.2, CfT 159.0.8154.6, a 16-core box at load 28-104: regular = Chromium spawned with the fingerprint's switches and the proxy in front, from spawn; live = the live builder harness, from the release. 21 of 21 live restores applied; with the pre-review proxy 3 of 7 and 1 of 7 waited 15 s (the first-tab race)"
+    },
+    {
+      "name": "live restores whose first tab hung (killed spare renderer), of 7 per run",
+      "unit": "count",
+      "before": 3,
+      "after": 0,
+      "n_before": 7,
+      "n_after": 21,
+      "where": "local",
+      "source": "same measure.test.ts: proxy of 1cafcbdeb (before) 3 of 7 restores waited 15 s for a first tab that never loaded; this head's proxy (SystemInfo.getProcessInfo wait on $R/live-killed) 0 of 21 in three runs"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/live-image.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome mise exec bun@1.4.2 -- bun test src/browsers/guest/live-image.e2e.test.ts (9 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Proxy from 134570db6: 3 pass, 4 fail (new windows and contexts kept 1920x1048; a restarted proxy closed the client's tabs; a restart-mode client let through after 15 s; restricted CDP from live-opts ignored). From 1a6ee588f: the first-tab wait test fails. From 66b01c4a9: a client from outside before the release was answered at once (503), not held."
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/api/browsers.int.test.ts (33 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With browsers/service.ts from 134570db6: 32 pass, 1 fail (a live template gone between the lookup and the create failed the browser instead of falling back). With service.ts from gh/main: the live tests fail (the regular template only)."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.live-template.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/api/sandboxes.live-template.int.test.ts (3 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With api/sandboxes.ts from gh/main: 0 pass, 1 fail (a caller's own sandbox from a live template was not refused). With sandboxes.ts and templates.ts from 66b01c4a9: 1 pass, 2 fail (an org's own live-browser- template refused; a derive from a global live template accepted)."
+    },
+    {
+      "id": "apps/api/src/seedBaker.retention.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/seedBaker.retention.int.test.ts (7 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With seedBaker.ts from gh/main: 4 pass, 1 fail (an expired live template pinned by a paused browser stayed warm). With seedBaker.ts and config.ts from 66b01c4a9: 5 pass, 2 fail (a stored 1.5 h failed the warm set of every stateful template; an org's own live-browser- template lost its warmth)."
+    },
+    {
+      "id": "apps/api/src/browsers/liveImage.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/liveImage.test.ts (24 pass): classes, eligibility, host qualification (Intel with RDRAND), template choice by hosts holding it, bake backoff, the flag, the guest's decision (CPU, clock, age), the clock wait, the zone switch, the profile audit (network state included) and scrub",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With guest/live-profile.cjs from 134570db6: 21 pass, 1 fail (network state not audited). With image.ts from 66b01c4a9: 22 pass, 2 fail (no cold-boot scrub mark, no scrub in the regular supervisor)."
+    },
+    {
+      "id": "apps/api/src/browsers/liveImage.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/browsers/liveImage.int.test.ts (9 pass): the keeper bakes, re-bakes, backs off, skips hosts that do not qualify, retires after an hour, looks every 6 h when off",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_live_image.py::browsers.live_image_randomness",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_live_image (8 pass: the comparison over 64 browser-process ids, pages and TLS hellos, the CPU qualification, registration); its in-guest probe ran against local CfT 159 (64 distinct context ids, target id, getRandomValues, Math.random, randomUUID, first tab, 14 ClientHello randoms and key shares). The live run is the PR head's bench lane",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_live_image.py::browsers.live_image",
+      "kind": "giga",
+      "command": "registered heavy serial correctness check (test_browsers_live_image.test_are_serial_heavy_correctness_checks); the live run is the PR head's bench lane",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6c09eaff6c71",
+      "result": "pass",
+      "detail": "Local, bun 1.4.2, CfT 159, this round's files and guards, one process each, all 0 fail: liveImage.test 24, image.test 23, cdp-proxy.test 16, config.validate 32, configWriters.lint 3, guest.e2e 2, pages.e2e 5, live-image.e2e 9; int (Postgres 18, both lanes): sandboxes.live-template 3, seedBaker.retention 7, liveImage 9, dbEgress.guard 3, webshare.e2e 1, browsers 33, templates.capture-fields 7, templates.delete-shared-dir 3. tsc clean but the known local error; openapi up to date.",
+      "source": "bun test per file in apps/api; bunx tsc --noEmit -p apps/api; bun scripts/emit-openapi.ts --check; cd verify/giga && python3 -m unittest test_browsers_live_image"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "this head's create timings on Dev with the flag on for a private test org",
+      "why": "The browserLiveImage override and the live templates exist only once this code is deployed; Dev gets it on merge. Plan: override on for one private org, run both giga checks against Dev, then livebench.mjs through /v1/browsers with the managed US proxy. Never on Prod (AMD: refused)."
+    },
+    {
+      "what": "the lane runs of browsers.live_image_randomness and browsers.live_image on this head",
+      "why": "They run on this PR head's bench lane after this file is written; the merge waits for the lane. On hosts that are not Intel with RDRAND they assert that no create got a live image."
+    },
+    {
+      "what": "pre-prod gate of this head",
+      "why": "The flag is off by default, so the gate's paths do not change; the gate runs on the release that carries it."
+    }
+  ]
+}

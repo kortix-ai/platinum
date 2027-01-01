@@ -1,0 +1,85 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-instant-release",
+  "pr": 4219,
+  "commit": "2116002f91e6",
+  "claim": "An org with instant release gets DELETE /v1/browsers/:id answered after one DB round trip: p50 109.9 -> 24.0 ms with the DB 20 ms away (n=20 each); the sandbox still goes at once.",
+  "rollback": "Unset limits.org_overrides[org].browserInstantRelease (or flags.browser_instant_release): every DELETE waits for the sandbox again. Or revert the PR.",
+  "metrics": [
+    {
+      "name": "DELETE /v1/browsers/:id, in-process, database 20 ms away (round trip), p50",
+      "unit": "ms",
+      "before": 109.9,
+      "after": 24.0,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "local",
+      "source": "This branch's API in process (Hono app.request) on the browsers.int.test.ts harness: real Postgres 18 behind ~/dev/sbx-bench/measure/rtt_proxy.ts 55499 55433 10 (10 ms each way, Prod's CP-to-database shape), the sandbox layer faked (its DELETE is one UPDATE, so before is a floor). 40 browsers of our test org, one at a time, the grant off/on/off/on in four blocks of 10; before = grant off, after = grant on. 2026-12-06 23:38 UTC. p95 124.4 -> 26.8 ms, max 198.7 -> 45.0 ms."
+    },
+    {
+      "name": "DELETE /v1/browsers/:id round trip from the client, Dev, p50",
+      "unit": "ms",
+      "before": 70.8,
+      "after": null,
+      "n_before": 30,
+      "where": "dev",
+      "source": "~/.cache/browser-instant-release/deltime.py dev-before 30 against https://api-dev.platinum.dev (Dev main 6d1d6c37e, our org, managed US exit, from our box: the client's own ~45-65 ms round trip included), one browser at a time, 2026-12-06 23:29-23:31 UTC; p95 110.4 ms, max 138.1 ms; every answer 'deleted'. dev-before.jsonl."
+    },
+    {
+      "name": "session release (browser delete) as the lifecycle benchmark times it, Prod, p50",
+      "unit": "ms",
+      "before": 293,
+      "after": null,
+      "n_before": 98,
+      "where": "prod",
+      "source": "The browser lifecycle benchmark's releaseMs (create, connect, navigate, release, 100 iterations) against https://api.platinum.dev, our own bench org, Prod 2fbe8a4ff, 2026-12-06; p95 489 ms. ~/dev/sbx-bench/runs/2026-12-06-browser/lifecycle-prod-pre/results/2026-12-06.json."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ir_instrel_744401_1796599360 mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (81 pass, 0 fail; 84 with the flag test after merging main): deleting while the sandbox delete is held, then deleted, browser.deleted once; an org without it waits; a refused teardown retried past the grace, once",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the route not asking for instant release (main's call), both new tests fail: 0 pass, 2 fail (the DELETE waits on the held sandbox delete until the test times out)."
+    },
+    {
+      "id": "apps/api/src/browsers/instantReleaseFlag.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/instantReleaseFlag.test.ts (3 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main there is no browserInstantReleaseEnabled or flags.browser_instant_release: the file does not load."
+    },
+    {
+      "id": "verify/giga/checks_browsers_instant_release.py::browsers.instant_release",
+      "kind": "giga",
+      "command": "The lane's pass of this PR (cd verify/giga && python3 -I giga.py run --target lane --check browsers.instant_release): DELETE timed with the grant off and on (n=3 each), reads deleting -> deleted with the sandbox gone, and a delete-then-create burst of 3. Local: python3 -I -m pytest -q verify/giga/test_browsers_instant_release.py (4 passed)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "6d1d6c37eee3",
+      "result": "pass",
+      "detail": "Before only: Dev runs main. 30 managed-proxy browsers of our org deleted one at a time, every DELETE answered deleted, p50 70.8 ms, p95 110.4 ms.",
+      "source": "~/.cache/browser-instant-release/deltime.py, dev-before.jsonl, 2026-12-06 23:29-23:31 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.instant_release on the load lane (DELETE off vs on, deleting -> deleted, delete-then-create burst)",
+      "why": "It needs the operator credential and a deployed build of this branch; it runs on this PR's lane pass, and its metric instant_release carries off and on DELETE times from the same run."
+    },
+    {
+      "what": "DELETE with the grant on, on Dev and Prod (the after of the Dev and Prod rows)",
+      "why": "Dev deploys main only and Prod is read-only to this PR. After merge the same deltime.py run is repeated on Dev with our org granted and posted on the PR; Prod after its release, on the coordinator's go."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4219"
+  ]
+}

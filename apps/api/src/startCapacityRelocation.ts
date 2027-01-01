@@ -31,20 +31,11 @@ export type CapacityRelocationFacts = {
    * only the source host has: unflushed, not yet reported saved, or any mount
    * at all when the host's report cannot prove it (privateMountsPinningSource).
    * A mount parked clean after the stop's final commit is not counted: it
-   * remounts at head on the target. Node attachments are not counted either:
-   * their data lives in a replica on the host, and they follow the sandbox
-   * (nodeAttachments below).
+   * remounts at head on the target. Shared-volume mounts never count.
    */
   volumeMounts: number;
-  /** Live node attachments (share_effective 'node'); 0 when unknown. */
+  /** Live block rows still marked share_effective 'node' (vol/startPins.ts); 0 when unknown. They pin the box. */
   nodeAttachments?: number;
-  /**
-   * Node attachments may follow a relocated sandbox (P7,
-   * vol/nodeShareMove.ts): node share is on for the org. The target is then
-   * held to a host that resumes a memory image whose share moved
-   * (VOL_V_SHARE_MOVE), and the attachments are rehomed onto its replica.
-   */
-  nodeMayFollow?: boolean;
   gpus: number;
 };
 
@@ -58,8 +49,7 @@ export type CapacityRelocationFacts = {
  * - nothing the snapshot does not carry lives on the source: a private volume
  *   mount that is not parked clean can hold an unflushed generation that only
  *   that host's vold can reattach (vol/mounts.ts VolMount.reopen), and a GPU box's device state is
- *   host-bound. A node attachment does not pin (P7): the replica commits and
- *   the attachment comes back on the target's replica, when nodeMayFollow;
+ *   host-bound;
  * - the operator has not switched it off (placement.start_relocate_on_capacity).
  * The anti-flap cap is checked by the caller after the refusal (it costs a query).
  */
@@ -70,6 +60,6 @@ export function capacityRelocationEligible(f: CapacityRelocationFacts): boolean 
     && f.refsFresh
     && f.immutableRefs
     && f.volumeMounts === 0
-    && ((f.nodeAttachments ?? 0) === 0 || f.nodeMayFollow === true)
+    && (f.nodeAttachments ?? 0) === 0
     && f.gpus === 0;
 }

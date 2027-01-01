@@ -181,8 +181,8 @@ test('markOrderState emits the legal predecessors for the target state', async (
   state.rows = [{ id: 'bo_1' }];
   expect(await markOrderState('bo_1', 'granted')).toBe(true);
   const q = state.queries[0];
-  expect(q.sql).toContain('state IN ($3, $4, $5)');
-  expect(q.params).toEqual(['granted', 'bo_1', 'quoted', 'paid', 'expired']);
+  expect(q.sql).toContain('state IN ($3, $4, $5, $6)');
+  expect(q.params).toEqual(['granted', 'bo_1', 'quoted', 'paid', 'expired', 'held']);
 });
 
 test('markOrderState reports false when the row did not move (redelivery)', async () => {
@@ -201,7 +201,7 @@ test('a late redelivery cannot drag a refunded order back to granted', async () 
 test('a refund AFTER a dispute is allowed, and so is a second refund', async () => {
   state.rows = [{ id: 'bo_1' }];
   await markOrderState('bo_1', 'refunded');
-  expect(state.queries[0].params).toEqual(['refunded', 'bo_1', 'paid', 'granted', 'disputed', 'refunded']);
+  expect(state.queries[0].params).toEqual(['refunded', 'bo_1', 'paid', 'granted', 'disputed', 'refunded', 'held']);
 });
 
 test('markOrderState("quoted") is a no-op — nothing may return to quoted', async () => {

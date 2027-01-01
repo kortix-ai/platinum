@@ -1,0 +1,178 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-big-volumes",
+  "pr": 3382,
+  "commit": "188607a1a575277a9ae84df592bce5bc2ff2e911",
+  "claim": "Volumes up to 10 PiB for org overrides: a one-file commit of a 10,000 TiB volume takes 378 ms instead of 32.8 s, and a 40 TiB cold mount reads its first byte in 112 ms instead of 9.1 s.",
+  "metrics": [
+    {
+      "name": "one-file commit of a 10,000 TiB volume through the daemon's commit path (stores in memory)",
+      "unit": "ms",
+      "before": 32819,
+      "after": 378,
+      "n": 1,
+      "where": "bench",
+      "source": "cd hosts/host-agent && PT_BIGVOL=1 PT_BIGVOL_SIZES=128T,1000T,10000T go test -run '^TestBigVolVold$' -v ./internal/vold, on the test box (32 threads, 256 GB, kernel 6.8) at 096a209cd (before the paged leaf table) and 96075f962 (after)"
+    },
+    {
+      "name": "peak RSS of that one-file commit, 10,000 TiB",
+      "unit": "MiB",
+      "before": 10759,
+      "after": 140,
+      "n": 1,
+      "where": "bench",
+      "source": "the same TestBigVolVold runs (peak rss on the 'commit 1 file' line)"
+    },
+    {
+      "name": "one-file commit of a 40 TiB volume",
+      "unit": "ms",
+      "before": 2545,
+      "after": 181,
+      "n": 1,
+      "where": "bench",
+      "source": "cd hosts/host-agent && PT_BIGVOL=1 PT_BIGVOL_SIZES=40T go test -run '^TestBigVolVold$' -v ./internal/vold, on the test box (32 threads, 256 GB, kernel 6.8) at 0794ad21a (the base) and 3b8114293 (sparse map, paged bitmap)"
+    },
+    {
+      "name": "cold mount of a 40 TiB volume (10k files spread, 20 ms per object GET) to its first byte",
+      "unit": "ms",
+      "before": 9098,
+      "after": 112,
+      "n": 1,
+      "where": "bench",
+      "source": "cd hosts/host-agent && PT_BIGVOL=1 PT_BIGVOL_GET_MS=20 go test -run '^TestBigVolColdOpen$' -v ./internal/vold at 2235d2dcf: the whole-map open (as before) against the lazy open, same process and image"
+    },
+    {
+      "name": "peak RSS of a first full index of 10,010,012 paths (same index.bin)",
+      "unit": "MiB",
+      "before": 1842,
+      "after": 241,
+      "n": 1,
+      "where": "bench",
+      "source": "cd hosts/host-agent && PT_BIGVOL=1 go test -run '^TestBigVolFullIndexMemory$' -v ./internal/volimg at 40b5a4b5d, on a real ext4 image on the test box (32 threads, 256 GB, kernel 6.8): rows held against rows spilled to sorted runs"
+    },
+    {
+      "name": "chunk catalog rows for 1 TB of unique 32 KiB chunks (33,554,432 chunks)",
+      "unit": "rows",
+      "before": 33554432,
+      "after": 655360,
+      "n": 1,
+      "where": "bench",
+      "source": "throwaway Postgres 16 on the test box (32 threads, 256 GB, kernel 6.8): volume_chunks loaded with every chunk (before) and with the rows catalogKeep keeps (after, 3ee85d2ee); SELECT count(*), pg_total_relation_size('volume_chunks'): 14.2 GB -> 0.29 GB"
+    },
+    {
+      "name": "pt-volfs mkfs of an empty 10,000 TiB image (bigalloc, 2 MiB clusters, 160k groups)",
+      "unit": "s",
+      "after": 1.6,
+      "n": 1,
+      "where": "bench",
+      "source": "pt-volfs mkfs at 2dda13253 with mke2fs 1.47.2 on a sparse file on the test box (32 threads, 256 GB, kernel 6.8) (33 MB on disk, 194 non-zero 1 MiB blocks); before the change mkempty refused any size past 16 TiB"
+    },
+    {
+      "name": "kernel mount of that empty 10,000 TiB image",
+      "unit": "s",
+      "after": 5.24,
+      "n": 1,
+      "where": "bench",
+      "source": "sudo mount -o loop of the image pt-volfs mkfs made, timed with date +%s.%N on the test box (32 threads, 256 GB, kernel 6.8); df then reported 9.8P"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/grow.test.ts: growImage past 8 PiB > a 10 PiB size (no safe integer, a whole number of blocks) is exact through image.json",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/grow.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the test file run against origin/main's grow.ts: growImage threw 'grow: bad size 11258999068426240'; 9 pass, 1 fail"
+    },
+    {
+      "id": "apps/api/src/vol/volLimits.int.test.ts: a size class past 100 GiB is reached only by an org override, never by a tier",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/volLimits.int.test.ts, DATABASE_URL naming a throwaway Postgres on a non-default port migrated with db:migrate and apps/api/migrations/*.sql",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against origin/main's config.ts: an override of 1024 resolved to 100 (Expected 1024, Received 100); 1 pass, 1 fail"
+    },
+    {
+      "id": "apps/api/src/vol/volLimits.int.test.ts: a size class past 100 GiB is reached only by an org override, never by a tier (the derived stored-bytes budget does not grow with it)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/volLimits.int.test.ts, DATABASE_URL naming a throwaway Postgres on a non-default port migrated with db:migrate and apps/api/migrations/*.sql",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the derived budget taken from the size class itself: a volMaxGiB override of 10485760 lifted volMaxStoredGiB from 10000 to 1048576000 (Expected 10000, Received 1048576000); 1 pass, 1 fail"
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/imagemap_race_test.go: TestImageMapParallelSetSharedLeaf",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=20 -run '^TestImageMapParallelSetSharedLeaf$' ./internal/vold",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with ImageMap.Set's lock taken out: 200 of 200 runs fail without -race and 20 of 20 with it, 22 race reports beside the lost Sets named block by block"
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/lazymap_test.go: TestLazyMapMatchesLoaded, TestLazyOpenFetchesOnlyWhatIsRead",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -timeout 80m -run 'TestLazy|TestImageMap' ./internal/vold (338 s on the test box)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "before the leaf table's page and leaf pointers were loaded and stored atomically: TestLazyMapMatchesLoaded/#00 failed with race detected during execution of test (leafTable.put in a segment install against leafTable.get in a guest read)"
+    },
+    {
+      "id": "apps/api/src/vol/sweepIncremental.test.ts and sweepLedger.test.ts: the incremental sweep against the full sweep as oracle",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/sweepIncremental.test.ts src/vol/sweepLedger.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_big.py::volume.big_class_mount_commit_cold_read",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig3585 --match volume.big_class_mount_commit_cold_read (rig run 20261120T221222-d4f191, hosts on 07080496d76f, sandboxes on allen-metal)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "not run against origin/main: main caps the size class at 100 GiB, so the 10 PiB override the check sets has no class to resolve to"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "188607a1a575277a9ae84df592bce5bc2ff2e911",
+      "result": "pass",
+      "detail": "TestBigVolVold, TestBigVolColdOpen and TestBigVolFullIndexMemory ran on the test box at 100 GiB to 10,000 TiB; the metrics above are their output lines, recorded in bigvol_bench_test.go.",
+      "source": "cd hosts/host-agent && PT_BIGVOL=1 go test -run '^TestBigVol' -v ./internal/vold ./internal/volimg"
+    },
+    {
+      "kind": "ci",
+      "commit": "b551ef1779ad4b9dd94e5e43b50c78d1317eb99c",
+      "result": "pass",
+      "detail": "No failure the base lacks. Test box, real ext4 helper: cas, volimg pass; vold/volgw/cmd fail only where origin/main fails in the same run (TestColdReadWindow, TestMergeOfScatteredSmallFilesReadsAhead, TestCHCanTraverse) or flakes (TestLongCommitAlertsWhileItRuns 3/30 on main); TestHandoffEndsWithinItsTotal failed once under load, then 30/30 on both. apps/api: tsc clean, 116 src/vol int files 707 pass, db:gen no drift.",
+      "source": "go vet ./... and gofmt -l; go test ./internal/vold ./internal/volimg ./internal/volgw ./internal/cas ./cmd/host-agent with PT_VOLFS_TEST_HELPER on the test box; bunx tsc --noEmit; scripts/test-files.sh over src/vol tests against a throwaway Postgres"
+    },
+    {
+      "kind": "giga",
+      "commit": "07080496d76f190030640480a33c4df74817258b",
+      "result": "pass",
+      "detail": "rig3585 run 20261120T221222-d4f191: a 10 PiB volume created in 6159 ms, mounted with 11257897371566080 bytes of ext4, committed 16 MiB in 1026 ms, and a second sandbox read it back cold in 186 ms; the files API matched. Run 20261120T221314-932a28 passed volume.epoch_bitmap_layout_served.",
+      "source": "GIGA_TARGETS=<rig3585 target, template pt-base-am> python3 verify/giga/giga.py run --target rig3585 --match volume.big_class_mount_commit_cold_read, then --match volume.epoch_bitmap_layout_served, with host-agent and pt-sharedfs built at 07080496d76f on allen-metal and jang"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate and live-dev eval of the PR head",
+      "why": "not deployed: the owner merges and deploys"
+    },
+    {
+      "what": "the incremental sweep on a real bucket",
+      "why": "it is not scheduled and no writer fills volume_recipe_writes yet; it ran only against the full sweep in sweepIncremental.test.ts (30 random histories of 70 runs)"
+    },
+    {
+      "what": "forkGrow.int.test.ts case: a fork in an org past 100 GiB grows to 100 GiB, no further",
+      "why": "it needs a real S3 (CI api-int's MinIO); no local S3 could serve it here, so it first runs in this head's CI"
+    }
+  ],
+  "rollback": "git revert of the PR's commits after removing any volMaxGiB override past 100 and the volumes made at those classes; migration 0190 adds a table nothing reads, which can stay",
+  "links": [
+    "hosts/host-agent/internal/vold/bigvol_bench_test.go",
+    "verify/giga/checks_volume_big.py"
+  ]
+}

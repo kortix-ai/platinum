@@ -141,12 +141,18 @@ func allocIP() (int, string, string, error) {
 			if lo == 0 || lo == 255 {
 				continue
 			}
-			if usedIPs[n] {
+			// deferredIPs: a deleted VM's address whose TAP teardown a burst
+			// held back (teardown_yield.go); usedIPs holds it too.
+			if usedIPs[n] || deferredIPs[n] {
 				continue
 			}
 			// An address a resumable sandbox's stop-snap still carries is not free,
 			// even when nothing holds it right now (see stopClaims).
 			if len(stopClaims[n]) > 0 {
+				continue
+			}
+			// Nor one a snapshot template's forks wake up holding (template_ip_claims.go).
+			if templateIPClaims[n] {
 				continue
 			}
 			if pass == 0 && cpClaimed[n>>3]&(1<<(n&7)) != 0 {
@@ -228,6 +234,7 @@ func guestMAC(n int) string {
 func releaseIP(o int) {
 	ipMu.Lock()
 	delete(usedIPs, o)
+	delete(liveHeldIP, o) // no hypervisor is on it any more
 	ipMu.Unlock()
 }
 
@@ -274,6 +281,10 @@ func setupTAP(tapName, mac, ip string) error {
 	if err := createTapLink(tapName); err != nil {
 		return err
 	}
+	if err := fairShareAttachTap(tapName, mac); err != nil {
+		teardownTAP(tapName)
+		return err
+	}
 	stageTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
 	if err := joinTapBridge(tapName); err != nil {
 		teardownTAP(tapName)
@@ -288,8 +299,13 @@ func createTapLink(tapName string) error {
 	// create whose cleanup didn't run), delete it first. Avoids EBUSY collisions
 	// under burst load. Anything actively using a TAP with this exact name was
 	// already broken — its CH process needs cleanup anyway.
+	//
+	// A deleted VM's teardown that a burst held back (teardown_yield.go) runs
+	// first, so it can never reach this new TAP.
+	claimDeferredTeardown(tapName)
 	delLinkIfPresent(tapName)
-	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
+	// `ip tuntap add`, or the same TAP made natively with PT_NET_NOSPAWN=1 (net_nospawn.go).
+	if out, err := tapCreate(tapName, false); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
 	}
 	return nil
@@ -299,11 +315,9 @@ func createTapLink(tapName string) error {
 // already be staged: from here on its frames cross the bridge.
 func joinTapBridge(tapName string) error {
 	// One `ip` process runs both, in order: master, then up. `ip -batch` stops at
-	// the first failing line and exits non-zero.
-	if out, err := ipBatch(
-		fmt.Sprintf("link set dev %s master %s", tapName, bridgeName),
-		fmt.Sprintf("link set dev %s up", tapName),
-	); err != nil {
+	// the first failing line and exits non-zero. With PT_NET_NOSPAWN=1 the two are
+	// rtnetlink requests in the same order (net_nospawn.go).
+	if out, err := tapJoinUp(tapName); err != nil {
 		return fmt.Errorf("join %s to %s: %w: %s", tapName, bridgeName, err, out)
 	}
 	return nil
@@ -312,6 +326,7 @@ func joinTapBridge(tapName string) error {
 // tapNet is prepareTapNetwork's steps, swapped in tests to prove the ordering.
 var tapNet = struct {
 	createLink      func(tap string) error
+	shape           func(tap, mac string) error
 	joinBridge      func(tap string) error
 	releaseBindings func(tap string)
 	stageBindings   func(tap string, b l2iso.Binding)
@@ -320,6 +335,7 @@ var tapNet = struct {
 	teardown        func(tap string)
 }{
 	createLink:      createTapLink,
+	shape:           fairShareAttachTap,
 	joinBridge:      joinTapBridge,
 	releaseBindings: releaseTapBindings,
 	stageBindings:   func(tap string, b l2iso.Binding) { stageTapBindings(tap, b) },
@@ -349,13 +365,26 @@ var tapNet = struct {
 // link. On any error everything is torn down, after every step has finished.
 // policyErr is the egress policy's error, linkErr the link's or the bridge's.
 func prepareTapNetwork(sandboxID, tap, mac, ip string, egress *egresspolicy.Wire, clearZombies bool) (linkErr, policyErr error) {
+	// A new run of the guest starts its blocked log over (egressblocked.go).
+	forgetBlocked(sandboxID)
+	// A held-back teardown of this TAP name (teardown_yield.go) finishes before
+	// any of the steps below, which run side by side.
+	claimDeferredTeardown(tap)
 	if clearZombies {
 		// The link first, then the meter's final read of it, as teardownTAP does.
 		delLinkIfPresent(tap)
 		meterReleaseTap(tap)
 	}
 	linkDone := make(chan error, 1)
-	go func() { linkDone <- tapNet.createLink(tap) }()
+	go func() {
+		err := tapNet.createLink(tap)
+		if err == nil {
+			// Fair sharing (vm_fairshare.go), a no-op while off: the TAP is
+			// shaped before it joins the bridge and before its VM starts.
+			err = tapNet.shape(tap, mac)
+		}
+		linkDone <- err
+	}()
 	policyDone := make(chan error, 1)
 	go func() {
 		if clearZombies {
@@ -396,7 +425,7 @@ func linkExists(name string) bool {
 // then setupTAP) inside its network_setup phase (lane p50 77 ms, 2026-10-28).
 func delLinkIfPresent(name string) {
 	if linkExists(name) {
-		exec.Command("ip", "link", "del", "dev", name).Run()
+		linkDel(name) // `ip link del`, or RTM_DELLINK with PT_NET_NOSPAWN=1 (net_nospawn.go)
 	}
 }
 
@@ -417,12 +446,17 @@ func ipBatch(lines ...string) ([]byte, error) {
 // Keeping the tap OFF the bridge until reconfigure_net completes removes the
 // collision entirely, so clones run fully in parallel with no lock.
 func setupTAPDetached(tapName, mac string) error {
+	claimDeferredTeardown(tapName) // teardown_yield.go, as createTapLink
 	delLinkIfPresent(tapName)
-	if out, err := ipBatch(
-		fmt.Sprintf("tuntap add dev %s mode tap", tapName),
-		fmt.Sprintf("link set dev %s up", tapName),
-	); err != nil {
+	// One `ip -batch` (tuntap add, then up), or the same two natively with
+	// PT_NET_NOSPAWN=1 (net_nospawn.go): this is a restore's tapup=.
+	if out, err := tapCreate(tapName, true); err != nil {
 		return fmt.Errorf("create detached %s: %w: %s", tapName, err, out)
+	}
+	if err := fairShareAttachTap(tapName, mac); err != nil {
+		delLinkIfPresent(tapName)
+		fairShareDetachTap(tapName)
+		return err
 	}
 	return nil
 }
@@ -439,22 +473,52 @@ func setupTAPDetached(tapName, mac string) error {
 // would drop the guest's ARP and fail the clone. The baked entry is dropped by
 // the next reconcile pass, which is authoritative per TAP.
 func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
+	// A restore that logs its attach steps registered where they go (attachTimings).
+	st, _ := attachTimings.LoadAndDelete(tapName)
+	t0 := time.Now()
 	stageTapBindings(tapName, binds...)
-	if out, err := exec.Command("ip", "link", "set", "dev", tapName, "master", bridgeName).CombinedOutput(); err != nil {
+	t1 := time.Now()
+	// `ip link set ... master`, or one rtnetlink request with flags.restore_attach_fast (restore_attach_fast.go).
+	how, err := joinBridge(tapName)
+	if a, ok := st.(*attachSteps); ok && a != nil {
+		a.l2, a.join, a.how = t1.Sub(t0), time.Since(t1), how
+	}
+	if err != nil {
 		teardownTAP(tapName)
-		return fmt.Errorf("attach %s to %s: %w: %s", tapName, bridgeName, err, out)
+		return fmt.Errorf("attach %s to %s: %w", tapName, bridgeName, err)
 	}
 	return nil
 }
 
-func teardownTAP(tapName string) {
+// teardownTAP removes a TAP and everything keyed on it, in the plain lock
+// order. A start's or resume's own TAP cleanup (a stale TAP before setupTAP,
+// a start that fails before its VM is registered) uses it, so that cleanup
+// never waits behind other starts. A start that fails after registering is
+// stopped through endVM, which yields: that create has already failed.
+func teardownTAP(tapName string) { teardownTAPOrdered(tapName, false) }
+
+// teardownTAPBehindStarts is teardownTAP for a VM that is going away (a
+// delete, a stop, a dead or stale VM): its meter and bindings steps run nft
+// processes under the two host-wide locks every VM start also takes, so with
+// flags.net_locks_create_first they let queued starts go first
+// (netlocks_create_first.go).
+func teardownTAPBehindStarts(tapName string) { teardownTAPOrdered(tapName, true) }
+
+func teardownTAPOrdered(tapName string, behindStarts bool) {
 	delLinkIfPresent(tapName)
+	// Its fair-share classes (vm_fairshare.go); its TAP filter went with it.
+	fairShareDetachTap(tapName)
 	// Final egress read for this lifecycle, AFTER the link is gone so the guest
 	// can send nothing more into it. Spooled, then the counter is deleted.
-	meterReleaseTap(tapName)
 	// Drop the anti-spoof bindings with the interface. Best effort; the 60s
 	// reconcile is the real reaper.
-	releaseTapBindings(tapName)
+	if behindStarts {
+		meterReleaseTapBehindStarts(tapName)
+		releaseTapBindingsBehindStarts(tapName)
+	} else {
+		meterReleaseTap(tapName)
+		releaseTapBindings(tapName)
+	}
 	// And any per-TAP egress chain, its jumps and its proxy state.
 	clearEgressZombie(tapName)
 }
@@ -467,6 +531,12 @@ func clearEgressZombie(tapName string) {
 	// referenced chain (it fails silently), which would leak both the jump and the
 	// chain and let a recycled IP inherit a dead sandbox's egress policy.
 	chain := egressChainName(tapName)
+	if tryEgressChainAbsent(chain) {
+		// The kernel cannot have live jumps to a nonexistent chain. Stop has
+		// normally already removed it; still release any independent proxy state.
+		releaseEgressProxyStateByTap(tapName)
+		return
+	}
 	removeEgressJumps(chain)
 	// `nft delete chain` commits a ruleset transaction (~13 ms) even for an absent
 	// chain, which is every TAP without an egress policy and every resume (the

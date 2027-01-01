@@ -55,8 +55,8 @@ func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 		}
 	}
 	img := EmptyImage(100 << 30)
-	for s := int64(0); s*SegmentBlocks < int64(len(img.Blocks)); s++ {
-		img.Blocks[s*SegmentBlocks] = sum([]byte{byte(s), 1})
+	for s := int64(0); s*SegmentBlocks < img.NBlocks(); s++ {
+		img.Set(s*SegmentBlocks, sum([]byte{byte(s), 1}))
 	}
 	desc, bodies := img.Describe(nil)
 	if len(bodies) != 25 {

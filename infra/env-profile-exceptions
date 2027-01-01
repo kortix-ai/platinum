@@ -1,0 +1,23 @@
+# Keys the Staging profile (apps/api/.env.staging) carries and the Production
+# profile (apps/api/.env.prod) deliberately does not. `infra/env.sh check`
+# fails CI when Staging has a key Production lacks and the key is not listed
+# here with its reason.
+#
+# Why this exists (kortix-ai/platinum#3249). Staging got EDGE_HINT_SECRET in
+# July (#268) and Production never did. Nothing compared the two profiles, the
+# feature degraded silently without it, and for four months every prod preview
+# depended on a Postgres query from the host. On 2026-11-11 a PlanetScale
+# connection reset hung two hosts' previews for 17 min.
+#
+# Format: KEY<space>reason. One key per line. A reason must say why Production
+# is right without the key, verified against the code, not "not needed".
+EDGE_HINT_SECRET prod derives the route-hint key from EDGE_HMAC_SECRET on CP and hosts (apps/edge/src/routeHint.ts resolveRouteHintSecret, #3278); setting it would re-root every app's git webhook secret (apps/api/src/bootSecrets.ts resolveAppsRootSecret)
+EDGE_PORT read by apps/edge only, for an edge on the CP machine itself; prod CPs run no edge (the CP dials hosts on PT_EDGE_PORT, default 80)
+PT_BAUTH_BASE_URL read by no code in the repository (git grep, 2026-11-12)
+PT_RETURN_RESET_CODE test-lane switch that returns password-reset codes in API responses; must never be set on Production
+PT_SIG_REQUIRED enforced on prod without it: apps/api/src/snapshotSig.ts isRequired() is true when PT_PRODUCTION=1
+PT_VSOCK_PROXY_URL single-host override (apps/api/src/invmAgent.ts); prod resolves each host's proxy from its hosts row
+SCW_ACCESS_KEY read only by the operator tool infra/compute-market and per-org provider credentials stored in the database, never by the CP from its env
+SCW_ORG_ID same as SCW_ACCESS_KEY
+SCW_PROJECT_ID same as SCW_ACCESS_KEY
+SCW_SECRET_KEY same as SCW_ACCESS_KEY

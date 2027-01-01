@@ -9,6 +9,7 @@ package main
 // Now each CH spawn becomes a transient .scope under pt-vms.slice,
 // carrying:
 //   CPUWeight = max(cpu * 100, 100)             proportional fair share
+//   CPUQuota  = cpu * 100%                      hard cap (a burst VM's: its threads, cpu_burst.go)
 //   MemoryMax = ram_mb * 2 + 256 MiB           hard OOM ceiling (UFFD page-cache slack)
 //   MemoryHigh = MemoryMax - 64 MiB             kernel throttles before OOM
 //   IOWeight  = 100                              disk fair share
@@ -239,7 +240,7 @@ func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdent
 		prepJailForCH(sandboxID, chArgs)
 	}
 	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
-	exe := chExecArgvAs(chArgs, id)
+	exe := withPinLimit(chExecArgvAs(id), chArgs, ramMb)
 	if !useSystemdRun() {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
@@ -277,7 +278,9 @@ func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 	// 4-vCPU kortix sandbox under burst, starving 16 peers on the same
 	// 12-core host (real CPU pinned at 100% while CPU-sold sat at 25%).
 	// Cap at exactly the requested vCPUs so the noisy neighbor blast radius
-	// is bounded by what the customer paid for.
+	// is bounded by what the customer paid for. The one exception is an org
+	// granted burst vCPUs (cpu_burst.go): capped at its threads, while its
+	// weight stays its charge's, which is what bounds it on a busy host.
 	cpuQuotaPct := cpu * 100
 	if cpuQuotaPct < 100 {
 		cpuQuotaPct = 100
@@ -296,7 +299,8 @@ func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	cmd := exec.Command("systemd-run", append(append(vmScopeArgs(unitName, cpu, ramMb), "--"), argv...)...)
+	// A burst VM (cpu_burst.go) is capped at its threads and weighted as its charge.
+	cmd := exec.Command("systemd-run", append(append(vmScopeArgsCap(unitName, cpu, vmCPUMaxFor(sandboxID, cpu), ramMb), "--"), argv...)...)
 	cmd.Env = sandboxChildProcessEnv()
 	return cmd
 }
@@ -315,18 +319,33 @@ func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 // exec.Command can't express); the long form also avoids the "Unknown assignment:
 // =CPUWeight=400" error the -p=KEY=VAL form threw.
 func vmScopeArgs(unitName string, cpu, ramMb int) []string {
+	return vmScopeArgsCap(unitName, cpu, cpu, ramMb)
+}
+
+// hostAgentUnit is this agent's systemd unit (infra/systemd).
+const hostAgentUnit = "platinum-host-agent.service"
+
+// vmScopeArgsCap is vmScopeArgs for a VM that may run more vCPU threads (cpuMax)
+// than it is charged for (cpu): CPUWeight is its charge's, CPUQuota its threads'
+// (cpu_burst.go). cpuMax at or below cpu is a VM of its charge, as vmScopeArgs.
+func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 	weight := cpu * 100
 	if weight < 100 {
 		weight = 100
 	}
-	cpuQuotaPct := cpu * 100
+	cpuQuotaPct := max(cpu, cpuMax) * 100
 	if cpuQuotaPct < 100 {
 		cpuQuotaPct = 100
 	}
 	args := []string{
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
-		"--slice=pt-vms.slice",
+		"--slice=" + vmSliceOfUnit(unitName), // build_vm.go: a build VM's is the builds'
+		// Stopped only after the agent when the host goes down (stop order is
+		// the reverse of Before=): a hot-paused VM's memory is in it alone, and
+		// the agent spills it on its way out (hot_pause.go
+		// hotSpillAllIfSystemStopping). A plain agent restart stops no scope.
+		"--property=Before=" + hostAgentUnit,
 		fmt.Sprintf("--property=CPUWeight=%d", weight),
 		fmt.Sprintf("--property=CPUQuota=%d%%", cpuQuotaPct),
 		"--property=IOWeight=100",
@@ -350,6 +369,10 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 	}
 	return args
 }
+
+// preflightVM stands for the VM in the name of the scope that the check below makes. No
+// hypervisor in it serves a VM (scopeVM).
+const preflightVM = "preflight"
 
 // verifyLaunchScopeAccepted proves the local systemd ACCEPTS the exact systemd-run
 // --scope property set launchCH uses for a real VM, by running that arg set against
@@ -383,7 +406,7 @@ func verifyLaunchScopeAccepted() error {
 		}
 		probe = chPerVMIdentityFor(chPerVMProbeUID)
 	}
-	drop := chPrivDropPrefixAs(nil, probe)
+	drop := chPrivDropPrefixAs(probe)
 	target := []string{"/bin/true"}
 	if drop != nil {
 		bin, err := capFreeCH()
@@ -401,7 +424,7 @@ func verifyLaunchScopeAccepted() error {
 		}
 		return nil
 	}
-	unit := fmt.Sprintf("pt-vm-preflight-%d", time.Now().UnixNano())
+	unit := fmt.Sprintf("pt-vm-%s-%d", preflightVM, time.Now().UnixNano())
 	// A representative 1 vCPU / 512 MiB spec exercises every property NAME/format the
 	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
 	// exactly what systemd validates, independent of the numeric values.
@@ -425,11 +448,18 @@ func verifyLaunchScopeAccepted() error {
 // deliberately tiny ambient environment. The host agent carries control-plane,
 // CAS, vsock and provider credentials in its systemd EnvironmentFiles; a nil
 // cmd.Env would hand all of them to the guest VMM. The allowlist covers
-// executable lookup, locale, time zone, temporary files and TLS trust stores.
+// executable lookup, locale, time zone, temporary files and TLS trust stores,
+// plus the host's own Cloud Hypervisor switches that carry no secret:
+// PT_CH_ZERO_PUNCH=1 (infra/ch/patches/0015) makes a raw disk turn a write of
+// whole zero blocks into a hole punch; PT_CH_FLUSH_DATASYNC=1 (patches/0018,
+// flush_datasync.go) makes a guest flush an fdatasync of the image instead of an
+// fsync. Each is off unless /etc/platinum/host.env sets it; a CH without the
+// patch ignores it.
 func sandboxChildProcessEnv() []string {
 	allowed := map[string]bool{
 		"PATH": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
 		"TZ": true, "TMPDIR": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+		"PT_CH_ZERO_PUNCH": true, "PT_CH_FLUSH_DATASYNC": true,
 	}
 	env := make([]string, 0, len(allowed))
 	for _, entry := range os.Environ() {

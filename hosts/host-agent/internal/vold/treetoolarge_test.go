@@ -91,7 +91,7 @@ func TestTreeTooLargeAlertsOnceRecoversAndKeepsAClosedMountsWrites(t *testing.T)
 		t.Fatalf("degraded=%v frozen=%d after a commit that landed", m.tooLarge.Load(), len(m.ls.Load().frozen))
 	}
 	after := m.ls.Load().base
-	if after.Blocks[1] == before.Blocks[1] || after.Blocks[2] == before.Blocks[2] {
+	if after.At(1) == before.At(1) || after.At(2) == before.At(2) {
 		t.Fatal("the folded commit lost the stuck epoch's writes or the newer ones")
 	}
 
@@ -142,7 +142,7 @@ func TestTreeTooLargeAlertsOnceRecoversAndKeepsAClosedMountsWrites(t *testing.T)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if after := m.ls.Load().base; after.Blocks[3] == before.Blocks[3] {
+	if after := m.ls.Load().base; after.At(3) == before.At(3) {
 		t.Fatal("the stranded writes were not committed")
 	}
 	if alerts.Load() != 2 {

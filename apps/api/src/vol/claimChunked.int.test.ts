@@ -13,6 +13,9 @@ import { createHash } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { newCommitId, newVolumeId } from './paths';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const H = 3_600_000;
 const store = new Map<string, { body: Uint8Array; mtime: number }>();
@@ -55,11 +58,8 @@ process.env.PT_S3_PREFIX = 'it';
 process.env.PT_S3_ACCESS_KEY = 'test';
 process.env.PT_S3_SECRET_KEY = 'test';
 
-const { K, loadConfig, setConfig } = await import('../config');
+const { loadConfig } = await import('../config');
 const pg = intPg();
-const ACTOR = 'claim-chunked-int-test';
-const CFG_KEYS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
-let snapshot: any[] = [];
 /** The org of the volume seeded last: each seed is its own org (an org holds three volumes). */
 let orgId = '';
 const orgs: string[] = [];
@@ -126,7 +126,7 @@ function readBlock(s: string): Uint8Array {
   return out;
 }
 
-type Seeded = { vol: string; head: string; expired: string; blocks: Map<string, Uint8Array>; recipes: string[]; packs: string[]; stray: string; seg: string };
+type Seeded = { vol: string; head: string; expired: string; blocks: Map<string, Uint8Array>; recipes: string[]; packs: string[]; stray: string };
 
 /**
  * A format 2 volume whose head reaches one whole block, and an earlier commit
@@ -176,7 +176,6 @@ async function seed(tag: string, opts: { packGone?: boolean } = {}): Promise<See
     shas.forEach((s, i) => m.write(s, 12 + i * 32, 32, 'hex'));
     return new Uint8Array(m);
   };
-  let seg = '';
   const commitFiles = (commit: string, shas: string[], t: string): string => {
     const m = map(shas);
     const mapSha = sha(m);
@@ -189,8 +188,6 @@ async function seed(tag: string, opts: { packGone?: boolean } = {}): Promise<See
     put(`${dir}image.json`, img, old);
     put(`${dir}index.bin`, new Uint8Array(idx), old);
     put(ok('maps', mapSha), m, old);
-    // The expired commit's segment has a format 3 locator, quarantined with the rest.
-    if (t === 'expired') { seg = mapSha; put(tk('locs', mapSha), new TextEncoder().encode('PTVL'), trashed); }
     put(ok('idx', page), new Uint8Array(16), old);
     return sha(img);
   };
@@ -206,7 +203,7 @@ async function seed(tag: string, opts: { packGone?: boolean } = {}): Promise<See
            VALUES (${expired}, ${vol}, ${orgId}, 1, NULL, true, 'fast', 'system', ${expiredImage}, ${sha('x1')}, 1073741824, true, ${new Date(now - 60 * H)}, ${at}),
                   (${head}, ${vol}, ${orgId}, 2, ${expired}, true, 'fast', 'system', ${headImage}, ${sha('x2')}, 1073741824, true, NULL, ${new Date(old + 1000)})`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;
-  return { vol, head, expired, blocks, recipes: [bSha, cSha], packs: [p1, p2, p3], stray, seg };
+  return { vol, head, expired, blocks, recipes: [bSha, cSha], packs: [p1, p2, p3], stray };
 }
 
 async function app() {
@@ -224,15 +221,11 @@ const post = (a: any, path: string, body: unknown, method = 'POST') =>
 function restorable(s: Seeded) {
   expect(s.recipes.map((r) => where('recipes', r))).toEqual(['org', 'org']);
   expect(s.packs.map((p) => where('packs', p))).toEqual(['org', 'org', 'org']);
-  expect(where('locs', s.seg)).toBe('org');
   for (const [k, b] of s.blocks) expect(Buffer.compare(Buffer.from(readBlock(k)), Buffer.from(b))).toBe(0);
 }
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  snapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, ACTOR);
-  await setConfig(K.VOL_V1_ENABLED, true, ACTOR);
   await loadConfig();
 });
 
@@ -246,10 +239,6 @@ afterAll(async () => {
     await pg`DELETE FROM volume_commits WHERE org_id = ${org}`;
     await pg`DELETE FROM volumes WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
-  }
-  await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
-  for (const r of snapshot) {
-    await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${r.key}, ${pg.json(r.value)}, ${r.updated_by}, ${r.updated_at}::timestamptz)`;
   }
   await loadConfig();
   await pg.end();
@@ -271,7 +260,6 @@ dbTest('format 2: restoring an expired commit claims its recipes and packs, and 
   expect(where('packs', s.stray)).toBe('trash');
   expect(s.recipes.map((x) => where('recipes', x))).toEqual(['org', 'org']);
   expect(s.packs.map((p) => where('packs', p))).toEqual(['org', 'org', 'org']);
-  expect(where('locs', s.seg)).toBe('org');
   restorable(s);
 }, 60_000);
 

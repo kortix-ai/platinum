@@ -98,16 +98,19 @@ export async function ensureTemplate(ctx: Ctx, onStatus: (s: string) => void, re
   }
 }
 
-/** Opens (or creates) the home volume and tells whether node share is live for this org. */
-export async function ensureHome(ctx: Ctx): Promise<{ name: string; nodeShare: boolean }> {
+/** Opens (or creates) the home volume. */
+export async function ensureHome(ctx: Ctx): Promise<{ name: string }> {
   const name = homeVolume();
   await viaSdk(() => sdk(ctx).volumes.open(name));
-  const limits: any = await ctx.client.get('/v1/volumes/limits').catch(() => ({}));
-  return { name, nodeShare: limits?.node_share === true };
+  return { name };
 }
 
 export async function createBox(ctx: Ctx, name: string, size: Partial<typeof BOX_DEFAULTS> = {}): Promise<Box> {
   const home = homeVolume();
+  // ptxp's rule (ptxp-api boxes.rs Kind): a box made while another one lives
+  // is an extra machine (pt.role=extra) and sleeps after 30 idle minutes; the
+  // first one is the user's primary and never sleeps by itself.
+  const extra = (await listBoxes(ctx)).some((b) => b.name !== name && !['error', 'failed', 'lost', 'destroyed'].includes(String(b.state)));
   const body: Record<string, unknown> = {
     template: TEMPLATE,
     name: BOX_PREFIX + name,
@@ -115,16 +118,15 @@ export async function createBox(ctx: Ctx, name: string, size: Partial<typeof BOX
     ram_mb: size.ram_mb ?? BOX_DEFAULTS.ram_mb,
     disk_gb: size.disk_gb ?? BOX_DEFAULTS.disk_gb,
     root_volume: true,
-    // share_fallback "private": where the home cannot be node-shared, mount it
-    // private (as before share_fallback existed) rather than be refused 409.
-    volumes: { [HOME_MOUNT]: { volume: home, share: 'node', share_fallback: 'private' } },
-    metadata: { [META.kind]: 'box', [META.box]: name, [META.home]: home },
+    volumes: { [HOME_MOUNT]: { volume: home } },
+    metadata: { [META.kind]: 'box', [META.box]: name, [META.home]: home, ...(extra ? { 'pt.role': 'extra' } : {}) },
     // No env vars: a root-volume box with env fails to boot on hosts before
     // fix/root-volume-boot-env ("inject boot environment … not a regular file").
     // The box's name reaches its shells through /etc/pt-experience/box instead.
-    // A dev box sleeps when you leave it (stop = a final commit of its root
-    // volume) and is never archived or deleted for it.
-    auto_stop_minutes: 60,
+    // The primary never sleeps by itself and runs until `ptxp stop` (founder,
+    // 2026-12-12; ptxp/CONTEXT.md "Idle"); an extra sleeps after 30 idle
+    // minutes. Neither is ever archived or deleted for it.
+    auto_stop_minutes: extra ? 30 : 0,
     auto_archive_days: 0,
     auto_delete_days: 0,
   };
@@ -231,7 +233,7 @@ export async function forkBox(ctx: Ctx, from: Box, name: string): Promise<Box> {
   const mounts: any = await ctx.client.get(`/v1/sandboxes/${box.id}/volumes`).catch(() => []);
   const rows: any[] = Array.isArray(mounts) ? mounts : mounts.data ?? mounts.mounts ?? [];
   if (!rows.some((m) => m.mount_path === HOME_MOUNT)) {
-    await ctx.client.post(`/v1/sandboxes/${box.id}/volumes/_`, { volume: from.raw?.metadata?.[META.home] ?? homeVolume(), mount_path: HOME_MOUNT, read_only: false, share: 'node', share_fallback: 'private' });
+    await ctx.client.post(`/v1/sandboxes/${box.id}/volumes/_`, { volume: from.raw?.metadata?.[META.home] ?? homeVolume(), mount_path: HOME_MOUNT, read_only: false });
   }
   box = await getBox(ctx, box.id);
   await bootstrap(ctx, box);

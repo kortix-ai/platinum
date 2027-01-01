@@ -1,0 +1,107 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "single-machine-install",
+  "pr": 3169,
+  "commit": "e2d5eb6090b3c1c330164ac64406793129013eab",
+  "claim": "A self-hosted control plane with PT_EDGE_PORT=8080 installs its host's edge on 8080 instead of 80, while fleet hosts on the default port get 0 changed bytes.",
+  "metrics": [
+    {
+      "name": "port the minted /install.sh configures the host edge on, control plane with PT_EDGE_PORT=8080",
+      "unit": "port",
+      "before": 80,
+      "after": 8080,
+      "n": 1,
+      "where": "local",
+      "source": "the /install.sh template in apps/api/src/server.ts on origin/main (EDGE_PORT=80 and ss ':80' literals) and on this commit rendered with edgePort=8080 (.installtest/giga_edge_sim.py)"
+    },
+    {
+      "name": "lines differing in the rendered /install.sh between origin/main and this commit at the default port",
+      "unit": "lines",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "server.ts with edgePort expressions substituted for 80 diffed against origin/main:apps/api/src/server.ts: only the new import and the const edgePort lines differ, none inside the template"
+    },
+    {
+      "name": "differing nft calls, persisted ruleset lines and output lines from setup-vsock-rpc.sh, PT_EDGE_PORT unset and 80",
+      "unit": "lines",
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "origin/main and this commit's setup-vsock-rpc.sh run with stubbed id/curl/nft on the base ruleset; calls, file and stdout compared after removing the per-run directory name"
+    },
+    {
+      "name": "differing lines in edge-proxy.env and output from render-edge-env.sh on fleet-shaped files (EDGE_PORT=80, no EDGE_PORT)",
+      "unit": "lines",
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "origin/main and this commit's render-edge-env.sh with EDGE_PORT unset in the environment, as deploy-hosts.sh runs it under sudo; cmp of the rendered files and outputs"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/installAddressAndBoot.guards.test.ts::setup-vsock-rpc.sh firewalls a non-80 edge port to the control plane and leaves :80 alone",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/installAddressAndBoot.guards.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's setup-vsock-rpc.sh the test fails: no iifname != \"lo\" tcp dport 8080 jump vsock_rpc rule, live or persisted, so 8080 stays open to anyone through the base ruleset's accept."
+    },
+    {
+      "id": "infra/test/render-edge-env.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/render-edge-env.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's render-edge-env.sh 1 of 30 fails: EDGE_PORT=8080 written by the installer is rendered back to EDGE_PORT=80."
+    },
+    {
+      "id": "infra/test/compose-single-server.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/compose-single-server.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On origin/main there is no docker-compose.single-server.yml and setup.sh deletes COMPOSE_FILE outside build mode: the override is dropped on the first re-run and docker compose config cannot merge it."
+    },
+    {
+      "id": "apps/api/src/edgePort.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/edgePort.test.ts src/installGate.guards.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_meta.py::meta.install_script_edge_port",
+      "kind": "giga",
+      "command": "python3 .installtest/giga_edge_sim.py (imports the committed check; serves it the /install.sh template rendered at 80 and 8080, and one with a mismatched start gate)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "e2d5eb6090b3c1c330164ac64406793129013eab",
+      "result": "pass",
+      "detail": "bun: edgePort, installGate, installAddressAndBoot's new test, the sandboxProxy and hostHealth unit suites pass (the SAN-regeneration test fails on macOS on origin/main too: it needs Linux ip); tsc --noEmit 0 errors; render-edge-env, compose-single-server (docker compose config, Compose v5.1.2), grep-q-pipefail-guard and fleet-profile-gate shell suites pass; the giga check passes the 80 and 8080 renders and fails a mismatched gate",
+      "source": "local runs on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real one-machine install (Compose control plane plus the host installer on one KVM box)",
+      "why": "It needs a fresh Ubuntu 24.04 machine with /dev/kvm and a reboot; the live nft, Docker bridge and hairpin paths are verified on a real host after this PR."
+    },
+    {
+      "what": "the giga check on the lane with PT_EDGE_PORT set",
+      "why": "The lane's control plane runs the default port, so the lane run proves the fleet's :80 script; the 8080 path is covered by the rendered-template run and the real install."
+    }
+  ],
+  "rollback": "Revert the commit. Fleet hosts are unaffected either way; a one-machine install would need its host reinstalled after the revert, since the edge would move back to :80 where Caddy listens.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3169",
+    "docs/self-hosting/single-server.md",
+    "infra/compose/docker-compose.single-server.yml"
+  ]
+}

@@ -1,7 +1,7 @@
 // Automatic tier upgrades + milestone credit grants (Daytona-style).
 //
-// An org climbs a ladder (free < t1 < t2 < t3 < t4) as it verifies email, adds a
-// card, and pays REAL cash — and, at milestones, receives one-time bonus credit.
+// An org climbs a ladder (free < t1 < t2 < t3 < t4 < t5) as it verifies email and
+// pays REAL cash — and, at milestones, receives one-time bonus credit.
 // Everything here is gated by flags.tier_auto_upgrade (OFF ships inert) and driven
 // by billing.tier_ladder / limits.tiers, all live-tunable.
 //
@@ -38,7 +38,7 @@ import {
 } from './config';
 import { applyCreditAdjustment, type CreditExecutor } from './credits';
 
-export type TierWindow = 'cumulative' | 'rolling30d';
+type TierWindow = 'cumulative' | 'rolling30d';
 export interface Rung {
   tier: string;
   rank: number;
@@ -274,8 +274,8 @@ async function recordGrant(orgId: string, fromTier: string | null, toTier: strin
 
 // ── the evaluator (every decision made UNDER a per-org lock) ────────────────
 
-export type EvalStatus = 'changed' | 'unchanged' | 'skipped' | 'failed';
-export interface EvalResult { status: EvalStatus; reason?: string; tier?: string }
+type EvalStatus = 'changed' | 'unchanged' | 'skipped' | 'failed';
+interface EvalResult { status: EvalStatus; reason?: string; tier?: string }
 
 // Reconcile ONE org's TIER to what it currently qualifies for. Milestones are NOT
 // granted here (they're event-driven; see grantEmail/CardMilestone). The whole
@@ -427,7 +427,7 @@ export async function previewOrgTier(orgId: string): Promise<TierPreview> {
   }
 }
 
-export interface ReclaimResult {
+interface ReclaimResult {
   status: 'reclaimed' | 'nothing_to_reclaim' | 'skipped' | 'failed';
   fromTier?: string;
   toTier?: string;
@@ -548,17 +548,18 @@ export async function sweepTierUpgrades(): Promise<{ evaluated: number; upgraded
   }
   let upgraded = 0;
   for (const id of ids) { if (await evaluateOrg(id)) upgraded++; }
-  if (ids.length) console.log(`[tier] sweep evaluated=${ids.length} changed=${upgraded}`);
+  // Only a sweep that changed a tier is news: evaluated=N changed=0 printed ~5 times a minute (prod 2026-11-15).
+  if (upgraded) console.log(`[tier] sweep evaluated=${ids.length} changed=${upgraded}`);
   return { evaluated: ids.length, upgraded };
 }
 
 // ── status for the dashboard / admin (works whether the flag is on or off) ──
 
-export interface TierStatus {
+interface TierStatus {
   enabled: boolean;
   managed: boolean;                 // false ⇒ manual/internal (no auto progression)
   currentTier: string;
-  limits: { poolCpu: number; poolRamMb: number; poolDiskGb: number; maxCpu: number; maxRamMb: number; maxDiskGb: number; maxRootDiskGb?: number; inflight: number; templates: number };
+  limits: { poolCpu: number; poolRamMb: number; poolDiskGb: number; poolGpus: number; maxCpu: number; maxRamMb: number; maxDiskGb: number; maxRootDiskGb?: number; inflight: number; templates: number };
   // Each rung carries its OWN resource bundle (same shape as the top-level `limits`
   // above) so the dashboard can show what that rung unlocks without a second call.
   // Resolved purely from limits.tiers[rung.tier] + global defaults (see
@@ -585,7 +586,7 @@ function limitsOf(orgId: string): TierStatus['limits'] {
   const spec = orgSpecLimits(orgId);
   const lim = orgLimits(orgId);
   return {
-    poolCpu: pool.maxTotalCpu, poolRamMb: pool.maxTotalRamMb, poolDiskGb: pool.maxTotalDiskGb,
+    poolCpu: pool.maxTotalCpu, poolRamMb: pool.maxTotalRamMb, poolDiskGb: pool.maxTotalDiskGb, poolGpus: pool.maxTotalGpus,
     maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb,
     maxRootDiskGb: rootDiskCapGb(orgId),
     inflight: lim.inflight, templates: lim.templates,
@@ -598,7 +599,7 @@ function limitsOf(orgId: string): TierStatus['limits'] {
 // answers "what does rung X unlock", not "what does org Y currently have".
 //
 // Per-field fallback MIRRORS those resolvers exactly:
-//   - POOL fields (poolCpu/poolRamMb/poolDiskGb): config.ts tierPoolCap, the one
+//   - POOL fields (poolCpu/poolRamMb/poolDiskGb/poolGpus): config.ts tierPoolCap, the one
 //     resolver orgPoolLimits uses too. Always finite: there is no unlimited tier.
 //   - spec + count fields (maxCpu/maxRamMb/maxDiskGb/inflight/templates): only a
 //     finite value > 0 counts; 0/absent/NaN falls through to the default.
@@ -608,7 +609,7 @@ function limitsOf(orgId: string): TierStatus['limits'] {
 // DB) so it's directly unit-testable without the DB-backed getTierStatus() path.
 export function limitsForTier(tier: string): TierStatus['limits'] {
   const def = {
-    poolCpu: cfgNumber(K.ORG_MAX_TOTAL_CPU), poolRamMb: cfgNumber(K.ORG_MAX_TOTAL_RAM_MB), poolDiskGb: cfgNumber(K.ORG_MAX_TOTAL_DISK_GB),
+    poolCpu: cfgNumber(K.ORG_MAX_TOTAL_CPU), poolRamMb: cfgNumber(K.ORG_MAX_TOTAL_RAM_MB), poolDiskGb: cfgNumber(K.ORG_MAX_TOTAL_DISK_GB), poolGpus: tierPoolCap(null, 'maxTotalGpus'),
     maxCpu: cfgNumber(K.ORG_MAX_CPU), maxRamMb: cfgNumber(K.ORG_MAX_RAM_MB), maxDiskGb: cfgNumber(K.ORG_MAX_DISK_GB),
     inflight: cfgNumber(K.ORG_MAX_INFLIGHT), templates: cfgNumber(K.ORG_MAX_TEMPLATES),
   };
@@ -617,7 +618,7 @@ export function limitsForTier(tier: string): TierStatus['limits'] {
     const base = (tier && tiers[tier] && typeof tiers[tier] === 'object') ? tiers[tier] : {};
     const spec = (k: string, d: number): number => { const v = Number(base[k]); return (Number.isFinite(v) && v > 0) ? v : d; };
     return {
-      poolCpu: tierPoolCap(tier, 'maxTotalCpu'), poolRamMb: tierPoolCap(tier, 'maxTotalRamMb'), poolDiskGb: tierPoolCap(tier, 'maxTotalDiskGb'),
+      poolCpu: tierPoolCap(tier, 'maxTotalCpu'), poolRamMb: tierPoolCap(tier, 'maxTotalRamMb'), poolDiskGb: tierPoolCap(tier, 'maxTotalDiskGb'), poolGpus: tierPoolCap(tier, 'maxTotalGpus'),
       maxCpu: spec('maxCpu', def.maxCpu), maxRamMb: spec('maxRamMb', def.maxRamMb), maxDiskGb: spec('maxDiskGb', def.maxDiskGb),
       inflight: spec('inflight', def.inflight), templates: spec('templates', def.templates),
     };

@@ -109,6 +109,11 @@ type GuestInput struct {
 	// table ip platinum_egress, so it is accepted only for connections that
 	// were destination-NATed on the way in.
 	ProxyPort int
+	// DNSPort is the host resolver for default-deny sandboxes
+	// (cmd/host-agent/egressdns.go). Like ProxyPort it is never dialed: such a
+	// sandbox's :53 is REDIRECTed there, so it is accepted only for
+	// destination-NATed packets, UDP and TCP.
+	DNSPort int
 	// CellS3Port is the cell runner S3 gateway (cmd/host-agent/cell_s3_forward.go),
 	// which a cell guest is configured to dial directly at GatewayIP4.
 	CellS3Port int
@@ -246,6 +251,8 @@ func parsePort(s string) (int, bool) {
 //     were destination-NATed, i.e. a domain-policy sandbox's :80/:443 that
 //     table ip platinum_egress REDIRECTed there. Nothing dials it directly.
 //     (pt_meter's ptm_in counts this same flow, after this chain.)
+//     The host resolver port (DNSPort) is accepted the same way, UDP and TCP:
+//     a default-deny sandbox's :53 is REDIRECTed there.
 //  6. The cell S3 gateway port on the gateway, which a cell runner is given
 //     as CELLD_ENDPOINT / S3_ENDPOINT (cell_s3_forward.go cellS3GuestEnv).
 //  7. The public edge (EdgeTCP), only on the host's PUBLIC addresses (never
@@ -255,10 +262,12 @@ func parsePort(s string) (int, bool) {
 //  8. Operator-declared host-local services (ExtraTCP), on any host address.
 //  9. Everything else from a guest: counted, and dropped unless audit.
 //
-// Not on the list, deliberately: DNS and DHCP (guests are configured statically
-// on the kernel command line, pt_ip/pt_gw, and resolve through public resolvers
-// in their own /etc/resolv.conf, which is forwarded traffic, never input; the
-// host's resolver listens on 127.0.0.53 only), and vsock, which is not IP.
+// Not on the list, deliberately: DHCP (guests are configured statically on the
+// kernel command line, pt_ip/pt_gw), DNS other than the redirected host
+// resolver (a sandbox that is not default-deny resolves through the public
+// resolvers in its own /etc/resolv.conf, which is forwarded traffic, never
+// input; the host's own resolver listens on 127.0.0.53 only), and vsock, which
+// is not IP.
 func GuestInputRules(g GuestInput) []string {
 	var rules []string
 	add := func(f string, a ...any) { rules = append(rules, fmt.Sprintf(f, a...)) }
@@ -268,6 +277,9 @@ func GuestInputRules(g GuestInput) []string {
 	add("icmpv6 type { echo-request, nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report } accept")
 	if g.ProxyPort > 0 {
 		add("ip daddr %s tcp dport %d ct status dnat accept", GatewayIP4, g.ProxyPort)
+	}
+	if g.DNSPort > 0 {
+		add("ip daddr %s meta l4proto { tcp, udp } th dport %d ct status dnat accept", GatewayIP4, g.DNSPort)
 	}
 	if g.CellS3Port > 0 {
 		add("ip daddr %s tcp dport %d accept", GatewayIP4, g.CellS3Port)

@@ -1,0 +1,90 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "root-convert-at-start",
+  "pr": 3097,
+  "commit": "6260615cc575450522d41a8e0198cc108c63cb21",
+  "claim": "A format 1 root disk converts at its next start in a 9 s hold for a 220-block scattered delta; the hold is bounded at 45 s and a failed attempt boots on format 1.",
+  "metrics": [
+    {
+      "name": "distinct changed blocks in 15 min on the prod root disk",
+      "unit": "1 MiB blocks",
+      "after": 241,
+      "n": 3,
+      "where": "prod",
+      "source": "image map diff of vol_01M5YXAY7SE9D6V82S6XN1F9JM commits against the commit 15 min earlier at 3 times on 2026-11-07/08: 241, 115, 219 (60 min: 443, 646, 361)"
+    },
+    {
+      "name": "stop to running downtime of a 15 GB format 1 root disk",
+      "unit": "s",
+      "before": 41.1,
+      "after": 38.3,
+      "n": 1,
+      "where": "bench",
+      "source": "E14 rig run on allen-metal with own CP on :3198: stop plus start through the API, before is a normal restart with no pre-conversion and after includes the delta conversion hold"
+    },
+    {
+      "name": "start hold with a 300 MiB delta",
+      "unit": "s",
+      "after": 26.9,
+      "n": 1,
+      "where": "bench",
+      "source": "rig CP log line 'start hold of ... flipped in 26936 ms'; the rig's host to CP catalog round trips cross the tailnet to a Mac"
+    },
+    {
+      "name": "start hold with a scattered 220 block delta over 106 image windows",
+      "unit": "s",
+      "after": 9.4,
+      "n": 3,
+      "where": "bench",
+      "source": "E14 rig run on allen-metal with own CP on :3198, 120 GB root disk: 200 x 1 MiB writes 500 MiB apart, stop, start; CP log 'flipped in 8885 ms', 9415 ms, 8363 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/convert.int.test.ts::a held start converts the delta, flips and clears the hint",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=local-migrated-db bun test src/vol/convert.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "convert.ts at origin/main: TypeError convertRootAtStart is not a function; 4 of 4 new cases fail"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/convert_test.go::TestConvertBaseConvertsAndVerifiesOnlyTheDelta",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./internal/volgw -run TestConvertBase",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.root_disk_restart_keeps_files_with_no_hold",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target e14 --check volume.deep.root_disk_restart_keeps_files_with_no_hold",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "6260615cc575450522d41a8e0198cc108c63cb21",
+      "detail": "rig root disk of 15 GB format 1 under writes: no-flip passes, then stop and start. Flipped with file checksums identical except the guest's own /var/lib/pt-tmp.ext4; writes before the stop survived; commits after the flip register recipes (whole=0). Faults left it bootable on format 1 within the bound.",
+      "result": "pass",
+      "source": ".worktrees/ops/results/E14.md"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run",
+      "why": "the change is on the root-disk start path only, gated by a hint no other sandbox has; to run before promotion"
+    },
+    {
+      "what": "hold on the real volume",
+      "why": "the real volume is converted after review; the rig's numbers and the prod delta sizes bound it"
+    },
+    {
+      "what": "the hold in the pre-prod gate and lane",
+      "why": "the lane has no format 1 root disk; the giga check covers the unheld start and the hold was measured on the rig"
+    }
+  ],
+  "rollback": "Revert the PR. A flip is not undone, and a format 2 root disk stays as ordinary as any new volume."
+}

@@ -34,6 +34,14 @@ printf %s "$HOME"')
 [ "$(home empty '')" = /root ] && pass "an empty HOME becomes root's home" || bad "empty HOME: $(home empty '')"
 [ "$(home set /work)" = /work ] && pass "a HOME the image's env set is kept" || bad "HOME=/work replaced: $(home set /work)"
 [ "$(home explicit / 'HOME=/')" = / ] && pass "an image that declares HOME=/ keeps it" || bad "declared HOME=/ replaced: $(home explicit / 'HOME=/')"
+# The image's own /etc/environment is not exported (pt-init exports it only when it seeded the create-time env).
+d="$WORK/home-imgenv"; mkdir -p "$d/etc"; printf 'root:x:0:0:root:/root:/bin/bash\n' > "$d/etc/passwd"; echo 'HOME="/"' > "$d/etc/environment"
+got=$(export PT_VM_ROOT="$d" HOME=/; unset _pt_env_seeded; "$SH" -c "$HOMEB"'
+printf %s "$HOME"')
+[ "$got" = /root ] && pass "a HOME line in the image's own /etc/environment does not stop the fix" || bad "image /etc/environment HOME kept HOME=$got"
+got=$(export PT_VM_ROOT="$d" HOME=/ _pt_env_seeded=1; "$SH" -c "$HOMEB"'
+printf %s "$HOME"')
+[ "$got" = / ] && pass "a create-time HOME (seeded /etc/environment) is kept" || bad "seeded HOME replaced: $got"
 d="$WORK/home-nopasswd"; mkdir -p "$d/etc"
 got=$(export PT_VM_ROOT="$d" HOME=/; "$SH" -c "$HOMEB"'
 printf %s "$HOME"' 2>&1)

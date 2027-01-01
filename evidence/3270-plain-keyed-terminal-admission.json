@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "plain-keyed-terminal-admission",
+  "pr": 3270,
+  "commit": "b62f98540af7b85865ba7c7883d74926d974561b",
+  "claim": "Bounded named keyed API-key CREATE misses take2 sequential DB round trips instead of3 through terminal server-owned admission and reservation; all other12 official scenarios unchanged.",
+  "metrics": [
+    {
+      "name": "named keyed create database round trips",
+      "unit": "RT",
+      "before": 3,
+      "after": 2,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/rt default13 base20261112T035241-64702a2e2fba-4220 candidate20261112T040549-b62f98540af7-24909"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.terminal-gates.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.terminal-gates.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Added terminal keyed-miss assertions require no external reservation on eligible key misses; base excludes keyed creates. Suite31/31 on migrated real local Postgres covers replay, body mismatch, key races, rollback and fallback."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::lifecycle.keyed_create_named",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.keyed_create_named 8a1d9a9252b41e83968bb90196e12805c278ad95",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS lifecycle.keyed_create_named4.2s; giga run20261111T213148-78e4ca. Dev main validates named create/replay/mismatch/name contracts, not candidate effect."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b62f98540af7",
+      "result": "pass",
+      "detail": "Official default13 named keyed3->2; other12 unchanged. Local103 focused correctness tests and typecheck pass. Independent ship gate and candidate release validation required.",
+      "source": "20261112T040549-b62f98540af7-24909 versus20261112T035241-64702a2e2fba-4220"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live contention and runtime behavior",
+      "why": "Existing Development PASS runs main code; release lane required."
+    },
+    {
+      "what": "Production wall-clock latency",
+      "why": "Only official sequential DB round trips measured."
+    }
+  ],
+  "rollback": "Revert isolated API route/test/journal changes; additive key-miss helper may remain unused. No host or guest change."
+}

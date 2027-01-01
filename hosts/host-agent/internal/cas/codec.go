@@ -55,6 +55,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -104,6 +105,18 @@ var (
 	zstdDec     *zstd.Decoder
 )
 
+// zstdEncodeMax bounds the chunks this process compresses at once, as
+// zstdDecodeMax does for decompression.
+const zstdEncodeMax = 16
+
+// zstdEncodeConcurrency is the encoder's slot count. It was 1, so every
+// upload worker queued for one core. Half the cores, not all of them: the
+// host also runs sandboxes, and an upload on every core doubles how long
+// their slowest 1% of short bursts take.
+func zstdEncodeConcurrency() int {
+	return min(zstdEncodeMax, max(1, runtime.GOMAXPROCS(0)/2))
+}
+
 func getZstdEnc() *zstd.Encoder {
 	zstdEncOnce.Do(func() {
 		// SpeedDefault (level 3) on a 1 MiB chunk: ~250 MiB/s/core
@@ -116,7 +129,7 @@ func getZstdEnc() *zstd.Encoder {
 		// call is self-contained and the larger window would just sit idle.
 		e, err := zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
-			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderConcurrency(zstdEncodeConcurrency()),
 			zstd.WithLowerEncoderMem(true),
 		)
 		if err != nil {
@@ -130,10 +143,28 @@ func getZstdEnc() *zstd.Encoder {
 	return zstdEnc
 }
 
+// zstdDecodeMax is how many chunks this process decompresses at once.
+//
+// "Safe for concurrent use" above is not "runs concurrently": DecodeAll takes a
+// block decoder from a channel sized by WithDecoderConcurrency, and this was 1
+// from the day the codec landed. Every chunk fetched on the host, L2 or S3,
+// queued for that one slot while holding a fetchInflight slot. Prod 2026-11-07,
+// 225 CAS restores, 1,040,130 chunks: decode + verify averaged 45 ms and the
+// fastest 5% took under 5 ms. S3 answered in a flat 53 ms from 5 to 64 fetches
+// in flight, so a slot was held about 100 ms, which is 640 chunks/s for the host.
+//
+// 16 is well past what the fan-out can use: 64 fetch slots at 55 ms is about
+// 1,160 chunks/s, about two cores of decompress. The bound stops a 48-core host
+// from keeping 48 sets of decoder buffers it never needs.
+const zstdDecodeMax = 16
+
+// zstdDecodeConcurrency is the decoder's slot count: the one number #3048 fixed (it was 1).
+func zstdDecodeConcurrency() int { return min(zstdDecodeMax, runtime.GOMAXPROCS(0)) }
+
 func getZstdDec() *zstd.Decoder {
 	zstdDecOnce.Do(func() {
 		d, err := zstd.NewReader(nil,
-			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderConcurrency(zstdDecodeConcurrency()),
 			zstd.WithDecoderLowmem(true),
 			// ChunkSize is a protocol invariant. Without this bound, one
 			// corrupt or hostile L2/S3 blob can advertise a huge decoded size

@@ -217,7 +217,7 @@ func traceMount(t *testing.T, n int, st BlockStore, put func([]byte) string) (*M
 		if err != nil {
 			t.Fatal(err)
 		}
-		img.Blocks[i] = s
+		img.Set(int64(i), s)
 	}
 	desc, bodies := img.Describe(nil)
 	for s, body := range bodies {
@@ -349,7 +349,7 @@ func TestBootTracePrefetchTurnsColdReadsIntoHits(t *testing.T) {
 	base := m.ls.Load().base
 	waitTrace(t, "the prefetch", func() bool {
 		for _, e := range trace {
-			if !m.d.l1.Has("org", base.Blocks[e.Blk].String()) {
+			if !m.d.l1.Has("org", base.At(e.Blk).String()) {
 				return false
 			}
 		}
@@ -550,7 +550,7 @@ func TestDemandReadsWinOverBootTracePrefetch(t *testing.T) {
 	m.d.cfg.Lane = func(ctx context.Context, lane string) context.Context {
 		return context.WithValue(ctx, laneKey{}, lane)
 	}
-	blocks := m.ls.Load().base.Blocks
+	blocks := m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks())
 	trace := make([]traceEntry, 200)
 	for i := range trace {
 		trace[i] = traceEntry{Blk: int64(i), Seen: 0b11}

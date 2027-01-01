@@ -38,9 +38,9 @@
 
 import { sql } from 'drizzle-orm';
 
-export type FailureMode = 'silent' | 'loud' | 'performance';
+type FailureMode = 'silent' | 'loud' | 'performance';
 
-export type LedgerGuard = {
+type LedgerGuard = {
   table: string;
   index: string;
   /** What a money write loses when this key is not enforcing. */
@@ -135,7 +135,7 @@ export const LEDGER_GUARDS: readonly LedgerGuard[] = Object.freeze([
   },
 ]);
 
-export type GuardState = LedgerGuard & {
+type GuardState = LedgerGuard & {
   /** The index exists in the catalogue at all. */
   present: boolean;
   /** It is being maintained on insert, i.e. it actually enforces uniqueness. */

@@ -62,6 +62,12 @@ pub struct Opts {
     /// Where to look for a link daemon on the machine itself (`/proc` on a
     /// box; None in tests that do not ask).
     pub procfs: Option<PathBuf>,
+    /// The port taken: judge its holder ([`super::takeover`]); None (tests
+    /// that do not ask) only waits for it, as before.
+    pub takeover: Option<super::takeover::Takeover>,
+    /// How often the pidfile is put back when it is gone or names another
+    /// pid: prepare and box setup find the agent by it.
+    pub pidfile_check: Duration,
 }
 
 impl std::fmt::Debug for Opts {
@@ -86,9 +92,26 @@ impl Default for Opts {
             macfs: (Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() && std::env::var("PT_MACFS").as_deref() != Ok("0")).then(super::macfs::Opts::default),
             clean: Some(super::cleanup::FILE.into()),
             procfs: cfg!(target_os = "linux").then(|| PathBuf::from("/proc")),
+            takeover: cfg!(target_os = "linux").then(super::takeover::Takeover::on_box),
+            pidfile_check: PIDFILE_CHECK,
         }
     }
 }
+
+/// [`Opts::pidfile_check`] on a box.
+const PIDFILE_CHECK: Duration = Duration::from_secs(15);
+
+/// A new agent found a live link agent holding its port: that one stays.
+#[derive(Debug)]
+pub struct AlreadyServed(pub u32);
+
+impl std::fmt::Display for AlreadyServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a link agent already serves :{AGENT_PORT} (pid {})", self.0)
+    }
+}
+
+impl std::error::Error for AlreadyServed {}
 
 /// Serve :47000 (WebSocket routes, the secret checked in constant time)
 /// and [`super::protocol::SOCKET_PATH`] (0600) until killed.
@@ -104,7 +127,26 @@ pub async fn run_with(context: Option<super::agent_context::ContextOpts>) -> any
 
 /// [`run_with`], and where /mac's events go (the binary's metrics log).
 pub async fn run_full(context: Option<super::agent_context::ContextOpts>, recorder: Option<super::macfs::Recorder>) -> anyhow::Result<()> {
-    let mut agent = Agent::bind(Opts::default()).await?;
+    // Every forwarded connection is two descriptors here too.
+    super::daemon::raise_fd_limit();
+    let opts = Opts::default();
+    let pidfile = opts.pidfile.clone();
+    let mut agent = match Agent::bind(opts).await {
+        Ok(a) => a,
+        // Its pidfile was lost: written back, so prepare and box setup find
+        // it, and this one leaves (exit 0: the agent runs).
+        Err(e) if e.downcast_ref::<AlreadyServed>().is_some() => {
+            let pid = e.downcast_ref::<AlreadyServed>().map(|a| a.0).unwrap_or(0);
+            if let Some(p) = &pidfile {
+                if super::takeover::read_pidfile(p) != Some(pid) {
+                    super::takeover::write_pidfile(p, pid)?;
+                }
+            }
+            eprintln!("{} {e} and answers: it stays, its pid in {}", super::clock(), pidfile.as_deref().map(|p| p.display().to_string()).unwrap_or_default());
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     agent.recorder = recorder;
     eprintln!("{} link agent on :{AGENT_PORT} and {SOCKET_PATH}", super::clock());
     let pidfile = agent.opts.pidfile.clone();
@@ -397,13 +439,32 @@ impl Agent {
     /// Both listeners bound and the pidfile written: from here on the agent answers.
     pub async fn bind(opts: Opts) -> anyhow::Result<Agent> {
         // A restart races the old agent's exit (prepare kills one running a
-        // replaced binary): retry the port for a few seconds.
+        // replaced binary): retry the port for a few seconds. Still taken
+        // after a second: its holder is judged once ([`super::takeover`]).
         let mut tries = 0;
+        let mut judged = false;
         let tcp = loop {
             match TcpListener::bind(opts.listen).await {
                 Ok(l) => break l,
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 30 => {
                     tries += 1;
+                    if tries >= 10 && !judged {
+                        if let Some(t) = &opts.takeover {
+                            judged = true;
+                            match super::takeover::judge(t, opts.listen).await {
+                                super::takeover::Holder::Live(pid) => return Err(AlreadyServed(pid).into()),
+                                super::takeover::Holder::Stopped(_) => {
+                                    tries = 0;
+                                    continue;
+                                }
+                                super::takeover::Holder::Other(pid) => {
+                                    if let Some(pid) = pid {
+                                        eprintln!("{} :{} is held by pid {pid}, which is not this user's link agent: left alone", super::clock(), opts.listen.port());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Err(e) => return Err(e).with_context(|| format!("listen on {}", opts.listen)),
@@ -417,9 +478,7 @@ impl Agent {
             std::fs::set_permissions(&opts.socket, std::fs::Permissions::from_mode(0o600))?;
         }
         if let Some(p) = &opts.pidfile {
-            let tmp = p.with_extension("pid.new");
-            std::fs::write(&tmp, format!("{}\n", std::process::id()))?;
-            std::fs::rename(&tmp, p)?;
+            super::takeover::write_pidfile(p, std::process::id())?;
         }
         Ok(Agent { opts, tcp, unix, recorder: None })
     }
@@ -479,6 +538,16 @@ impl Agent {
             ptys: Default::default(),
         });
         tokio::spawn(catch_up(st.clone()));
+        // Part of serving, not a task of its own: once this agent stops
+        // serving it never writes its pid again.
+        let pidfile = st.opts.pidfile.clone();
+        let check = st.opts.pidfile_check;
+        let keeper = async move {
+            match pidfile {
+                Some(p) => keep_pidfile(p, check).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::spawn(relayer(st.clone()));
         tokio::spawn(streams::restore(st.clone()));
         if let Some(o) = st.opts.macfs.clone() {
@@ -528,6 +597,7 @@ impl Agent {
         tokio::select! {
             r = local => r,
             r = remote => r,
+            () = keeper => Ok(()),
         }
     }
 }
@@ -580,6 +650,22 @@ async fn catch_up(st: Arc<State>) {
         use std::os::unix::process::CommandExt as _;
         let err = std::process::Command::new(&now).args(std::env::args_os().skip(1)).exec();
         eprintln!("{} becoming ptxp {to} failed: {err}", super::clock());
+    }
+}
+
+/// The pidfile names this agent while it holds the port: put back when it
+/// is gone or names another pid (a cleanup of /tmp; prepare removes it
+/// whenever it finds no agent there, and then never found this one again).
+async fn keep_pidfile(path: PathBuf, every: Duration) {
+    let me = std::process::id();
+    loop {
+        tokio::time::sleep(every).await;
+        if super::takeover::read_pidfile(&path) != Some(me) {
+            match super::takeover::write_pidfile(&path, me) {
+                Ok(()) => eprintln!("{} {} was gone or named another pid: this agent's again", super::clock(), path.display()),
+                Err(e) => eprintln!("{} {}: {e}", super::clock(), path.display()),
+            }
+        }
     }
 }
 

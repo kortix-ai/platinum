@@ -2,7 +2,10 @@
 // the public port on this edge and talks to a real guest listener, with no
 // control plane in the byte path. The control plane is a fake bindings feed.
 import { test, expect, afterEach } from 'bun:test';
-import { createDirectTcp, type DirectBinding, type DirectReport } from './directTcp';
+import { createDirectTcp, DIRECT_TCP_KEEPALIVE_MS, type DirectBinding, type DirectReport } from './directTcp';
+import { unfinished } from './endSocket';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
@@ -34,7 +37,7 @@ function binding(over: Partial<DirectBinding> & { port: number; public_port: num
 }
 
 test('a client on the public port reaches the guest and back, with the control plane only asked for bindings', async () => {
-  const guest = echoGuest();
+  const guest = echoGuest(), open = unfinished.size;
   const pub = freePort();
   const reports: DirectReport[] = [];
   const d = createDirectTcp({ hostname: '127.0.0.1', log: () => {},
@@ -45,6 +48,8 @@ test('a client on the public port reaches the guest and back, with the control p
   // The next poll reports the connection: one opened, for this sandbox.
   await d.refresh();
   expect(reports.at(-1)!.opened).toEqual({ sbx_TEST1: 1 });
+  for (let i = 0; i < 40 && unfinished.size > open; i++) await Bun.sleep(25);
+  expect(unfinished.size).toBeLessThanOrEqual(open);   // it has closed
 });
 
 test('proxy_protocol: the guest reads a PROXY v1 line with the client address before the client bytes', async () => {
@@ -145,4 +150,16 @@ test('a large guest burst reaches a slow client intact (backpressure, not loss)'
   for (let i = 0; i < 200 && got < size; i++) await Bun.sleep(25);
   s.end();
   expect(got).toBe(size);
+});
+
+test('every accepted direct-TCP client gets TCP keepalive before its guest leg is dialled', () => {
+  // A client that vanished without a FIN held its slot of the port's 256 (and its IP's 64) forever.
+  const src = readFileSync(join(import.meta.dir, 'directTcp.ts'), 'utf8');
+  const open = src.indexOf('open(client) {');
+  const keep = src.indexOf('client.setKeepAlive(true, DIRECT_TCP_KEEPALIVE_MS)', open);
+  const dial = src.indexOf('void connectGuest(c)', open);
+  expect(open).toBeGreaterThan(0);
+  expect(keep).toBeGreaterThan(open);
+  expect(dial).toBeGreaterThan(keep);
+  expect(DIRECT_TCP_KEEPALIVE_MS).toBeGreaterThanOrEqual(30_000);
 });

@@ -18,6 +18,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // flakyL2 is a memL2 that can fail its writes and add a round trip.
@@ -76,11 +77,12 @@ func (s *flushingStore) count() int {
 	return len(s.m)
 }
 
-// newDurMount is a test mount at the given flush level with an in-memory L2.
+// newDurMount is a test mount at the given flush level with an in-memory L2
+// and a store that keeps flush chains, as S3Store does.
 func newDurMount(t testing.TB, size int64, level string) (*Mount, *flakyL2, *flushingStore) {
 	m := newTestMount(t, size)
 	st := &flushingStore{memStore: memStore{m: map[string][]byte{}}}
-	m.d.cfg.Store = st
+	m.d.cfg.Store = chainedStore{flushingStore: st, chain: volimg.NewMemStore()}
 	l2 := newFlakyL2()
 	m.d.cfg.L2 = l2
 	m.d.l2 = newL2Tier(m.d.ctx, l2)
@@ -135,7 +137,7 @@ func rebuilt(t testing.TB, m *Mount, l2 *flakyL2, base *ImageMap, baseEpoch int,
 				}
 				if _, err := l2.get(org, s); err != nil {
 					// Only a block the base already holds may be absent.
-					if p, _ := ParseSha(s); blk >= int64(len(base.Blocks)) || base.Blocks[blk] != p {
+					if p, _ := ParseSha(s); blk >= base.NBlocks() || base.At(blk) != p {
 						t.Fatalf("manifest %d block %d (%s) not on the L2: %v", mf.Seq, blk, s[:12], err)
 					}
 				}
@@ -147,7 +149,7 @@ func rebuilt(t testing.TB, m *Mount, l2 *flakyL2, base *ImageMap, baseEpoch int,
 		t.Fatal(err)
 	}
 	out := make([]byte, img.SizeBytes)
-	for blk, sha := range img.Blocks {
+	for blk, sha := range img.Range(0, img.NBlocks()) {
 		if sha.IsZero() {
 			continue
 		}

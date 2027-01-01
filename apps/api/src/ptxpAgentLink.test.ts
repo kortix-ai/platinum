@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { LINK_PREFIX, LINK_TTL_S, linkSecret, mintLink, verifyLink } from './ptxpAgentLink';
-import { agentLinkRoutes } from './api/ptxpAgentLink';
+import { agentLinkRoutes, PTXP_CHECK_MAX_BYTES } from './api/ptxpAgentLink';
 
 const S = 'x'.repeat(48);
 
@@ -69,6 +69,31 @@ describe('the routes', () => {
     secret = null;
     expect((await post('/v1/ptxp/agent-link', 'org_on')).status).toBe(404);
     expect((await post('/v1/ptxp/agent-link/check', undefined, { token })).status).toBe(404);
+  });
+
+  test('the public check reads at most 4 KiB: a bigger body is a 413 before any parse', async () => {
+    secret = S;
+    const token = mintLink('org_on', S).token;
+    const big = (n: number, headers: Record<string, string> = {}) => app.request('/v1/ptxp/agent-link/check', {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ token, pad: 'p'.repeat(n) }),
+    });
+    const r = await big(PTXP_CHECK_MAX_BYTES);
+    expect(r.status).toBe(413);
+    expect(await r.json()).toMatchObject({ code: 'payload_too_large', max_bytes: PTXP_CHECK_MAX_BYTES });
+    // Chunked (no Content-Length) is counted, not trusted.
+    let sent = 0;
+    const chunked = new ReadableStream<Uint8Array>({
+      pull(c) { if (sent >= 1 << 20) return c.close(); sent += 1024; c.enqueue(new Uint8Array(1024).fill(32)); },
+    });
+    const rc = await app.request('/v1/ptxp/agent-link/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: chunked, duplex: 'half' } as RequestInit);
+    expect(rc.status).toBe(413);
+    // The real body still works.
+    expect((await big(0)).status).toBe(200);
+    // No secret on this lane: a 404 without reading the body at all.
+    secret = null;
+    expect((await big(PTXP_CHECK_MAX_BYTES)).status).toBe(404);
+    secret = S;
   });
 
   test('an org without PTXP, or no caller: the same 404 as an unknown route', async () => {

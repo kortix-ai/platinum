@@ -46,11 +46,13 @@
 //
 // # Coherence between guests
 //
-// File attributes are never cached by a guest (attr timeout 0), so a
-// guest's open() and read() after another guest's write and close always
-// see the new size and bytes (close-to-open, with no notification on the
-// critical path; a read past the cached size refreshes it, a short READ
-// shrinks it). What a guest caches of a file's pages or a directory's
+// A guest caches file attributes for about one clock tick at most, and
+// only if its relay delivers attribute invalidations in order
+// (attr_linux.go); every OPEN reply is preceded by one. So a guest's open()
+// and read() after another guest's write and close always see the new size
+// and bytes (close-to-open, with no notification on the critical path; the
+// first read past the size refreshes it, a short READ shrinks it), and a
+// stat() without an open sees them within that tick. What a guest caches of a file's pages or a directory's
 // listing (FOPEN_CACHE_DIR) is validated by the host at every open: it is
 // kept only if the object's size, mtime and ctime are what they were when
 // the cache was filled, and only if that stamp was settled (the clock had
@@ -62,4 +64,11 @@
 // guest sharing the root when a path changes, asynchronously, so readers
 // that keep a file open and cached directory attributes catch up within
 // one transport hop.
+//
+// A guest may hold a lease on a directory it made, or on one whose names
+// it was sent (lease_linux.go): its relay then answers the directory's
+// GETATTR, the LOOKUPs of names it does not have and the FLUSH (close) of
+// the files in it, and its kernel caches those files for longer. Any
+// other change there, from another guest or another host, waits for the
+// lease to end first, and for every FLUSH its relay answered to be done.
 package nodefs

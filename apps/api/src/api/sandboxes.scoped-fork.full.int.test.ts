@@ -30,6 +30,7 @@ let ORG = '', TPL = '', HOST = '';
 let A = '', B = '', C = '';
 let SCOPED = '', FULL = '';
 const keyIds: string[] = [];
+const privTpls: string[] = [];
 let cid = 0;
 
 async function sha256Hex(s: string): Promise<string> {
@@ -146,7 +147,7 @@ afterAll(async () => {
     await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
     await pg`DELETE FROM host_events WHERE host_id = ${HOST}`;
     await pg`DELETE FROM hosts WHERE id = ${HOST}`;
-    await pg`DELETE FROM templates WHERE id = ${TPL}`;
+    await pg`DELETE FROM templates WHERE id = ANY(${[TPL, ...privTpls]}::text[])`;
     await cleanupOrg(pg, ORG);
   } finally {
     await pg.end();
@@ -251,4 +252,71 @@ describe('unconfined callers are unchanged', () => {
       }
     }
   });
+});
+
+// ── template confinement ────────────────────────────────────────────────────
+// The key is handed to code inside one sandbox. Before this it could boot any
+// of the org's private templates as a child and read what each one bakes in
+// (files, capture env). A child may use a global template, an image it
+// specified (the default included) or its parent's own template.
+
+/** A ready template owned by ORG. */
+async function privateTemplate(): Promise<string> {
+  const id = await makeTemplate(pg!);
+  await pg!`UPDATE templates SET org_id = ${ORG} WHERE id = ${id}`;
+  privTpls.push(id);
+  return id;
+}
+
+/** POST /v1/sandboxes as `token`; a row it inserts is marked running so the create returns. */
+async function createAs(token: string, body: Record<string, unknown>): Promise<{ status: number; body: any; newId: string | null }> {
+  await pg!`UPDATE hosts SET last_heartbeat = now() WHERE id = ${HOST}`;
+  const before = new Set<string>(((await pg!`SELECT id FROM sandboxes WHERE org_id = ${ORG}`) as any[]).map((r) => r.id));
+  let done = false;
+  const creating = fetch(`http://127.0.0.1:${srv!.port}/v1/sandboxes`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }).finally(() => { done = true; });
+  let newId: string | null = null;
+  for (let i = 0; i < 400 && !newId && !done; i++) {
+    for (const r of (await pg!`SELECT id FROM sandboxes WHERE org_id = ${ORG}`) as any[]) {
+      if (before.has(r.id)) continue;
+      newId = r.id;
+      await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${r.id}`;
+      break;
+    }
+    if (!newId && !done) await Bun.sleep(25);
+  }
+  const res = await creating;
+  const out = await res.json() as any;
+  return { status: res.status, body: out, newId: newId ?? (typeof out?.id === 'string' ? out.id : null) };
+}
+
+describe('a sandbox:<id> key and templates', () => {
+  dbTest("cannot boot another private org template as a child: 403, nothing created", async () => {
+    const other = await privateTemplate();
+    const before = Number(((await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0] as any).n);
+    const r = await createAs(SCOPED, { template: other });
+    expect(r.status, JSON.stringify(r.body)).toBe(403);
+    expect(r.body.code).toBe('template_out_of_scope');
+    const after = Number(((await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0] as any).n);
+    expect(after).toBe(before);
+  });
+
+  dbTest("may boot its parent's own private template and a global one", async () => {
+    const own = await privateTemplate();
+    const root = await runningBox();
+    await pg!`UPDATE sandboxes SET template_id = ${own} WHERE id = ${root}`;
+    const key = await mintKey([`sandbox:${root}`], 'o');
+    for (const template of [own, TPL]) {
+      const r = await createAs(key, { template });
+      expect(r.status, `${template}: ${JSON.stringify(r.body)}`).toBe(201);
+      expect(await parentOf(r.newId!)).toBe(root);
+    }
+  }, 60_000);
+
+  dbTest('a full-access key still boots any org template', async () => {
+    const other = await privateTemplate();
+    const r = await createAs(FULL, { template: other });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+  }, 60_000);
 });

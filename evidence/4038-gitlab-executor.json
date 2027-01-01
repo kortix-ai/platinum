@@ -1,0 +1,98 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gitlab-executor",
+  "pr": 4038,
+  "commit": "e934f236d9251e8094d49f8a2b7fc698aecb4a45",
+  "claim": "GitLab jobs run each in their own runner VM; 13 of 17 cache-trust and OIDC cases that the previous executor let through are now refused or not promoted.",
+  "metrics": [
+    {
+      "name": "cache-trust and OIDC-fallback cases in packages/ci-gitlab/test/trust.test.ts that pass",
+      "unit": "tests",
+      "before": 4,
+      "after": 17,
+      "n": 17,
+      "where": "local",
+      "source": "cd packages/ci-gitlab && bun test test/trust.test.ts; before: the same test file run against the src/ of 67483432e (git archive), after: against e934f236d"
+    },
+    {
+      "name": "packages/ci-gitlab tests that pass (typecheck clean)",
+      "unit": "tests",
+      "after": 56,
+      "n": 56,
+      "where": "ci",
+      "source": "Tests run 47336334841, job ci-gitlab: bun run typecheck && bun test"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_ci_gitlab.py::ci_gitlab.refused_token_gets_no_vm",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target stub --check ci_gitlab.refused_token_gets_no_vm (HTTP only, no bun or package files needed; run against a local stub API on 127.0.0.1 that answers 401 to the exchange and to a non-key bearer, not yet against a live control plane: the lane runs it as this PR's named check)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/ci-gitlab/test/trust.test.ts: with the shared key, a job's cache list does not replace the operator's",
+      "kind": "unit",
+      "command": "cd packages/ci-gitlab && bun test test/trust.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "prepare created the VM with the job's tag other-project-deps in place of the operator's ops-deps"
+    },
+    {
+      "id": "packages/ci-gitlab/test/trust.test.ts: the job's own CI_COMMIT_REF_PROTECTED=true is not evidence",
+      "kind": "unit",
+      "command": "cd packages/ci-gitlab && bun test test/trust.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "finish was sent success: true under PLATINUM_CACHE_PROMOTE=protected for a job that only set the variable"
+    },
+    {
+      "id": "packages/ci-gitlab/test/trust.test.ts: a refused token fails the job; the executor key is never used for it",
+      "kind": "unit",
+      "command": "cd packages/ci-gitlab && bun test test/trust.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "prepare fell back to PLATINUM_API_KEY and created the VM with Bearer pt_test_key"
+    },
+    {
+      "id": "packages/ci-gitlab/test/executor.test.ts and settings.test.ts",
+      "kind": "unit",
+      "command": "cd packages/ci-gitlab && bun test",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "e934f236d9251e8094d49f8a2b7fc698aecb4a45",
+      "detail": "Tests workflow on PR 4038: every job that ran passed (ci-gitlab, sdk, mcp, cli, api-unit, api-int, go, infra-sh, test-guards and the rest); only the gate was red, for this missing file and the lane run",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/47336334841",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "e934f236d9251e8094d49f8a2b7fc698aecb4a45",
+      "detail": "ci_gitlab.refuses_before_vm against the rig control plane: 3 of 3 cases exit with the build-failure code and create no VM; rig run 20261204T130629-20e22d, 1 pass; without the change (the executor of 67483432e) all 3 cases went on to create a runner VM with the shared key, FAIL after 316.5 s, rig run 20261204T130639-a653f7. The lane names ci_gitlab.refused_token_gets_no_vm instead: refuses_before_vm needs bun and packages/ci-gitlab on the giga box and skips with the reason where they are missing",
+      "source": "cd verify/giga && python3 giga.py run --target rig --check ci_gitlab.refuses_before_vm",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a full GitLab job end to end (prepare, run and cleanup with caches)",
+      "why": "it needs a live GitLab and gitlab-runner, and the rig control plane runs main without the runner API; the giga check covers what the executor refuses before any VM"
+    },
+    {
+      "what": "GitLab id-token claim names and whether a job can override predefined variables",
+      "why": "taken from GitLab's documentation and the API's GitLab claim list (apps/api/src/oidc/match.ts), not checked against a live GitLab; a missing claim means no promotion and no verified project"
+    },
+    {
+      "what": "pre-prod gate",
+      "why": "the change is a standalone package with no apps/api, hosts or edge runtime code"
+    }
+  ],
+  "rollback": "Revert the PR: packages/ci-gitlab is a new package that nothing else imports, plus its tests.yml job and test_lanes.py entry.",
+  "links": ["packages/ci-gitlab/README.md", "packages/ci-gitlab/test/trust.test.ts"]
+}

@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-compat",
+  "pr": 4053,
+  "commit": "14a1cbcda076501cc68505bda16d15d4026468eb",
+  "claim": "The official Browserbase and Steel SDKs run on Platinum browsers with only baseURL and key changed: 16 of 16 SDK and Playwright steps pass, 0 on main (404).",
+  "metrics": [
+    {
+      "name": "official Browserbase and Steel SDK + Playwright steps passing (verify/compat/browsers_ts.mjs)",
+      "unit": "rows",
+      "before": 0,
+      "n_before": 1,
+      "where_before": "dev",
+      "after": 16,
+      "n_after": 1,
+      "where_after": "local",
+      "source": "before: PT_TOKEN=(~/.config/pt-climb/dev.key) PT_API_URL=https://api-dev.platinum.dev node browsers_ts.mjs at Dev commit 54f81ffdb343, 2026-12-04T18:25:58Z: both suites FAIL with 404 no such route. after: the same flow at 14a1cbcda076 against apps/api/src/compat/browsers/stubServer.fixture.ts with PT_STUB_CDP = a local Chromium 1255 and PT_SITE a local page: 16 PASS, done: 0 failed"
+    },
+    {
+      "name": "official Python SDK conformance rows passing (verify/compat/browsers_py.py, browserbase 1.29.0 and steel-sdk 0.24.0)",
+      "unit": "rows",
+      "after": 17,
+      "n": 1,
+      "where": "local",
+      "source": "PT_TOKEN=(stub key) PT_API_URL=http://127.0.0.1:38412 python3 -I verify/compat/browsers_py.py against stubServer.fixture.ts at 14a1cbcda076: 17 PASS, done: 0 failed"
+    },
+    {
+      "name": "official SDK calls answered per the vendor contract by a full control plane, no hosts",
+      "unit": "calls",
+      "after": 23,
+      "n": 1,
+      "where": "local",
+      "source": "node smoke.mjs and scope.mjs (scratch) against bun src/server.ts on a fresh migrated database at 14a1cbcda076: contexts create/retrieve/delete through the native profile API, 404 for a missing profile or browser, 400 unsupported_parameter, 501 for an unserved endpoint, 401 for a wrong key, 403 insufficient scope for a browsers:read key, native 503 passed through for a create with no template; audit rows under the key"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/compat/browsers (contract.test.ts with the real SDKs and Playwright, core, review, browserbase/map, steel/map, routes, mount) and api/browsers.reservedMetadata.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/ src/api/browsers.reservedMetadata.test.ts: 146 pass, 0 fail across 8 files at 16c026ed0d00 (contract.test.ts with Playwright against Chromium 1255); 117 pass across 6 files at 14a1cbcda076",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Sources of review head 6bf0a8fad: routes.test 5 of 12 fail (read-only key charged, walks uncharged, no region hand-off, bad ids forwarded), contract.test 3 of 16 (operator token accepted, failed save hidden by SDK retry, profile per retry), reservedMetadata 2 of 4; a 3 MiB page list read whole."
+    },
+    {
+      "id": "verify/giga/checks_compat_browsers.py::compat.browserbase_steel_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local --check compat.browserbase_steel_contract; API: bun src/server.ts (NODE_ENV=development) at 246b75028845, throwaway Postgres 18, both lanes: PASS, run 20261205T110855-c4a385 (context 201/200/204/404, lists 200, refusals 400, wrong keys 401)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the API from gh/main df4edce6d's sources on the same database (run 20261205T110849-75b93b): FAIL, GET /compat/browserbase/v1/sessions -> 404 and PUT /internal/admin/config/flags.compat_browserbase_enabled -> 400 unknown config key."
+    },
+    {
+      "id": "verify/giga/test_compat_browsers.py (8 oracle tests: flow parsing, flags switched on and put back, Skip without an operator credential, the SDK directory)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_compat_browsers: Ran 8 tests, OK; full discovery of verify/giga test_*.py: ran 1099 fail 0 err 0",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "full control plane smoke with the official SDKs (bun src/server.ts, fresh migrated Postgres 18, no browser hosts)",
+      "kind": "e2e",
+      "command": "node smoke.mjs and scope.mjs against bun src/server.ts at 14a1cbcda076: every call answered as expected (output in the PR body)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the change the /compat/browserbase and /compat/steel routes do not exist: Dev at main answers 404 no such route to the same SDK calls."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "14a1cbcda076",
+      "result": "pass",
+      "detail": "Local at this commit: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; 38 files under src/compat plus jsonBodyCap, openapi and config tests ok one process per file; web docs tests 30 pass, llms and index tests 69 pass; giga discovery 1099 tests OK; the compat paths are absent from GET /openapi.json of the full control plane.",
+      "source": "bunx tsc --noEmit -p apps/api; scripts/test-files.sh over src/compat; bun test in apps/web/test; python3 unittest discover verify/giga"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the lane run of compat.browserbase_steel_sdk on this head",
+      "why": "It needs browser hosts and the change deployed: the lane runs it once it takes the PR, and the pre-prod gate runs it on every release. compat.browserbase_steel_contract (no browser) ran locally instead."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs when the release train takes it."
+    },
+    {
+      "what": "live-dev create and connect latency on the managed residential proxy",
+      "why": "Development serves main until this merges; the post-merge plan in the PR body measures it with PT_PROXY_COUNTRY=US."
+    }
+  ],
+  "rollback": "Turn off flags.compat_browserbase_enabled and flags.compat_steel_enabled (both compat prefixes answer 404 at once), or revert the PR. No migration.",
+  "links": [
+    "docs/sdk/browserbase-steel.md",
+    "packages/compat-matrix.json",
+    "verify/compat/browsers_ts.mjs",
+    "https://github.com/kortix-ai/platinum/pull/4053"
+  ]
+}

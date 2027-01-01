@@ -29,6 +29,7 @@ import { GATE_MAX_AGE_MS, staleGatePolicy, setStaleGatePolicy, warnStaleGate, ve
 import { cfgString, K } from './config';
 import { capabilityLost } from './capabilityLoss';
 import { cachedLocal, localIsGuardOnly } from './spendLocalCache';
+import { spendGuardReadDb } from './spendGuardReadDb';
 import { CLAIM_CHECK_UNJOINED } from './settlementClaimCheck';
 
 // Limit-alert thresholds (percent of the hard limit) and their alertedMask bits.
@@ -188,7 +189,7 @@ function idArrayLiteral(ids: string[]): string | null {
   return clean.length ? '{' + clean.join(',') + '}' : null;
 }
 
-export interface UsageLimits {
+interface UsageLimits {
   usageLimitMicros: number | null;
   usageAlertMicros: number | null;
   periodSpendMicros: number;
@@ -334,7 +335,7 @@ async function orgPeriodSpendParts(
  * org the guard takes minutes (it is read in the background either way). Prod
  * 2026-10-28 at 1.5 s (org then member, one after the other): 3.2 s a call.
  */
-export const LIMITS_LOCAL_BUDGET_MS = 400;
+const LIMITS_LOCAL_BUDGET_MS = 400;
 
 /**
  * THE SAME FIGURE AS orgPeriodSpendMicros, FAST: what the request path and the
@@ -344,14 +345,21 @@ export const LIMITS_LOCAL_BUDGET_MS = 400;
  * global + pending, and never above the true spend. Under 'events' it is
  * orgPeriodSpendMicros exactly.
  */
-export async function orgPeriodSpendFast(
+async function orgPeriodSpendFast(
   orgId: string, periodStartMs: number, opts: { budgetMs?: number; ex?: Executor } = {},
 ): Promise<number> {
   const ex = opts.ex ?? db;
   if (!localIsGuardOnly()) return orgPeriodSpendMicros(orgId, periodStartMs, ex);
   const [shipped, local] = await Promise.all([
     shippedOrgSpend(orgId, periodStartMs, ex),
-    cachedLocal(`org:${orgId}:${periodStartMs}`, () => localOrgSpend(orgId, periodStartMs, ex), opts.budgetMs ?? LIMITS_LOCAL_BUDGET_MS),
+    // The guard reads on its own one-connection client (spendGuardReadDb.ts),
+    // whatever pool the caller holds: nobody waits on it past the budget, and
+    // for a heavy org it is seconds of IO. On the caller's pool (the request
+    // pool, or with db.background_pool the lane every timer loop shares) those
+    // seconds held up each statement postgres.js queued behind it, and the
+    // hedge read it all a second time (prod 2026-12-09). On the billing loops'
+    // client it would hold up the settlement scan the fresh record comes from.
+    cachedLocal(`org:${orgId}:${periodStartMs}`, () => localOrgSpend(orgId, periodStartMs, spendGuardReadDb()), opts.budgetMs ?? LIMITS_LOCAL_BUDGET_MS),
   ]);
   return combine(local ?? { sandbox: 0, volume: 0 }, shipped);
 }

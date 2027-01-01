@@ -47,7 +47,7 @@ const CASES = [
   // connection: whichever reached it first waits on the lock, the rest queue
   // behind it there. On the request pool all three would wait side by side.
   { route: '/capacity.json', table: 'sandboxes', markers: ['GROUP BY state', "date_trunc('hour', created_at)"] },
-  { route: '/top-orgs.json', table: 'sandboxes', markers: ['WITH sandbox_activity AS'] },
+  { route: '/top-orgs.json', table: 'sandboxes', markers: ['WITH live AS'] },
   { route: '/capacity-plan.json', table: 'capacity_samples', markers: ['FROM capacity_samples'] },
 ] as const;
 

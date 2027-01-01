@@ -9,13 +9,13 @@
 # hand, see infra/celld/README.md), pi and opencode (npm install and a model key).
 #
 #   verify/workers-parity/examples.sh [celld-examples-dir] [worker-name]
-# Without a directory it clones celld v0.6.2, the version pt-celld runs.
+# Without a directory it clones celld v0.6.3, the version pt-celld runs.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 TMP=$(mktemp -d)
 EX="${1:-}"
 if [ -z "$EX" ]; then
-  git clone -q --depth 1 -b v0.6.2 https://github.com/denoland/celld "$TMP/celld"
+  git clone -q --depth 1 -b v0.6.3 https://github.com/denoland/celld "$TMP/celld"
   EX="$TMP/celld/examples"
 fi
 W="${2:-examples-$(date +%s)}"

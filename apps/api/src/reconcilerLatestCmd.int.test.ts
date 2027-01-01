@@ -36,11 +36,17 @@ const STATES = [...new Set(SITES.flatMap(s => s.states)), 'running', 'stopped', 
 
 const list = (xs: string[]): SQL => sql`(${sql.join(xs.map(x => sql`${x}`), sql`, `)})`;
 
+// The seed (36 sandboxes' histories, 40k bulk rows, ANALYZE) takes 3-4 s on an
+// idle database, too close to bun's 5 s default hook deadline: a CI shard
+// running ~1.8x slower than usual timed it out before any test ran. Both hooks
+// get room for a slow database.
+const HOOK_MS = 60_000;
+
 beforeAll(() => {
   if (!DB_READY) return;
   setup = seedFixture();
   return setup;
-});
+}, HOOK_MS);
 
 async function seedFixture(): Promise<void> {
   orgId = await makeOrg(pg);
@@ -131,7 +137,7 @@ afterAll(async () => {
   } finally {
     await pg.end();
   }
-});
+}, HOOK_MS);
 
 const norm = (rows: any[]) => JSON.stringify(rows.map(r => Object.fromEntries(Object.entries(r)
   .map(([k, v]) => [k, v instanceof Date ? v.toISOString() : v]))).sort((a: any, b: any) => String(a.sandbox_id).localeCompare(String(b.sandbox_id))));

@@ -119,6 +119,8 @@ mock.module('../hostCommandPolicy', () => ({
   mergeVisibilityTimeoutS: () => 0,
   // vol/commits.ts and vol/hostApi.ts import the merge deadline cap.
   MERGE_VISIBILITY_MAX_S: 4 * 3600,
+  // vol/hostApi.ts imports the ops whose completion carries mount reports.
+  VOL_CARRY_REPORT_OPS: new Set(['sandbox.create', 'sandbox.start']),
 }));
 
 const webhooks: any[] = [];

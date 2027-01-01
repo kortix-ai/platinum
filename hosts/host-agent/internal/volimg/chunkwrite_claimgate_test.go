@@ -263,7 +263,7 @@ func TestChunkedClaimGateRegisterResumes(t *testing.T) {
 		if err := s.cw.flushBatch(); err != nil {
 			t.Fatal(err)
 		}
-		for s.cw.regCh != nil && len(s.cw.regCh) > 0 {
+		for len(s.cw.regCh) > 0 {
 			time.Sleep(time.Millisecond)
 		}
 		time.Sleep(2 * time.Millisecond)

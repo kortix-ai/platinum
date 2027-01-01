@@ -1,0 +1,120 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-profiles",
+  "pr": 3579,
+  "commit": "3e236fe6b4165a14f680ef0cc0045b34312151c0",
+  "claim": "Adds saved browser profiles: a fresh browser loaded from a saved state answered with 12 of 12 cookies and 2 of 2 localStorage origins, against 0 before the change.",
+  "metrics": [
+    {
+      "name": "cookies of a captured state a fresh browser sends after the load step",
+      "unit": "cookies",
+      "before": 0,
+      "after": 12,
+      "n": 1,
+      "where": "local",
+      "source": "Pinned browser image in Docker (arm64, CHROME_USER_DATA_DIR as steel.ts, 2 GB): capture in container A with the exact captureCmd argv via docker exec, fresh container B, a /echo request before the load (empty Cookie header) and after loadCmd (all 6 test-site cookies seen server-side), then a capture of B compared field by field with A's: 12 of 12 equal."
+    },
+    {
+      "name": "origins whose localStorage a fresh browser shows after the load step",
+      "unit": "origins",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "Same Docker run: pages on http://localhost:8001 and http://127.0.0.1:8002 read their localStorage keys, a non-ASCII value included; a counter the page increments read 3 then 4 on two loads, so the state is not applied again."
+    },
+    {
+      "name": "capture step, docker exec of captureCmd on a browser holding 12 cookies and 3 origins",
+      "unit": "ms",
+      "after": 1033,
+      "n": 5,
+      "where": "local",
+      "source": "Median of 5 timed docker exec runs (2603, 1033, 743, 803, 1057 ms), including about 76 ms of docker exec overhead."
+    },
+    {
+      "name": "load step, docker exec of loadCmd for the same state",
+      "unit": "ms",
+      "after": 388,
+      "n": 5,
+      "where": "local",
+      "source": "Median of 5 timed docker exec runs (370, 470, 388, 323, 578 ms), including about 76 ms of docker exec overhead."
+    },
+    {
+      "name": "browsers.profiles create from profile, POST /v1/browsers with profile_id to running",
+      "unit": "ms",
+      "after": 5922,
+      "n": 1,
+      "where": "lane",
+      "source": "Benchmaxxer / dynamic lane run of head 72db05af2 (giga browsers.profiles timing browser_create_from_profile, 5922.2 ms), status 2026-11-19 18:59:56 UTC, reference run 4f024b6ee7e0-20261119T130024Z."
+    },
+    {
+      "name": "browsers.profiles save-profile, POST /v1/browsers/{id}/save-profile",
+      "unit": "ms",
+      "after": 1026,
+      "n": 1,
+      "where": "lane",
+      "source": "Same lane run of head 72db05af2 (giga browsers.profiles timing browser_save_profile, 1026.2 ms); check wall time 7728 ms."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts::saved profiles",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/browsers.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/api/browsers.ts and browsers/service.ts from the base commit: 6 pass, 4 fail (round trip and org isolation, size cap, missing profile, save and load steps). With the change: 10 pass."
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts::browser profiles",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/unit.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/cli/test/browser-profile.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.profiles",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target standin --check browsers.profiles (local stand-in, not a data plane; see eval[1])",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "3e236fe6b4165a14f680ef0cc0045b34312151c0",
+      "result": "pass",
+      "detail": "The in-guest capture and load scripts of this commit, run with their exact argv against the pinned browser image in Docker: a state captured from one container loads into a fresh one with 12 of 12 cookies and every localStorage origin; a storageState written by Playwright 1.56 loads the same way; our capture of one browser equals Playwright's storageState of it field for field; a profile loaded and then driven through the image's own CDP proxy on port 3000 keeps its state.",
+      "source": "docker run of the image pinned in apps/api/src/browsers/steel.ts, container pt-profiles-test, 2026-11-18"
+    },
+    {
+      "kind": "giga",
+      "commit": "95211a2b996815674188118ccb8a20fbfd9a8edb",
+      "result": "pass",
+      "detail": "Local stand-in run, not a data plane: giga browsers.profiles against this commit's real /v1/browsers and profile routes served on a Mac with a scratch Postgres; the sandbox layer was faked, and every guest exec and file write ran by docker exec in a container of the pinned browser image. 1 pass, 0 fail: create from profile 4239 ms, save-profile 383 ms.",
+      "source": "giga run 20261119T175133-5f2258, target standin (127.0.0.1:3797, harness outside the repo), bun 1.3.14, arm64 image 9ba1a6d6aa30, scratch database dropped after, 2026-11-19 17:51 UTC"
+    },
+    {
+      "kind": "giga",
+      "commit": "72db05af2ad928cd1f148e588a9682c125e29257",
+      "result": "pass",
+      "detail": "browsers.profiles passed on the load lane against a live API and data plane: a 2-cookie, 1-origin state uploaded, a browser created from it (5922 ms), saved into a second profile (1026 ms) and read back with the same cookies (httpOnly and session ones included) and localStorage; check wall time 7728 ms. The lane's full suite was 120 pass, 1 fail, 3 skip of 124; the one failure was volume.node_share_hot_file_crosses_hosts.",
+      "source": "Benchmaxxer / dynamic status on 72db05af2, 2026-11-19 18:59:56 UTC (PR report written 18:55:48 UTC), reference run 4f024b6ee7e0-20261119T130024Z; the status text truncates before the lane id."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "capture and load at the 12-cookie, 3-origin scale in a micro-VM guest",
+      "why": "The lane run in eval[2] took the guest path end to end with a 2-cookie, 1-origin state, and timed whole create and save calls only. The 12-cookie state and the per-step capture and load timings were measured in Docker only (eval[0])."
+    }
+  ],
+  "rollback": "Revert the PR. Migration 0192 only adds the browser_profiles table, which an older build ignores. Setting flags.browsers_enabled off hides every profile route."
+}

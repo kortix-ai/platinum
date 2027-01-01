@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unsafe"
 )
 
 // Index is a loaded index root with lazily fetched, cached pages.
@@ -136,11 +137,67 @@ func (c *countLRU[V]) put(k string, v V) {
 	}
 }
 
-var (
-	rootCache    = newCountLRU[*Index](512)
-	pageCache    = newCountLRU[[]Entry](384)
-	inoPageCache = newCountLRU[[]InoRow](128)
+// The decoded index caches are bounded by the bytes their items hold, not
+// by how many. A page is about 256 KiB encoded and 0.4-0.5 MiB decoded, but
+// a root grows with its volume (about 130 bytes per page it names, so 5 MiB
+// for a volume of 85 million files), and 512 roots of large volumes held
+// gigabytes. Every process that reads indexes (the agent
+// and the volume daemon) has one set. Together they get 160 MiB: on a 32 GiB
+// host, 0.5% of its memory, the rest being the sandboxes'. That holds the
+// pages a host's commits, syncs and change-log runs are working through
+// (the ones a commit just wrote, read back by the next sync of each mount,
+// a few per commit on a host with thousands of volumes), which is what the
+// hit rate comes from; a page older than that is read again from the meta
+// cache or the disk, as a page evicted by count always was.
+const (
+	pageCacheBytes    = 96 << 20
+	inoPageCacheBytes = 32 << 20
+	rootCacheBytes    = 32 << 20
 )
+
+var (
+	rootCache    = newWeightedLRU(rootCacheBytes, (*Index).heldBytes)
+	pageCache    = newWeightedLRU(pageCacheBytes, entriesBytes)
+	inoPageCache = newWeightedLRU(inoPageCacheBytes, inoRowsBytes)
+)
+
+// What a cached item keeps alive, in bytes: its arrays at their capacity and
+// the strings and slices each element points to.
+var (
+	entrySize   = int(unsafe.Sizeof(Entry{}))
+	extentSize  = int(unsafe.Sizeof(Extent{}))
+	inoRowSize  = int(unsafe.Sizeof(InoRow{}))
+	pageRefSize = int(unsafe.Sizeof(PageRef{}))
+	inoRefSize  = int(unsafe.Sizeof(InoPageRef{}))
+)
+
+func entriesBytes(es []Entry) int {
+	n := cap(es) * entrySize
+	for i := range es {
+		e := &es[i]
+		n += len(e.Path) + len(e.Target) + cap(e.Xattrs) + cap(e.Extents)*extentSize
+	}
+	return n
+}
+
+func inoRowsBytes(rs []InoRow) int {
+	n := cap(rs) * inoRowSize
+	for i := range rs {
+		n += len(rs[i].Path)
+	}
+	return n
+}
+
+func (x *Index) heldBytes() int {
+	n := int(unsafe.Sizeof(Index{})) + cap(x.Raw)
+	if x.Root != nil {
+		n += cap(x.Root.Pages)*pageRefSize + cap(x.Root.InoPages)*inoRefSize
+		for i := range x.Root.Pages {
+			n += len(x.Root.Pages[i].FirstKey)
+		}
+	}
+	return n
+}
 
 func (x *Index) loadPage(ctx context.Context, i int) ([]Entry, error) {
 	sha := x.Root.Pages[i].Sha.String()
@@ -395,20 +452,33 @@ func (x *Index) Walk(ctx context.Context, dir string, fn func(*Entry) bool) erro
 	return x.walk(ctx, dir, fn, nil)
 }
 
-// walk is Walk calling before(pi) ahead of each page it reads.
+// walk is Walk calling before(pi) ahead of each page it reads. After dir's
+// own row it seeks to dir+"/": a page that holds only siblings sorting
+// between the two ("dir!", "dir-old/…", "dir.bak/…") is never read, however
+// many there are. Every descendant sorts in [dir+"/", dir+"0"), so the first
+// row past them ends the walk.
 func (x *Index) walk(ctx context.Context, dir string, fn func(*Entry) bool, before func(int)) error {
 	it := &Iter{x: x, ctx: ctx, before: before}
 	it.seek(dir)
+	if dir != "" {
+		if it.err != nil {
+			return it.err
+		}
+		// dir's own row is where the seek landed, or nowhere: every later
+		// page starts after dir. It is read in place, so no page past it
+		// is loaded before the seek to its descendants.
+		if it.pos < len(it.page) && it.page[it.pos].Path == dir && !fn(&it.page[it.pos]) {
+			return nil
+		}
+		it.seek(dir + "/")
+	}
 	for {
 		e := it.Next()
 		if e == nil {
 			return it.Err()
 		}
 		if !IsUnder(e.Path, dir) {
-			if e.Path >= dir+"0" {
-				return nil
-			}
-			continue // a sibling like "dir!" sorts between dir and dir/
+			return nil
 		}
 		if !fn(e) {
 			return nil
@@ -700,7 +770,6 @@ func SaveIndex(ctx context.Context, st BlockStore, dir string, x *Index) error {
 
 type pendingPage struct {
 	raw []byte
-	ref PageRef
 }
 
 type inoOp struct {

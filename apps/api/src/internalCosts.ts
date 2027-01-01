@@ -49,12 +49,12 @@ const CATCH_UP_BUDGET_MS = 15_000;
 /** The longest a command lives between its create and its finish, with retries. */
 const CREATED_SLACK = "interval '2 days'";
 
-export type InternalCostRow = {
+type InternalCostRow = {
   org_id: string; source: string; op: string; outcome: string;
   events: number; retries: number; run_secs: number; units: number; days: number;
 };
 
-export type RollupStep = { commands: number; through: string | null; behind: boolean };
+type RollupStep = { commands: number; through: string | null; behind: boolean };
 
 /** Roll the host commands finished since the cursor (at most MAX_WINDOW of them) into org_internal_costs.
  *  `behind`: the window was cut at MAX_WINDOW, not at now, so there is more to roll. */

@@ -3,11 +3,15 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { ADMIN_READ_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, PREWARM_READ_DB_MAX, publishRequestPoolMax, requestLifetimeS, STATUS_DB_MAX, SWEEP_DB_MAX } from './poolSize';
+import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX, controlPlaneFixedDbMax } from './poolSize';
+import { laneRouted, setBackgroundLane, warmRequestPool, withStatementDeadline } from './lane';
+import { STALL_OVERFLOW_DB_MAX, acquireMetricsLines, overflowAcquireStats, withAcquireDeadline } from './acquireDeadline';
+import { createRoomGate, roomFromRow, roomSql, type DbRoom } from './stallOverflowRoom';
 import { withReadOnlyRetry } from './readOnlyRetry';
-import { withBackgroundWatch } from './backgroundStatements';
+import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
 import { lostBackendOption } from './lostBackends';
+import { requestQueryObserver } from '../reliabilityMetrics';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -53,7 +57,25 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 // fit that server even once, and nothing checked — see assertPoolFitsServer and
 // the 2026-08-04 incident. Raise it per-environment via PT_DB_POOL_MAX when the
 // server genuinely has the headroom; the boot guard will confirm.
-const poolRequested = parseInt(process.env.PT_DB_POOL_MAX ?? '8');
+//
+// A SCRIPT'S POOLS. PT_DB_SCRIPT_POOL_MAX caps the request and control pools of
+// a process that is not the API server: the script units (infra/systemd:
+// alert-cron, vol-sweep, cas-gc and its tick; deploy-bundle.sh's template
+// prebuild and telemetry schema steps) set it. They load node.env, which sizes
+// the API (PT_DB_POOL_MAX 12-24 on us-east), and a script's pools have no reason
+// to grow that far on a database that 100 connections serve. Its own variable,
+// not PT_DB_POOL_MAX overridden: alert-cron reads PT_DB_POOL_MAX to size
+// db_conn_leak's threshold (db/poolSize.ts controlPlaneDbConnections), so it
+// must still read the API's number. The API server ignores it (Bun.main is
+// src/server.ts), so a copy that lands in node.env cannot shrink the API's pools.
+const serverMain = /[\\/]src[\\/]server\.ts$/.test(Bun.main);
+const scriptPoolMaxSet = Math.max(0, parseInt(process.env.PT_DB_SCRIPT_POOL_MAX ?? '0') || 0);
+if (serverMain && scriptPoolMaxSet > 0) {
+  console.error(`[db] PT_DB_SCRIPT_POOL_MAX=${scriptPoolMaxSet} is in the API server's environment: ignored. It caps script units only; set it in their unit files, never in /etc/platinum.env or node.env`);
+}
+const scriptPoolMax = serverMain ? 0 : scriptPoolMaxSet;
+const capForScript = (n: number) => (scriptPoolMax > 0 ? Math.min(n, scriptPoolMax) : n);
+const poolRequested = capForScript(parseInt(process.env.PT_DB_POOL_MAX ?? '8'));
 
 /**
  * Ask the server how many connections exist, BEFORE building the real pool.
@@ -71,6 +93,7 @@ async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number
              current_setting('superuser_reserved_connections')::int AS reserved,
              (SELECT count(*) FROM pg_stat_activity
                WHERE application_name NOT LIKE 'platinum-cp%'
+                 AND application_name <> 'platinum-listen'
                  AND application_name <> 'platinum-cp-probe')::int AS others` as any[];
     const maxConn = Number(row?.max_conn ?? 0);
     if (!maxConn) return null;
@@ -143,15 +166,18 @@ function poolerHost(u: string): string {
  * into no control plane at all.
  */
 const _limit = await probeServerConnLimit();
-const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
+const controlMaxRequested = capForScript(parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8'));
 // Account for the independently cancellable request-meter connection, the
 // block sweep's own client (vol/gc.ts), the status page's (status.ts), the
 // billing sampler's read client (billing.ts), the admin panel's analytics
 // client (adminReadDb.ts), the template prewarm pass's read client
-// (templatePrewarmReadDb.ts) and the chunk catalog's client (vol/catalogDb.ts)
+// (templatePrewarmReadDb.ts), the chunk catalog's client (vol/catalogDb.ts) and
+// the usage read client (usageReadDb.ts), the audit retention client (retentionDb.ts),
+// the volume reapers' client (vol/gc.ts volLoopDb) and the live relay's handoff poll
+// (browsers/liveRelay.ts pollDb)
 // without changing the configured capacity of other
 // control loops.
-const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + CATALOG_DB_MAX;
+const controlBudget = controlMaxRequested + controlPlaneFixedDbMax();
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -202,7 +228,7 @@ if (_limit) {
   });
   if (pooled) {
     console.log(
-      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm+${CATALOG_DB_MAX}catalog kept: connected via a TRANSACTION POOLER ` +
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm+${CATALOG_DB_MAX}catalog+${USAGE_READ_DB_MAX}usage+${SPEND_GUARD_DB_MAX}spendguard+${RETENTION_DB_MAX}retention+${VOL_LOOP_DB_MAX}vol-loops+${LIVE_POLL_DB_MAX}live kept: connected via a TRANSACTION POOLER ` +
       `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
       `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
       `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
@@ -219,7 +245,7 @@ if (_limit) {
       `(prod incident 2026-08-04)`);
     poolMax = budget;
   } else {
-    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm+${CATALOG_DB_MAX}catalog of ${_limit.usable} usable ` +
+    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter+${SWEEP_DB_MAX}sweep+${STATUS_DB_MAX}status+${BILLING_READ_DB_MAX}billing+${ADMIN_READ_DB_MAX}admin+${PREWARM_READ_DB_MAX}prewarm+${CATALOG_DB_MAX}catalog+${USAGE_READ_DB_MAX}usage+${SPEND_GUARD_DB_MAX}spendguard+${RETENTION_DB_MAX}retention+${VOL_LOOP_DB_MAX}vol-loops+${LIVE_POLL_DB_MAX}live of ${_limit.usable} usable ` +
       `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
   }
 }
@@ -324,18 +350,83 @@ publishRequestPoolMax(poolMax);
 // max_lifetime: a function, so each of the pool's slots draws its own (postgres.js
 // asks once per slot). Only this pool: ctl connections live 800 s and more, so the
 // edge's closes do not reach them (db/poolSize.ts requestLifetimeS).
-export const sql = withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(armWarm(postgres(url, {
+//
+// laneRouted: background work run in a lane (db/lane.ts runInLane, the volume
+// reapers) sends what reaches this client to the lane's own pool instead.
+//
+// withAcquireDeadline: a request whose statement cannot get a connection within
+// connect_timeout, or that arrives while the pool answers nothing, fails at once
+// with a retryable 503 instead of queueing behind the stall (db/acquireDeadline.ts).
+// STALL OVERFLOW (db.stall_overflow, db/acquireDeadline.ts). While the request pool is stalled, a NEW request
+// statement goes to these fresh connections instead of failing 53300: prod EU 2026-12-25 10:50:03, the pool's
+// SELECT 1 took 5,556 ms (re-check 5,008) while another client's answered in 131 ms. At most STALL_OVERFLOW_DB_MAX
+// connections, each closed after 5 s idle and retired at 60 s, so it drains once the pool answers again. Not in the
+// boot budget: it takes a connection only when the database reports the room (db/stallOverflowRoom.ts, read on the
+// status page's client, which status.ts registers here); without that, the statement fails 53300 as it does with the
+// switch off. Guarded by its own acquire deadline and recovery probe. config.ts loadConfig sets the switch on every
+// refresh (syncStallOverflow). Off: no client, no reading, no probe; the request pool is wrapped exactly as before.
+let stallOverflowOn = false;
+let stallOverflowSql: ReturnType<typeof postgres> | null = null;
+let roomReader: (() => Promise<DbRoom | null>) | null = null;
+const overflowRoom = createRoomGate(() => (roomReader ? roomReader() : Promise.resolve(null)), STALL_OVERFLOW_DB_MAX);
+export function syncStallOverflow(on: boolean): void {
+  if (on !== stallOverflowOn) console.log(`[db] stall overflow ${on ? 'ON' : 'OFF'}: request statements during a request-pool stall ${on ? `go to up to ${STALL_OVERFLOW_DB_MAX} fresh connections when the database has the room` : 'fail 53300'}`);
+  stallOverflowOn = on;
+}
+const stallOverflowApp = `platinum-cp-overflow-${process.pid}`;
+/** Who reads the database's free connections: status.ts, running roomSql on the status page's own client. */
+export function setStallOverflowRoomReader(readRow: (roomSql: string) => Promise<unknown>): void {
+  roomReader = async () => roomFromRow(await readRow(roomSql(stallOverflowApp)));
+}
+export function stallOverflowEnabled(): boolean { return stallOverflowOn; }
+/** /metrics: the overflow switch as this process applied it, its cap, and the acquire counters. */
+export function stallOverflowMetricsLines(): string[] { return acquireMetricsLines(stallOverflowOn, STALL_OVERFLOW_DB_MAX, overflowRoom.refused()); }
+function stallOverflowClient(): ReturnType<typeof postgres> | null {
+  if (!stallOverflowOn || !overflowRoom.allow()) return null;
+  if (!stallOverflowSql) {
+    const name = stallOverflowApp;
+    stallOverflowSql = withAcquireDeadline(postgres(url, {
+      ...baseOpts,
+      ...egressOption('overflow'),
+      queryObserver: requestQueryObserver('overflow', inRequestScope),
+      ...lostBackendOption(name),
+      idle_timeout: 5,
+      max_lifetime: 60,
+      max: STALL_OVERFLOW_DB_MAX,
+      connection: { application_name: name } as any,
+    }), baseOpts.connect_timeout * 1000, Date.now, { probe: true, stats: overflowAcquireStats });
+    console.log(`[db] stall overflow opened (${name}, at most ${STALL_OVERFLOW_DB_MAX})`);
+  }
+  return stallOverflowSql;
+}
+
+export const sql = laneRouted(withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(withAcquireDeadline(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
   ...egressOption('req'),
+  queryObserver: requestQueryObserver('request', inRequestScope),
   ...lostBackendOption(`platinum-cp-${process.pid}`),
   max_lifetime: (() => requestLifetimeS() ?? baseOpts.max_lifetime) as unknown as number, // the driver's types say number; its timer() takes a function too
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-})), dbPrepare)));
+})), baseOpts.connect_timeout * 1000, Date.now, { overflow: { enabled: () => stallOverflowOn, client: stallOverflowClient } }), dbPrepare))));
 export const db = drizzle(sql, { schema });
+
+// The default background lane (db/lane.ts): with db.background_pool on, what a
+// timer, sweeper or leader loop sends from outside any request goes to this
+// pool instead of the request pool. Created on the first switch-on, kept after
+// (a switch-off only stops routing to it). config.ts loadConfig calls this on
+// every refresh, so the flag takes effect within one refresh, no restart.
+let backgroundClient: object | null = null;
+export function syncBackgroundPool(on: boolean): void {
+  if (on && !backgroundClient) {
+    backgroundClient = makeClient(url, BACKGROUND_DB_MAX, `platinum-cp-bg-${process.pid}`).sql;
+    console.log(`[db] background lane ON: statements from outside any request go to platinum-cp-bg-${process.pid} (${BACKGROUND_DB_MAX})`);
+  }
+  setBackgroundLane(on ? backgroundClient : null, inRequestScope);
+}
 
 // POOL FLOOR. postgres.js opens connections lazily and closes them after
 // idle_timeout (30 s), so a quiet control plane meets every burst with cold
@@ -347,9 +438,23 @@ export const db = drizzle(sql, { schema });
 // PARALLEL every idle_timeout/2 — parallel is what makes N distinct
 // connections carry the ping instead of the same one N times. Default 0: prod
 // is never idle long enough to matter; a regional CP with one host is.
+//
+// Started by the API server only (server.ts), as startPoolMonitor is. It used to
+// start on import, so every script that imports this module held the API's
+// floor too, from node.env, whatever its own work needed. Prod us-east
+// 2026-12-29 22:02:19Z: alert-cron and vol-sweep started in the same second,
+// each opened PT_DB_POOL_MIN (16 on the NYC control plane; 12 on Ashburn, whose
+// alert-cron and vol-sweep journals logged "pool floor 12" every run), and
+// the regional database (max_connections 100, ~45 in normal use) refused a
+// status sample: "remaining connection slots are reserved for roles ...". A
+// script's pool opens what its statements use and closes it after idle_timeout.
 const poolMin = Math.min(poolMax, Math.max(0, parseInt(process.env.PT_DB_POOL_MIN ?? '0') || 0));
-if (poolMin > 0) {
-  const warm = () => Promise.all(Array.from({ length: poolMin }, () => sql`select 1`)).catch(() => {});
+let poolFloorStarted = false;
+export function startPoolFloor(): void {
+  if (poolFloorStarted || poolMin <= 0) return;
+  poolFloorStarted = true;
+  // On the REQUEST pool: from outside a request the lane router would send the pings to the background lane.
+  const warm = () => warmRequestPool(sql, poolMin);
   void warm();
   setInterval(warm, (baseOpts.idle_timeout * 1000) / 2).unref();
   console.log(`[db] pool floor ${poolMin} (PT_DB_POOL_MIN) — warmed every ${baseOpts.idle_timeout / 2}s`);
@@ -376,6 +481,11 @@ if (poolMin > 0) {
 // set as the request pool (shared baseOpts so the two cannot drift) with a
 // distinct application_name so pg_stat_activity shows the split.
 const controlMax = controlMaxRequested;
+/**
+ * Every control plane holds a connection of this name, for the leader lease. `vms`: one that knows an app can have
+ * several VMs. Before that it was platinum-cp-ctl-<pid>, which is how the ones that do not are told (apps/vms.ts olderRuns).
+ */
+export const CONTROL_POOL = `platinum-cp-ctl-vms-${process.pid}`;
 // Same read-only retry as the request pool. The control loops are where a
 // misrouted write hurts most and shows least: on 2026-08-11 the status sampler
 // stopped writing for 186s and the only symptom anyone saw was the
@@ -383,10 +493,10 @@ const controlMax = controlMaxRequested;
 export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
   ...egressOption('ctl'),
-  ...lostBackendOption(`platinum-cp-ctl-${process.pid}`),
+  ...lostBackendOption(CONTROL_POOL),
   max: controlMax,
   connection: {
-    application_name: `platinum-cp-ctl-${process.pid}`,
+    application_name: CONTROL_POOL,
   } as any,
 }), dbPrepare));
 export const dbControl = drizzle(sqlControl, { schema });
@@ -398,8 +508,8 @@ export const dbControl = drizzle(sqlControl, { schema });
  * the pool budget above — that budget is per SERVER, and this one is a
  * different server.
  */
-export function makeClient(dbUrl: string, max: number, applicationName: string): { sql: ReturnType<typeof postgres>; db: ReturnType<typeof drizzle<typeof schema>> } {
-  const s = withReadOnlyRetry(withPreparedStatements(postgres(dbUrl, {
+export function makeClient(dbUrl: string, max: number, applicationName: string, opts: { statementDeadlineMs?: number } = {}): { sql: ReturnType<typeof postgres>; db: ReturnType<typeof drizzle<typeof schema>> } {
+  const raw = postgres(dbUrl, {
     ...baseOpts,
     ...egressOption(poolLabel(applicationName)),
     // Every pool, not only the two named above: the chunk catalog's client is one
@@ -407,8 +517,36 @@ export function makeClient(dbUrl: string, max: number, applicationName: string):
     ...lostBackendOption(applicationName),
     max,
     connection: { application_name: applicationName } as any,
-  }), dbPrepareFor(dbUrl)));
+  });
+  // A client-side statement deadline (db/lane.ts): the server's statement_timeout
+  // is not a startup parameter this client may send.
+  const s = withReadOnlyRetry(withPreparedStatements(opts.statementDeadlineMs ? withStatementDeadline(raw, opts.statementDeadlineMs) : raw, dbPrepareFor(dbUrl)), {
+    hedge: hedgesFor(max, applicationName),
+  });
   return { sql: s, db: drizzle(s, { schema }) };
+}
+
+/**
+ * Whether a makeClient pool re-sends a read that has not answered in the hedge
+ * window (readOnlyRetry.ts) on another of its connections.
+ *
+ * A hedge is a second send on another connection. With one connection it
+ * queues behind the read it was meant to beat, cannot win, and then runs that
+ * read a second time: a 15 s aggregate on the admin client costs 30.
+ *
+ * The background readers do not hedge either: the billing loops' client
+ * (billingReadDb.ts), the status page's (status.ts statusDb) and the spend
+ * guard's (spendGuardReadDb.ts, one connection today). Nobody waits on
+ * their reads, and their slow ones are slow because they read a lot from disk,
+ * so a second send only reads it all again beside the first. Prod 2026-11-10,
+ * 6 h: 77 hedges, 39 of them the watermark close-out's candidate scan
+ * (reconciler.ts DELETED_OPEN_WATERMARKS, 6-9 s in DataFileRead, every 5 min),
+ * 13 the status page's volume read and 6 a billing sentinel count; a snapshot of
+ * the database showed both copies of the scan reading at once.
+ */
+const BACKGROUND_READERS = /^platinum-cp-(billing|status|spendguard)-/;
+export function hedgesFor(max: number, applicationName: string): boolean {
+  return max > 1 && !BACKGROUND_READERS.test(applicationName);
 }
 
 // FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under
@@ -458,7 +596,7 @@ async function assertPoolFitsServer(): Promise<void> {
     if (ours > budget) {
       console.error(
         `[db] CRITICAL: pool oversubscribed. This CP may open ${ours} connections ` +
-        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1 + sweep=${SWEEP_DB_MAX} + status=${STATUS_DB_MAX} + billing-read=${BILLING_READ_DB_MAX} + admin-read=${ADMIN_READ_DB_MAX} + prewarm-read=${PREWARM_READ_DB_MAX} + catalog=${CATALOG_DB_MAX}) but the server allows ` +
+        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1 + sweep=${SWEEP_DB_MAX} + status=${STATUS_DB_MAX} + billing-read=${BILLING_READ_DB_MAX} + admin-read=${ADMIN_READ_DB_MAX} + prewarm-read=${PREWARM_READ_DB_MAX} + catalog=${CATALOG_DB_MAX} + usage-read=${USAGE_READ_DB_MAX} + spend-guard=${SPEND_GUARD_DB_MAX} + retention=${RETENTION_DB_MAX} + vol-loops=${VOL_LOOP_DB_MAX} + live-poll=${LIVE_POLL_DB_MAX}) but the server allows ` +
         `${maxConn} total, ${usable} non-superuser. Exhausting them makes PgBouncer ` +
         `fail its auth refresh and serve the READ-ONLY REPLICA, which surfaces as ` +
         `"cannot execute INSERT in a read-only transaction" on every write — not as ` +
@@ -503,6 +641,14 @@ export async function preflightDB(): Promise<void> {
   }
 }
 
+// Started by the API server only (server.ts). It used to start on import, so every
+// script that imports this module ran it too, and a script's pools are idle: prod
+// eu-west 2026-11-28 23:04 UTC, the vol-sweep run (control-plane@vol-sweep) paged
+// db.pool.req.saturated and db.pool.ctl.saturated while walking a large org. Its
+// SELECT 1 and its lease renewal took 1.0-1.3 s together on both pools, the API
+// process's own probes stayed quiet, and nothing in the sweep was queueing for a
+// connection. A slow probe in a batch process says nothing about requests.
+//
 // POOL SATURATION, MEASURED BY WHAT ACTUALLY HURTS: how long it takes to get a
 // connection.
 //
@@ -521,7 +667,10 @@ export async function preflightDB(): Promise<void> {
 // wrong: a trivial SELECT that normally returns in single-digit milliseconds
 // takes as long as the queue is deep. That IS the user-visible symptom — it is
 // the same wait sandboxProxy.lookupRoute was paying when it timed out.
-if (process.env.PT_DB_POOL_MONITOR !== '0') {
+let poolMonitorStarted = false;
+export function startPoolMonitor(): void {
+  if (poolMonitorStarted || process.env.PT_DB_POOL_MONITOR === '0') return;
+  poolMonitorStarted = true;
   const SLOW_MS = 1_000;   // a healthy pool answers SELECT 1 in single digits
   const consecutive: Record<string, number> = { req: 0, ctl: 0 };
 

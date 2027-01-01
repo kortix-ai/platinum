@@ -16,8 +16,13 @@
 //             had allocated, per pool. Each org's sample is scaled down to its
 //             CURRENT cap (an org cannot use more than its pool any more), so the
 //             forecast assumes the limits that are in force today.
-//   required  per pool: capped 7-day peak × (1 + growth margin) + one host (N+1).
+//   required  per pool: capped 7-day peak × (1 + growth margin).
 //   buy       hosts of the pool's own shape to cover required − supply.
+//   spare     whether the pool still holds its capped peak with one host gone
+//             (N+1). Reported as information, never as "buy": until 2026-11-09
+//             the spare host was added to `required`, so every one-host pool
+//             (us-east at 6% allocated) said "buy hosts" on every admin tab and
+//             in alert-cron, forever, and the real signal drowned in it.
 //   committed the sum of every active org's cap, against the region's supply:
 //             the overbooking ratio. Overbooking is deliberate (orgs do not all
 //             peak at once); the planner buys for measured use, and shows how
@@ -27,16 +32,22 @@
 // reads its inputs. The leader stores the result in region_state
 // 'capacity.plan' every 5 minutes for alert-cron and the admin page.
 
-export type Res = { cpu: number; ramMb: number; diskGb: number };
+type Res = { cpu: number; ramMb: number; diskGb: number };
 
 export type PlanHost = {
   region: string; pool: string; ready: boolean;
   cpuTotal: number; ramTotalMb: number; diskTotalGb: number;
   cpuAllocated: number; ramAllocatedMb: number; diskAllocatedGb: number;
+  /** hosts.gpu_total: a GPU host's RAM ratio is at most 1 (ramRatioFor). Absent reads as 0. */
+  gpuTotal?: number;
 };
 export type PlanSample = { ts: string; region: string; pool: string; orgId: string; cpu: number; ramMb: number; diskGb: number };
-export type PlanOrg = { orgId: string; name: string | null; tier: string | null; cap: Res; denials1h: number };
-export type PlanParams = {
+export type PlanOrg = {
+  orgId: string; name: string | null; tier: string | null; cap: Res; denials1h: number;
+  /** Archived (org_tombstones): its past use still counts as demand, but it holds no limit and is not listed. */
+  archived?: boolean;
+};
+type PlanParams = {
   windowDays: number;          // the demand window (7)
   growthMargin: number;        // 0.25 = buy for 125% of the capped peak
   leadDays: number;            // buy when the trend fills the pool within this many days
@@ -44,11 +55,13 @@ export type PlanParams = {
   nearCapPct: number;          // an org whose peak reaches this % of its cap is near it
   suggestHeadroom: number;     // suggested cap = peak × this, rounded up
   fleetSharePct: number;       // limits.org_max_fleet_share_pct: no org above this share of the region
-  ramRatioFor: (pool: string) => number;
+  // The RAM ratio placement sells a host at (scheduler.ts ramAllocRatioFor): at most 1 on a GPU host.
+  ramRatioFor: (pool: string, gpuTotal?: number | null) => number;
+  // The CPU ratio placement sells a host of `pool` at (scheduler.ts cpuAllocRatioFor).
   cpuRatioFor: (pool: string) => number;
 };
 
-export type PoolPlan = {
+type PoolPlan = {
   region: string; pool: string; hosts: number;
   host_shape: Res | null;              // the pool's most common host
   supply: Res;                         // allocatable, ratios applied
@@ -56,12 +69,14 @@ export type PoolPlan = {
   demand: { now: Res; p95: Res; peak: Res; peak_uncapped: Res; samples: number };
   required: Res;
   hosts_to_buy: number;
+  /** With its largest host gone, supply is below the capped 7-day peak (no N+1 spare). */
+  no_spare_host: boolean;
   days_to_full: number | null;
   utilization_now_pct: number;         // max of CPU and RAM, allocated_now / supply
   status: 'ok' | 'buy' | 'critical' | 'no_data';
   reason: string;
 };
-export type OrgPlan = {
+type OrgPlan = {
   org_id: string; name: string | null; tier: string | null;
   cap: Res;                            // the pool ENFORCED: min(configured, share ceiling)
   configured_cap: Res;                 // its tier / override
@@ -73,7 +88,7 @@ export type OrgPlan = {
   suggested_cap: Res;
   denials_1h: number;
 };
-export type PlanFinding = { severity: 'info' | 'warning' | 'critical'; key: string; message: string };
+type PlanFinding = { severity: 'info' | 'warning' | 'critical'; key: string; message: string };
 export type CapacityPlan = {
   region: string;
   generated_at: string;
@@ -153,7 +168,7 @@ export function computeCapacityPlan(input: {
   // orgPool.ts enforces it: fleetSharePct of supply, never below one host.
   const ready0 = hosts.filter((h) => h.ready);
   const hostAlloc = ready0.map((h) => ({
-    cpu: Math.floor(h.cpuTotal * P.cpuRatioFor(h.pool)), ramMb: Math.floor(h.ramTotalMb * P.ramRatioFor(h.pool)), diskGb: h.diskTotalGb,
+    cpu: Math.floor(h.cpuTotal * P.cpuRatioFor(h.pool)), ramMb: Math.floor(h.ramTotalMb * P.ramRatioFor(h.pool, h.gpuTotal)), diskGb: h.diskTotalGb,
   }));
   const regionSupply = hostAlloc.reduce((a, h) => add(a, h), ZERO);
   const pct = Math.min(100, Math.max(1, P.fleetSharePct));
@@ -221,9 +236,15 @@ export function computeCapacityPlan(input: {
     const ph = readyHosts.filter((h) => h.pool === pool);
     const ramRatio = P.ramRatioFor(pool);
     const cpuRatio = P.cpuRatioFor(pool);
+    // RAM supply at the ratio placement sells each host at: a GPU host's is at
+    // most 1 (scheduler.ts, NO RAM OVERCOMMIT ON A GPU HOST). Summed per kind,
+    // so a pool without GPU hosts is the same sum x ratio as before.
+    const isGpu = (h: PlanHost) => (h.gpuTotal ?? 0) > 0;
+    const cpuHostRam = ph.reduce((a, h) => a + (isGpu(h) ? 0 : h.ramTotalMb), 0);
+    const gpuHostRam = ph.reduce((a, h) => a + (isGpu(h) ? h.ramTotalMb : 0), 0);
     const supply: Res = {
       cpu: Math.floor(ph.reduce((a, h) => a + h.cpuTotal, 0) * cpuRatio),
-      ramMb: Math.floor(ph.reduce((a, h) => a + h.ramTotalMb, 0) * ramRatio),
+      ramMb: Math.floor(cpuHostRam * ramRatio + gpuHostRam * P.ramRatioFor(pool, 1)),
       diskGb: ph.reduce((a, h) => a + h.diskTotalGb, 0),
     };
     const allocated_now: Res = {
@@ -231,15 +252,19 @@ export function computeCapacityPlan(input: {
       ramMb: ph.reduce((a, h) => a + h.ramAllocatedMb, 0),
       diskGb: ph.reduce((a, h) => a + h.diskAllocatedGb, 0),
     };
-    const shape = modeShape(ph);
-    const unit: Res | null = shape ? { cpu: Math.floor(shape.cpu * cpuRatio), ramMb: Math.floor(shape.ramMb * ramRatio), diskGb: shape.diskGb } : null;
+    // The host to buy is the pool's most common host without a GPU (what its
+    // CPU demand needs); a pool of GPU hosts only buys its own shape, at its ratio.
+    const cpuHosts = ph.filter((h) => !isGpu(h));
+    const shape = modeShape(cpuHosts.length ? cpuHosts : ph);
+    const unitRamRatio = cpuHosts.length || !ph.length ? ramRatio : P.ramRatioFor(pool, 1);
+    const unit: Res | null = shape ? { cpu: Math.floor(shape.cpu * cpuRatio), ramMb: Math.floor(shape.ramMb * unitRamRatio), diskGb: shape.diskGb } : null;
     const ser = poolSeries.get(pool);
     const st = seriesStats(ser?.capped ?? []);
     const peakRaw = seriesStats(ser?.raw ?? []).peak;
     const m = 1 + P.growthMargin;
     const required: Res = {
-      cpu: Math.ceil(st.peak.cpu * m + (unit?.cpu ?? 0)),
-      ramMb: Math.ceil(st.peak.ramMb * m + (unit?.ramMb ?? 0)),
+      cpu: Math.ceil(st.peak.cpu * m),
+      ramMb: Math.ceil(st.peak.ramMb * m),
       diskGb: Math.ceil(st.peak.diskGb * m),
     };
     const hosts_to_buy = unit && ser?.capped.length
@@ -256,25 +281,36 @@ export function computeCapacityPlan(input: {
       : null;
     const utilization_now_pct = Math.max(pctOf(allocated_now.ramMb, supply.ramMb), pctOf(allocated_now.cpu, supply.cpu));
     const gb = (mb: number) => Math.round(mb / 1024);
+    const no_spare_host = Boolean(unit && ph.length && ser?.capped.length)
+      && (supply.ramMb - unit!.ramMb < st.peak.ramMb || supply.cpu - unit!.cpu < st.peak.cpu);
     let status: PoolPlan['status'] = 'ok';
-    let reason = `capped 7-day RAM peak ${gb(st.peak.ramMb)} GB, required ${gb(required.ramMb)} GB (peak × ${m} + 1 host), supply ${gb(supply.ramMb)} GB`;
+    let reason = `capped 7-day peak ${Math.round(st.peak.cpu)} vCPU · ${gb(st.peak.ramMb)} GB, with ${Math.round(P.growthMargin * 100)}% headroom ${required.cpu} vCPU · ${gb(required.ramMb)} GB, supply ${supply.cpu} vCPU · ${gb(supply.ramMb)} GB`;
+    // CRITICAL IS NOW, NOT LAST WEEK. Allocation at the critical share of supply
+    // right now is an emergency. A 7-day peak above today's supply is a reason to
+    // buy (the shape of demand no longer fits), not a page: the peak may have
+    // been placed on a host that has since been replaced (eu-west/fast, 11-03
+    // peak on the old fast host, judged against the new 80 vCPU one).
     if (!ser?.capped.length) { status = 'no_data'; reason = 'no capacity samples yet'; }
-    else if (utilization_now_pct >= P.criticalPct || st.peak.ramMb > supply.ramMb || st.peak.cpu > supply.cpu) {
+    else if (utilization_now_pct >= P.criticalPct) {
       status = 'critical';
       reason = `allocated ${utilization_now_pct}% of supply now; ${reason}`;
     } else if (hosts_to_buy > 0 || (days_to_full !== null && days_to_full <= P.leadDays)) {
       status = 'buy';
-      if (hosts_to_buy === 0 && days_to_full !== null) reason = `trend fills the pool in ${days_to_full} days; ${reason}`;
+      if (st.peak.ramMb > supply.ramMb || st.peak.cpu > supply.cpu) reason = `the 7-day peak passed supply; ${reason}`;
+      else if (hosts_to_buy === 0 && days_to_full !== null) reason = `trend fills the pool in ${days_to_full} days; ${reason}`;
     }
     return {
       region, pool, hosts: ph.length, host_shape: shape, supply, allocated_now,
       demand: { now: st.now, p95: st.p95, peak: st.peak, peak_uncapped: peakRaw, samples: ser?.capped.length ?? 0 },
-      required, hosts_to_buy, days_to_full, utilization_now_pct, status, reason,
+      required, hosts_to_buy, no_spare_host, days_to_full, utilization_now_pct, status, reason,
     };
   });
 
   // Every org seen in the window, plus every org with denials: its usage against its cap.
-  const orgIds = new Set([...orgSeries.keys(), ...orgs.filter((o) => o.denials1h > 0).map((o) => o.orgId)]);
+  // An archived org's samples stay in the demand above (that use was real), but
+  // it holds no limit any more: not listed, and not in `committed`.
+  const archived = new Set(orgs.filter((o) => o.archived).map((o) => o.orgId));
+  const orgIds = new Set([...orgSeries.keys(), ...orgs.filter((o) => o.denials1h > 0).map((o) => o.orgId)].filter((id) => !archived.has(id)));
   const orgPlans: OrgPlan[] = [...orgIds].map((id) => {
     const o = orgById.get(id);
     const cap = o?.cap ?? ZERO;
@@ -312,6 +348,9 @@ export function computeCapacityPlan(input: {
   for (const p of pools) {
     if (p.status === 'critical') findings.push({ severity: 'critical', key: `pool_critical:${p.pool}`, message: `${region}/${p.pool}: ${p.reason}. ${p.hosts_to_buy ? `Buy ${p.hosts_to_buy} host(s) now.` : ''}`.trim() });
     else if (p.status === 'buy') findings.push({ severity: 'warning', key: `pool_buy:${p.pool}`, message: `${region}/${p.pool}: buy ${p.hosts_to_buy || 1} host(s) — ${p.reason}` });
+    if (p.no_spare_host && p.status !== 'critical') {
+      findings.push({ severity: 'info', key: `no_spare:${p.pool}`, message: `${region}/${p.pool}: no spare host. With one of its ${p.hosts} host(s) down, supply is below the 7-day peak of ${gbOf(p.demand.peak.ramMb)} GB.` });
+    }
   }
   const supplyAll = pools.reduce((a, p) => add(a, p.supply), ZERO);
   if (supplyAll.ramMb > 0 && committed.ramMb > supplyAll.ramMb) {

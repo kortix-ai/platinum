@@ -12,18 +12,18 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
 import { onVolCommandComplete } from '../vol/hostApi';
 import { sandboxVolumesRoute } from './volumes';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'b'.repeat(64);
 let ORG = '', hostId = '', tpl = '', volId = '', volName = '';
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -43,6 +43,7 @@ const detach = (sbx: string, path: string) => app.request(`/v1/sandboxes/${sbx}/
 let hostRunning = true;
 type Failure = { code: string; message: string };
 let unmountFailure = null as Failure | null;
+let completionLagMs = 0;
 const hostLoop = (async () => {
   while (hostRunning) {
     if (DB_READY && hostId) {
@@ -59,6 +60,9 @@ const hostLoop = (async () => {
           : { status: 'done' as const, result: { finalCommit: null } };
         await pg`UPDATE host_commands SET status = ${body.status}, result = ${pg.json(body.result)},
                    error_message = ${fail?.message ?? null}, finished_at = now() WHERE id = ${u.id}`;
+        // Prod's order, made wide: the command reads finished well before its completion moves the
+        // mount row (hosts.ts runs onVolCommandComplete after the commit, unawaited, for an unmount).
+        await Bun.sleep(completionLagMs);
         await onVolCommandComplete({ id: u.id, op: 'volume.unmount', hostId, sandboxId: u.sandbox_id, payload: u.payload }, body, null);
       }
     }
@@ -78,8 +82,6 @@ const unmountsOf = async (sbx: string) => (await pg`SELECT count(*)::int AS n FR
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  for (const k of FLAGS) await setConfig(k, true, 'volumes.detachGuest.int');
   ORG = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
@@ -98,7 +100,6 @@ afterAll(async () => {
   hostRunning = false;
   await hostLoop;
   if (!DB_READY) return;
-  for (const f of flagsBefore) await pg`UPDATE app_config SET value = ${pg.json(f.value as any)} WHERE key = ${f.key}`;
   await pg`DELETE FROM volume_mounts WHERE sandbox_id = ANY(${sbxIds}::text[])`;
   await pg`DELETE FROM host_commands WHERE sandbox_id = ANY(${sbxIds}::text[])`;
   await pg`DELETE FROM sandboxes WHERE id = ANY(${sbxIds}::text[])`;
@@ -129,7 +130,12 @@ dbTest('a detach the guest did not answer stays mounted, and the retry sends it 
 dbTest('the same failure answered as commit_failed parks the mount, and the retry sends nothing', async () => {
   const { sbx, mountId } = await mountedSandbox('/drives/parked');
   unmountFailure = { code: 'commit_failed', message: 'guest vsock unreachable after 3s: EOF' };
-  expect((await detach(sbx, '/drives/parked')).status).toBe(503);
+  completionLagMs = 300;   // the 503 must wait for the parking, not race it
+  try {
+    expect((await detach(sbx, '/drives/parked')).status).toBe(503);
+  } finally {
+    completionLagMs = 0;
+  }
   expect((await mountRow(mountId)).state).toBe('unflushed');
   const again = await detach(sbx, '/drives/parked');
   expect(again.status).toBe(503);

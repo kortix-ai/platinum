@@ -624,8 +624,8 @@ replica-set affinity).
 
 **Turning it off.** With the flag off, no new second-host replica opens and
 replicas stop receiving applies. Replicas already open on several hosts
-then diverge until they close, so a full revert is the flag off plus
-`flags.vol_node_share_drain` on.
+then diverge until they close, so a full revert is the flag off plus a
+forced drain pass (`POST /internal/admin/vol/node-share/drain {force: true}`).
 
 **Tests.** `apps/api/src/api/volumes.nodeShareXnode.int.test.ts` (placement,
 fan-out, fence, sync and cursor recording), `vol/driveLog.test.ts` (the
@@ -880,7 +880,7 @@ the target's boot opens (one per host, P2). Code: `apps/api/src/vol/nodeShareMov
 **API.** `POST /v1/sandboxes/:id/move {to?: "replica" | <host id>}`.
 
 - `"replica"` (the default) picks the busiest other host with an open replica
-  of the sandbox's node volumes, below `vol.node_share_replica_cap`.
+  of the sandbox's node volumes, below the replica cap (`NODE_SHARE_REPLICA_CAP`, 64, in `vol/mounts.ts`).
 - Naming a host is an operator action (admin token), as for `/migrate`.
 - The response is held until the move ends, at most about 55 s (`?wait=0`
   answers 202 at once). The outcome and its phases are in
@@ -961,15 +961,15 @@ node share across nodes on for its org):
 - The sink is the replica host with the most attachments that accepts moves:
   ready, fresh heartbeat, not cordoned, `vol_v` 11, and with the
   sandboxes' microarchitecture and pool.
-- A replica host with between 1 and `vol.node_share_rebalance_small`
-  (default 4) attachments, and no more than the sink's, moves whole. It
+- A replica host with between 1 and `REBALANCE.small`
+  (4, `vol/nodeShareMove.ts`) attachments, and no more than the sink's, moves whole. It
   moves only when the sink has CPU, RAM and disk for all of its sandboxes
   and stays within the replica cap, so its replica closes.
-- At most `vol.node_share_rebalance_moves_per_cycle` (2) moves a pass.
+- At most `REBALANCE.movesPerCycle` (2) moves a pass.
 - A sandbox is busy, and its host's group stays, when:
   - it is not running;
-  - it had API activity within `vol.node_share_rebalance_idle_s` (600 s);
-  - it moved within `vol.node_share_rebalance_cooldown_s` (3600 s);
+  - it had API activity within `REBALANCE.idleS` (600 s);
+  - it moved within `REBALANCE.cooldownS` (3600 s);
   - a host command for it is in flight;
   - it has a private mount or node attachments of several volumes;
   - it has a running managed process, or its process list cannot be read.
@@ -1079,12 +1079,22 @@ compares each side index and the merged index with a full walk of the image.
 | `PT_VOL_INDEX_CHECK_MAX_ENTRIES` | `0` (= 200,000) | Heads with more entries are never checked. |
 | `PT_VOL_INDEX_CHECK_ENFORCE` | off | `1` fails a diverged merge with `index_diverged` (the job blamed). |
 
-By default the check only reports and never blocks. A difference is logged
-(`[volgw] <vol> index_diverged: …`) and counted in the merge's stats
-(`index_checked`, `index_diverged`), and the merge publishes as it would
-have unchecked. A walk that cannot run is logged and skipped. A difference
-the head already had is logged as `inherited`. Enforcing is opt-in for a
-reason: the CP mints a new commit id for each dispatch, so the retry of a
-refused merge is sampled afresh and most likely publishes anyway. The only
-lasting effect of a refusal would be a parked drive. The walk adds latency
-to a sampled merge, and that latency has not been measured on a real host.
+By default the check only reports and never blocks. A full walk costs what
+the whole volume holds, so it runs as an audit after the merge has
+published, outside the volume's lock: the merged commit and the last
+applied drive side commit, loaded from the store and walked. One audit runs
+at a time per gateway, and a volume is audited at most once per 10 minutes;
+other samples are dropped. A difference is logged
+(`[volgw] <vol> index_diverged: …`), a difference the head already had is
+logged as `inherited`, and an audit that cannot run is logged and skipped.
+Each audit writes a `[perf] volgw <vol> index audit of merge …` line.
+
+Under `PT_VOL_INDEX_CHECK_ENFORCE=1` the check runs inside the sampled merge
+instead: every side and the result are walked before it publishes, the
+merge's stats say so (`index_checked`, `index_diverged`), and a difference
+fails it. That walk is what the merge then costs: on a 70k-file drive
+volume, about a minute per image on prod, so a checked batch of 30 side
+commits held the volume for up to an hour. Enforcing is opt-in for that
+reason and another: the CP mints a new commit id for each dispatch, so the
+retry of a refused merge is sampled afresh and most likely publishes anyway.
+The only lasting effect of a refusal would be a parked drive.

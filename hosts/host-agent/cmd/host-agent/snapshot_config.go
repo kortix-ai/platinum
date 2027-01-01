@@ -17,6 +17,8 @@ import (
 //   - NIC + guest disk rate_limiter_config → this host's PT_VM_* limits
 //     (vm_ratelimit.go): set when on, lifted when off, untouched on a device
 //     that has none while off.
+//   - the root disk file's direct field → flags.root_disk_direct
+//     (root_disk_direct.go): set before the first heartbeat is left as is.
 //
 // Why drop the fs device: snapshots taken by older agents can carry a
 // vhost-user-fs device, and CH v52's `--restore` BLOCKS its api-socket HTTP
@@ -29,8 +31,12 @@ import (
 // every restore identical to the cold-boot topology. A snapshot that never had
 // an fs device is a no-op.
 //
+// The NIC's and guest disks' rate limiters are set to lim: the caller passes
+// vmRateLimitsFor(sandboxID), the host flags with the sandbox's own disk
+// numbers and NIC cap when its org has them (vm_disklimits.go).
+//
 // Atomic via tmp + rename. Idempotent.
-func rewriteSnapConfigForRestore(cfgPath string) error {
+func rewriteSnapConfigForRestore(cfgPath string, lim vmRateLimits) error {
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return fmt.Errorf("read: %w", err)
@@ -48,10 +54,11 @@ func rewriteSnapConfigForRestore(cfgPath string) error {
 		// host_mac back needs CAP_NET_ADMIN, which the dropped CH lacks.
 		stripNetHostMAC(c)
 	}
-	if lim := vmRateLimitsFromEnv(); applyVMRateLimitsToSnapConfig(c, lim) {
-		log.Printf("[host-agent] restore config %s: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
-			cfgPath, lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
+	if applyVMRateLimitsToSnapConfig(c, lim) {
+		log.Printf("[host-agent] restore config %s: rate limits %s", cfgPath, lim)
 	}
+	// The root disk file's I/O mode as the flag says now (root_disk_direct.go).
+	applyRootDiskDirectToSnapConfig(c)
 	out, err := json.Marshal(c)
 	if err != nil {
 		return fmt.Errorf("encode: %w", err)

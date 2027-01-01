@@ -1,0 +1,28 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "metadata-refusal-evidence",
+  "pr": 4805,
+  "commit": "00109d6b5430b1b78033e079cbf3f7587e60e24e",
+  "claim": "With the metadata evidence flag on, failed list/stat calls retain 12 safe diagnostic fields; default-off refusals and retry behavior stay unchanged.",
+  "metrics": [
+    {"name": "metadata_refusal_context_fields", "unit": "fields", "before": 0, "after": 12, "n": 1, "where": "local", "source": "Bun 1.4.2 test src/vol/sharedfsEvidence.test.ts: real loopback volume_busy -> Sentry event.extra has 12 keys; baseline red-transport.test.ts gets 0 events."},
+    {"name": "candidate_diagnostic_boundary_tests", "unit": "tests", "after": 5, "n": 5, "where": "dev", "source": "GIGA_REPO=candidate PATH=Bun-1.4.2:$PATH core.run_check(vol.metadata_evidence_candidate, Dev): live guest bundle ran 5 pass, 0 fail, 45 assertions; owned sandbox deleted, GET 404."}
+  ],
+  "tests": [
+    {"id": "apps/api/src/vol/sharedfsEvidence.test.ts", "kind": "unit", "command": "cd apps/api && Bun-1.4.2 test src/vol/sharedfsEvidence.test.ts; PT_SENTRY_TRACES_SAMPLE_RATE=1 Bun-1.4.2 test src/vol/sharedfsEvidence.test.ts", "result": "pass", "fails_without_change": true, "without_change": "At baseline 1309d6c0e the loopback busy stat preserves 503/retry_after 7 but sends 0 diagnostic events (expected 1): 0 pass, 1 fail. Original regression also failed 2/2 on absent flag and event. Candidate: 5 pass, 0 fail, 45 assertions with tracing off and on."},
+    {"id": "apps/api/src/vol/sharedfsEvidenceCold.test.ts", "kind": "unit", "command": "cd apps/api && Bun-1.4.2 test src/vol/sharedfsEvidenceCold.test.ts", "result": "pass", "fails_without_change": false},
+    {"id": "verify/giga/checks_metadata_evidence.py::vol.metadata_evidence_candidate", "kind": "giga", "command": "PATH=Bun-1.4.2:$PATH GIGA_REPO=candidate python3 /workspace/out/run-live.py (core.run_check with Dev key from environment)", "result": "pass", "fails_without_change": false}
+  ],
+  "eval": [
+    {"kind": "live-dev", "commit": "00109d6b5430b1b78033e079cbf3f7587e60e24e", "result": "pass", "detail": "Candidate bundle in one owned 1 CPU/512 MB guest: 5 tests pass, 45 assertions, 12 safe context fields. Synthetic loopback file API and Sentry only; sandbox deleted and GET returned 404. Not shared CP rollout or storage recovery proof.", "source": "run pdev-metadata-1797868873; vol.metadata_evidence_candidate; live-dev.json; wall_ms 25049"}
+  ],
+  "not_measured": [
+    {"what": "Pre-prod gate and deployed changed-behavior enablement", "why": "No deployment workflow dispatched or shared global flag changed. Dev candidate executed in an isolated guest; shared control-plane enablement remains off."},
+    {"what": "Underlying metad/KV cause and 24-hour Production recovery", "why": "Explicitly authorized missing-evidence fallback, not a repair. Remaining correlated diagnosis and quiet-window measurement are tracked in KRTX-5889. No Production mutation."},
+    {"what": "Successful HTTP response JSON parse or body stalls", "why": "This bounded diagnostic covers transport failures before headers and upstream non-success responses only. It does not change successful-response consumption or count a successful header as a metadata repair."},
+    {"what": "Migrated-Postgres route integration and local complete control plane", "why": "Sandbox has Postgres client binaries but no server. Real volume error adapter and client transport are exercised with loopback HTTP; dynamic candidate runs on an owned Dev guest. No real-volume ownership/database routing claim."},
+    {"what": "Latency or throughput gain", "why": "No performance claim. The disabled standalone path does not import config/database and leaves retry/deadline behavior unchanged."}
+  ],
+  "rollback": "Set flags.sharedfs_metadata_evidence=false using the admin config API; revert this PR through main. No schema, recovery, public error or retry changes.",
+  "links": ["apps/api/src/vol/sharedfsEvidence.ts", "https://linear.app/kortix/issue/KRTX-5758", "https://linear.app/kortix/issue/KRTX-5889"]
+}

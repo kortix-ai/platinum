@@ -2,7 +2,7 @@
 // cordon: it clears the cordon keys AND acknowledges the phantom_reaped burst
 // the reconciler derives the cordon from, so the next cycle does not put it
 // back (prod 2026-09-16: cleared by hand twice, re-derived twice).
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';

@@ -1,4 +1,4 @@
-// A START'S MOUNT QUESTIONS IN ONE STATEMENT (vol/nodeShareMove.ts startMountPins).
+// A START'S MOUNT QUESTIONS IN ONE STATEMENT (vol/startPins.ts startMountPins).
 //
 // /start asks how many node attachments a box has and how many of its private
 // mounts pin it to its source host. It asked with three statements, two of them
@@ -15,7 +15,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
-import { nodeAttachmentsOf, privateMountsPinningSource, startMountPins } from './nodeShareMove';
+import { nodeAttachmentsOf, privateMountsPinningSource, startMountPins } from './startPins';
 
 const pg = intPg();
 let ORG = '', TPL = '', HOST = '', SBX = '';

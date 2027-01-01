@@ -1,0 +1,76 @@
+/* Platinum design tokens (--ui-*): one palette for every surface. Dark is the default; light is a `.pt-light` ancestor,
+ * `html.pt-boot-light` (the dashboard), the Site pages' light theme or the landing's light theme. Loaded on every page by
+ * app/globals.css, so the base components (components/base/base.css maps their colour names onto these) work anywhere.
+ * Values: the Platinum palette (DESIGN_SYSTEM.md). A scope that pins its own set (login.css, shell.css) overrides them. */
+
+:root {
+  --ui-page: #0a0a0c;
+  --ui-surface: #0e0e11;
+  --ui-raised: #16161a;      /* hover fill, initials tile, skeleton block */
+  --ui-hair: #1e1e22;        /* decorative hairline: frames, row rules */
+  --ui-edge: #36363c;        /* the edge of a floating layer (menu, popover, dialog) on the page */
+  --ui-ctl: #777780;         /* control border: 4.5:1 on the page, a control must be seen */
+  --ui-head: #f4f4f7;        /* headings, primary fill */
+  --ui-body: #d6d6db;
+  --ui-muted: #a4a4ac;       /* the dimmest text: 8.0:1 */
+  --ui-accent: #a78bfa;      /* focus, selected, code strings, and the accent button (a page's one create action) */
+  --ui-on-accent: #141021;   /* text on an accent fill: 6.9:1 on #a78bfa */
+  --ui-ring: rgb(167 139 250 / .15);   /* the soft focus halo: accent at 15% */
+  --ui-ctl-hover: #8e8e97;   /* hover on a field: one quiet step up from --ui-ctl, never focus-bright */
+  --ui-ok: #84d6b0;
+  --ui-warn: #f1bd76;
+  --ui-orange: #f5a86a;     /* the warning alert's tone */
+  --ui-danger: #ff9e9e;
+  --ui-info: #8fc6ef;
+  --ui-scrim: rgba(4, 4, 6, 0.72);
+
+  --ui-mono: var(--font-obel), ui-monospace, Menlo, monospace;
+  --ui-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+
+  --ui-h: 36px;              /* controls; sm is 32px and grows its target to 44px with hit-area */
+  --ui-h-sm: 32px;
+
+  --ui-ease: cubic-bezier(.2, .7, .2, 1);
+  --ui-t-press: 120ms;
+  --ui-t-select: 160ms;
+  --ui-t-enter: 220ms;
+  --ui-t-exit: 140ms;
+
+  /* the voxel art's tones (app/_landing/feature-art.tsx reads --vox-*), the landing's dark set */
+  --vox-edge: #5c5c65;
+  --vox-l: #1a1a1f; --vox-r: #232329; --vox-t: #33333b;
+  --vox-edge-p: #7a7a85;
+  --vox-l-p: #2c2c33; --vox-r-p: #3a3a43; --vox-t-p: #4e4e58;
+  --vox-shadow: rgba(0, 0, 0, 0.55);
+}
+
+.pt-light,
+html.pt-boot-light,
+html[data-pt-theme='light'] .pt-site,    /* the Site pages' own light theme (app/_site/site.css) */
+html[data-pt-theme='light'] .landing-root {   /* the landing's light theme: tokens only, its markup keeps landing.css */
+  --ui-page: #fafafb;
+  --ui-surface: #f4f4f6;
+  --ui-raised: #eaeaee;
+  --ui-hair: #e3e3e7;
+  --ui-edge: #c4c4cb;
+  --ui-ctl: #767680;
+  --ui-head: #131316;
+  --ui-body: #26262c;
+  --ui-muted: #4a4a53;
+  --ui-accent: #6d4fd6;
+  --ui-on-accent: #ffffff;   /* 5.6:1 on #6d4fd6 */
+  --ui-ring: rgb(109 79 214 / .15);
+  --ui-ctl-hover: #5c5c66;
+  --ui-ok: #176846;
+  --ui-warn: #865200;
+  --ui-orange: #c2410c;
+  --ui-danger: #992f42;
+  --ui-info: #24628a;
+  --ui-scrim: rgba(19, 19, 22, 0.36);
+
+  --vox-edge: #9a9aa2;
+  --vox-l: #e8e8ec; --vox-r: #dedee3; --vox-t: #f2f2f5;
+  --vox-edge-p: #6d6d76;
+  --vox-l-p: #d4d4da; --vox-r-p: #c8c8cf; --vox-t-p: #e2e2e7;
+  --vox-shadow: rgba(0, 0, 0, 0.12);
+}

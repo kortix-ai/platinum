@@ -17,8 +17,8 @@ test('/install.sh gates a new host\'s edge to this lane\'s CP when EDGE_TRUSTED_
   expect(body).toContain('${edgeTrustedPeers ? `EDGE_TRUSTED_PEERS=${heredocLiteral(edgeTrustedPeers)}\\nEDGE_PEER_GATE=enforce\\n` : \'\'}');
 });
 
-test('the /install bundle carries pt-volfs and pt-ka when the CP has them', () => {
-  expect(SRC).toContain("for (const extra of ['pt-volfs', 'pt-ka'])");
+test('the /install bundle carries pt-volfs, pt-ka and pt-sharedfs when the CP has them', () => {
+  expect(SRC).toContain("for (const extra of ['pt-volfs', 'pt-ka', 'pt-sharedfs'])");
   const ship = readFileSync(join(REPO, 'infra', 'deploy-bundle.sh'), 'utf8');
   expect(ship).toContain('for b in pt-volfs pt-ka; do');
 });
@@ -31,6 +31,13 @@ test('/install.sh installs pt-volfs, pt-ka and the VM slices', () => {
   expect(unit.slice(0, 600)).toContain('infra/systemd/pt-builds.slice');
   // pt-ka lands inside the XFS mount, so after 01-bootstrap.sh mounts it.
   expect(SRC.indexOf('bin/pt-ka" /var/platinum')).toBeGreaterThan(SRC.indexOf('PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh'));
+});
+
+test('/install.sh closes on the console or the admin hosts API, not a page that may not exist', () => {
+  expect(SRC).toContain('`${appOrigin}/admin`');
+  expect(SRC).toContain('/v1/admin/hosts');
+  expect(SRC).toContain('Watch:  ${watchTarget}');
+  expect(SRC).not.toContain('→ topology');
 });
 
 test('host-install.sh builds pt-volfs and pt-ka from source', () => {

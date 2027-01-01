@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 const root = await mkdtemp(join(tmpdir(), 'pt-vsock-session-'));
 const previousVmDataRoot = process.env.PT_VM_DATA_ROOT;
 process.env.PT_VM_DATA_ROOT = root;
-const { _openSessionForTests, readFileStream, writeFileStream, VSOCK_SESSION_BUFFER_BYTES } = await import('./invmAgent');
+const { _openSessionForTests, readFileStream, writeFileStream, VSOCK_SESSION_BUFFER_BYTES, execInvm, rpcReplyStarted, rpcRequestDelivered } = await import('./invmAgent');
 const servers: Server[] = [];
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
@@ -348,6 +348,29 @@ test('atomic selects replace_file on the wire and leaves the default write frame
   expect(seen[2]).toEqual(seen[1]);
 });
 
+test('setMode puts set_mode on the wire only when asked, and the guest ack (file_mode) comes back', async () => {
+  // PUT /files?mode= applies the mode to an existing file through set_mode, and
+  // reports the mode from the ack's file_mode (prod 2026-11-16: the reply
+  // echoed the request). Without setMode the frame is exactly what it was.
+  const seen: any[] = [];
+  const reply = (id: string, ack: object) => guest(id, (socket, req) => {
+    seen.push(req);
+    socket.end(frame(ack));
+  });
+  await reply('sbx_setmode', { ok: true, size: 3, mode: 0o755, file_mode: 0o755 });
+  const ack = await writeFileStream('sbx_setmode', '/w', sourceOf([new Uint8Array([1, 2, 3])]).stream, 3, 0o755, 1_000, undefined, {}, { setMode: true });
+  await reply('sbx_setmode_atomic', { ok: true, size: 3, mode: 0o700, atomic: true, file_mode: 0o700 });
+  await writeFileStream('sbx_setmode_atomic', '/w', sourceOf([new Uint8Array([1, 2, 3])]).stream, 3, 0o700, 1_000, undefined, {}, { atomic: true, setMode: true });
+  await reply('sbx_nomode', { ok: true, size: 3, mode: 0o644, file_mode: 0o755 });
+  const kept = await writeFileStream('sbx_nomode', '/w', sourceOf([new Uint8Array([1, 2, 3])]).stream, 3, 0o644, 1_000, undefined, {}, { setMode: false });
+
+  expect(seen[0]).toEqual({ op: 'write_file', path: '/w', size: 3, mode: 0o755, set_mode: true });
+  expect(seen[1]).toEqual({ op: 'replace_file', path: '/w', size: 3, mode: 0o700, set_mode: true });
+  expect(JSON.stringify(seen[2])).toBe(JSON.stringify({ op: 'write_file', path: '/w', size: 3, mode: 0o644 }));
+  expect(ack.file_mode).toBe(0o755);
+  expect(kept).toMatchObject({ ok: true, mode: 0o644, file_mode: 0o755 });
+});
+
 test('a guest that does not know replace_file fails the write with its own words', async () => {
   // The CP maps this message to 409 atomic_write_unsupported; nothing here may
   // swallow it or retry the write as a plain write_file.
@@ -400,4 +423,28 @@ test('writeFileStream refuses a mis-sized source, a guest error and an abort, ca
   ac.abort();
   await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
   expect(stalledCancelled).toBe(true);
+});
+
+test('exec on the same-box path: an error after the guest\'s first reply byte is marked begun; a close after the request, before any byte, is marked delivered (exec re-sends neither)', async () => {
+  // The guest writes an exec reply only once the command has exited (invm-agent
+  // doExec), so any byte of it means the command ran.
+  const guest = (cutAfter: number | null) => (socket: Socket) => {
+    let chunks = 0;
+    socket.on('data', () => {
+      if (++chunks === 1) { socket.write('OK 18047\n'); return; }
+      if (cutAfter === null) { socket.destroy(); return; }
+      const reply = Buffer.from(JSON.stringify({ ok: true, stdout: 'x'.repeat(1000), exit_code: 0 }));
+      const frame = Buffer.alloc(4 + reply.length);
+      frame.writeUInt32BE(reply.length, 0); reply.copy(frame, 4);
+      socket.write(frame.subarray(0, cutAfter), () => socket.destroy());
+    });
+  };
+  await listen('sbx_exec_cut_after_bytes', guest(100));
+  const cut = await execInvm('sbx_exec_cut_after_bytes', ['true'], 2_000).then(() => null, (e: unknown) => e);
+  expect(cut).toBeTruthy();
+  expect(rpcReplyStarted(cut)).toBe(true);
+  await listen('sbx_exec_closed_before_bytes', guest(null));
+  const early = await execInvm('sbx_exec_closed_before_bytes', ['true'], 2_000).then(() => null, (e: unknown) => e);
+  expect(early).toBeTruthy();
+  expect([rpcReplyStarted(early), rpcRequestDelivered(early)]).toEqual([false, true]);
 });

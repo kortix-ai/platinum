@@ -21,6 +21,13 @@ package main
 // AppImage). pt-init's pt-vm-baseline does it at boot (template-from-docker.sh);
 // a guest whose pt-init predates that gets it here, after every boot, restore
 // and resume.
+//
+// /tmp's device flushes follow flags.guest_tmp_no_flush (guest_tmp_flush.go),
+// after every boot, restore and resume.
+//
+// With flags.guest_kvm the CPU's kvm module is loaded, so /dev/kvm exists in a
+// guest whose CPU advertises svm or vmx (guest_kvm.go), after every boot,
+// restore and resume.
 
 import (
 	"fmt"
@@ -41,23 +48,30 @@ var guestSysctlFloors = []guestSysctlFloor{
 	{"kernel.pid_max", 4194304},   // systemd's 50-pid-max.conf
 }
 
-// guestSysctlArgs is appended to every cold boot's kernel command line.
-// Behaviour only: no device or memory-layout change, so a snapshot restores
-// exactly as before.
-func guestSysctlArgs() string {
+// guestSysctlArgs is appended to every cold boot's kernel command line, for a
+// guest disk of lim's rate (the sandbox's own: vmRateLimitsFor). Behaviour
+// only: no device or memory-layout change, so a snapshot restores exactly as
+// before.
+func guestSysctlArgs(lim vmRateLimits) string {
 	var b strings.Builder
 	for _, f := range guestSysctlFloors {
 		fmt.Fprintf(&b, " sysctl.%s=%d", f.key, f.min)
 	}
-	// The writeback limits (guest_writeback.go), sized to this host's disk rate.
-	b.WriteString(guestWritebackFor(vmRateLimitsFromEnv()).cmdline())
+	// The writeback limits (guest_writeback.go), sized to the guest disk's rate.
+	b.WriteString(guestWritebackFor(lim).cmdline())
 	return b.String()
 }
 
 // guestBaselineScript prints one line per change, nothing in the steady state.
 // Paths are under $R (empty in a guest) so a test can run it on a fake root.
-func guestBaselineScript() string {
-	lim := vmRateLimitsFromEnv()
+// Its rates are the sandbox's own (vmRateLimitsFor): a guest restored or
+// resumed with an org's disk limits gets writeback limits and a pt-guard
+// sized to them, not to the host's flags it may have booted under.
+func guestBaselineScript(sandboxID string) string {
+	lim := vmRateLimitsFor(sandboxID)
+	host := vmRateLimitsFromEnv()
+	o, ok := sandboxDiskOverride(sandboxID)
+	override := ok && o.hasDisk() // the guard is sized to the disk rate: a NIC-only override keeps the host's install
 	var kv []string
 	for _, f := range guestSysctlFloors {
 		kv = append(kv, fmt.Sprintf("%s=%d", strings.ReplaceAll(f.key, ".", "/"), f.min))
@@ -74,7 +88,7 @@ if ! grep -q pt-vm-baseline "$R/sbin/pt-init" 2>/dev/null && [ -e "$R/dev/fuse" 
    && [ "$(stat -c %a "$R/dev/fuse" 2>/dev/null)" = 600 ] && chmod 0666 "$R/dev/fuse"; then
   echo "opened /dev/fuse"
 fi
-` + guestWritebackFor(lim).script() + guestGuardInstall(lim) + `exit 0
+` + guestWritebackFor(lim).scriptFrom(guestWritebackFor(host)) + guestGuardInstallFor(lim, override) + guestTmpFlushScript() + guestKVMScript() + `exit 0
 `
 }
 
@@ -91,7 +105,7 @@ func applyGuestBaseline(sandboxID string) {
 		return
 	}
 	defer conn.Close()
-	req := guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestBaselineScript()}, TimeoutMs: int(guestBaselineTimeout / time.Millisecond)}
+	req := guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestBaselineScript(sandboxID)}, TimeoutMs: int(guestBaselineTimeout / time.Millisecond)}
 	if err := writeJSON(conn, req); err != nil {
 		log.Printf("[host-agent] %s guest baseline write: %v", sandboxID, err)
 		return

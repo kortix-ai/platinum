@@ -1,4 +1,4 @@
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';

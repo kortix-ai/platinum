@@ -7,7 +7,7 @@ import { describe, test, expect, afterEach } from 'bun:test';
 import { Hono } from 'hono';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { audit, auditRaw, auditSafetyNet, actorTypeOf, sourceOf, _test } from './audit';
+import { audit, auditRaw, auditSafetyNet, actorTypeOf, sourceOf, sanitizeMeta, AUDIT_META_MAX_BYTES, _test } from './audit';
 import { canReadAudit } from './api/audit';
 import type { AuthCtx } from './auth';
 
@@ -247,5 +247,53 @@ describe('auditSafetyNet', () => {
     const rows = _test.drain();
     expect(rows.length).toBe(1);
     expect((rows[0].metadata as any).impersonated_by).toBe('admin_9');
+  });
+});
+
+describe('metadata size cap', () => {
+  test('metadata at or under 16 KiB is stored as given (NUL still stripped)', () => {
+    expect(AUDIT_META_MAX_BYTES).toBe(16 * 1024);
+    const m = { set: ['A', 'B'], n: 3, nested: { s: 'x\0y' } };
+    expect(sanitizeMeta(m)).toEqual({ set: ['A', 'B'], n: 3, nested: { s: 'xy' } });
+    // Exactly at the cap passes untouched.
+    const base = JSON.stringify({ v: '' }).length;
+    const atCap = { v: 'a'.repeat(AUDIT_META_MAX_BYTES - base) };
+    expect(Buffer.byteLength(JSON.stringify(atCap))).toBe(AUDIT_META_MAX_BYTES);
+    expect(sanitizeMeta(atCap)).toEqual(atCap);
+  });
+
+  test('over 16 KiB becomes {truncated, bytes, keys} with the first 20 top-level keys', () => {
+    const m: Record<string, unknown> = {};
+    for (let i = 0; i < 30; i++) m[`k${i}`] = 'v'.repeat(1000);
+    const bytes = Buffer.byteLength(JSON.stringify(m), 'utf8');
+    expect(bytes).toBeGreaterThan(AUDIT_META_MAX_BYTES);
+    expect(sanitizeMeta(m)).toEqual({ truncated: true, bytes, keys: Array.from({ length: 20 }, (_, i) => `k${i}`) });
+  });
+
+  test('the cap counts UTF-8 bytes, not characters', () => {
+    const m = { v: 'é'.repeat(9000) };                // 9,008 chars, 18,008 bytes
+    expect(JSON.stringify(m).length).toBeLessThan(AUDIT_META_MAX_BYTES);
+    const out = sanitizeMeta(m);
+    expect(out.truncated).toBe(true);
+    expect(out.bytes).toBe(Buffer.byteLength(JSON.stringify(m), 'utf8'));
+  });
+
+  test('a giant key is trimmed in the summary, and the impersonation stamp survives', () => {
+    const big = 'K'.repeat(20_000);
+    const out = sanitizeMeta({ [big]: 1, impersonated_by: 'admin_9' });
+    expect(out.truncated).toBe(true);
+    expect((out.keys as string[])[0]).toBe('K'.repeat(128));
+    expect(out.impersonated_by).toBe('admin_9');
+    expect(Buffer.byteLength(JSON.stringify(out))).toBeLessThan(1024);
+  });
+
+  test('buffered rows carry the summary, never the oversized payload', async () => {
+    await auditRaw({ orgId: 'org_1', action: 'thing.big', metadata: { keys: Array.from({ length: 5000 }, (_, i) => `KEY_${i}`) } });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    const meta = rows[0].metadata as any;
+    expect(meta.truncated).toBe(true);
+    expect(meta.keys).toEqual(['keys']);
+    expect(meta.bytes).toBeGreaterThan(AUDIT_META_MAX_BYTES);
   });
 });

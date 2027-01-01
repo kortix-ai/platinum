@@ -44,10 +44,10 @@ export function mismatchedIndexCommits(error: string | null | undefined): string
   return [...out];
 }
 
-export type IndexRepair = 'repaired' | 'flushed' | 'ok' | 'skipped';
+type IndexRepair = 'repaired' | 'flushed' | 'ok' | 'skipped';
 
 /** How long a commit found sound or left as it is is not scanned again. */
-export const REPAIR_COOLDOWN_MS = 5 * 60_000;
+const REPAIR_COOLDOWN_MS = 5 * 60_000;
 const inFlight = new Map<string, Promise<IndexRepair>>();
 const settled = new Map<string, { at: number; r: IndexRepair }>();
 

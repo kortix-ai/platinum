@@ -1,6 +1,6 @@
 // The admin panel's analytics client: the cached aggregates behind
-// capacity.json, capacity-plan.json, top-orgs.json and billing.json
-// (analyticsCache.ts) read here, never on the request pool.
+// capacity.json, capacity-plan.json, top-orgs.json, billing.json and
+// profitability.json (analyticsCache.ts) read here, never on the request pool.
 //
 // postgres.js puts a new statement on a BUSY connection once every connection
 // in the pool is in use, so a slow read on the request pool holds up the

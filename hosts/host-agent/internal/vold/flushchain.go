@@ -41,12 +41,17 @@ const (
 // generation was replayed elsewhere, so this host must not acknowledge it.
 var errFlushSealed = errors.New("vold: flush chain sealed by a replay; this mount's generation was taken over")
 
-// putFlushLink records manifest head as seq of the mount's chain, when the
-// store keeps chains. A sealed chain answers errFlushSealed.
+// ErrNoFlushChain refuses `peer` on a host whose object store keeps no flush
+// chains: without a link nothing off the host names an acknowledged fsync, so
+// no replay would find it after a host loss.
+var ErrNoFlushChain = coded("fsync_unavailable", "this host's object store cannot record fsyncs off the host")
+
+// putFlushLink records manifest head as seq of the mount's chain. A sealed
+// chain answers errFlushSealed.
 func (m *Mount) putFlushLink(ctx context.Context, seq uint64, head string, epoch int) error {
 	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
 	if !ok {
-		return nil
+		return ErrNoFlushChain
 	}
 	raw, err := json.Marshal(FlushLink{V: 1, Kind: linkFlush, Seq: int64(seq), Head: head, Epoch: epoch})
 	if err != nil {
@@ -209,11 +214,22 @@ func lastFlushBelow(ctx context.Context, cs volimg.FlushChainStore, org, volumeI
 // manifests oldest first (none when it never flushed at `peer`). get reads a
 // manifest object by sha (the L2, then the store).
 func ReplayFlushChain(ctx context.Context, cs volimg.FlushChainStore, get func(sha string) ([]byte, error), org, volumeID, mountID string, gen int, by string) ([]*FlushManifest, error) {
+	return replayFlushChain(ctx, cs, get, org, volumeID, mountID, gen, by, 0)
+}
+
+// replayFlushChain is ReplayFlushChain over a commit of epoch after (> 0):
+// it reads only the manifests of newer epochs, the ones RebuildFromFlushes
+// lays over that commit, and none when the last flush is of that epoch or
+// an older one. The manifests a commit holds may be gone from the L2.
+func replayFlushChain(ctx context.Context, cs volimg.FlushChainStore, get func(sha string) ([]byte, error), org, volumeID, mountID string, gen int, by string, after int) ([]*FlushManifest, error) {
 	last, err := SealFlushChain(ctx, cs, org, volumeID, mountID, gen, by)
 	if err != nil || last == nil {
 		return nil, err
 	}
-	mfs, err := LoadFlushManifests(last.Head, get)
+	if after > 0 && last.Epoch > 0 && last.Epoch <= after {
+		return nil, nil
+	}
+	mfs, err := loadFlushManifests(last.Head, after, get)
 	if err != nil {
 		return nil, err
 	}

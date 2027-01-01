@@ -31,7 +31,10 @@ func secretMemAlloc(n int) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mmap %d bytes: %w", n, err)
 	}
-	if err := unix.Mlock(b); err != nil {
+	// err, not a new err: the retry's verdict must reach the check below. A
+	// shadowed err there handed back unpinned memory with a nil error whenever
+	// the retry could not happen or failed too.
+	if err = unix.Mlock(b); err != nil {
 		var lim unix.Rlimit
 		if unix.Getrlimit(unix.RLIMIT_MEMLOCK, &lim) == nil && lim.Cur < uint64(n)*4 {
 			raised := unix.Rlimit{Cur: lim.Max, Max: lim.Max}
@@ -83,15 +86,6 @@ func secretMemAdvise(b []byte) []string {
 		}
 	}
 	return failed
-}
-
-// secretMemFree unpins and unmaps. The caller zeroes first — munmap returns the
-// pages to the kernel, which zeroes them before any other process sees them,
-// but the explicit wipe is what covers the window before that and any future
-// change to this function.
-func secretMemFree(b []byte) {
-	_ = unix.Munlock(b)
-	_ = unix.Munmap(b)
 }
 
 // setNotDumpable clears PR_SET_DUMPABLE.

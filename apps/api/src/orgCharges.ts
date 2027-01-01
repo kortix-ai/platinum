@@ -19,11 +19,11 @@ import { clawbackLateral, orderLateral, paymentIdentitySql, paymentStateSql } fr
 const num = (v: unknown): number => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
 
-export type ChargeStatus =
+type ChargeStatus =
   | 'succeeded' | 'partially_refunded' | 'refunded' | 'disputed'
   | 'failed' | 'requires_action' | 'canceled';
 
-export interface ChargeRow {
+interface ChargeRow {
   id: string;
   created_at: string | Date;
   /** 'purchase' (bought credits) | 'topup' (automatic recharge). */
@@ -151,7 +151,7 @@ function shapeCharge(r: any): ChargeRow {
     id: r.id,
     created_at: r.created_at,
     kind,
-    description: kind === 'purchase' ? 'Credit purchase' : 'Automatic top-up',
+    description: kind === 'purchase' ? 'Compute credits · purchase' : 'Compute credits · auto top-up',
     amount_cents: num(r.amount_cents),
     status,
     refunded_cents: num(r.refunded_cents),

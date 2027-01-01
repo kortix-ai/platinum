@@ -1,6 +1,6 @@
-// A sub_path derivation the gateway refused as sub_path_too_large is not
-// asked for again for the same commit, folder and cap: the mount gets the 422
-// at once. Any other failure, an untyped one included, is built again.
+// A folder is never too large to mount: a derivation asks for whatever its
+// volume can hold, not for the folder cap (which limits the file API), and a
+// derivation that failed is built again however it reported the failure.
 import { afterAll, beforeAll, expect } from 'bun:test';
 
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
@@ -10,8 +10,8 @@ const { newCommitId, newVolumeId } = await import('./paths');
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'd'.repeat(64);
-// The folder cap a free-tier org gets: vol.subdir_max_bytes, and its 10 GiB
-// volume is no smaller (a cap is never above the volume's own size).
+// A 50 GiB volume, above the org's folder cap (vol.subdir_max_bytes).
+const SIZE = 50 * 1024 ** 3;
 const CAP = 10737418240;
 let orgId = '';
 let hostId = '';
@@ -26,7 +26,7 @@ beforeAll(async () => {
   volId = newVolumeId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${CAP}, ${FP}, ${hostId}, 1, 0)`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 50, ${SIZE}, ${FP}, ${hostId}, 1, 0)`;
 });
 
 afterAll(async () => {
@@ -74,27 +74,39 @@ async function ask(commitId: string, subPath: string): Promise<string> {
   }
 }
 
-dbTest('a folder over the cap is not asked for again', async () => {
+dbTest('a derivation asks for what the volume can hold, not the folder cap', async () => {
   const h = await head();
-  await failed(h, 'big', { error: 'sub_path_too_large: too large', result: { code: 'sub_path_too_large', bytes: CAP + 1 } });
-  for (let i = 0; i < 3; i++) expect(await ask(h, 'big')).toBe('422 sub_path_too_large');
-  expect(await builds(h, 'big')).toBe(1);
+  expect(await ask(h, 'big')).toBe('pending');
+  const [cmd] = await pg`SELECT (payload->>'maxBytes')::bigint AS max FROM host_commands
+    WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${volId} AND payload->'commit'->>'commitId' = ${h} AND payload->>'subPath' = 'big'`;
+  expect(Number(cmd!.max)).toBe(SIZE);
 });
 
-dbTest('a new commit, another cap, or any other failure builds again', async () => {
+dbTest('a derivation that failed is built again, however it reported the failure', async () => {
   const tooLarge = { error: 'sub_path_too_large: too large', result: { code: 'sub_path_too_large', bytes: CAP + 1 } };
   const h = await head();
-  await failed(h, 'm2', { ...tooLarge, maxBytes: CAP / 2 });
-  expect(await ask(h, 'm2')).toBe('pending');
-  expect(await builds(h, 'm2')).toBe(2);
+  await failed(h, 'm1', tooLarge);
+  expect(await ask(h, 'm1')).toBe('pending');
+  expect(await builds(h, 'm1')).toBe(2);
 
   // Untyped, as a host before the spilling build reported a folder under the cap.
   await failed(h, 'm3', { error: 'volgw: subimage m3/x: volimg: scratch image over budget' });
   expect(await ask(h, 'm3')).toBe('pending');
   expect(await builds(h, 'm3')).toBe(2);
+});
 
-  await failed(h, 'm4', tooLarge);
-  const next = await head();
-  expect(await ask(next, 'm4')).toBe('pending');
-  expect(await builds(next, 'm4')).toBe(1);
+dbTest('a finished derivation whose image row is gone is built again', async () => {
+  const h = await head();
+  const payload = { volumeId: volId, orgId, commit: { commitId: h }, subPath: 'gone', maxBytes: SIZE };
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status, attempts, max_attempts)
+           VALUES (${'cmd_' + crypto.randomUUID()}, ${hostId}, 'volume.gateway.subimage', ${pg.json(payload)}, 'done', 1, 1)`;
+  expect(await ask(h, 'gone')).toBe('pending');
+  expect(await builds(h, 'gone')).toBe(2);
+});
+
+dbTest('a derivation refused at the volume\'s own size answers at once and is not built again', async () => {
+  const h = await head();
+  await failed(h, 'full', { error: 'sub_path_too_large: cannot build', result: { code: 'sub_path_too_large', bytes: CAP + 1 }, maxBytes: SIZE });
+  expect(await ask(h, 'full')).toBe('503 unavailable');
+  expect(await builds(h, 'full')).toBe(1);
 });

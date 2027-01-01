@@ -190,7 +190,7 @@ def create_ttfc(ctx, lock, shape=SHAPE, template=None):
     create_ms = (time.perf_counter() - t0) * 1000
     if code not in (200, 201, 202) or not sid:
         err = (b.get("error") or b.get("code") or "") if isinstance(b, dict) else ""
-        why = ",".join(sorted({x.get("reason", "?") for x in (b.get("excluded_hosts") or [])})) if isinstance(b, dict) else ""
+        why = str(b.get("resource") or "") if isinstance(b, dict) else ""
         return {"sid": sid, "outcome": f"error:create {code} {str(err)[:60]}{' (' + why + ')' if why else ''}",
                 "shed": shed, "create_ms": create_ms}
     for attempt in range(10):

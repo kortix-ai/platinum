@@ -15,9 +15,6 @@
 // shutdown does.
 import { loadConfig, startConfigRefresh } from '../src/config';
 import { blockSweepPaused, blockSweepPauseDetail, runBlockSweepIfDue, runPlatformSweepIfDue, stopBlockSweep } from '../src/vol/gc';
-// Imported lazily on the sweep's path: loaded now, before a deploy can
-// replace the tree under a run that lasts days.
-import '../src/vol/nodeReplicas';
 import { initObservability, flushSentry } from '../src/observability';
 
 initObservability({ release: 'vol-sweep' });

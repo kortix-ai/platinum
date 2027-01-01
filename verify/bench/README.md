@@ -1,6 +1,6 @@
-# Platinum bench: volumes and node share on Development
+# Platinum bench: volumes on Development
 
-A runner that executes the volume and node-share harnesses against
+A runner that executes the volume harnesses against
 Development. It reads each harness's `RESULT {...}` line, checks the result
 against gates, and keeps the history in a Platinum volume, so the history
 survives CI guests. The runner does not change the harnesses. They stay in
@@ -20,25 +20,19 @@ their own CLI and environment variables.
 
 ## Suites and gates
 
-Thresholds come from `docs/internal/volume-node-share-plan.md`, section *Gate
-results on Development*. Every suite also gets three runner gates:
+Every suite gets three runner gates:
 `result_parsed` (the harness printed a RESULT), `no_fatal`, and `cleanup` (the
 sweep could delete everything that was left over).
 
 | Suite | What it measures | Gates | quick / nightly |
 |---|---|---|---|
-| `node-share` | Same-node visibility (P1d). Children ping in pairs over a `share:"node"` volume; also flock, rename, and content checks | one-way p99 **< 20 ms**; 0 RTT timeouts; flock exact; 0 content mismatches; all N children `node`; harness ok | `PAIRS=1 N=4 R=100` / `PAIRS=1 N=8 R=300` |
-| `node-share-xnode` | Cross-node visibility (P2). A writer and a reader on each of two hosts; convergence; contested writes | same-node p99 **< 20 ms**; cross-node p50 **< 1.5 s** (`GATE=p3`: p50 **< 50 ms**, p99 **< 200 ms**); converged; 0 lost; 0 duplicated; 0 bad contested; 0 reader misses | `R=60` / `R=150 CONTESTED=20` |
-| `swarm-city` | Load. N sandboxes on one node-share volume build a city (the recreation of Archil's 704-sandbox demo) | launch accepted **== N**; built **== N**; every building visible; 0 missing; 0 invalid; every attachment `node`; `built.all_ms` **≤ 1.5× baseline** | `N=20 ATTACH=hot` / `N=704 CONC=96 ATTACH=hot` |
-| `node-share-life` | Pause → resume while a writer holds a file open on the share | 0 failures (alive, flowing, no D state, still `node`); gapless log | `CYCLES=20` / `CYCLES=100` |
-| `node-share-restore` | `/snapshot` → `/restore`, which cold-boots the disk | 0 failures (the share comes back `node`, a new writer flows) | `CYCLES=10` / `CYCLES=50` |
-| `node-share-chaos` | Host-agent restart and a forced drain while a writer runs. **Needs ssh** (`SSH_KEY`), so it runs manually only and never in CI | harness ok | — |
+| `swarm-city` | Load. N sandboxes on one volume build a city (the recreation of Archil's 704-sandbox demo) | launch accepted **== N**; built **== N**; every building visible; 0 missing; 0 invalid; every attachment `node`; `built.all_ms` **≤ 1.5× baseline** | `N=20 ATTACH=hot` / `N=704 CONC=96 ATTACH=hot` |
 | `parent-children` | Private-disk fan-out: children write results, read tasks, and survive a parent restart and the parent's deletion | every harness check holds; `wave1_s` ≤ 1.5× baseline | `N1=24 N2=6 X=12 MIN_SHARED=12` / harness defaults (96/20/40) |
 | `depot-bars` | Session-workspace bars: turn-end save, restore, first touch, forked sessions | save edit3 p50 and restore boot p50 ≤ 1.5× baseline | `FILES=12000` / `FILES=72000` |
 | `depot-dedup` | `depot-indep.ts`, then `depot-chunks.ts` over its volumes; the runner deletes the volumes afterwards | a dedup ratio ≥ 1 at 4 KiB, 64 KiB, and 1 MiB | `S=2 FILES=3000` / `S=3 FILES=10000` |
 | `cold-attach` | Cold-node attach (P4): hot-attach on the warm host, on a cold host, and on the same host again | attach **< 3 s** in every case; cold full read ≤ 1.5× baseline | `FILES=12000` / `FILES=72000` |
 
-`ci` selects every suite except `node-share-chaos`. `all` selects every suite.
+`ci` selects every suite marked `ci: true`. `all` selects every suite.
 
 **Baseline gates** compare against `baselines.json[suite][params]`, where the
 params are, for example, `N=704,ATTACH=hot` for swarm-city. When `baselines.json` has no
@@ -61,10 +55,8 @@ cd /path/to/platinum
 export PT_TOKEN="$(grep '^ADMIN_TOKEN=' apps/api/.env.local | head -1 | cut -d= -f2- | sed 's/^"//;s/"$//')"
 
 bun verify/bench/run.ts --suite swarm-city --env dev --set swarm-city.N=20
-bun verify/bench/run.ts --suite node-share --set node-share.N=2 --set node-share.R=50
 bun verify/bench/run.ts --suite ci                       # every CI-safe suite, quick profile
 bun verify/bench/run.ts --suite ci --profile nightly     # the plan doc parameters
-SSH_KEY=~/.ssh/platinum-dev-scaleway-ed25519 bun verify/bench/run.ts --suite node-share-chaos
 bun verify/bench/run.ts --suite all --dry-run            # list what would run
 ```
 
@@ -83,8 +75,8 @@ Exit status: 0 when every gate passed, 1 when a gate failed or a suite was
 skipped for budget, 2 when every gate passed but a record could not be stored in
 the volume.
 
-`apps/api/.env.local` holds Development's `ADMIN_TOKEN`. `node-share-xnode`,
-`cold-attach`, and `node-share-chaos` need it, because they call
+`apps/api/.env.local` holds Development's `ADMIN_TOKEN`.
+`cold-attach` needs it, because they call
 `/internal/admin/*` or migrate sandboxes. The other suites also work with an
 org API key (`pt_live_…`).
 
@@ -189,7 +181,7 @@ put the value in a command argument, a log, or a PR.
 The secret must be **Development's `ADMIN_TOKEN`**. `/internal/admin/*`
 admits only the admin role, and an org API key (`pt_live_…`) is always role
 `org` (`apps/api/src/auth.ts`). With an org key, every suite except
-`node-share-xnode` and `cold-attach` passes.
+`cold-attach` passes.
 
 1. Add the GitHub Environment secret. The value goes from dotenvx to `gh`
    through stdin:

@@ -19,7 +19,7 @@ import { db } from './db/client';
 import { hostEvents } from './db/schema';
 import { captureException } from './observability';
 
-export type HostEventKind =
+type HostEventKind =
   | 'cmd_failed'              // host_command status=failed → captures op + error
   | 'cmd_failed_benign'       // a failed command that is an expected race, not an incident:
                               // a scheduled backup whose sandbox stopped/was deleted between
@@ -42,12 +42,16 @@ export type HostEventKind =
   | 'host_verified'          // probation lifted: the host booted a real sandbox
   | 'edge_unreachable'       // host edge proxy (:80) not answering — previews/exposed ports on it are dead
   | 'edge_reachable'         // host edge proxy (:80) answering again
+  | 'edge_hints_refused'     // the host edge refused this CP's signed route hint and looked the route up in its own database: every preview on the host now waits on that database (kortix-ai/platinum#3249)
+  | 'edge_hints_accepted'    // the host edge accepts this CP's route hints again
+  | 'edge_preview_failing'   // real preview requests through this CP failed at the host edge across several sandboxes in one minute: no response head, or 503 route-lookup-unavailable (sandboxProxy.ts edgeFailureWatch, kortix-ai/platinum#3249)
   | 'dev_decayed'            // host /dev lost most of its device nodes — builds stall, cgroup isolation drops
   | 'host_region_mismatch'   // host reports a different region than the CP has stored; stored wins, family pinned to it
   | 'probation_failed'       // a host in the fleet cannot boot a guest
   | 'probation_blocked'      // a probation-cordoned host has no template it could boot (no chunked template, none resident on it) → stays cordoned until a template exists there or an operator uncordons
   | 'stop_without_snapshot' // the stop force-tore the VM down with NO snapshot: the sandbox is stopped but CANNOT resume, and recovery is restoreLostStopSnap() from a fresh backup
   | 'prefault_ram_discarded' // a stop degraded to disk-only because the UFFD prefault was unconfirmed: the sandbox RESUMES fine (disk intact) but its process state is gone — NOT stop_without_snapshot, which is the unresumable case
+  | 'gpu_org_limit'          // a recovery that ended because the org is at its GPU limit (maxTotalGpus)
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
   | 'restore_stale_backup'    // refused failover restore because backup is too stale
@@ -77,7 +81,9 @@ export type HostEventKind =
   | 'start_ram_not_restored'  // a start answered running after cold-booting the kept disk (restore=disk_only): files intact, processes and memory from before the stop gone. warn: by design, but the tenant notices (startRestore.ts)
   | 'stop_meta_recovered'     // a start found a kept rootfs but no stop-meta (a wedged-VMM stop from an agent before the disk-only fix) and cold-booted the disk instead of failing. warn: the sandbox is running, only pre-stop process state is lost
   | 'wedged_stop_memory_image_discarded' // a stop's hypervisor stopped answering mid-snapshot and was force-torn down; the host kept the disk as a disk-only stop, so the next start cold-boots it and only process state is lost
+  | 'stop_two_trip_unapplied' // error: a two-trip stop completion (hosts.complete_pipelined_stop, api/hosts.ts completeStopInTwoTrips) committed its billing settlement and capacity release without its stopped row. Unreachable while its refusal stands; failed closed (not completed again), so the row needs an operator
   | 'snapshot_epoch_mismatch' // a sandbox.start that owns the lifecycle reported resuming a stop capture other than the row's current one. The start is still recorded (the VM is running and must stay visible); the event is the evidence that the resumed bytes may be older than the latest stop
+  | 'template_evict_deferred' // info: a template.evict waited for a CAS materialization that was writing the template's directory, then removed it (flags.template_eviction_serialized, KRTX-4556). The fence working, never an incident; context.deferredMs is the wait. Without the flag the host unlinked the directory under the writer and the materialization failed `rename ... no such file or directory`
   | 'build_failed_terminal'   // template.build_* failed terminally (deterministic) or exhausted BUILD_MAX_ATTEMPTS → template marked 'failed'
   | 'template_build_host_lost_retry' // reconciler: build's target host went 'lost' before claiming the command → re-enqueued on a fresh host
   | 'template_build_host_lost'       // reconciler: build's target host went 'lost' and no retry was possible/left → template terminalized to failed
@@ -91,11 +97,12 @@ export type HostEventKind =
   | 'build_output_rejected_obsolete' // /build-logs POST rejected (409): the requesting host has no LIVE producing command for this template — a superseded/historical attempt tried to update current progress/logs
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
   | 'idle_hard_cap_stop'      // historical: emitted by the removed 7-day override; retained so stored events remain representable
+  | 'vol_mount_fenced'        // a volume mount generation another one took over reported what it dropped: the bytes and 1 MiB blocks its unsaved epochs held and the commit they were unsaved since (vol/fencedDrops.ts). Its volume's health names it for the event's retention
   | 'sealing_key_rotated';    // host advertised a DIFFERENT org-secret sealing pubkey than the one on file. Error severity on purpose: it is either a deliberate rotation someone must be able to point at, or the first symptom of a stolen vsock TLS key. Credentials are quarantined (lease → 423) for the trust soak, which is the window this alert has to be read in.
 
-export type HostEventSeverity = 'info' | 'warn' | 'error';
+type HostEventSeverity = 'info' | 'warn' | 'error';
 
-export interface HostEventInput {
+interface HostEventInput {
   hostId:     string;
   sandboxId?: string | null;
   kind:       HostEventKind;

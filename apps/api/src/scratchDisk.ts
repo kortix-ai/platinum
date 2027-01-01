@@ -318,6 +318,14 @@ export async function scratchDisksFor(
     SELECT id, size_gb, allocated_bytes, host_id, state FROM sandbox_scratch_disks
      WHERE id = ANY(${`{${ids.join(',')}}`}::text[]) AND state <> 'deleted'`) as Array<{
        id: string; size_gb: number; allocated_bytes: number | string; host_id: string | null; state: string }>;
+  return scratchDisksFromRows(sbxs, rows);
+}
+
+export type ScratchPageRow = { id: string; size_gb: number; allocated_bytes: number | string; host_id: string | null; state: string };
+export function scratchDisksFromRows(
+  sbxs: Array<{ id: string; state?: string | null; stoppedAt?: Date | string | null }>, rows: ScratchPageRow[],
+): Map<string, ScratchDiskView> {
+  const out = new Map<string, ScratchDiskView>();
   const byId = new Map(sbxs.map((s) => [s.id, s]));
   for (const r of rows) {
     const s = byId.get(r.id);

@@ -91,11 +91,13 @@ func ensurePodmanStorage() {
 		}
 	}
 
-	if b, err := os.ReadFile(podmanTmpDirDropIn); err == nil && string(b) == podmanTmpDirDropInBody() {
-		return
-	}
+	// Before the drop-in check: a data volume re-created under an unchanged
+	// drop-in loses the dir, and podman's image_copy_tmp_dir stat fails every build.
 	if err := os.MkdirAll(podmanTmpDirPath(), 0o700); err != nil {
 		log.Printf("[host-agent] podman storage: mkdir %s: %v; layers still stage in /var/tmp", podmanTmpDirPath(), err)
+		return
+	}
+	if b, err := os.ReadFile(podmanTmpDirDropIn); err == nil && string(b) == podmanTmpDirDropInBody() {
 		return
 	}
 	if writeRootFile(podmanTmpDirDropIn, podmanTmpDirDropInBody()) {

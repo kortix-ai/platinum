@@ -99,7 +99,7 @@ const UNRUNNABLE_LANGS = new Set(['typescript']);
 
 // Vendor spelling → native spelling. Unknown values pass through unchanged so
 // the caller still gets the native handler's own rejection for them.
-export function toNativeLang(lang: string): string {
+function toNativeLang(lang: string): string {
   return VENDOR_LANG[lang] ?? lang;
 }
 

@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-lone-op-prefetch",
+  "pr": 4351,
+  "commit": "0fd124d7e2fadc91c9ba6a17cb9f1c2d5e98d5b9",
+  "claim": "On a shared volume over FDB in shared mode, untar of 4998 files takes 36616 ms instead of 39167 ms and 2000 small-file writes 7902 ms instead of 8440 ms; lease mode is unchanged.",
+  "metrics": [
+    {
+      "name": "shared mode: 2000 x open(O_CREAT|O_EXCL) + 4 KiB write + close, wall",
+      "unit": "ms",
+      "before": 8440.0,
+      "after": 7901.5,
+      "n": 3,
+      "where": "bench",
+      "source": "jang /srv/sfsperf/sqle: RID=y ./run.sh \"main pf\" 3 shared 2000 5000 (own metad on 127.0.0.1:7890/7891 per run, FDB and S3 prefix sqle plus the run tag, one FUSE mount with -no-leases, sfsb.py work; builds alternated main, pf per round), then python3 sum.py main,pf shared 3: work:create_write_4k median of [8476,8440,8433] vs [7904,7901,7890]. main = e79e07b4a (no sharedfs change up to cdf842e54), pf = 0fd124d7e"
+    },
+    {
+      "name": "shared mode: 5000 x empty create in one dir, wall",
+      "unit": "ms",
+      "before": 11420.1,
+      "after": 10554.9,
+      "n": 3,
+      "where": "bench",
+      "source": "Same runs, work:create_empty_big median of [11452,11420,11420] vs [10547,10576,10555]"
+    },
+    {
+      "name": "shared mode: tar xf of a 4998-file / 1821-dir / 21 MB node_modules-like tree, wall",
+      "unit": "ms",
+      "before": 39166.7,
+      "after": 36616.1,
+      "n": 3,
+      "where": "bench",
+      "source": "Same runs, work:untar median of [39240,39125,39167] vs [36696,36616,36588]; tarball from mknm.py (seed 42) at /srv/sfsperf/sqle/nm.tar"
+    },
+    {
+      "name": "metad create op p50 during the untar (shared group of one op)",
+      "unit": "us",
+      "before": 1240,
+      "after": 1066,
+      "n": 4998,
+      "where": "bench",
+      "source": "Same runs, metad GET /stats ops.create.p50_us after the untar phase in res/main-shared-r{1,2,3}-work.json [1241,1239,1240] vs res/pf-shared-r{1,2,3}-work.json [1069,1065,1066]; txn.fn.p50_us 302-303 vs 180"
+    },
+    {
+      "name": "lease mode: tar xf of the same tree, wall",
+      "unit": "ms",
+      "before": 780.3,
+      "after": 760.3,
+      "n": 3,
+      "where": "bench",
+      "source": "jang: RID=y ./run.sh \"main pf\" 3 lease 2000 5000, python3 sum.py main,pf lease 3: work:untar [764,780,790] vs [760,746,799] (spreads overlap: batch commits do not take this path)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/batchrounds_test.go::TestSharedOpReadRounds",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -count=1 -run TestSharedOpReadRounds -v ./internal/metad/ on 0fd124d7e: PASS (create 1 read round, publish 2, setattr 2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With sgroup.go put back to origin/main (no prefetchOne call) on 0fd124d7e: FAIL, batchrounds_test.go:173: create: 4 dependent read rounds, want at most 1"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad + internal/client2 packages",
+      "kind": "integration",
+      "command": "jang, tree of 0fd124d7e: go test -race -count=1 -timeout 90m ./internal/metad/ (ok, 240.3s) and ./internal/client2/ (ok, 540.5s); then SFS_FDB=1 SFS_FDB_CLUSTER=/etc/foundationdb/fdb.cluster SFS_TEST_PREFIX=sqletest go test -tags fdb -race -count=1 -run 'Shared|Group|CasSolo|Wlayer|TailKick|Idempot' ./internal/metad/ against FoundationDB 7.3 (ok, 13 pass, 7 skip: PG-only or memory-store-only)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "Mac, DB=postgres://127.0.0.1:5432/pt_evidence_sfs_sqle (scratch, both migration lanes) clients/ptfs/e2e/start.sh on 0fd124d7e, which builds metad from this tree (memory store, shared groups on), then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0fd124d7e2fadc91c9ba6a17cb9f1c2d5e98d5b9",
+      "detail": "volume.mount_ops PASS (run 20261209T073544-e49599) on the local ptfs e2e stack: files-API writes, listing versions, symlink, attrs and If-Match through a metad built from this head",
+      "source": "clients/ptfs/e2e/start.sh then python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "0fd124d7e2fadc91c9ba6a17cb9f1c2d5e98d5b9",
+      "detail": "jang alternating main/pf, 3 rounds each in shared and lease mode: shared create+write -6.4%, empty create -7.6%, untar -6.5%; stat, readdir, cold walk and mount time within run-to-run spread",
+      "source": "jang /srv/sfsperf/sqle/run.sh and sum.py (res/alt2.txt)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run for this PR. The lane's giga suite drives shared volumes through sandboxes and does not report per-op latency of a shared-mode mount; the numbers come from the jang bench above"
+    },
+    {
+      "what": "a giga check that fails without the change",
+      "why": "The change removes 3 dependent store reads from a lone shared op's transaction (about 120-175 us per op on FDB); no API response differs, so volume.mount_ops passes either way. TestSharedOpReadRounds is the discriminating test"
+    },
+    {
+      "what": "concurrent multi-client load, several metads, and a multi-machine FDB cluster",
+      "why": "Only one sequential client on a single-box FDB was run; with concurrent ops groups of two or more already prefetched before this change"
+    }
+  ],
+  "rollback": "Revert the PR: a lone shared op reads its record, the lease counter and its keys one after another again. No key, format or schema change.",
+  "links": [
+    "hosts/sharedfs/internal/metad/lease.go",
+    "hosts/sharedfs/internal/metad/sgroup.go",
+    "hosts/sharedfs/internal/metad/batchrounds_test.go"
+  ]
+}

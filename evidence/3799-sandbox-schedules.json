@@ -1,0 +1,55 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-schedules",
+  "pr": 3799,
+  "commit": "4f52127d32706c99db770bfe1b72d38223b034a3",
+  "claim": "A cron schedule starts a stopped sandbox at its due minute, runs a command as a managed process, records the exit and stops the sandbox again, with no client call.",
+  "metrics": [
+    {
+      "name": "runs of a scheduled command on a stopped sandbox with no client call, one due minute",
+      "unit": "runs",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "bun test src/sandboxSchedules.int.test.ts in a Dev sandbox against postgres:16. before = gh/main: no schedule routes or runner, so nothing runs. after = this commit: one due run starts once (also with three runner passes racing), settles ok with exit 0 and stops the sandbox it started"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxSchedules.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum bun run db:migrate && bun test src/cronExpr.test.ts src/sandboxSchedules.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the routes, the runner and the sandbox_schedules table do not exist on gh/main: the file fails to import ./sandboxSchedules, and POST /v1/sandboxes/:id/schedules answers 404"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_schedules.py::lifecycle.schedule_runs_stopped_sandbox",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check lifecycle.schedule_runs_stopped_sandbox, on this head's PR lane (Benchmaxxer / dynamic), flag switched on with the lane's operator key; the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "4f52127d32706c99db770bfe1b72d38223b034a3",
+      "result": "pass",
+      "detail": "the api-int job on this commit: the 11 schedule integration tests against a migrated Postgres (the 20 cron unit tests passed on a Linux Dev sandbox, 31/31 with these)",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46080824558/job/140779297399"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "time from the due minute to the recorded ok run on a live host",
+      "why": "lifecycle.schedule_runs_stopped_sandbox records schedule_due_to_ok_ms on the PR lane"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; the flag is off by default, so the runner claims nothing until it is switched on. The new table is left in place, empty"
+}

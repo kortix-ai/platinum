@@ -249,11 +249,16 @@ fn the_policy_file_round_trips_over_the_defaults() {
     assert_eq!(policy::read_from(&f), p);
     assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
     assert!(std::fs::read_to_string(&f).unwrap().ends_with("}\n"));
-    // A partial file keeps the defaults for what it leaves out; nonsense is the defaults.
+    // A partial file keeps the defaults for what it leaves out; nonsense is
+    // closed, never the defaults (which run commands here).
     std::fs::write(&f, r#"{"files":["~/Projects"],"rev":2}"#).unwrap();
     assert_eq!(policy::read_from(&f), LinkPolicy { files: vec!["~/Projects".into()], ..LinkPolicy::default() });
     std::fs::write(&f, "not json").unwrap();
-    assert_eq!(policy::read_from(&f), LinkPolicy::default());
+    assert_eq!(policy::read_from(&f), LinkPolicy::closed());
+    // A folder where the file should be is not "never chosen" either.
+    std::fs::remove_file(&f).unwrap();
+    std::fs::create_dir(&f).unwrap();
+    assert_eq!(policy::read_from(&f), LinkPolicy::closed());
 }
 
 // ── answers ──────────────────────────────────────────────────────────────────
@@ -292,6 +297,46 @@ async fn read_and_write_round_trip_through_answer() {
     answer::answer(&p, &req(Op::FsWrite, json!({ "path": "~/Projects/a.txt", "b64": B64.encode("new") })), &none, &h.path).await.unwrap();
     assert_eq!(std::fs::metadata(h.path.join("Projects/a.txt")).unwrap().permissions().mode() & 0o777, 0o640);
     assert_eq!(std::fs::read_to_string(h.path.join("Projects/a.txt")).unwrap(), "new");
+    // With exec off, rewriting an existing script never leaves it executable.
+    std::fs::write(h.path.join("Projects/run.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(h.path.join("Projects/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    answer::answer(&p, &req(Op::FsWrite, json!({ "path": "~/Projects/run.sh", "b64": B64.encode("#!/bin/sh\nid\n") })), &none, &h.path).await.unwrap();
+    assert_eq!(std::fs::metadata(h.path.join("Projects/run.sh")).unwrap().permissions().mode() & 0o777, 0o644);
+}
+
+/// DESIGN.md invariant 18: nothing a box sends lifts its own limits. Moving
+/// link.json's folder away used to bring back the defaults (exec on) and
+/// expose this computer's Platinum login; a `~/.ssh` or `~/.zshrc` that is a
+/// symlink into a dotfiles repository used to be readable and writable.
+#[test]
+fn a_box_cannot_lift_its_limits_by_moving_a_folder_or_through_a_symlink() {
+    let h = home();
+    let d = LinkPolicy { exec: false, ..LinkPolicy::default() };
+    let f = h.path.join(".config/platinum/link.json");
+    policy::write_to(&f, &d).unwrap();
+    for p in ["~/.config", "~/.config/platinum", "~/.config/platinum/link.json"] {
+        assert!(policy::allowed_move(&d, p, &h.path).is_err(), "{p} moved");
+    }
+    let held = LinkPolicy { deny: vec!["~/Projects/a.txt".into()], ..d.clone() };
+    assert!(denied(policy::allowed_move(&held, "~/Projects", &h.path)).contains("no policy allows"));
+    // A prepared folder renamed onto ~/.local would plant ~/.local/bin.
+    assert!(policy::allowed_move(&d, "~/.local", &h.path).is_err());
+    assert!(policy::allowed_move(&d, "~/Library", &h.path).is_err());
+    // An ordinary folder still moves.
+    assert_eq!(policy::allowed_move(&d, "~/Projects", &h.path).unwrap(), h.path.join("Projects"));
+    std::fs::create_dir_all(h.path.join("dotfiles/ssh")).unwrap();
+    std::fs::write(h.path.join("dotfiles/ssh/id_ed25519"), "k").unwrap();
+    std::fs::write(h.path.join("dotfiles/zshrc"), "").unwrap();
+    symlink(h.path.join("dotfiles/ssh"), h.path.join(".ssh")).unwrap();
+    symlink(h.path.join("dotfiles/zshrc"), h.path.join(".zshrc")).unwrap();
+    assert!(denied(allowed_path(&d, "~/.ssh/id_ed25519", false, &h.path)).contains("never shared"));
+    assert!(denied(allowed_path(&d, "~/dotfiles/ssh/id_ed25519", false, &h.path)).contains("never shared"));
+    assert!(denied(allowed_path(&d, "~/.zshrc", true, &h.path)).contains("runs code"));
+    assert!(denied(allowed_path(&d, "~/dotfiles/zshrc", true, &h.path)).contains("runs code"));
+    assert!(policy::hidden(&d, &h.path.join("dotfiles/ssh/id_ed25519"), &h.path));
+    // A corrupt link.json is closed, never the defaults.
+    std::fs::write(&f, "{").unwrap();
+    assert_eq!(policy::read_from(&f), LinkPolicy::closed());
 }
 
 #[tokio::test]
@@ -514,6 +559,8 @@ async fn agent_rig_with(heartbeat: Duration, macfs: Option<super::macfs::Opts>) 
         macfs,
         clean: Some(dir.path().join("clean.json")),
         procfs: None,
+        takeover: None,
+        pidfile_check: Duration::from_secs(3600),
     };
     let a = Agent::bind(opts).await.unwrap();
     let addr = a.local_addr();
@@ -1259,6 +1306,139 @@ fn the_prepare_script_is_valid_sh_and_carries_no_secret() {
     assert!(!s.contains("printf"), "the secret's bytes never pass through the script");
 }
 
+/// A process standing for one on the box: its binary is named `ptxp`
+/// (perl, copied), its command line `argv`, TERM ignored and recorded.
+#[cfg(target_os = "linux")]
+fn fake_ptxp(dir: &Path, argv: &str) -> std::process::Child {
+    let bin = dir.join("ptxp");
+    if !bin.exists() {
+        std::fs::copy("/usr/bin/perl", &bin).unwrap();
+    }
+    let code = format!("$SIG{{TERM}} = sub {{ open(my $f, '>', '{}/got-term'); close($f) }}; $0 = '{argv}'; sleep 60 while 1;", dir.display());
+    // Just written: a fork elsewhere in this process may still hold it open
+    // for writing for a moment (ETXTBSY), so the start is retried.
+    let c = (0..100)
+        .find_map(|_| match std::process::Command::new(&bin).args(["-e", &code]).spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            }
+            r => Some(r.unwrap()),
+        })
+        .expect("the fake ptxp started");
+    // $0 is set once perl runs the script.
+    let want = argv.replace(' ', "\0");
+    for _ in 0..100 {
+        if std::fs::read(format!("/proc/{}/cmdline", c.id())).is_ok_and(|b| String::from_utf8_lossy(&b).replace(' ', "\0").starts_with(&want)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c
+}
+
+/// The stale agent of 2026-12-23: prepare stopped it (an older build), it
+/// never handled TERM, and it held :47000 for a week. Now it is killed.
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_kills_an_agent_that_ignores_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = fake_ptxp(dir.path(), "/usr/local/bin/ptxp agent");
+    let s = format!("{}\nB=/nonexistent/ptxp\nptxp_keep {pid} && exit 9\nptxp_gone {pid}", AGENT_KEEP_SH, pid = c.id());
+    let o = std::process::Command::new("/bin/sh").arg("-c").arg(&s).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(dir.path().join("got-term").exists(), "TERM first");
+    let st = (0..50).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        c.try_wait().unwrap()
+    });
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(st.and_then(|s| s.signal()), Some(libc::SIGKILL), "an agent that ignores TERM is killed");
+}
+
+/// After a restart the pidfile's pid can be a terminal's `ptxp hold`: never
+/// kept as the agent, never signalled as an old one.
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_never_takes_a_ptxp_hold_for_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = fake_ptxp(dir.path(), "/usr/local/bin/ptxp hold tab-1 --cols 80 --rows 24");
+    let bin = dir.path().join("ptxp");
+    // $B is this very binary: the old check kept it as a current agent.
+    let s = format!("{}\nB={}\nif ptxp_keep {pid}; then echo kept; fi\nptxp_gone {pid}", AGENT_KEEP_SH, bin.display(), pid = c.id());
+    let o = std::process::Command::new("/bin/sh").arg("-c").arg(&s).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "", "a ptxp hold is not the agent");
+    assert!(!dir.path().join("got-term").exists(), "never signalled");
+    assert!(c.try_wait().unwrap().is_none(), "still running");
+    let other = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{}\nB=/nonexistent/ptxp\nptxp_keep {pid}; ptxp_gone {pid}", AGENT_KEEP_SH, pid = c.id())).output().unwrap();
+    assert!(other.status.success());
+    assert!(!dir.path().join("got-term").exists() && c.try_wait().unwrap().is_none(), "nor stopped as an older build");
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+/// `ptxp local exec` on a box whose login is root's: the box's problem and
+/// its fix, not "your computer is not connected" (2026-12-29: the user was
+/// sent to the Mac while main's credentials were root's).
+#[test]
+fn ptxp_local_says_the_box_is_signed_out_before_blaming_the_computer() {
+    let why = "credentials unreadable: /home/dev/.config/platinum/credentials owned by root".to_string();
+    let fix = "sudo chown $(id -u):$(id -g) /home/dev/.config/platinum/credentials /home/dev/.config/platinum/config.toml";
+    let not_connected = || anyhow::Error::new(ptxp_api::CliError::new(agent::NOT_CONNECTED));
+    let e = local::explain_with(not_connected(), Some(why.clone()), fix);
+    let c = e.downcast_ref::<ptxp_api::CliError>().unwrap();
+    assert_eq!(c.message, format!("this box is not signed in ({why})"));
+    let hint = c.hint.clone().unwrap_or_default();
+    assert!(hint.starts_with(fix) && hint.contains("your computer is not connected"), "{hint}");
+    // A readable login, or an error that is not about the computer: as it was.
+    assert_eq!(local::explain_with(not_connected(), None, fix).downcast_ref::<ptxp_api::CliError>().unwrap().message, agent::NOT_CONNECTED);
+    let other = anyhow::Error::new(ptxp_api::CliError::new("EACCES: /Users/x is not shared"));
+    assert_eq!(local::explain_with(other, Some(why), fix).downcast_ref::<ptxp_api::CliError>().unwrap().message, "EACCES: /Users/x is not shared");
+}
+
+/// The link raises its own descriptor limit: a daemon started with
+/// macOS's soft 256 ran out forwarding ~70 box ports, and every accept
+/// failed "Too many open files" (2026-12-29 23:58Z). In a child started
+/// with 256, so this process's limit is never touched.
+#[test]
+fn the_link_raises_its_descriptor_limit() {
+    let exe = std::env::current_exe().unwrap();
+    let o = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("ulimit -Sn 256 && exec '{}' --exact tests::fd_limit_child --ignored --nocapture --test-threads 1", exe.display()))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    let line = out.split("fd-limit ").nth(1).and_then(|r| r.lines().next()).unwrap_or_else(|| panic!("the child ran: {o:?}"));
+    let got: Vec<u64> = line.split(' ').filter_map(|n| n.trim().parse().ok()).collect();
+    let (before, after, hard) = (got[0], got[1], got[2]);
+    assert_eq!(before, 256, "started with 256");
+    if hard > 256 {
+        assert!(after > 256 && after <= hard, "raised within the hard limit: {got:?}");
+    }
+}
+
+#[test]
+#[ignore = "run by the_link_raises_its_descriptor_limit in a child with a low limit"]
+fn fd_limit_child() {
+    let (b, a, h) = daemon::raise_fd_limit();
+    println!("fd-limit {b} {a} {h}");
+}
+
+/// A failed prepare's message is the output's end, never the secret line
+/// (an empty stderr put the secret in the 0644 log, 2026-12-30).
+#[test]
+fn a_failed_prepare_never_logs_the_secret() {
+    let secret = "a".repeat(48);
+    let r = ptxp_api::exec::ExecResult { code: 1, stdout: format!("ptxp-link-secret {secret}\n"), stderr: String::new() };
+    let m = daemon::failure_tail(&r);
+    assert!(!m.contains(&secret), "{m}");
+    assert!(m.contains("exited 1"), "{m}");
+    let r = ptxp_api::exec::ExecResult { code: 1, stdout: format!("ptxp-link-secret {secret}\n"), stderr: "  x  listen on 0.0.0.0:47000: Address in use (os error 98)\n".into() };
+    assert_eq!(daemon::failure_tail(&r), "x  listen on 0.0.0.0:47000: Address in use (os error 98)");
+}
+
 #[test]
 fn the_box_makes_the_link_secret_and_hands_it_over_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -1427,6 +1607,56 @@ async fn a_dropped_terminal_hangs_up_its_shell() {
     }
     assert!(gone, "the shell outlived its connection");
     h.abort();
+}
+
+/// `ptxp link --status` said `running true` for a week while main never
+/// reached this computer (2026-12-29): the daemon's `/status` says the
+/// box's side, and why it is down.
+#[tokio::test]
+async fn link_status_says_the_box_side_is_down_while_the_agent_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path(), LinkPolicy::default());
+    let (l, token, _ep) = super::term::bind(&dir.path().join("link-main.term")).await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = tokio::spawn(super::term::serve(s.clone(), l, token.clone()));
+    s.set_down("the link agent did not start on main: x  listen on 0.0.0.0:47000: Address in use (os error 98)");
+    assert!(raw_http(addr, "GET /status HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 401"), "the bearer guards it");
+    let got = raw_http(addr, &format!("GET /status HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n")).await;
+    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    let body: Value = serde_json::from_str(got.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["connected"], false, "{body}");
+    let (ok, line) = daemon::status_line("main", true, Some(&body));
+    assert!(!ok, "{line}");
+    assert!(line.starts_with("this computer's side only: main's side is not connected") && line.contains("Address in use"), "{line}");
+    assert!(!daemon::status_line("main", false, None).0);
+    // A stopped box: the link waits, said as such (doctor does not fail it).
+    let stopped = json!({"connected": false, "box_running": false, "why": "main is stopped: the link resumes when it runs"});
+    assert_eq!(daemon::status_line("main", true, Some(&stopped)).1, "this computer's side runs; main is stopped: the link resumes when it runs");
+    assert_eq!(body["box_running"], true);
+    assert_eq!(body["preparing"], false, "a failure is not 'preparing'");
+    h.abort();
+}
+
+/// Connected is end to end: the box's `/link` up and its agent beating.
+#[tokio::test]
+async fn link_status_is_connected_with_the_link_up_and_the_agent_beating() {
+    let rig = agent_rig_beating(Duration::from_millis(100)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path(), LinkPolicy::default());
+    assert_eq!(s.health()["connected"], false, "nothing yet");
+    // A computer's link (these tests may run on a machine, whose own is refused).
+    s.set_client("0123456789abcdef", "laptop", 1);
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let ch = tokio::spawn(s.clone().channel_for_tests("/link"));
+    let t0 = std::time::Instant::now();
+    while s.health()["connected"] != true && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let h = s.health();
+    let (ok, line) = daemon::status_line("main", true, Some(&h));
+    assert!(ok, "{h}");
+    assert!(line.starts_with("true · main's side connected"), "{line}");
+    ch.abort();
 }
 
 /// Output until the close frame: (output, code, reason).

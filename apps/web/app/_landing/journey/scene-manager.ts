@@ -86,8 +86,12 @@ export class SceneManager {
       this.activeIdx = a; this.incomingIdx = b;
     }
 
+    // Each scene INSTANCE updates once per frame: the satellite is registered for two bands, and during their
+    // crossfade both slots are the same object. (It used to skip its own second call by comparing t with the
+    // last frame's t, which also skipped every frame once motion.ts stopped the clock under reduced motion:
+    // the satellite then ignored the scroll through both its bands.)
     this.scenes[a].update(Math.min(Math.max(seg - a, 0), 1), mouse, t, dt);
-    if (b !== a) this.scenes[b].update(Math.min(Math.max(seg - b, 0), 1), mouse, t, dt);
+    if (b !== a && this.scenes[b] !== this.scenes[a]) this.scenes[b].update(Math.min(Math.max(seg - b, 0), 1), mouse, t, dt);
 
     this.xfade.uniforms.uMix.value = mix;
     this._pending = { a, b, mix };

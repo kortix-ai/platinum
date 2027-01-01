@@ -41,7 +41,7 @@ export const ALLOWED_FROM: Record<AttemptState, readonly AttemptState[]> = {
   succeeded: ['pending', 'processing', 'requires_action', 'failed', 'canceled'],
 };
 
-export function isAttemptState(s: unknown): s is AttemptState {
+function isAttemptState(s: unknown): s is AttemptState {
   return typeof s === 'string' && (TOPUP_ATTEMPT_STATES as readonly string[]).includes(s);
 }
 

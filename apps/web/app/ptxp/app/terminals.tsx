@@ -14,6 +14,7 @@ import { THEME_VARS } from '@/components/tabs/prefs';
 import { toast } from '@/lib/toast';
 import { type Box, BOX_USER, errText, startBox, stateTone } from './lib';
 import { Glyph, cx } from './ui';
+import { Button } from '@/components/ui/button';
 import { EmptyBoxes } from './boxes';
 
 const uid = () => Math.random().toString(36).slice(2, 7) + Date.now().toString(36).slice(-3);
@@ -136,7 +137,7 @@ function BoxTerminals({ box, onChanged }: { box: Box; onChanged: () => void }) {
               style={s === active ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined} title={s}>
               <span className="text-[var(--x-mut)]">▸_</span>
               <span className="max-w-[10rem] truncate">{labels[s] || `${i + 1}`}</span>
-              <button className="icon-btn tab-x h-6 w-6" title="Close (ends the session)" onClick={(e) => { e.stopPropagation(); close(s); }}>✕</button>
+              <Button variant="ghost" size="sm" icon aria-label="Close (ends the session)" className="tab-x" title="Close (ends the session)" onClick={(e) => { e.stopPropagation(); close(s); }}>✕</Button>
             </div>
           ))}
           <button onClick={add} title="New terminal" className="flex shrink-0 items-center border-r border-[var(--x-line)] px-3 text-[var(--x-mut)] hover:text-[var(--x-fg)]">{Glyph.plus(13)}</button>

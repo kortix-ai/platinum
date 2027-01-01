@@ -23,9 +23,9 @@ import (
 // 2026-08-13: 64 start_replace_needed events.
 //
 // These tests drive settleStoppedIP / holdStoppedIP / releaseStoppedIPHold
-// directly rather than teardownVM, because teardownVM's other steps (SIGKILL a
-// hypervisor, delete a TAP) are not the behaviour under test and cannot run in a
-// container. teardownVM's use of them is pinned by the source guard at the end.
+// directly rather than endVM, because endVM's other steps (SIGKILL a hypervisor,
+// delete a TAP) are not the behaviour under test. endVM's use of them is pinned
+// by the source guard at the end.
 
 // stopWithSnapshot is what a real stop leaves behind: a stop-meta naming the
 // address, then the teardown.
@@ -248,21 +248,18 @@ func TestAFailedResumePutsTheReservationBack(t *testing.T) {
 
 // SOURCE GUARDS. The behaviour above is reachable only if production actually
 // routes through it, and the two mistakes that would restore the bug are both
-// invisible to a behavioural test: teardownVM going back to a bare releaseIP,
+// invisible to a behavioural test: endVM going back to a bare releaseIP,
 // and a jaildir-removal path forgetting to drop the claim.
 func TestProductionPathsAreWiredToTheHold(t *testing.T) {
+	if settle := funcBody(t, readSource(t, "vm_end.go"), "func (e *endingVM) settle("); indexOf(settle, "settleStoppedIP(") < 0 {
+		t.Fatal("endVM must settle the address through settleStoppedIP — a bare releaseIP " +
+			"leaves every stop after the agent's last restart unprotected")
+	}
 	src, err := os.ReadFile("main.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := stripLineComments(string(src))
-
-	td := s[indexOfOrFail(t, s, "func teardownVM("):]
-	td = td[:indexOfOrFail(t, td, "\nfunc ")]
-	if indexOf(td, "settleStoppedIP(") < 0 {
-		t.Fatal("teardownVM must settle the address through settleStoppedIP — a bare releaseIP " +
-			"leaves every stop after the agent's last restart unprotected")
-	}
 
 	// POOL-LEAK GUARD. Every path that removes vms/<id> must drop the claim with
 	// it — a hold whose jaildir is gone can never be resumed onto and never

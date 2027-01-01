@@ -13,8 +13,8 @@
 // landed in between (an accept racing a cancel, two accepts racing each other).
 import { sql } from 'drizzle-orm';
 
-export const INVITATION_STATES = ['pending', 'accepted', 'rejected', 'cancelled', 'canceled'] as const;
-export type InvitationState = (typeof INVITATION_STATES)[number];
+const INVITATION_STATES = ['pending', 'accepted', 'rejected', 'cancelled', 'canceled'] as const;
+type InvitationState = (typeof INVITATION_STATES)[number];
 
 /** to-state -> the states it may be entered from. */
 export const INVITATION_TRANSITIONS: Readonly<Record<'accepted' | 'rejected' | 'cancelled', readonly InvitationState[]>> = {

@@ -1,0 +1,145 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-format2",
+  "pr": 3685,
+  "commit": "9da7568eef3b646ccef4a18e0047c5154cba47b4",
+  "claim": "Shared volumes store file contents as volume format 2 in the block volumes' org store; Postgres per GiB stays within 1% of the old layout and the block sweep collects both kinds.",
+  "metrics": [
+    {
+      "name": "sequential 1 GiB write, durable in S3, shared volume (8 MiB packs)",
+      "unit": "MiB/s",
+      "before": 376.8,
+      "after": 348.3,
+      "n": 1,
+      "where": "bench",
+      "source": "~/.platinum-rig3585/sfsf2b-bench/sfsf2b-bench.sh b3bab28d56c7 1ac52ce18533 1 on allen-metal, real S3, durability s3 (one interleaved old/new run)"
+    },
+    {
+      "name": "cold sequential read, shared volume (8 MiB packs)",
+      "unit": "MiB/s",
+      "before": 221.3,
+      "after": 486.7,
+      "n": 1,
+      "where": "bench",
+      "source": "same run; cold = client remounted on an empty cache and metad's local chunks, recipes and frames dropped"
+    },
+    {
+      "name": "metad CPU per MiB written, shared volume (8 MiB packs)",
+      "unit": "ms/MiB",
+      "before": 2.236,
+      "after": 2.861,
+      "n": 1,
+      "where": "bench",
+      "source": "same run: utime+stime of metad over the write phase, to the durable point"
+    },
+    {
+      "name": "metad Postgres bytes per GiB of file data stored (shared volume)",
+      "unit": "MiB/GiB",
+      "before": 2.807,
+      "after": 2.784,
+      "n": 3,
+      "where": "bench",
+      "source": "~/.platinum-rig3585/sfsf2b-bench/sfsf2b-bench.sh b3bab28d56c7 9da7568eebe9 3 on allen-metal (real S3, durability s3): sum of pg_total_relation_size over the metad database after 1.37 GiB written, median of 3 interleaved runs (out-20261122T102917Z)"
+    },
+    {
+      "name": "metad Postgres rows per GiB of file data stored (shared volume)",
+      "unit": "rows/GiB",
+      "before": 14823.8,
+      "after": 14823.0,
+      "n": 3,
+      "where": "bench",
+      "source": "same run: count(*) over every table of the metad database, median of 3"
+    },
+    {
+      "name": "S3 bytes stored for the same 1.37 GiB of files",
+      "unit": "MiB",
+      "before": 1463.0,
+      "after": 1412.7,
+      "n": 3,
+      "where": "bench",
+      "source": "same run: list of the run's S3 prefix (old: 1 MiB loose objects; new: format 2 packs and recipes)"
+    },
+    {
+      "name": "objects the block sweep deleted that a live block or shared volume still named",
+      "unit": "objects",
+      "after": 0,
+      "n": 6,
+      "where": "dev",
+      "source": "6 sweeps of org_01M816YF8NPQXWAY0SFW1B2WAT on the rig (sweep-e2e.ts: orgSweepIO + sweepSharded, 60 s trash window, reach from a live metad); each deleted key checked against every live shared volume's GET /v1/volumes/{vol}/reach and every block commit's blocks and packs (volpieces -blocks)"
+    },
+    {
+      "name": "unreferenced objects the block sweep collected in an org with block and shared volumes",
+      "unit": "objects",
+      "after": 12299,
+      "n": 6,
+      "where": "dev",
+      "source": "same 6 sweeps: originals deleted (12286 superseded versions of a live writer, 13 chunks only a deleted shared volume held), then their trash purged a window later"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/sweepShared.test.ts: a shared volume keeps the recipes and packs of what it reaches; a cut or unreadable reach aborts before any delete",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/sweepShared.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's sweep.ts the 4 tests fail: the sweep asks a shared volume for commit roots (\"a shared volume has no commit roots\") and never reads its reach"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad: TestOrgStoreLayout, TestOrgStoreSharesBlockWritersChunks, TestOrgStoreRehomesBaseChunks, TestOrgStoreClaimsReusedPacks, TestVolumeOrgRecorded, TestVolumeOrgFromCredential, TestReachRoute, TestAdoptBlockPieces",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race ./... (on Linux, jang)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on origin/main metad has no org store, Adopt or reach route: the tests do not build"
+    },
+    {
+      "id": "hosts/host-agent/internal/volimg/pieces_test.go: TestLoadFilePieces",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -run TestLoadFilePieces ./internal/volimg/ (on Linux, jang)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.format2_files_round_trip",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=scratchpad/sfsf2/targets.json python3 verify/giga/giga.py run --target rig --check volume.shared.format2_files_round_trip (rig run 20261122T104142-af8adc: 1 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "0ca16a3185bc6bbd791c585c7583413c5f1ed1ae",
+      "result": "pass",
+      "detail": "rig: a sandbox's block volume adopted into a shared volume (68 chunks, 0 packs written), mounted on both hosts, a fork, a deleted shared volume, a live writer, a write between listing and deletes (2 objects kept), a cut reach and metad SIGKILLed mid-reach (both aborted, 0 deletes); after each sweep cold reads on both hosts equal the pre-sweep sha trees, 0 trash restores",
+      "source": "scratchpad sfsf2/e2e: sweep.sh (apps/api orgSweepIO + sweepSharded against pt_rig3585 and the e2e metad), verify.py, trees.py, cold.sh"
+    },
+    {
+      "kind": "bench",
+      "commit": "9da7568eef3b646ccef4a18e0047c5154cba47b4",
+      "result": "pass",
+      "detail": "old 1 MiB loose layout vs format 2, 3 interleaved runs on allen-metal with real S3; table in the PR",
+      "source": "~/.platinum-rig3585/sfsf2b-bench/sfsf2b-bench.sh b3bab28d56c7 9da7568eebe9 3"
+    },
+    {
+      "kind": "bench",
+      "commit": "1ac52ce18533c2978cf6981125b612839967e2c9",
+      "result": "pass",
+      "detail": "8 MiB packs, one interleaved run: write -8%, durable 128 KiB creates +24%, cold reads +21% to +120%, metad write CPU +28%, Postgres per GiB +0.8%, S3 objects +21%",
+      "source": "~/.platinum-rig3585/sfsf2b-bench/sfsf2b-bench.sh b3bab28d56c7 1ac52ce18533 1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "the coordinator folds this branch into a combined PR whose single bench run gates it"
+    },
+    {
+      "what": "shared volumes mounted inside sandboxes against the format 2 metad",
+      "why": "the rig's hosts are pointed at r3585-metad, which is not re-pointed; the shared side ran through host mounts on both rig hosts"
+    }
+  ],
+  "rollback": "git revert of the PR; shared volumes are off in prod, so no data is in the new layout there. On a deployment that ran it, metad without -vol-root keeps writing under -s3-prefix and reads the org stores it already wrote only through this code"
+}

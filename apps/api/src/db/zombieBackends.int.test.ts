@@ -2,6 +2,8 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { reapZombieBackends } from './zombieBackends';
+import { REGISTRY } from '../config';
+import { initObservability, flushSentry } from '../observability';
 
 // db/zombieBackends.ts against the exact state of the 2026-10-31 incident: a
 // backend left mid-statement (Parse + Describe in, Bind never arrives), which
@@ -14,6 +16,11 @@ const run = url ? test : test.skip;
 const APP = `platinum-cp-zombie-test-${process.pid}`;
 
 let proxy: { port: number; stop(closeActive?: boolean): void } | undefined;
+// Forwards everything, but drops every server byte after the startup's first
+// ReadyForQuery: the server answers the client's statement and goes idle, and
+// the client never hears it, so it holds the connection busy forever (prod
+// 2026-11-10: 21 request-pool connections, idle at the server 17-96 min).
+let mute: { port: number; stop(closeActive?: boolean): void } | undefined;
 let admin: ReturnType<typeof postgres> | undefined;
 const clients: ReturnType<typeof postgres>[] = [];
 
@@ -72,11 +79,51 @@ beforeAll(async () => {
     },
   });
   proxy = listener;
+  type Muted = { upstream?: Awaited<ReturnType<typeof Bun.connect>>; pending: Uint8Array[]; ready: boolean };
+  mute = Bun.listen<Muted>({
+    hostname: '127.0.0.1',
+    port: 0,
+    socket: {
+      async open(client) {
+        client.data = { pending: [], ready: false };
+        client.data.upstream = await Bun.connect({
+          hostname: target.hostname,
+          port: Number(target.port || 5432),
+          socket: {
+            data(_u, chunk) {
+              if (client.data.ready) return;            // the client's statements' answers never arrive
+              const bytes = new Uint8Array(chunk);
+              // The startup ends with ReadyForQuery: 'Z', int32 5, status 'I'.
+              for (let i = 0; i + 5 < bytes.length; i++) {
+                if (bytes[i] === 0x5a && bytes[i + 1] === 0 && bytes[i + 2] === 0 && bytes[i + 3] === 0 && bytes[i + 4] === 5) {
+                  client.write(bytes.slice(0, i + 6));
+                  client.data.ready = true;
+                  return;
+                }
+              }
+              client.write(bytes);
+            },
+            close() { client.end(); },
+            error() { client.end(); },
+          },
+        });
+        for (const p of client.data.pending) client.data.upstream.write(p);
+        client.data.pending = [];
+      },
+      data(client, chunk) {
+        const copy = new Uint8Array(chunk);
+        client.data.upstream ? client.data.upstream.write(copy) : client.data.pending.push(copy);
+      },
+      close(client) { client.data.upstream?.end(); },
+      error(client) { client.data.upstream?.end(); },
+    },
+  });
 });
 
 afterAll(async () => {
   for (const c of clients) await c.end({ timeout: 1 }).catch(() => {});
   proxy?.stop(true);
+  mute?.stop(true);
   await admin?.end({ timeout: 2 });
 });
 
@@ -161,7 +208,83 @@ run('a backend idle inside an ABORTED transaction is terminated even with idle-i
   expect((await c`select 3 as v`)[0].v).toBe(3);
 });
 
+run('the real Postgres adapter sends bounded backend state with the unchanged aggregate when evidence is enabled', async () => {
+  if (!url || !admin) throw new Error('test database was not initialized');
+  const events: Array<{ extra: Record<string, unknown> }> = [];
+  const ingest = Bun.serve({ port: 0, async fetch(req) {
+    const lines = (await req.text()).split('\n');
+    for (let i = 1; i + 1 < lines.length; i += 2) {
+      if (JSON.parse(lines[i] || '{}').type === 'event') events.push(JSON.parse(lines[i + 1]));
+    }
+    return new Response('ok');
+  } });
+  const def = REGISTRY['flags.db_zombie_evidence'];
+  const saved = def.default;
+  const app = `${APP}-evidence`;
+  const c = postgres(url, { max: 1, prepare: false, ssl: false, onnotice: () => {},
+    connection: { application_name: app } });
+  clients.push(c);
+  try {
+    process.env.PT_SENTRY_DSN = `http://deadbeef@127.0.0.1:${ingest.port}/1`;
+    initObservability({ release: 'zombie-postgres-evidence-test' });
+    def.default = true;
+    await c`select 1`;
+    await Bun.sleep(1200);
+    const rows = await reapZombieBackends(drizzle(admin), { appPrefix: app, idleS: 1, reapIdleInTx: false });
+    await flushSentry(5000);
+    expect(rows).toHaveLength(1);
+    const r = rows[0];
+    expect(events).toHaveLength(1);
+    expect(events[0].extra).toEqual({
+      kind: 'db_zombie_backend', pids: String(r.pid), reportOnly: '0', backendsOmitted: 0,
+      backends: [{ pid: r.pid, pool: 'other', state: 'idle', wait_event: 'ClientRead',
+        age_s: r.age_s, connection_s: r.connection_s, wrote: false, terminated: true }],
+    });
+    expect(r.age_s).toBeGreaterThanOrEqual(1);
+    expect(await until(async () => (await backends(app)).length === 0)).toBe(true);
+    expect((await c`select 5 as v`)[0].v).toBe(5);
+  } finally {
+    def.default = saved;
+    delete process.env.PT_SENTRY_DSN;
+    initObservability({ release: 'disabled' });
+    ingest.stop(true);
+  }
+});
+
 run('only backends under the prefix are considered', async () => {
   const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 0, idleInTxS: 0, appPrefix: `${APP}-nobody` });
   expect(reaped).toEqual([]);
+});
+
+run('a backend idle at the server while its client still waits on it is terminated; a briefly idle one is left alone', async () => {
+  // Its own prefix: the earlier tests leave idle connections under APP, which idleS=1 would take too.
+  const W = `${APP}-w`;
+  const wedgedApp = `${W}-wedged`;
+  const via = new URL(url!); via.hostname = '127.0.0.1'; via.port = String(mute!.port);
+  const wedged = postgres(via.toString(), { max: 1, prepare: false, ssl: false, fetch_types: false, onnotice: () => {},
+    connection: { application_name: wedgedApp } as any });
+  // The server runs it and goes idle; the answer is dropped, so the client waits.
+  const outcome = wedged`select 1 as v`.then(() => 'resolved', (e: any) => String(e?.code ?? e));
+  expect(await until(async () => (await backends(wedgedApp)).some((b) => b.state === 'idle'))).toBe(true);
+
+  const healthyApp = `${W}-briefly-idle`;
+  const healthy = postgres(url!, { max: 1, prepare: false, ssl: false, onnotice: () => {},
+    connection: { application_name: healthyApp } as any });
+  clients.push(healthy);
+  await Bun.sleep(1200);
+  await healthy`select 1`;                                  // idle at the server for well under the threshold
+
+  // Under the 300 s default, 1.2 s of it is not touched yet.
+  expect(await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 60, appPrefix: W, reapIdleInTx: false })).toEqual([]);
+  expect((await backends(wedgedApp)).length).toBe(1);
+  const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 60, idleS: 1, appPrefix: W, reapIdleInTx: false });
+  expect(reaped.map((r) => [r.app, r.state, r.terminated])).toEqual([[wedgedApp, 'idle', true]]);
+  expect(await until(async () => (await backends(wedgedApp)).length === 0)).toBe(true);
+  // The statement the client was stuck on fails, rather than hanging forever.
+  expect(['57P01', 'CONNECTION_CLOSED', 'CONNECTION_ENDED', 'CONNECTION_DESTROYED'])
+    .toContain(await Promise.race([outcome, Bun.sleep(5000).then(() => 'still pending')]));
+  await wedged.end({ timeout: 2 }).catch(() => {});
+  expect((await backends(healthyApp)).length).toBe(1);      // left alone
+  expect((await healthy`select 4 as v`)[0].v).toBe(4);
+
 });

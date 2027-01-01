@@ -46,6 +46,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -160,13 +161,61 @@ func buildLeafTime(name string) (time.Time, bool) {
 // still mounted there, and delete with removeAllNoCross, which cannot descend
 // into another filesystem even if a mount appears after the check.
 func reapBuildScratch() {
-	root := buildScratchDir()
+	reapStaleScratch(buildScratchDir(), func(os.DirEntry) bool { return true })
+	// A Dockerfile, context or git build's own work dir (buildWorkDir) is not
+	// under buildScratchDir: it is made in rootlessWorkRoot or TMPDIR, both /tmp
+	// on prod, and only its build's defer removes it. A build killed with the
+	// agent (a roll, a restart, an OOM kill) leaves it, context and all, on the
+	// ROOT disk: prod 2026-11-16 held 32 of them on 4 of 7 EU hosts, 5.3 GB,
+	// 172-203 MB each, the oldest from 2026-09-26. Only those names are swept
+	// there; /tmp holds other programs' files.
+	for _, root := range buildWorkRoots() {
+		reapStaleScratch(root, isBuildWorkDir)
+	}
+}
+
+// buildWorkPrefixes are the names buildWorkDir's callers give their work dirs
+// (templates.go: aec-build-*, aec-ctx-*, aec-git-*).
+var buildWorkPrefixes = []string{"aec-build-", "aec-ctx-", "aec-git-"}
+
+// isBuildWorkDir: a directory itself (readdir's type: a symlink is not one)
+// with one of those names.
+func isBuildWorkDir(e os.DirEntry) bool {
+	if !e.IsDir() {
+		return false
+	}
+	for _, p := range buildWorkPrefixes {
+		if strings.HasPrefix(e.Name(), p) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildWorkRoots are the dirs buildWorkDir makes work dirs in: rootlessWorkRoot
+// (rootless) and TMPDIR (rootful), once each.
+func buildWorkRoots() []string {
+	roots := []string{filepath.Clean(rootlessWorkRoot)}
+	if t := filepath.Clean(os.TempDir()); t != roots[0] && t != filepath.Clean(buildScratchDir()) {
+		roots = append(roots, t)
+	}
+	return roots
+}
+
+// reapStaleScratch removes every entry of root that match accepts and that has
+// been idle past buildScratchGrace, detaching any mount a killed build left
+// inside first. Fresh ones may belong to a live build and are left. The removal
+// never follows a symlink (removeAllNoCross), which matters in a 1777 /tmp.
+func reapStaleScratch(root string, match func(os.DirEntry) bool) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return // dir may not exist yet — nothing to reap
 	}
 	freed := 0
 	for _, e := range entries {
+		if !match(e) {
+			continue
+		}
 		p := filepath.Join(root, e.Name())
 		fi, err := os.Stat(p)
 		if err != nil {
@@ -269,7 +318,9 @@ func releaseAllBuildSlots() {
 }
 
 // podmanImagePrune prunes the rootful store and, with rootless builds on,
-// pt-builder's store, each either dangling-only or of every unused image.
+// pt-builder's store, each either dangling-only or of every unused image, and
+// the per-org build caches (reapBuildCaches: idle ones, or every one of a store
+// whose layer cache goes too). Builds use both, so both wait for every slot.
 func podmanImagePrune(rootfulAll, rootlessAll bool) {
 	if !tryAcquireAllBuildSlots() {
 		// A dangling-image prune would delete an in-flight build's newest
@@ -279,13 +330,16 @@ func podmanImagePrune(rootfulAll, rootlessAll bool) {
 		return
 	}
 	defer releaseAllBuildSlots()
+	reapBuildCaches(time.Now(), rootfulAll, rootlessAll)
 	if rootfulAll {
-		reapStaleRootfulBuildContainers()
+		reapStaleBuildContainers("podman")
 	}
 	runPodmanPrune(podmanPruneArgs(rootfulAll, os.Geteuid() == 0), rootfulAll, "")
 	// PT_BUILD_ROOTLESS=1 builds commit to pt-builder's own store (build_rootless.go).
 	if buildRootless() {
 		if l, err := rootlessLauncher(); err == nil {
+			railpackSweep(l)
+			reapStaleBuildContainers("bash", l)
 			runPodmanPrune(rootlessPruneArgs(l, rootlessAll, os.Geteuid() == 0), rootlessAll, "rootless ")
 		}
 	}
@@ -327,13 +381,6 @@ func runPodmanPrune(args []string, aggressive bool, store string) {
 // an early smoke alarm, not a hard stop (the pre-build capacity guard in
 // template-from-docker.sh is the hard stop that fails a specific build cleanly).
 const buildDiskLowWaterPct = 10
-
-// dataDiskFreePct returns free space on the data disk as a percentage, or -1
-// when it cannot be determined (in which case callers must NOT act as if the
-// disk were full — an unreadable statfs is not evidence of pressure).
-func dataDiskFreePct() int64 {
-	return freePctOf(dataRoot)
-}
 
 // layerCacheFreePct measures the filesystem that actually holds podman's image
 // store, which is NOT necessarily the data root.
@@ -452,38 +499,30 @@ func checkBuildDiskHeadroom() {
 // it holds every build slot.
 const staleBuildContainerAge = 2 * buildWallCeiling
 
-// staleBuildContainerArgs lists the rootful store's external (buildah) working
-// containers older than staleBuildContainerAge. podman ps hides them without
-// --external.
-func staleBuildContainerArgs(isRoot bool) []string {
-	args := []string{"podman", "ps", "-a", "--external", "-q", "--filter", "until=" + staleBuildContainerAge.String()}
-	if !isRoot {
-		args = append([]string{"sudo"}, args...)
-	}
-	return args
+// staleBuildContainerArgs lists a store's external (buildah) working containers
+// older than staleBuildContainerAge. podman ps hides them without --external.
+// podman is the argv that runs podman on that store.
+func staleBuildContainerArgs(podman []string) []string {
+	return append(slices.Clone(podman), "ps", "-a", "--external", "-q", "--filter", "until="+staleBuildContainerAge.String())
 }
 
 // staleBuildContainerRmArgs removes them from storage, unmounting each one's
 // own overlay: a killed build leaves its working container mounted, and
 // "podman rm --storage" refuses a mounted one without --force.
-func staleBuildContainerRmArgs(isRoot bool, ids []string) []string {
-	args := append([]string{"podman", "rm", "--storage", "--force"}, ids...)
-	if !isRoot {
-		args = append([]string{"sudo"}, args...)
-	}
-	return args
+func staleBuildContainerRmArgs(podman, ids []string) []string {
+	return append(append(slices.Clone(podman), "rm", "--storage", "--force"), ids...)
 }
 
-// reapStaleRootfulBuildContainers removes the working containers killed or
-// failed rootful builds left behind. Every image under one counts as in use,
+// reapStaleBuildContainers removes the working containers killed or failed
+// builds left behind in a store. Every image under one counts as in use,
 // so "prune -af" alone could not reclaim them. Prod .125 2026-10-31: 482 such
 // containers, 2-8 days old, every one still mounted, held 190 images (60 GB)
 // after the prune. The caller holds every build slot.
-func reapStaleRootfulBuildContainers() int {
+func reapStaleBuildContainers(podman ...string) int {
+	podman = maybeSudo(podman)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	isRoot := os.Geteuid() == 0
-	list := staleBuildContainerArgs(isRoot)
+	list := staleBuildContainerArgs(podman)
 	out, err := exec.CommandContext(ctx, list[0], list[1:]...).Output()
 	if err != nil {
 		log.Printf("[build-gc] listing stale build containers failed (retries next cycle): %v", err)
@@ -493,7 +532,7 @@ func reapStaleRootfulBuildContainers() int {
 	if len(ids) == 0 {
 		return 0
 	}
-	rm := staleBuildContainerRmArgs(isRoot, ids)
+	rm := staleBuildContainerRmArgs(podman, ids)
 	if out, err := exec.CommandContext(ctx, rm[0], rm[1:]...).CombinedOutput(); err != nil {
 		log.Printf("[build-gc] removing %d stale build container(s) failed (retries next cycle): %v — %s", len(ids), err, strings.TrimSpace(string(out)))
 		return 0

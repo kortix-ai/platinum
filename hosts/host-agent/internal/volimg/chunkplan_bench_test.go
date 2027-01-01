@@ -33,9 +33,8 @@ func newBenchImage(mib int, seed uint64, frag bool) *benchImage {
 		binary.LittleEndian.PutUint64(b.img[i:], r.Uint64())
 	}
 	type run struct {
-		file   int // -1: metadata
-		fu, n  int64
-		placed int64
+		file  int // -1: metadata
+		fu, n int64
 	}
 	nunits := int64(len(b.img) / UnitSize)
 	var runs []run

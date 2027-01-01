@@ -24,7 +24,7 @@ export type Tab =
 // Terminal tabs register an imperative handle (keyed by their tmux session) so the
 // mobile key-bar can drive the ACTIVE terminal (send keys, paste an image, focus)
 // without prop-drilling refs through the tab layout.
-export type TermHandle = { send: (s: string) => void; paste: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; copy: () => void; focus: () => void; openText: () => void };
+export type TermHandle = { send: (s: string) => void; paste: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; copy: () => void; focus: () => void; openText: () => void; clear: () => void };
 const termRegistry = new Map<string, TermHandle>();
 export function registerTerm(key: string, h: TermHandle) { termRegistry.set(key, h); }
 export function unregisterTerm(key: string) { termRegistry.delete(key); }
@@ -221,6 +221,16 @@ export async function capturePane(sandboxId: string, session: string, user?: str
     const { ok, exit_code, stdout } = await exec(sandboxId, `${tmux} capture-pane -pJt ${s} -S -5000 2>/dev/null`);
     return ok && exit_code === 0 ? stdout : null;
   } catch { return null; }
+}
+
+// Clear a tmux pane the way Cmd+K clears a desktop terminal: screen AND scrollback.
+// Ctrl+L goes to whatever owns the pane, so a shell redraws its prompt (keeping the
+// line being typed) and a TUI repaints itself. tmux files the cleared screen into
+// history, so the history is dropped AFTER the redraw has landed, not before.
+export async function clearPane(sandboxId: string, session: string, user?: string): Promise<void> {
+  const s = session.replace(/[^A-Za-z0-9_-]/g, '');
+  const tmux = tmuxAs(user);
+  await exec(sandboxId, `${tmux} send-keys -t ${s} C-l 2>/dev/null; sleep 0.2; ${tmux} clear-history -t ${s} 2>/dev/null; true`).catch(() => {});
 }
 
 export async function hasTmuxSession(sandboxId: string, session: string, user?: string): Promise<boolean | null> {

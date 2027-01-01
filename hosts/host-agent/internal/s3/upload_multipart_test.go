@@ -40,6 +40,8 @@ type fakeMultipartS3 struct {
 	createFailures int
 	createStatus   int
 	createStalls   int
+	// partOutageUntil: every part PUT before this answers 500 InternalError.
+	partOutageUntil time.Time
 
 	// headSizeOverride, when >= 0, is the size HEAD reports instead of the real
 	// one — how a test stages object storage holding less than it was sent.
@@ -113,7 +115,15 @@ func (f *fakeMultipartS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if hang {
 			f.hangNext[num]--
 		}
+		outage := time.Now().Before(f.partOutageUntil)
 		f.mu.Unlock()
+		if outage {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, `<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>`)
+			return
+		}
 		if hang {
 			// Stall past the part deadline. A DEADLINE, not a 5xx: minio-go
 			// retries 5xx inside a single PutObjectPart call, so injecting one
@@ -249,10 +259,39 @@ func newTestClient(t *testing.T, f *fakeMultipartS3) (*Client, func()) {
 func shrinkUploadKnobs(t *testing.T) {
 	t.Helper()
 	size, timeout, attempts := uploadPartSize, uploadPartTimeout, uploadPartAttempts
+	base, maxWait := retryBase, retryCap
 	uploadPartSize, uploadPartTimeout = 1<<20, time.Second
+	retryBase, retryCap = time.Millisecond, 4*time.Millisecond
 	t.Cleanup(func() {
 		uploadPartSize, uploadPartTimeout, uploadPartAttempts = size, timeout, attempts
+		retryBase, retryCap = base, maxWait
 	})
+}
+
+// A ~3 s outage answering 500 to every part PUT is ridden out: each part
+// waits it out over ServerRounds rounds of at most ClientAttempts sends
+// instead of failing a multi-GB upload after three quick tries.
+func TestUploadMultipartRidesOutAShortOutage(t *testing.T) {
+	shrinkUploadKnobs(t)
+	retryBase, retryCap = 250*time.Millisecond, 4*time.Second // real waits
+	f := newFakeMultipartS3(t)
+	f.partOutageUntil = time.Now().Add(3 * time.Second)
+	c, done := newTestClient(t, f)
+	defer done()
+	path, want := writeTempFile(t, int(2*uploadPartSize)+11)
+	if _, _, err := c.Upload(context.Background(), path, "k"); err != nil {
+		t.Fatalf("upload failed through a 3 s outage: %v", err)
+	}
+	if !bytes.Equal(f.object(), want) {
+		t.Fatal("upload corrupted bytes")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for num, n := range f.putCount {
+		if n > ServerRounds*ClientAttempts {
+			t.Fatalf("part %d sent %d times, want at most %d", num, n, ServerRounds*ClientAttempts)
+		}
+	}
 }
 
 func writeTempFile(t *testing.T, size int) (string, []byte) {
@@ -310,7 +349,7 @@ func TestUploadMultipartInitiationFailures(t *testing.T) {
 		success                 bool
 	}{
 		{"html-408-recovers", http.StatusRequestTimeout, 1, 2, true},
-		{"html-408-exhausts-budget", http.StatusRequestTimeout, 100, uploadCreateAttempts, false},
+		{"html-408-exhausts-budget", http.StatusRequestTimeout, 100, ServerRounds, false},
 		{"access-denied-is-permanent", http.StatusForbidden, 100, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -339,6 +378,7 @@ func TestUploadMultipartInitiationFailures(t *testing.T) {
 
 func TestUploadMultipartInitiationHonorsCancellation(t *testing.T) {
 	shrinkUploadKnobs(t)
+	retryBase, retryCap = 250*time.Millisecond, 4*time.Second // a wait longer than the caller's deadline
 	f := newFakeMultipartS3(t)
 	f.createStatus, f.createFailures = http.StatusRequestTimeout, 100
 	c, done := newTestClient(t, f)

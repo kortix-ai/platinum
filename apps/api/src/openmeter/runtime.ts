@@ -67,7 +67,7 @@ const PRUNE_IDLE_INTERVAL_MS = 3600_000;
 /** The aggregator's meter slug for a Platinum meter. The version is in the slug
  *  as well as in the event type, so a change in value semantics becomes a new
  *  meter rather than a silent reinterpretation of history under the old one. */
-export const meterSlug = (meter: UsageMeter) => `platinum_${meter}_v${USAGE_CONTRACT_VERSION}`;
+const meterSlug = (meter: UsageMeter) => `platinum_${meter}_v${USAGE_CONTRACT_VERSION}`;
 
 let started = false;
 let samplerStarted = false;
@@ -162,12 +162,12 @@ export function usageExportDiagnostics(now: number = Date.now()) {
   };
 }
 
-export function makeDeps(db: ExporterDeps['db']): ExporterDeps {
+function makeDeps(db: ExporterDeps['db']): ExporterDeps {
   return { db, endpoint: ENDPOINT, token: TOKEN, now: () => Date.now(), fetch,
     dedupWindowMs: DEDUP_WINDOW_MS };
 }
 
-export function makeReconcileDeps(db: ExporterDeps['db']): ReconcileDeps | null {
+function makeReconcileDeps(db: ExporterDeps['db']): ReconcileDeps | null {
   const endpoint = ENDPOINT();
   if (!endpoint) return null;
   return {
@@ -365,9 +365,3 @@ export async function drainUsageExport(timeoutMs = 5_000): Promise<void> {
   if (inFlight) await Promise.race([inFlight, Bun.sleep(timeoutMs)]);
 }
 
-export function __resetRuntimeForTest(): void {
-  started = false; samplerStarted = false; stopping = false; inFlight = null;
-  for (const k of Object.keys(gauges) as Array<keyof typeof gauges>) {
-    (gauges as any)[k] = typeof gauges[k] === 'boolean' ? (k === 'drained') : 0;
-  }
-}

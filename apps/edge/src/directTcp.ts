@@ -16,7 +16,11 @@
 // many each opened (metering). A failed poll keeps the last bindings, so a
 // control-plane outage does not drop players.
 import type { Socket, TCPSocketListener } from 'bun';
+import { unfinished } from './endSocket';
 import { proxyV1Line } from './tcpTunnel';
+
+/** Silence before the first TCP keepalive probe on a direct-TCP client socket. */
+export const DIRECT_TCP_KEEPALIVE_MS = 60_000;
 
 export type DirectBinding = {
   sbx_id: string;
@@ -106,6 +110,7 @@ export function createDirectTcp(deps: DirectTcpDeps) {
     if (c.closed) return;
     c.closed = true; c.client.data.closed = true;
     conns.delete(c);
+    unfinished.delete(c.client);
     try { c.guest?.end(); } catch {}
     try { c.client.end(); } catch {}
     if (why !== 'client closed' && why !== 'guest closed') log(`[edge-direct] :${c.binding.public_port} → ${c.binding.sbx_id}:${c.binding.port} closed (${why})`);
@@ -169,6 +174,13 @@ export function createDirectTcp(deps: DirectTcpDeps) {
         open(client) {
           // Read nothing until the guest leg is up: the kernel buffers the first bytes.
           client.pause();
+          // A client that vanishes without a FIN (a dropped NAT mapping, a pulled
+          // cable, a crashed peer) held its slot of the port's 256 and its IP's 64
+          // for good: nothing ever read from or wrote to it again. TCP keepalive
+          // probes it after DIRECT_TCP_KEEPALIVE_MS of silence and drops it when 10
+          // probes go unanswered. A live but idle peer answers the probes in its
+          // kernel, so an idle SSH or database session is never cut.
+          try { client.setKeepAlive(true, DIRECT_TCP_KEEPALIVE_MS); } catch {}
           client.data = { queue: [], queued: 0, ending: false, closed: false };
           const live = listeners.get(binding.public_port)?.binding ?? binding;
           if (connsOn(live.public_port) >= maxConns || connsOn(live.public_port, client.remoteAddress) >= maxPerIp) {
@@ -177,6 +189,7 @@ export function createDirectTcp(deps: DirectTcpDeps) {
           const c: Conn = { binding: live, client, closed: false };
           client.data.conn = c;
           conns.add(c);
+          unfinished.set(client, () => { c.closed = client.data.closed = true; c.guest?.terminate(); client.terminate(); });
           opened.set(live.sbx_id, (opened.get(live.sbx_id) ?? 0) + 1);
           void connectGuest(c);
         },

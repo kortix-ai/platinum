@@ -50,8 +50,8 @@ export function LogoPlatinum({ size = 16, style }: P) {
 export function LogoTypeScript({ size = 15, style }: P) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" style={style} aria-hidden>
-      <rect x="1.5" y="1.5" width="21" height="21" rx="2.5" fill="currentColor" opacity="0.14" />
-      <rect x="1.5" y="1.5" width="21" height="21" rx="2.5" fill="none" stroke="currentColor" strokeWidth="1.1" opacity="0.4" />
+      <rect x="1.5" y="1.5" width="21" height="21" fill="currentColor" opacity="0.14" />
+      <rect x="1.5" y="1.5" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.1" opacity="0.4" />
       <text x="12" y="16.5" textAnchor="middle" fontSize="9.5" fontWeight="700" fill="currentColor" fontFamily="var(--font-mono), monospace">TS</text>
     </svg>
   );

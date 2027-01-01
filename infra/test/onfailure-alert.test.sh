@@ -89,22 +89,57 @@ run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-vol-sweep
 [ "$(calls)" = 2 ] || fail "both: expected two POSTs, got $(calls)"
 ok 'both destinations are told'
 
+# A caller that is not reporting its own failure names what happened ($2):
+# platinum-edge-watchdog reports a hung edge it restarted (#3249). Quotes and
+# backslashes in it must not break either body.
+run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-edge-watchdog 'edge on "node-7" hung\; restarted it'
+[ "$(calls)" = 2 ] || fail "message: expected two POSTs, got $(calls)"
+python3 - "$CAP/1.body" "$CAP/2.body" <<'PY' || fail "a custom message broke a body or was not used"
+import json, sys
+ev = json.loads(open(sys.argv[1]).read().splitlines()[2])
+assert ev["message"] == "edge on node-7 hung; restarted it", ev
+assert ev["fingerprint"] == ["onfailure-alert", "platinum-edge-watchdog", "testhost"], ev
+hook = json.load(open(sys.argv[2]))
+assert hook["text"].endswith("edge on node-7 hung; restarted it"), hook
+PY
+ok 'a custom message ($2) reaches both destinations as valid JSON'
+
+# Every unit that calls the script with a unit of its own name must load the DSN
+# too: the watchdog is not an -alert unit, so the loop below would miss it.
+grep -Eq '^EnvironmentFile=-?/etc/platinum/host\.env$' "$ROOT/infra/systemd/platinum-edge-watchdog.service" \
+  || fail 'platinum-edge-watchdog.service loads no env file that carries PT_SENTRY_DSN'
+ok 'the edge watchdog can see the DSN'
+
 run_alert --
 [ "$(calls)" = 0 ] || fail 'neither set: nothing to post'
 ok 'neither set is a no-op'
 
-# The incident this fixes: one destination dead must not cost the other, and a
-# failed POST must not fail the alert unit.
-CURL_EXIT=22 run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-cas-gc \
-  || fail 'a failed POST failed the alert unit'
+# The incident this fixes: one destination dead must not cost the other. When
+# every destination refuses, the exit status says so (1), so a caller that
+# repeats alerts does not count a lost one as sent.
+rc=0; CURL_EXIT=22 run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-cas-gc 2>/dev/null || rc=$?
 [ "$(calls)" = 2 ] || fail 'a failed first POST skipped the second'
-ok 'failed POSTs neither fail the unit nor skip a destination'
+[ "$rc" = 1 ] || fail "every destination refused, yet the exit status was $rc"
+ok 'a failed POST does not skip a destination; all refused exits 1'
+
+# One destination accepting is a delivered alert: the stand-in curl fails only
+# for the webhook URL.
+cat > "$TMP/bin/curl-half" <<'SH'
+#!/bin/bash
+for a in "$@"; do case "$a" in https://hooks.example/*) exit 22 ;; esac; done
+cat >/dev/null; exit 0
+SH
+chmod +x "$TMP/bin/curl-half"; cp "$TMP/bin/curl" "$TMP/bin/curl-full"; cp "$TMP/bin/curl-half" "$TMP/bin/curl"
+run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-cas-gc || fail 'one destination accepted, yet the exit status was not 0'
+cp "$TMP/bin/curl-full" "$TMP/bin/curl"
+ok 'one destination accepting exits 0'
 
 # Each unit that calls the script must load a file the DSN is written to, or the
-# fix above reaches only some of them. /etc/platinum.env on a CP, host.env on a host.
+# fix above reaches only some of them. /etc/platinum.env on a CP, host.env on a host,
+# fdb-box.env on a FoundationDB box (infra/fdb/install-fdb-box.sh copies the DSN into it).
 for unit in "$ROOT"/infra/systemd/*-alert.service; do
   grep -Fq 'infra/scripts/onfailure-alert.sh' "$unit" || continue
-  grep -Eq '^EnvironmentFile=-?/etc/platinum(\.env|/host\.env)$' "$unit" \
+  grep -Eq '^EnvironmentFile=-?/etc/platinum(\.env|/host\.env|/fdb-box\.env)$' "$unit" \
     || fail "$(basename "$unit") loads no env file that carries PT_SENTRY_DSN"
 done
 ok 'every failure-alert unit can see the DSN'

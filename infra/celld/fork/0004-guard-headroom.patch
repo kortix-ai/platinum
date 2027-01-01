@@ -1,0 +1,151 @@
+From 7ba6d645906521ab31877003f344a101caf579b8 Mon Sep 17 00:00:00 2001
+From: kubet <41026612+kubet@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 18:17:31 +0000
+Subject: [PATCH] celld: the memory guard samples every 10 ms and keeps more
+ headroom (85% line, 15% floor)
+
+On a real 4 GiB cell (Platinum Dev, pt.3), about one guard-handled attack in
+four still got the node killed: a fill grows a process by 2-5 GB/s, and the
+guard's lines sat only a few hundred MiB from the kernel's OOM kill. At 25 ms
+per sample the attacker gained 50-125 MiB between looks. The run where all
+four were caught shows the guard working on that cell:
+  rab           terminated, the node holds 3550 MiB (line 3524)
+  rabmany       terminated, the machine has 380 MiB available (floor 391)
+  wasm/wasmmany terminated at 3525 / 3528 MiB
+The node stayed up, and a 600 MiB legitimate job passed after them.
+
+- Sample every 10 ms (reading /proc twice costs ~0.25% of one core).
+- Default process line 85% of memory (was 90%).
+- Default machine floor 15% available (was 10%).
+
+Build box, same attacks: overshoot past the line 3-11 MiB (was up to 31),
+8 of 8 handled, 0 process deaths.
+---
+ README.md                    |  4 ++--
+ crates/celld/main/cli.rs     |  4 ++--
+ crates/celld/memory_guard.rs | 28 +++++++++++++++++-----------
+ 3 files changed, 21 insertions(+), 15 deletions(-)
+
+diff --git a/README.md b/README.md
+index 4fe9e7a..f433ca8 100644
+--- a/README.md
++++ b/README.md
+@@ -381,9 +381,9 @@ missing its lease.
+ 
+ Resizable ArrayBuffers and WebAssembly memory do not go through that
+ allocator, so a memory guard backs it up. When the process holds more than
+-`CELLD_MEMORY_LIMIT_MB` (resident plus swapped; default 90% of the node's
++`CELLD_MEMORY_LIMIT_MB` (resident plus swapped; default 85% of the node's
+ memory, 0 disables the guard), or while it holds at least half that and the
+-machine has less than `CELLD_MEMORY_FLOOR_MB` available (default 10% of its
++machine has less than `CELLD_MEMORY_FLOOR_MB` available (default 15% of its
+ memory, 0 disables this line), running JavaScript is terminated with "Worker
+ exceeded its memory limit" after a garbage collection fails to bring the
+ process back under the line. If memory stays over the line for 10 seconds
+diff --git a/crates/celld/main/cli.rs b/crates/celld/main/cli.rs
+index 045c820..e40cf80 100644
+--- a/crates/celld/main/cli.rs
++++ b/crates/celld/main/cli.rs
+@@ -366,8 +366,8 @@ TUNING:
+   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
+   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
+   CELLD_ARRAY_BUFFER_LIMIT_MB     ArrayBuffer memory, whole process (default: half of memory)
+-  CELLD_MEMORY_LIMIT_MB           Process memory past which running JS is terminated (default: 90%; 0 disables)
+-  CELLD_MEMORY_FLOOR_MB           Machine memory available below which it is too (default: 10%; 0 disables)
++  CELLD_MEMORY_LIMIT_MB           Process memory past which running JS is terminated (default: 85%; 0 disables)
++  CELLD_MEMORY_FLOOR_MB           Machine memory available below which it is too (default: 15%; 0 disables)
+   CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
+   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
+   CELLD_TOKIO_THREADS             Tokio runtime worker threads
+diff --git a/crates/celld/memory_guard.rs b/crates/celld/memory_guard.rs
+index 8255205..3fd0904 100644
+--- a/crates/celld/memory_guard.rs
++++ b/crates/celld/memory_guard.rs
+@@ -11,7 +11,7 @@
+ //! many small ones.
+ //!
+ //! This guard is the backstop for those and for anything else. A thread reads
+-//! the process's resident plus swapped memory every 25 ms. Above the line it
++//! the process's resident plus swapped memory every 10 ms. Above the line it
+ //! asks every isolate for an interrupt, again every 50 ms while the process
+ //! stays over: V8 keeps interrupt flags in per-thread state, and an isolate
+ //! that moves between threads under its `Locker` can lose a flag set while
+@@ -32,10 +32,10 @@
+ //! fresh node, as it would after a crash, but without the kernel's kill.
+ //!
+ //! Two lines, either one trips the guard:
+-//! - the process holds `CELLD_MEMORY_LIMIT_MB` (default 90% of the memory the
++//! - the process holds `CELLD_MEMORY_LIMIT_MB` (default 85% of the memory the
+ //!   node may use: above the shedding ceiling `CELLD_MAX_RSS_MB`, 80%; 0
+ //!   disables the whole guard);
+-//! - the machine has less than `CELLD_MEMORY_FLOOR_MB` available (default 10%
++//! - the machine has less than `CELLD_MEMORY_FLOOR_MB` available (default 15%
+ //!   of it, at least 64 MiB; 0 disables this line): MemAvailable, or the
+ //!   cgroup limit minus its working set, and only while celld holds at least
+ //!   half its own line. The process line alone is blind to everything else
+@@ -49,7 +49,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, Once, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+-const SAMPLE_INTERVAL: Duration = Duration::from_millis(25);
++/// 10 ms: a fill grows a process by 2-5 GB/s, and a real guest has a few
++/// hundred MiB between the guard's lines and the kernel's OOM kill. At 25 ms
++/// one Dev attack in four still won that race. Reading /proc twice per sample
++/// costs about 0.25% of one core.
++const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
+ 
+ /// `v8::isolate::InterruptCallback`, which the crate does not re-export.
+ pub type InterruptCallback = unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, *mut c_void);
+@@ -365,11 +369,11 @@ fn floor_from_environment() -> Option<u64> {
+     }
+ }
+ 
+-/// 10% of the node's memory, never under 64 MiB.
++/// 15% of the node's memory, never under 64 MiB.
+ fn default_floor(total_memory_bytes: Option<u64>) -> Option<u64> {
+     total_memory_bytes
+         .filter(|bytes| *bytes > 0)
+-        .map(|bytes| (bytes / 10).max(64 * 1024 * 1024))
++        .map(|bytes| (bytes / 100 * 15).max(64 * 1024 * 1024))
+ }
+ 
+ /// What the machine has left: the cgroup limit less its working set when the
+@@ -400,10 +404,12 @@ fn parse_meminfo_available(meminfo: &str) -> Option<u64> {
+         .map(|kb| kb.saturating_mul(1024))
+ }
+ 
++/// 85% of the node's memory. 90% left too little room on a real guest (see
++/// `SAMPLE_INTERVAL`).
+ fn default_line(total_memory_bytes: Option<u64>) -> Option<u64> {
+     total_memory_bytes
+         .filter(|bytes| *bytes > 0)
+-        .map(|bytes| bytes / 10 * 9)
++        .map(|bytes| bytes / 100 * 85)
+ }
+ 
+ /// Resident plus swapped memory of this process. Swapped pages count: in a
+@@ -447,8 +453,8 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_default_line_is_ninety_percent_of_the_node() {
+-        assert_eq!(default_line(Some(2 * 1024 * 1024 * 1024)), Some(1932735276));
++    fn the_default_line_is_eighty_five_percent_of_the_node() {
++        assert_eq!(default_line(Some(2 * 1024 * 1024 * 1024)), Some(2147483648 / 100 * 85));
+         assert_eq!(default_line(None), None, "unknown memory size: no guard");
+         assert_eq!(default_line(Some(0)), None);
+     }
+@@ -511,8 +517,8 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_default_floor_is_ten_percent_and_at_least_64_mib() {
+-        assert_eq!(default_floor(Some(4096 * 1024 * 1024)), Some(4096 * 1024 * 1024 / 10));
++    fn the_default_floor_is_fifteen_percent_and_at_least_64_mib() {
++        assert_eq!(default_floor(Some(4096 * 1024 * 1024)), Some(4096 * 1024 * 1024 / 100 * 15));
+         assert_eq!(default_floor(Some(256 * 1024 * 1024)), Some(64 * 1024 * 1024));
+         assert_eq!(default_floor(None), None);
+     }
+-- 
+2.47.3
+

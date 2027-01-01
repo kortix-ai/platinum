@@ -161,9 +161,18 @@ func TestClosedMountEndingInEmptyEpochReportsUnmounted(t *testing.T) {
 		t.Fatal(err)
 	}
 	e2 := takeEpoch(t, m)
-	clear(e2.bm.summary)
-	clear(e2.bm.written)
-	clear(e2.bm.zeros)
+	for u := int64(0); u < e2.bm.nUnits; u++ {
+		if w, z := e2.bm.words(u); w != nil {
+			*w, *z = 0, 0
+		}
+	}
+	for i := range e2.bm.top {
+		if d := e2.bm.top[i].Load(); d != nil {
+			for j := range d.touched {
+				d.touched[j].Store(0)
+			}
+		}
+	}
 	e2.bm.setUnits.Store(0)
 	m.closed.Store(true)
 	m.st.Closed = true

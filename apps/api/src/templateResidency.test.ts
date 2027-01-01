@@ -87,20 +87,25 @@ const realCpRegion = await import('./cpRegion');
 mock.module('./cpRegion', () => ({ ...realCpRegion, PT_REGION: 'us-east', isHomeRegion: () => false }));
 
 // Static imports would bind real dependencies before these transport fixtures.
-const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS, STALLED_COPY_MS, copyConcurrency, DEFAULT_COPY_CONCURRENCY, releaseResidencyCopies, onResidencyArrival } = await import('./templateResidency');
+const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS, STALLED_COPY_MS, copyConcurrency, DEFAULT_COPY_CONCURRENCY, releaseResidencyCopies, onResidencyArrival, CLAIM_REFRESH_MAX_AGE_MS } = await import('./templateResidency');
 
 /** In-memory object store with the surface replicateTemplate uses. */
 function memStore(initial: Record<string, string> = {}) {
   const objects = new Map<string, Uint8Array>(Object.entries(initial).map(([k, v]) => [k, new TextEncoder().encode(v)]));
   const writes: string[] = [];
+  const touches: string[] = [];
+  // Last-Modified per key; absent = just now (a young object).
+  const mtimes = new Map<string, number>();
   let failOn: string | null = null;
   let failTimes = 0;
   return {
-    objects, writes,
+    objects, writes, touches, mtimes,
     failNextWriteOf(key: string, times = 1) { failOn = key; failTimes = times; },
+    async touch(key: string) { if (!objects.has(key)) throw new Error(`NoSuchKey: ${key}`); mtimes.set(key, Date.now()); touches.push(key); },
     file(key: string) {
       return {
         exists: async () => objects.has(key),
+        stat: async () => { if (!objects.has(key)) throw new Error(`NoSuchKey: ${key}`); return { lastModified: new Date(mtimes.get(key) ?? Date.now()) }; },
         arrayBuffer: async () => { const b = objects.get(key); if (!b) throw new Error(`NoSuchKey: ${key}`); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer; },
         text: async () => { const b = objects.get(key); if (!b) throw new Error(`NoSuchKey: ${key}`); return new TextDecoder().decode(b); },
       };
@@ -108,7 +113,7 @@ function memStore(initial: Record<string, string> = {}) {
     async write(key: string, data: ArrayBuffer | Uint8Array | string) {
       if (failOn === key && failTimes > 0) { if (--failTimes === 0) failOn = null; throw new Error(`injected write failure at ${key}`); }
       const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data instanceof Uint8Array ? data : new Uint8Array(data);
-      objects.set(key, bytes); writes.push(key); return bytes.byteLength;
+      objects.set(key, bytes); mtimes.delete(key); writes.push(key); return bytes.byteLength;
     },
     async list({ prefix }: { prefix: string }) {
       return { contents: [...objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key, size: objects.get(key)!.byteLength })), isTruncated: false };
@@ -243,6 +248,37 @@ describe('the copy', () => {
     expect(target.objects.has('prod/chunks/un/unrelated')).toBe(false);  // only what the manifest references
     expect(table.get('tpl_1:us-east')!.state).toBe('ready');
     expect(await residencyFor(TPL, 'us-east')).toEqual({ resident: true, bucket: 'platinum-prod-us' });
+  });
+
+  test('a held chunk older than a day is claimed in place, not skipped as it is; a younger one is skipped', async () => {
+    // The target's sweep may already have judged an old chunk unreferenced, and
+    // re-checks only its LastModified before moving it (casGC.ts).
+    const source = memStore(sourceObjects);
+    const target = memStore({ 'prod/chunks/c1/c1': 'AAAA', 'prod/chunks/c2/c2': 'BBBB' });
+    target.mtimes.set('prod/chunks/c1/c1', Date.now() - CLAIM_REFRESH_MAX_AGE_MS - 60_000);
+    target.mtimes.set('prod/chunks/c2/c2', Date.now() - CLAIM_REFRESH_MAX_AGE_MS + 60_000);
+    const r = await replicateTemplate(TPL, 'us-east', { source, target });
+    if (r.status !== 'copied') throw new Error(`unexpected copy result: ${r.status}`);
+    expect(target.touches).toEqual(['prod/chunks/c1/c1']);
+    expect(r.chunksSkipped).toBe(2); expect(r.chunksCopied).toBe(1);
+    expect(target.writes).not.toContain('prod/chunks/c1/c1');
+  });
+
+  test('a held chunk whose age cannot be read, or that cannot be claimed, is copied again', async () => {
+    const source = memStore(sourceObjects);
+    const target = memStore({ 'prod/chunks/c1/c1': 'AAAA', 'prod/chunks/c2/c2': 'BBBB' });
+    target.mtimes.set('prod/chunks/c2/c2', 0);                          // old: must be claimed
+    const flaky = {
+      ...target,
+      touch: async () => { throw new Error('CopyObject HTTP 503'); },  // c2's claim fails
+      file: (k: string) => k === 'prod/chunks/c1/c1'
+        ? { ...target.file(k), stat: async (): Promise<{ lastModified: Date }> => { throw new Error('HEAD 500'); } }  // c1's age is unknown
+        : target.file(k),
+    };
+    const r = await replicateTemplate(TPL, 'us-east', { source, target: flaky });
+    if (r.status !== 'copied') throw new Error(`unexpected copy result: ${r.status}`);
+    expect(r.chunksCopied).toBe(3); expect(r.chunksSkipped).toBe(0);
+    expect(target.writes).toEqual(expect.arrayContaining(['prod/chunks/c1/c1', 'prod/chunks/c2/c2']));
   });
 
   test('a failure is recorded with its reason, the manifest is NOT written, and a re-run resumes', async () => {

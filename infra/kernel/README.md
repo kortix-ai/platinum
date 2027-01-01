@@ -40,7 +40,7 @@ clone of a template with prod's CH arguments.
 | host | template, shape | Ubuntu p50 | this kernel p50 |
 |---|---|---|---|
 | prod EPYC 8434P | platform default, 2 GB / 2 vCPU | 540 ms | 479 ms |
-| prod EPYC 8434P | VULCAN runner, 16 GB / 4 vCPU | 653 ms | 597 ms |
+| prod EPYC 8434P | CI runner, 16 GB / 4 vCPU | 653 ms | 597 ms |
 | prod EPYC 8434P | same, 5 concurrent boots | 664 ms | 606 ms |
 | dev Xeon E5-2640 v3 | platform default, 2 GB / 2 vCPU | 993 ms | 835 ms |
 

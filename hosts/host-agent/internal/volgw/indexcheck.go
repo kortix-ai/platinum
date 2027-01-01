@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -12,18 +15,30 @@ import (
 // Index checks. A drive merge trusts each side commit's index for what the
 // mount changed, and the head's index for what the next sync sends: a path
 // missing from either is a file the merge drops or a sync deletes. One drive
-// merge in IndexCheckEvery (chosen by its new commit id) compares each side
-// index and the merged index with a full walk of its image.
+// merge in IndexCheckEvery (chosen by its new commit id) has an index
+// compared with a full walk of its image.
 //
-// The check samples and, by default, only reports: a difference is logged
-// ("index_diverged") and counted in the merge's stats (index_diverged), and
-// the merge publishes exactly as it would have unchecked. A walk that cannot
-// run is logged and skipped. It is not a gate because it cannot be one: the
-// CP mints a new commit id for every dispatch, so the retry of a refused
-// merge is sampled afresh and most likely publishes anyway, and the cost of
-// a refusal would be a parked drive, not a saved path. IndexCheckEnforce
-// (PT_VOL_INDEX_CHECK_ENFORCE=1) restores the refusal (index_diverged, the
-// job blamed) for a host where the signal should park the job.
+// A full walk costs what the whole volume holds, not what the merge
+// changed: on a 70k-file head it took about a minute per image, and a
+// checked batch walked every side and the result while it held the volume.
+// One merge in 32 ran for minutes to an hour, past the control plane's
+// deadline, and every side commit of the volume waited behind it.
+//
+// By default the check only reports, so it runs as an audit of what the
+// merge published, after the merge and outside the volume's lock: the
+// merged commit and one of its side commits, each loaded from the store and
+// walked. One audit runs at a time on a gateway and a volume is audited at
+// most once per indexAuditEvery; a sample that finds one running, or its
+// volume audited lately, is dropped. A difference is logged
+// ("index_diverged"); an audit that cannot run is logged and skipped.
+// IndexCheckEnforce (PT_VOL_INDEX_CHECK_ENFORCE=1) makes it a gate: the
+// sampled merge walks each side and its result before it publishes, and
+// refuses a difference (index_diverged, the job blamed).
+//
+// It is not a gate by default because it cannot be one: the CP mints a new
+// commit id for every dispatch, so the retry of a refused merge is sampled
+// afresh and most likely publishes anyway, and the cost of a refusal would
+// be a parked drive, not a saved path.
 //
 // An index whose own base already differed from its image inherited the
 // difference from a commit made before the delta was exact. Failing every
@@ -34,6 +49,98 @@ const (
 	defaultIndexCheckEvery      = 32
 	defaultIndexCheckMaxEntries = 200_000
 )
+
+// indexAuditEvery is how often one volume's merges may be audited, and
+// indexAuditTimeout how long one audit may run. Vars for the tests.
+var (
+	indexAuditEvery   = 10 * time.Minute
+	indexAuditTimeout = 15 * time.Minute
+)
+
+// indexAudits runs a gateway's background index audits: one at a time.
+type indexAudits struct {
+	busy atomic.Bool
+	last sync.Map // volumeID -> time.Time the volume's last audit started
+	wg   sync.WaitGroup
+}
+
+// auditMerge starts the audit of a merge that published out, unless one is
+// running or the volume was audited within indexAuditEvery. It checks the
+// merged commit and the last applied drive job's side commit.
+func (g *Gateway) auditMerge(r MergeReq, subs []string, applied []bool, out *MergeComplete) {
+	if out == nil || out.Unchanged || out.IndexSha == "" {
+		return
+	}
+	now := time.Now()
+	if t, ok := g.audits.last.Load(r.VolumeID); ok && now.Sub(t.(time.Time)) < indexAuditEvery {
+		return
+	}
+	if !g.audits.busy.CompareAndSwap(false, true) {
+		return
+	}
+	g.audits.last.Store(r.VolumeID, now)
+	merged := volimg.CommitRef{CommitID: out.CommitID, ImageSha: out.ImageSha, IndexSha: out.IndexSha, SizeBytes: out.SizeBytes}
+	var job *MergeJob
+	for i := len(r.Jobs) - 1; i >= 0; i-- {
+		if applied[i] && r.Jobs[i].KeepBoth && subs[i] == "" {
+			job = &r.Jobs[i]
+			break
+		}
+	}
+	org, vol, head := r.OrgID, r.VolumeID, r.Head
+	g.audits.wg.Add(1)
+	go func() {
+		defer g.audits.wg.Done()
+		defer g.audits.busy.Store(false)
+		ctx, cancel := context.WithTimeout(volimg.WithVolume(context.Background(), vol), indexAuditTimeout)
+		defer cancel()
+		start := time.Now()
+		var err error
+		defer func() {
+			if err != nil {
+				logPanic("index audit "+vol, err)
+				g.cfg.Logf("[volgw] %s index audit of merge %s skipped: %v", vol, merged.CommitID, err)
+			}
+		}()
+		defer volimg.Catch(&err)
+		if job != nil {
+			g.auditCommit(ctx, org, vol, "job "+job.JobID+" side "+job.Side.CommitID, job.Side, job.Base)
+		}
+		g.auditCommit(ctx, org, vol, "merge "+merged.CommitID, merged, head)
+		g.cfg.Logf("[perf] volgw %s index audit of merge %s: %dms", vol, merged.CommitID, time.Since(start).Milliseconds())
+	}()
+}
+
+// auditCommit compares the index of the commit at ref with its image, and
+// logs a difference, as inherited when base's index already differed.
+func (g *Gateway) auditCommit(ctx context.Context, org, vol, what string, ref, base volimg.CommitRef) {
+	m, err := volimg.LoadImage(ctx, g.cfg.Store, org, vol, ref)
+	if err == nil {
+		var idx *volimg.Index
+		if idx, err = volimg.LoadIndex(ctx, g.cfg.Store, org, vol, ref); err == nil {
+			err = g.diffImage(ctx, org, m, idx)
+		}
+	}
+	switch {
+	case err == nil:
+		return
+	case !errors.Is(err, volimg.ErrIndexDiverged):
+		g.cfg.Logf("[volgw] %s index audit of %s skipped: %v", vol, what, err)
+		return
+	}
+	inh, ierr := g.inherited(ctx, org, vol, base)
+	switch {
+	case ierr != nil:
+		g.cfg.Logf("[volgw] %s index_diverged (inherited check skipped: %v): %s: %v", vol, ierr, what, err)
+	case inh:
+		g.cfg.Logf("[volgw] %s index_diverged inherited: %s on %s: %v", vol, what, base.CommitID, err)
+	default:
+		g.cfg.Logf("[volgw] %s index_diverged: %s: %v", vol, what, err)
+	}
+}
+
+// WaitAudits waits for the gateway's running index audit (tests).
+func (g *Gateway) WaitAudits() { g.audits.wg.Wait() }
 
 // indexed is what an index holds of a full walk: vold never indexes the
 // guest agent's temporary files.

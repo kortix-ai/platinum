@@ -1264,13 +1264,6 @@ func persistGrantKeyring(path string, contents []byte) error {
 	return nil
 }
 
-func readOptionalTokenFile(path string) (string, error) {
-	if path == "" {
-		return "", nil
-	}
-	return readTokenFile(path)
-}
-
 func readGrantKeyringFile(path string) (string, error) {
 	if err := validateSecretFile(path, 64<<10, true); err != nil {
 		return "", fmt.Errorf("read cache grant public keyring: %w", err)

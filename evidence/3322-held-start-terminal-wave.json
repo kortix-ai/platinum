@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "held-start-terminal-wave",
+  "pr": 3322,
+  "commit": "8fae249e78740ec8aae880ca0b12964026cde584",
+  "claim": "Held optional-mount resident START publishes after its durable claim: database and pre-enqueue round trips 3 to 2; all other default scenario counts hold.",
+  "metrics": [
+    {
+      "name": "start_mounts_db_rt",
+      "unit": "round trips",
+      "before": 3,
+      "after": 2,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "Official default RT baseaf3c26e6fdd1db2908a0408848000ee1fadc75b2 run20261113T152021-af3c26e6fdd1-17756; candidate8fae249e78740ec8aae880ca0b12964026cde584 run20261113T153658-8fae249e7874-16378. Mounted START/pre-enqueue3->2; other13 default scenarios and pre-enqueue unchanged. Base is ordinary START dependency PR3321, which includes current main."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxStartHeldTerminal.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0 bun test src/sandboxStartHeldTerminal.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Fresh identical frozen test on dependency af3c26e6 printed7pass2fail: publication Expected length1/Received0; detach race Expected length0/Received1. Candidate9pass0fail48assertions; generation/required/device/attach/fingerprint/host/env races held."
+    },
+    {
+      "id": "verify/giga/checks_held_start.py::volume.deep.speculative_held_start_cycles",
+      "kind": "giga",
+      "command": "bench giga-request volume.deep.speculative_held_start_cycles 8fae249e78740ec8aae880ca0b12964026cde584; bench giga-status volume.deep.speculative_held_start_cycles 8fae249e7874",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "resident START opening, publication, retry, held atomic policy, mount pins and route suites",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && bunx tsc --noEmit; PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0 bun test src/hostCommandPolicy.atomic-held-tail.int.test.ts src/sandboxStartTerminalPublish.int.test.ts src/vol/startMountPins.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "exact-rt-archive-source-guards",
+      "kind": "unit",
+      "command": "git archive HEAD apps/api apps/edge packages hosts infra .github/workflows/tests.yml tests; frozen Bun1.4.2 install; unchanged /workspace/bench/bridge/guards.sh",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Exact archive batch172guards/typecheckOK reproduces only five baseline failures. Ownership guard also passes4tests11assertions individually. Official candidate still flags ownership additionally; this replay does not override the gate."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "8fae249e78740ec8aae880ca0b12964026cde584",
+      "result": "pass",
+      "detail": "Fresh full-default RT mountedSTART/pre-enqueue3->2, all other counts held; host/guest identical to ordinary START dependency. Typecheck and203touchedtests pass isolated16files. IMPORTANT: official candidate reports extra ownership.lint failure (6 vs base5). Exact archive/P3/frozen1.4.2 replay reproduces only base5 and typecheckOK; no source guard changed or bypassed.",
+      "source": "bench log20261113T153658-8fae249e7874-16378; bench log20261113T152021-af3c26e6fdd1-17756"
+    },
+    {
+      "kind": "giga",
+      "commit": "8fae249e78740ec8aae880ca0b12964026cde584",
+      "result": "pass",
+      "detail": "Development optional-mount two-cycle public contract PASS46.7s run20261113T155034-08787c. Dev runs main; proves the committed test/public contract, not candidate-deployed effect.",
+      "source": "bench giga-status volume.deep.speculative_held_start_cycles 8fae249e7874"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed live latency and release gate",
+      "why": "Development runs main. Official deterministic RT measures candidate dependency count; cloud-ships and release lane own candidate deployment and merge."
+    },
+    {
+      "what": "All-source-guard clean baseline",
+      "why": "Official extra ownership.lint failure vs dependency remains authoritative; local unchanged exact-archive guard batch gives baseline five. Recount must establish parity; no bypass requested."
+    }
+  ],
+  "rollback": "Revert this PR squash commit while retaining ordinary resident START PR3321. No schema or configuration changes.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3321",
+    "apps/api/src/sandboxStartHeldTerminal.int.test.ts",
+    "verify/giga/checks_held_start.py"
+  ]
+}

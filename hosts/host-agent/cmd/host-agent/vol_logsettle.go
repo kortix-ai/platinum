@@ -276,7 +276,7 @@ var volLogSettleSpread = time.Minute
 func volLogSettleStartup(mounts []vold.MountInfo) {
 	now := time.Now()
 	for _, m := range mounts {
-		if m.Closed || m.SubPath != "" || vold.IsReplicaOwner(m.SandboxID) {
+		if m.Closed || m.SubPath != "" {
 			continue
 		}
 		st, err := os.Stat(volLogCursorPath(m.MountID))

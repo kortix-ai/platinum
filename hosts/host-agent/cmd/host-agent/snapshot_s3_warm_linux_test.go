@@ -251,19 +251,25 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 		t.Skipf("page cache not evictable here (resident=%.0f%%) — needs a disk-backed TMPDIR, not tmpfs", before*100)
 	}
 
-	if err := downloadVMDirFromS3(context.Background(), sandboxID, jailDir, refs); err != nil {
-		t.Fatalf("downloadVMDirFromS3: %v", err)
-	}
-	if n := unexpected.Load(); n > 0 {
-		t.Fatalf("%d unexpected request(s) reached S3: the fetch re-materialized instead of "+
-			"taking the already-materialized fast return, so page-cache residency here would "+
-			"prove nothing about the path that leaves the image cold", n)
-	}
-	if descriptorGets.Load() != 0 || sidecarGets.Load() != 0 {
-		t.Fatalf("local immutable restore contacted S3 (descriptor=%d sidecar=%d)", descriptorGets.Load(), sidecarGets.Load())
-	}
+	// The fetch and its strict checks run on every try (warmUntilResident): it
+	// must take the local fast return and never contact S3. Only the residency
+	// read is retried, because page reclaim on a busy CI runner can evict the
+	// freshly warmed 8 MiB before mincore looks (the same family as #3374).
+	got := warmUntilResident(t, memPath, func() {
+		if err := downloadVMDirFromS3(context.Background(), sandboxID, jailDir, refs); err != nil {
+			t.Fatalf("downloadVMDirFromS3: %v", err)
+		}
+		if n := unexpected.Load(); n > 0 {
+			t.Fatalf("%d unexpected request(s) reached S3: the fetch re-materialized instead of "+
+				"taking the already-materialized fast return, so page-cache residency here would "+
+				"prove nothing about the path that leaves the image cold", n)
+		}
+		if descriptorGets.Load() != 0 || sidecarGets.Load() != 0 {
+			t.Fatalf("local immutable restore contacted S3 (descriptor=%d sidecar=%d)", descriptorGets.Load(), sidecarGets.Load())
+		}
+	}, [2]int64{0, size})
 
-	if after := residentFraction(t, memPath); after < 0.95 {
+	if after := got[0]; after < 0.95 {
 		t.Fatalf("guest RAM image only %.0f%% page-cache resident after the S3 resume fetch; "+
 			"CH restores it with memory_restore_mode=ondemand, so each UFFD fault becomes a disk read "+
 			"while the vCPUs run", after*100)

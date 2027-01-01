@@ -144,8 +144,33 @@ func captureErr(err error, where string, kv map[string]string) {
 	if err == nil {
 		return
 	}
-	// Sorted so the same event always prints its tags in the same order —
-	// greppable across hosts, and diffable between two occurrences.
+	log.Printf("[host-agent] ALERT where=%s err=%v%s", where, err, tagText(kv))
+	if !obsEnabled {
+		return
+	}
+	hub := sentry.CurrentHub().Clone()
+	hub.ConfigureScope(func(scope *sentry.Scope) {
+		scope.SetTag("where", where)
+		for k, v := range kv {
+			scope.SetTag(k, v)
+		}
+	})
+	hub.CaptureException(err)
+}
+
+// logWarn is captureErr's line without the report: a condition worth a
+// line in the journal (and a metric elsewhere), not an operator's page.
+func logWarn(err error, where string, kv map[string]string) {
+	if err == nil {
+		return
+	}
+	log.Printf("[host-agent] WARN where=%s err=%v%s", where, err, tagText(kv))
+}
+
+// tagText is kv as " k=v" pairs, sorted so the same event always prints its
+// tags in the same order: greppable across hosts, and diffable between two
+// occurrences.
+func tagText(kv map[string]string) string {
 	keys := make([]string, 0, len(kv))
 	for k := range kv {
 		keys = append(keys, k)
@@ -158,18 +183,7 @@ func captureErr(err error, where string, kv map[string]string) {
 		tags.WriteString("=")
 		tags.WriteString(kv[k])
 	}
-	log.Printf("[host-agent] ALERT where=%s err=%v%s", where, err, tags.String())
-	if !obsEnabled {
-		return
-	}
-	hub := sentry.CurrentHub().Clone()
-	hub.ConfigureScope(func(scope *sentry.Scope) {
-		scope.SetTag("where", where)
-		for k, v := range kv {
-			scope.SetTag(k, v)
-		}
-	})
-	hub.CaptureException(err)
+	return tags.String()
 }
 
 // guard is a deferred panic reporter. Use it as the FIRST statement of every

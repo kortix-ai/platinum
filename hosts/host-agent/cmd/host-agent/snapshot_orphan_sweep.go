@@ -189,7 +189,12 @@ func snapshotOrphanSweep() {
 			continue // CP echoed an id we didn't ask about — ignore
 		}
 		dir := filepath.Join(base, id)
-		if err := os.RemoveAll(dir); err != nil {
+		// Every snapshot in it goes, warm/ and any capture still running with it
+		// (snapshot_warm.go).
+		warmDone := quiesceWarm(dir)
+		err := os.RemoveAll(dir)
+		warmDone()
+		if err != nil {
 			log.Printf("[snapshot-orphan-sweep] %s: remove failed: %v", id, err)
 			continue
 		}

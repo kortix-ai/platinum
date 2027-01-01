@@ -79,3 +79,79 @@ dbTest('the boot of an async volume, or of a first generation, carries no replay
   expect(vm.policy.durability).toBe('peer');
   expect(vm.replay).toBeUndefined();
 });
+
+dbTest('a mount read reports the level the mount was opened with: peer on an exclusive mount, commit with a reason on an ordinary one', async () => {
+  const { mountsWithNames, volumeDurabilityEffective } = await import('./mounts');
+  const { volumeMounts, volumes } = await import('../db/schema');
+  const { db } = await import('../db/client');
+  const { eq } = await import('drizzle-orm');
+  const ex = await exclusiveMount('fsync', 5);
+  // Before its boot the mount was sent nothing: it would get peer at its start.
+  expect((await mountsWithNames(eq(volumeMounts.id, ex.mountId))).map((m) => [m.durability, m.durability_fallback_reason])).toEqual([['commit', 'restart_pending']]);
+  expect((await bootPayload(ex.sandboxId, ex.mountId)).policy.durability).toBe('peer');
+  const [m] = await mountsWithNames(eq(volumeMounts.id, ex.mountId));
+  expect([m!.durability, m!.durability_fallback_reason]).toEqual(['peer', null]);
+  const [exVol] = await db.select().from(volumes).where(eq(volumes.id, m!.volume_id));
+  expect(await volumeDurabilityEffective(exVol!)).toEqual({ durability_effective: 'fsync', durability_fallback_reason: null });
+
+  // An ordinary writable mount of an fsync volume: one of possibly many writers.
+  const shared = await exclusiveMount('fsync', 5);
+  await pg`UPDATE volume_mounts SET exclusive = false, mount_path = '/data' WHERE id = ${shared.mountId}`;
+  expect((await bootPayload(shared.sandboxId, shared.mountId)).policy.durability).toBeUndefined();
+  const [s] = await mountsWithNames(eq(volumeMounts.id, shared.mountId));
+  expect([s!.durability, s!.durability_fallback_reason]).toEqual(['commit', 'shared_mount']);
+  const [sVol] = await db.select().from(volumes).where(eq(volumes.id, s!.volume_id));
+  expect(await volumeDurabilityEffective(sVol!)).toEqual({ durability_effective: 'async', durability_fallback_reason: 'shared_mount' });
+
+  // An async volume names no reason; an fsync volume with no live mount says so.
+  const a = await exclusiveMount('async', 5);
+  await bootPayload(a.sandboxId, a.mountId);
+  const [am] = await mountsWithNames(eq(volumeMounts.id, a.mountId));
+  expect([am!.durability, am!.durability_fallback_reason]).toEqual(['commit', null]);
+  await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE id = ${ex.mountId}`;
+  expect(await volumeDurabilityEffective(exVol!)).toEqual({ durability_effective: null, durability_fallback_reason: 'not_mounted' });
+});
+
+// A change to the setting reaches a running mount only at its next start, so
+// until then every read reports the level the mount runs, not the setting.
+dbTest('after the durability setting changes under a live mount, the reported level stays the running one until the mount restarts', async () => {
+  const { mountsWithNames, volumeDurabilityEffective } = await import('./mounts');
+  const { updateVolume } = await import('./service');
+  const { volumeMounts, volumes } = await import('../db/schema');
+  const { db } = await import('../db/client');
+  const { eq } = await import('drizzle-orm');
+  const level = async (mountId: string) => (await mountsWithNames(eq(volumeMounts.id, mountId))).map((m) => [m.durability, m.durability_fallback_reason])[0];
+  const vol = async (mountId: string) => {
+    const [r] = await pg`SELECT volume_id FROM volume_mounts WHERE id = ${mountId}`;
+    const [v] = await db.select().from(volumes).where(eq(volumes.id, r!.volume_id));
+    return v!;
+  };
+  // The start that applies a change: rootVolume.ts re-points the row (pending, generation+1), then the boot.
+  const restart = async (sandboxId: string, mountId: string) => {
+    await pg`UPDATE volume_mounts SET generation = generation + 1, state = 'pending' WHERE id = ${mountId}`;
+    return bootPayload(sandboxId, mountId);
+  };
+
+  // fsync -> async: the running mount keeps peer.
+  const down = await exclusiveMount('fsync', 5);
+  expect((await bootPayload(down.sandboxId, down.mountId)).policy.durability).toBe('peer');
+  await pg`UPDATE volume_mounts SET state = 'mounted' WHERE id = ${down.mountId}`;
+  const r1 = await updateVolume(await vol(down.mountId), { durability: 'async' });
+  expect(r1.durabilityChanged).toBe(true);
+  expect(await level(down.mountId)).toEqual(['peer', null]);
+  expect(await volumeDurabilityEffective(r1.row)).toEqual({ durability_effective: 'fsync', durability_fallback_reason: null });
+  expect((await restart(down.sandboxId, down.mountId)).policy.durability).toBeUndefined();
+  expect(await level(down.mountId)).toEqual(['commit', null]);
+  expect(await volumeDurabilityEffective(await vol(down.mountId))).toEqual({ durability_effective: 'async', durability_fallback_reason: null });
+
+  // async -> fsync: the running mount keeps commit, and says its restart gives it peer.
+  const up = await exclusiveMount('async', 5);
+  expect((await bootPayload(up.sandboxId, up.mountId)).policy.durability).toBeUndefined();
+  await pg`UPDATE volume_mounts SET state = 'mounted' WHERE id = ${up.mountId}`;
+  const r2 = await updateVolume(await vol(up.mountId), { durability: 'fsync' });
+  expect(await level(up.mountId)).toEqual(['commit', 'restart_pending']);
+  expect(await volumeDurabilityEffective(r2.row)).toEqual({ durability_effective: 'async', durability_fallback_reason: 'restart_pending' });
+  expect((await restart(up.sandboxId, up.mountId)).policy.durability).toBe('peer');
+  expect(await level(up.mountId)).toEqual(['peer', null]);
+  expect(await volumeDurabilityEffective(await vol(up.mountId))).toEqual({ durability_effective: 'fsync', durability_fallback_reason: null });
+});

@@ -9,6 +9,9 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
@@ -205,8 +208,7 @@ dbTest('a pull that finds the mount moved before it could take it sends nothing'
   const app = new Hono<{ Variables: { auth: any } }>();
   app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId, orgRole: 'owner', apiKeyId: 'key_mountfences', userId: null, scopes: null }); await next(); });
   app.route('/v1/sandboxes', sandboxVolumesRoute);
-  await setConfig(K.VOLUMES_ENABLED, true, 'int-test');
-  await setConfig(K.ORG_OVERRIDES, { [orgId]: { volV1: true } }, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [orgId]: {} }, 'int-test');
   try {
   const m = await mountOn('mounted');
   const res = await race(m.id, async () => app.request(`/v1/sandboxes/${m.sandboxId}/volumes/${m.id}/pull`, { method: 'POST' }),
@@ -217,6 +219,5 @@ dbTest('a pull that finds the mount moved before it could take it sends nothing'
   expect((await row(m.id)).state).toBe('parked');
   } finally {
     await resetConfig(K.ORG_OVERRIDES, 'int-test');
-    await resetConfig(K.VOLUMES_ENABLED, 'int-test');
   }
 }, 15_000);

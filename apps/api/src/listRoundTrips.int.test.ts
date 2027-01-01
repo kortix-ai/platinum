@@ -1,4 +1,4 @@
-// A PAGINATED SANDBOX LIST TAKES TWO DATABASE ROUND TRIPS.
+// A PAGINATED SANDBOX LIST TAKES ONE DATABASE ROUND TRIP.
 //
 // GET /v1/sandboxes?paginated=true read its page and its total as a
 // repeatable-read transaction of two statements (begin, page, count, commit:
@@ -7,8 +7,8 @@
 // 2026-11-05: one org polled this list ~1/s at p50 218 ms on the CP, where a
 // round trip is ~14 ms.
 //
-// Now the page carries its total as a column of the same statement (one
-// snapshot, no transaction), and the page's lookups go out together.
+// Now the bounded page carries its total and annotation inputs in the same
+// source statement (one snapshot, no transaction or post-page lookup wave).
 // test/roundTrips.ts counts sequential round trips with the clock
 // scripts/cp-roundtrips.ts uses.
 import { afterAll, beforeAll, expect } from 'bun:test';
@@ -49,7 +49,7 @@ afterAll(async () => {
 
 const list = (q: string) => app.request(`/v1/sandboxes?regions=local&${q}`);
 
-dbTest('a paginated page with its total is two round trips: the page, then its lookups together', async () => {
+dbTest('a paginated page and all annotations share one round trip', async () => {
   const { roundTrips } = await import('./test/roundTrips');
   await list('paginated=true&limit=2');   // module loads and the first connection
   const { result, rt, stmts } = await roundTrips(async () => list('paginated=true&limit=2'));
@@ -64,7 +64,7 @@ dbTest('a paginated page with its total is two round trips: the page, then its l
     expect(r).not.toHaveProperty('listTotal');
     expect(r).not.toHaveProperty('__tplMin');
   }
-  expect(rt, stmts.map((s) => `d${s.depth} ${s.sql}`).join('\n')).toBe(2);
+  expect(rt, stmts.map((s) => `d${s.depth} ${s.sql}`).join('\n')).toBe(1);
 });
 
 dbTest('a page past the end still answers its total (the snapshot transaction keeps that case)', async () => {
@@ -74,12 +74,12 @@ dbTest('a page past the end still answers its total (the snapshot transaction ke
   expect(body).toMatchObject({ rows: [], total: 3, has_more: false });
 });
 
-dbTest('the plain list (no total) is two round trips too', async () => {
+dbTest('the plain list (no total) is one round trip too', async () => {
   const { roundTrips } = await import('./test/roundTrips');
   const { result, rt, stmts } = await roundTrips(async () => list('limit=5'));
   const rows = await (result as Response).json() as any[];
   expect(rows.map((r) => r.id).sort()).toEqual([...ids].sort());
-  expect(rt, stmts.map((s) => `d${s.depth} ${s.sql}`).join('\n')).toBe(2);
+  expect(rt, stmts.map((s) => `d${s.depth} ${s.sql}`).join('\n')).toBe(1);
 });
 
 dbTest('an org with no live sandbox answers its paginated list in one round trip (an empty first page proves total 0)', async () => {

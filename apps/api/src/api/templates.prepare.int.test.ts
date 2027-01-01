@@ -94,7 +94,8 @@ mock.module('../s3', () => ({
   s3Cfg: () => copyAvailable ? { bucket: 'prepare-eu', endpoint: 'https://fixture.invalid', access: 'fixture', secret: 'fixture' } : null,
   makeClient: (cfg: { bucket: string }) => cfg.bucket === 'prepare-eu' ? sourceStore : targetStore,
 }));
-mock.module('../audit', () => ({ audit: async () => {} }));
+mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }), audit: async () => {} }));
 const { residencyQueueIdle, replicateTemplate, requestResidency, releaseResidencyCopies, FAILED_RETRY_MS, STALE_REPLICATING_MS } = await import('../templateResidency');
 const { templatesRoute } = await import('./templates');
 

@@ -1,0 +1,16 @@
+# Daily Docker Hub mirror upkeep (infra/registry-mirror/mirror-cap.sh):
+# garbage-collects when tags have gone unpulled for MIRROR_TAG_MAX_AGE_HOURS
+# (keep it equal to the value platinum-registry-gc.service uses, which removes
+# them), then enforces the disk cap. With proxy.ttl: 0 nothing else bounds the
+# mirror. The cap is a share of the filesystem under the storage root, which
+# on a runner host is the one the VMs' disks live on: keep it small, or set
+# MIRROR_CAP_KB in /etc/platinum/registry-mirror-cap.env.
+[Unit]
+Description=Platinum Docker Hub mirror disk cap
+
+[Service]
+Type=oneshot
+Environment=MIRROR_ROOT=/var/platinum/data/registry-mirror MIRROR_CAP_PCT=10 MIRROR_TAG_MAX_AGE_HOURS=48
+Environment="MIRROR_GC=/bin/systemctl start platinum-registry-gc.service"
+EnvironmentFile=-/etc/platinum/registry-mirror-cap.env
+ExecStart=/bin/bash /opt/platinum/infra/registry-mirror/mirror-cap.sh

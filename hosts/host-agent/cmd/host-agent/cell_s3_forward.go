@@ -17,7 +17,9 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -76,6 +78,36 @@ var cellS3KeyValuedParams = []string{"prefix", "start-after", "marker", "key-mar
 // one key or many — KV blob sweeps, facet deletes and LTX/node-log GC all send
 // it, and refusing it made every native R2 delete throw "removed 0 of N keys"
 // (measured on dev, 2026-10-19) while the GC paths left garbage behind.
+// cellS3AllowedQuery is every query parameter the gateway forwards: what an
+// object get/put/list/delete and a multipart upload need (celld's object_store
+// client, and any S3 SDK doing the same operations: `x-id` is the AWS SDK v3's
+// operation tag, `response-*` the standard GET overrides). Everything else is a
+// sub-resource nobody has reasoned about here, and several are dangerous on a
+// bucket every org shares: `?acl` (make an object public), `?retention` and
+// `?legal-hold` (lock an object against deletion), `?tagging`, and on GET the
+// bucket's `?policy`, `?acl`, `?lifecycle`, `?cors`. Refused before anything is
+// forwarded.
+var cellS3AllowedQuery = map[string]bool{
+	"list-type": true, "prefix": true, "delimiter": true, "continuation-token": true,
+	"start-after": true, "max-keys": true, "encoding-type": true, "fetch-owner": true,
+	"marker": true, "key-marker": true, "upload-id-marker": true, "max-uploads": true,
+	"uploads": true, "uploadId": true, "partNumber": true, "part-number-marker": true, "max-parts": true,
+	"versionId": true, "delete": true, "x-id": true,
+	"response-content-type": true, "response-content-disposition": true, "response-content-encoding": true,
+	"response-content-language": true, "response-cache-control": true, "response-expires": true,
+}
+
+// cellS3QueryAllowed names the first query parameter the gateway does not
+// forward, or "" when every one is allowed.
+func cellS3QueryAllowed(q url.Values) string {
+	for name := range q {
+		if !cellS3AllowedQuery[name] {
+			return name
+		}
+	}
+	return ""
+}
+
 func cellS3OperationAllowed(r *http.Request, key string) (bool, string) {
 	q := r.URL.Query()
 	switch r.Method {
@@ -158,6 +190,9 @@ const (
 	// guaranteeing that a neighbour always has somewhere to land. Orgs still
 	// contend for the remainder first-come; what they cannot do is take it all.
 	cellS3MaxInFlightPerOrg = 160
+	// The host's last slots, kept for orgs holding fewer than this many: a
+	// newcomer always lands, however many busy orgs share the host (admitCellS3).
+	cellS3ReservedForSmallOrgs = 32
 	// HOST-WIDE. Each in-flight request holds one upstream connection, so this
 	// also bounds what the host opens to the provider.
 	cellS3MaxInFlightPerHost = 256
@@ -188,6 +223,16 @@ func admitCellS3(sandboxID, orgID string) (release func(), why string) {
 	// direction — it caps the anonymous pool rather than exempting it.
 	if cellS3OrgFlight[orgID] >= cellS3MaxInFlightPerOrg {
 		return nil, "org"
+	}
+	// The host's last slots are for an org that holds few. The per-org cap stops
+	// ONE org taking the host, but 160 + 96 is 256: two busy orgs together
+	// left a third org refused on its first request, and for a cell that is
+	// stalled replication (2026-11-15 abuse audit). An org already holding
+	// cellS3ReservedForSmallOrgs or more does not take the last that many; one
+	// busy org alone still reaches its full cap.
+	if cellS3TotalFlight >= cellS3MaxInFlightPerHost-cellS3ReservedForSmallOrgs &&
+		cellS3OrgFlight[orgID] >= cellS3ReservedForSmallOrgs {
+		return nil, "org share"
 	}
 	cellS3InFlight[sandboxID]++
 	cellS3OrgFlight[orgID]++
@@ -244,6 +289,15 @@ var cellS3ForbiddenRequestHeaders = map[string]string{
 	"x-amz-grant-read-acp":     "object grants are not the guest's to set on a shared bucket",
 	"x-amz-grant-write-acp":    "object grants are not the guest's to set on a shared bucket",
 	"x-amz-grant-full-control": "object grants are not the guest's to set on a shared bucket",
+	// A retention or legal hold outlives the Worker and the org: neither
+	// deleting the Worker nor closing the account could remove the object, and
+	// its bytes would bill to nobody for good. The CP endpoint refused these
+	// since the 2026-11-18 review (workerStorage.ts FORBIDDEN_REQUEST_HEADERS);
+	// this gateway forwarded them, so a cell could do what its own API could not.
+	"x-amz-object-lock-mode":              "object lock would keep the object past the Worker's and the org's deletion",
+	"x-amz-object-lock-retain-until-date": "object lock would keep the object past the Worker's and the org's deletion",
+	"x-amz-object-lock-legal-hold":        "a legal hold would keep the object past the Worker's and the org's deletion",
+	"x-amz-bypass-governance-retention":   "retention on a shared bucket is not the guest's to bypass",
 }
 
 // forbiddenCellS3Header reports the first refused header present, if any. Header
@@ -271,6 +325,11 @@ func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The guest is handed exactly one bucket name. Naming another is either
 		// a misconfiguration or a probe, and both get the same answer as an
 		// unknown key would.
+		s3GatewayError(w, http.StatusForbidden, "AccessDenied", "access denied")
+		return
+	}
+	if name := cellS3QueryAllowed(r.URL.Query()); name != "" {
+		log.Printf("[cell-s3] refused %s %s for sandbox %s: query parameter %q is not forwarded", r.Method, key, id.SandboxID, name)
 		s3GatewayError(w, http.StatusForbidden, "AccessDenied", "access denied")
 		return
 	}
@@ -336,7 +395,7 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/" + g.config.Bucket
 	if key != "" {
-		scoped, serr := cellS3ScopeKey(id.OrgID, key)
+		scoped, serr := cellS3ScopeKey(id.fleet(), key)
 		if serr != nil {
 			return nil, serr
 		}
@@ -350,7 +409,7 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 		// `prefix` is the only one that may name a partial segment; the others
 		// are whole keys, and scoping a whole key through the prefix cleaner is
 		// still correct because a key has no trailing separator.
-		scoped, serr := cellS3CleanPrefixArg(id.OrgID, q.Get(name))
+		scoped, serr := cellS3CleanPrefixArg(id.fleet(), q.Get(name))
 		if serr != nil {
 			return nil, serr
 		}
@@ -359,8 +418,9 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 	if r.Method == http.MethodGet && key == "" && !q.Has("prefix") {
 		// A LIST with no prefix must still be scoped, or it enumerates the
 		// bucket. The absence of the parameter is exactly the dangerous case,
-		// so it is filled in rather than passed along.
-		q.Set("prefix", cellS3Prefix(id.OrgID))
+		// so it is filled in rather than passed along — with the FLEET's
+		// folder, not the org's, which would list every sibling Worker.
+		q.Set("prefix", cellS3Prefix(id.fleet()))
 	}
 	u.RawQuery = q.Encode()
 
@@ -378,7 +438,7 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 		if len(raw) > cellS3DeleteBodyMax {
 			return nil, fmt.Errorf("DeleteObjects body is over %d bytes", cellS3DeleteBodyMax)
 		}
-		scoped, serr := scopeCellS3DeleteBody(raw, id.OrgID)
+		scoped, serr := scopeCellS3DeleteBody(raw, id.fleet())
 		if serr != nil {
 			return nil, serr
 		}
@@ -473,19 +533,15 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 			s3GatewayError(w, http.StatusBadGateway, "InternalError", "upstream truncated")
 			return
 		}
-		out, err := rewriteCellS3XMLKeys(raw, id.OrgID)
+		// A response we cannot translate must not be forwarded: untranslated
+		// keys are the leak. The backstop runs inside the rewrite (see
+		// rewriteCellS3XMLKeys): it has to know which bytes are the guest's own
+		// keys, and only the rewrite does.
+		out, err := rewriteCellS3XMLKeys(raw, id.fleet())
 		if err != nil {
-			// A response we cannot translate must not be forwarded: untranslated
-			// keys are the leak.
-			s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
-			return
-		}
-		// The backstop. rewriteCellS3XMLKeys translates the elements it knows;
-		// this asks whether anything it did not know is still carrying the host's
-		// namespace. See cellS3LeaksScopedPrefix — the whole point is not to trust
-		// the element list to be complete.
-		if cellS3LeaksScopedPrefix(string(out)) {
-			log.Printf("[cell-s3] refusing a response for sandbox %s: an untranslated key survived the rewrite", id.SandboxID)
+			if errors.Is(err, errCellS3Untranslated) {
+				log.Printf("[cell-s3] refusing a response for sandbox %s: an untranslated key survived the rewrite", id.SandboxID)
+			}
 			s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
 			return
 		}
@@ -493,6 +549,7 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 		rewritten = true
 		resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(out)))
 	}
+	ownObject := cellS3EchoesObjectMetadata(r, resp)
 	for name, values := range resp.Header {
 		if cellS3StrippedResponseHeaders[strings.ToLower(name)] {
 			continue
@@ -506,12 +563,12 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 			// it on a redirect — but metadata the guest set is echoed too, so this
 			// unscopes every value rather than a listed few.
 			if cellS3LeaksScopedPrefix(v) {
-				v = cellS3UnscopeEmbedded(id.OrgID, v)
-				if cellS3LeaksScopedPrefix(v) {
+				v = cellS3UnscopeEmbedded(id.fleet(), v)
+				if cellS3LeaksScopedPrefix(v) && !(ownObject && cellS3OwnMetadataHeader(name)) {
 					// What is left names a namespace that is not this guest's.
 					// Same rule as the body: a response that cannot be translated
 					// is not forwarded.
-					log.Printf("[cell-s3] refusing a response for sandbox %s: header %s names a prefix outside its org", id.SandboxID, name)
+					log.Printf("[cell-s3] refusing a response for sandbox %s: header %s names a prefix outside its fleet", id.SandboxID, name)
 					s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
 					return
 				}
@@ -523,7 +580,124 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 		w.Header().Set("Content-Length", resp.Header.Get("Content-Length"))
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, body)
+	copyCellS3Body(w, body)
+}
+
+// cellS3WriteStall is how long one write of a response body may make no
+// progress. The server has no WriteTimeout (an object download may rightly take
+// minutes), and the admission slot is held until the handler returns, so a
+// guest that stopped reading (a zero TCP window) held its slot for as long as
+// it kept the connection: three orgs at the per-org and reserve caps took all
+// 256 slots of the host and every other cell got 503 (2026-11-18 review).
+var cellS3WriteStall = 30 * time.Second
+
+// copyCellS3Body streams the body with a write deadline renewed on every
+// chunk: a slow reader is fine, a stalled one ends the request.
+func copyCellS3Body(w http.ResponseWriter, body io.Reader) {
+	rc := http.NewResponseController(w)
+	// The deadline is the connection's: clear it, or it would fire on the next
+	// request this keep-alive connection carries.
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	buf := make([]byte, 64<<10)
+	for {
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(cellS3WriteStall))
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// cellS3MaxConnsPerSource caps the connections one guest address holds open.
+// A cell's celld needs at most what admission lets it have in flight (128 per
+// sandbox) plus idle keep-alives; this is four times that.
+var cellS3MaxConnsPerSource = 512
+
+// cellS3SourceListener hands the HTTP server only connections from an address
+// a cell holds, and at most cellS3MaxConnsPerSource of them per address.
+//
+// The guest-input chain admits port 18051 from every guest, microVMs included
+// (l2iso/guestinput.go). A microVM gets a 403 for any request, but each
+// connection it kept alive cost the agent a goroutine and ~17 KiB, with no cap:
+// 64k connections per guest, and 16 guests reached the agent's LimitNOFILE,
+// after which every file, socket and exec in the agent failed (2026-11-18
+// review). A connection refused here is closed before any goroutine serves it.
+type cellS3SourceListener struct {
+	net.Listener
+	perSource int
+	mu        sync.Mutex
+	open      map[string]int
+}
+
+func newCellS3SourceListener(ln net.Listener) *cellS3SourceListener {
+	return &cellS3SourceListener{Listener: ln, perSource: cellS3MaxConnsPerSource, open: map[string]int{}}
+}
+
+func (l *cellS3SourceListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		ip := cellS3HostOnly(c.RemoteAddr().String())
+		if !cellS3SourceIsCell(ip) {
+			_ = c.Close()
+			continue
+		}
+		l.mu.Lock()
+		if l.open[ip] >= l.perSource {
+			l.mu.Unlock()
+			_ = c.Close()
+			continue
+		}
+		l.open[ip]++
+		l.mu.Unlock()
+		return &cellS3SourceConn{Conn: c, release: func() {
+			l.mu.Lock()
+			if l.open[ip]--; l.open[ip] <= 0 {
+				delete(l.open, ip)
+			}
+			l.mu.Unlock()
+		}}, nil
+	}
+}
+
+type cellS3SourceConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *cellS3SourceConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+func cellS3HostOnly(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return addr
+}
+
+// cellS3SourceIsCell reports whether a cell on this host holds the address. An
+// identity not yet bound (minted at sandbox.create, bound before its VM starts)
+// admits any source, as authentication does for it.
+func cellS3SourceIsCell(ip string) bool {
+	cellS3Mu.RLock()
+	defer cellS3Mu.RUnlock()
+	for _, id := range cellS3BySandbox {
+		if id.GuestIP == ip || id.GuestIP == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // isCellS3XMLKeyResponse reports whether this body is S3 PROTOCOL XML — which
@@ -541,6 +715,52 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 // So the question is asked of the REQUEST, which the gateway issued and
 // therefore knows the meaning of, rather than of the response's content type,
 // which the guest controls.
+// cellS3OwnMetadataHeaders are where a provider echoes what the guest stored ON
+// an object: the representation headers it sent with the PUT (or asked for with
+// a response-* override), plus every x-amz-meta-* (cellS3OwnMetadataHeader).
+// Their values are the guest's own text: `x-amz-meta-path: users/orgs/a.json`
+// or `Content-Disposition: attachment; filename="orgs/q3.pdf"` is ordinary.
+// The backstop read them for `orgs/` like any provider header, so such an
+// object was stored and then answered 502 on every GET and HEAD after.
+var cellS3OwnMetadataHeaders = map[string]bool{
+	"cache-control":       true,
+	"content-disposition": true,
+	"content-encoding":    true,
+	"content-language":    true,
+	"content-type":        true,
+	"expires":             true,
+}
+
+func cellS3OwnMetadataHeader(name string) bool {
+	l := strings.ToLower(name)
+	return strings.HasPrefix(l, "x-amz-meta-") || cellS3OwnMetadataHeaders[l]
+}
+
+// cellS3EchoesObjectMetadata reports a response that is one object's own: a GET
+// or HEAD of a key, answered with the object (200, 206) or as unchanged (304),
+// and not multipart. Its metadata headers hold what was stored on that object,
+// and the object is under this fleet's fence, where nothing but this fleet
+// writes: the path is fenced, and x-amz-copy-source (the one way to bring
+// another object's metadata in) is refused (cellS3ForbiddenRequestHeaders). So
+// those headers are the guest's own text and pass after the fence comes off.
+// Every other header, and every header of every other response (an error, a
+// listing, a redirect's Location), keeps the backstop.
+func cellS3EchoesObjectMetadata(r *http.Request, resp *http.Response) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified:
+	default:
+		return false
+	}
+	if _, key := splitCellS3Path(r.URL.Path); key == "" {
+		return false
+	}
+	q := r.URL.Query()
+	return !q.Has("uploads") && !q.Has("uploadId")
+}
+
 func isCellS3XMLKeyResponse(r *http.Request, resp *http.Response) bool {
 	if !strings.Contains(resp.Header.Get("Content-Type"), "xml") {
 		return false
@@ -554,14 +774,16 @@ func isCellS3XMLKeyResponse(r *http.Request, resp *http.Response) bool {
 	if _, key := splitCellS3Path(r.URL.Path); key == "" {
 		return true
 	}
-	// Multipart and version results name keys too, and they hang off these.
+	// An object-level request answers with protocol XML only for multipart:
+	// CreateMultipartUpload (POST ?uploads), ListParts (GET ?uploadId) and
+	// CompleteMultipartUpload (POST ?uploadId). Nothing else: S3 ignores
+	// `list-type` on an object GET and hands back the object, so it once let a
+	// guest have its OWN stored XML buffered and rewritten here, 8 MiB of nested
+	// elements per request, 2.2 s of CPU and 1.5 GiB allocated each, at up to
+	// 160 in flight (2026-11-18 review). `versions`, `acl` and `tagging` are not
+	// forwarded at all (cellS3AllowedQuery).
 	q := r.URL.Query()
-	for _, p := range []string{"uploads", "uploadId", "list-type", "versions", "acl", "tagging"} {
-		if q.Has(p) {
-			return true
-		}
-	}
-	return false
+	return q.Has("uploads") || q.Has("uploadId")
 }
 
 // splitCellS3Path takes `/bucket/some/key` apart. Path-style only: the guest is
@@ -623,19 +845,61 @@ var cellS3KeyElements = map[string]bool{
 //
 // These cannot go through cellS3UnscopeKey, which requires the prefix at
 // position 0 and would reject "/bucket/orgs/o/k" outright, turning an honest
-// NoSuchKey into a 502. They are unscoped by substring instead, and the
-// backstop in writeResponse is what makes that safe: substring replacement can
-// MISS, and a miss is caught rather than forwarded.
+// NoSuchKey into a 502. They go through cellS3UnscopeEmbeddedKey instead, and
+// the backstop at the end of rewriteCellS3XMLKeys is what makes that safe: the
+// part the provider wrote is checked, and a miss is caught rather than
+// forwarded.
 var cellS3EmbeddedKeyElements = map[string]bool{
 	"Resource": true,
 }
 
-// cellS3UnscopeEmbedded removes the org prefix wherever it appears in a longer
-// string. Used only for the elements above; a bare key still goes through the
-// strict path, which refuses anything not under the prefix.
-func cellS3UnscopeEmbedded(orgID, v string) string {
-	return strings.ReplaceAll(v, cellS3Prefix(orgID), "")
+// cellS3UnscopeEmbedded translates the fleet's own fence wherever it appears in
+// a longer string. Used for response HEADERS, where no part of a value is known
+// to be a key; the XML elements above use cellS3UnscopeEmbeddedKey, and a bare
+// key goes through the strict path, which refuses anything not under the fence.
+//
+// It replaces the whole FENCE (org root + the fleet's folder), never the org
+// root alone. Stripping only `orgs/<org>/` would turn a sibling Worker's
+// `orgs/<org>/workers/<other>/k` into `workers/<other>/k` — a string that no
+// longer trips the backstop below and still names the neighbour. Replacing the
+// fence leaves anything else under `orgs/` in place, where the backstop sees it.
+func cellS3UnscopeEmbedded(f cellS3Fleet, v string) string {
+	if f.validate() != nil {
+		return v
+	}
+	return strings.ReplaceAll(v, cellS3Prefix(f), f.guestRoot())
 }
+
+// cellS3UnscopeEmbeddedKey translates an element that ENDS in one key: an
+// error's <Resource> (`/bucket/<key>`) and a multipart result's <Location> (a
+// URL whose path ends in the key). It returns the translated text and the part
+// of it the provider wrote, which is what the backstop must read.
+//
+// Everything after the fleet's fence is the guest's own key, and a key may
+// itself contain `orgs/`: a Worker can name an object `users/orgs/acme.json`.
+// Everything before the fence is the provider's, and must not name the
+// namespace at all. Replacing every occurrence of the fence (as
+// cellS3UnscopeEmbedded does for headers) would also rewrite a guest key that
+// spells the fence inside itself, so only the first one comes off.
+//
+// No fence at all: the text is the provider's throughout, and proven is false.
+func cellS3UnscopeEmbeddedKey(f cellS3Fleet, v string) (out, provider string, proven bool) {
+	fence := cellS3Prefix(f)
+	i := strings.Index(v, fence)
+	if f.validate() != nil || i < 0 {
+		return v, v, false
+	}
+	return v[:i] + f.guestRoot() + v[i+len(fence):], v[:i], true
+}
+
+// errCellS3Untranslated is the backstop refusing a response: something the
+// rewrite did not prove to be the guest's own key still names the namespace.
+var errCellS3Untranslated = errors.New("an untranslated platform key survived the rewrite")
+
+// cellS3ProvenKey stands in, in the backstop's copy of a response, for text
+// that was proven to be the guest's own key. Any non-empty marker works: it
+// only has to keep the text on either side of it from reading as one string.
+const cellS3ProvenKey = "|"
 
 // cellS3LeaksScopedPrefix reports whether a string bound for the GUEST still
 // names the host's key namespace. This is the BACKSTOP, and it exists because
@@ -653,11 +917,29 @@ func cellS3LeaksScopedPrefix(v string) bool {
 	return strings.Contains(v, cellS3OrgPrefixRoot+"/")
 }
 
-func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
+func rewriteCellS3XMLKeys(raw []byte, f cellS3Fleet) ([]byte, error) {
+	if err := f.validate(); err != nil {
+		return nil, err
+	}
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var out bytes.Buffer
 	enc := xml.NewEncoder(&out)
-	prefix := cellS3Prefix(orgID)
+	// The backstop's copy: the same tokens through an encoder of its own, with
+	// each proven guest key replaced by cellS3ProvenKey. Asked of the OUTPUT
+	// the guest would get, it used to refuse any listing that held a key like
+	// `users/orgs/acme.json` (502 for every list over it, and for completing a
+	// multipart upload of it, after the object was written). Asked of this copy
+	// it still sees everything the rewrite did not prove: attributes, comments,
+	// a directive, an element nobody listed, text split across CDATA sections,
+	// an entity-encoded slash. Encoded rather than read token by token, so text
+	// that reaches the guest as one string is checked as one string.
+	var shadow bytes.Buffer
+	senc := xml.NewEncoder(&shadow)
+	// A key-bearing element's text must arrive as ONE piece. Real S3 never
+	// splits it; a CDATA section or a comment does, and then the marker would
+	// sit between two halves that reach the guest as one string
+	// (`/bkt/or` + `gs/org_1/…`), and neither half alone names the namespace.
+	keyText := 0
 	var stack []string
 	for {
 		tok, err := dec.Token()
@@ -667,8 +949,12 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// What the backstop's copy gets for this token: the token itself unless
+		// part of it is proven to be the guest's key.
+		var stok xml.Token
 		switch t := tok.(type) {
 		case xml.StartElement:
+			keyText = 0
 			stack = append(stack, t.Name.Local)
 			// Go's decoder RESOLVES the namespace into Name.Space and ALSO keeps
 			// the literal xmlns attribute. Re-encoding that token writes both, so
@@ -692,6 +978,7 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 			}
 			tok = t
 		case xml.EndElement:
+			keyText = 0
 			if len(stack) > 0 {
 				stack = stack[:len(stack)-1]
 			}
@@ -700,38 +987,62 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 			t.Name.Space = ""
 			tok = t
 		case xml.CharData:
-			if len(stack) > 0 && cellS3EmbeddedKeyElements[stack[len(stack)-1]] {
-				tok = xml.CharData([]byte(cellS3UnscopeEmbedded(orgID, string(t))))
-			} else if len(stack) > 0 && cellS3KeyElements[stack[len(stack)-1]] {
+			top := ""
+			if len(stack) > 0 {
+				top = stack[len(stack)-1]
+			}
+			if cellS3EmbeddedKeyElements[top] || top == "Location" {
+				// <Location> is a full URL, not a key. Removing the prefix keeps it
+				// consistent with the Key next to it; leaving it would hand back a
+				// URL the guest cannot reproduce from the key it was given.
+				//
+				// The fence is matched WITHOUT a leading separator. Matching
+				// "/"+prefix looked equivalent — a real S3 Location is an absolute
+				// URL, so the prefix always follows a slash — and a fuzzer produced
+				// `<Location>orgs/org_1/</Location>`, which that version passed
+				// through untouched. Depending on a separator the document does not
+				// have to contain is exactly the kind of assumption this translator
+				// cannot afford.
+				if keyText++; keyText > 1 {
+					return nil, errCellS3Untranslated
+				}
+				if v, provider, proven := cellS3UnscopeEmbeddedKey(f, string(t)); proven {
+					tok = xml.CharData([]byte(v))
+					stok = xml.CharData([]byte(provider + cellS3ProvenKey))
+				}
+			} else if cellS3KeyElements[top] {
+				if keyText++; keyText > 1 {
+					return nil, errCellS3Untranslated
+				}
 				v := string(t)
 				if trimmed := strings.TrimSpace(v); trimmed != "" {
-					stripped, ok := cellS3UnscopeKey(orgID, trimmed)
+					stripped, ok := cellS3UnscopeKey(f, trimmed)
 					if !ok {
-						return nil, fmt.Errorf("upstream returned a key outside the org prefix")
+						return nil, fmt.Errorf("upstream returned a key outside the fleet's folder")
 					}
 					tok = xml.CharData([]byte(stripped))
+					stok = xml.CharData([]byte(cellS3ProvenKey))
 				}
-			} else if len(stack) > 0 && stack[len(stack)-1] == "Location" {
-				// A full URL, not a key. Removing the prefix keeps it consistent
-				// with the Key next to it; leaving it would hand back a URL the
-				// guest cannot reproduce from the key it was given.
-				//
-				// The prefix is matched WITHOUT a leading separator. Matching
-				// "/"+prefix looked equivalent — a real S3 Location is an
-				// absolute URL, so the prefix always follows a slash — and a
-				// fuzzer produced `<Location>orgs/org_1/</Location>`, which that
-				// version passed through untouched. Depending on a separator the
-				// document does not have to contain is exactly the kind of
-				// assumption this translator cannot afford.
-				tok = xml.CharData([]byte(strings.Replace(string(t), prefix, "", 1)))
 			}
 		}
 		if err := enc.EncodeToken(tok); err != nil {
 			return nil, err
 		}
+		if stok == nil {
+			stok = tok
+		}
+		if err := senc.EncodeToken(stok); err != nil {
+			return nil, err
+		}
 	}
 	if err := enc.Flush(); err != nil {
 		return nil, err
+	}
+	if err := senc.Flush(); err != nil {
+		return nil, err
+	}
+	if cellS3LeaksScopedPrefix(shadow.String()) {
+		return nil, errCellS3Untranslated
 	}
 	return out.Bytes(), nil
 }
@@ -761,7 +1072,7 @@ var cellS3DeleteElements = map[string]bool{
 // too. Character data is collected per element before it is scoped: the
 // decoder may hand one key back in pieces, and scoping a fragment would build a
 // different key.
-func scopeCellS3DeleteBody(raw []byte, orgID string) ([]byte, error) {
+func scopeCellS3DeleteBody(raw []byte, f cellS3Fleet) ([]byte, error) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var out bytes.Buffer
 	enc := xml.NewEncoder(&out)
@@ -815,7 +1126,7 @@ func scopeCellS3DeleteBody(raw []byte, orgID string) ([]byte, error) {
 				return nil, fmt.Errorf("unbalanced DeleteObjects body")
 			}
 			if stack[len(stack)-1] == "Key" {
-				scoped, serr := cellS3ScopeKey(orgID, key.String())
+				scoped, serr := cellS3ScopeKey(f, key.String())
 				if serr != nil {
 					return nil, serr
 				}
@@ -904,9 +1215,10 @@ func startCellS3Gateway(cfg cellS3Config) error {
 		MaxHeaderBytes:    32 << 10,
 	}
 	cellS3Server = srv
+	sources := newCellS3SourceListener(ln)
 	log.Printf("[cell-s3] gateway listening on %s (bucket=%s region=%s)", addr, cfg.Bucket, cfg.Region)
 	go func() {
-		if serr := srv.Serve(ln); serr != nil && serr != http.ErrServerClosed {
+		if serr := srv.Serve(sources); serr != nil && serr != http.ErrServerClosed {
 			log.Printf("[cell-s3] serve stopped: %v", serr)
 		}
 	}()
@@ -1034,13 +1346,16 @@ func cellNodePrefix(sandboxID string) string {
 	return string(out)
 }
 
-// A WORKER IS A FOLDER. celld reads one deploy/current.json from its bucket
-// root, so the org prefix alone means one Worker per org and every cell in the
-// org serving it. Naming a worker roots the guest's bucket at workers/<name>
-// under the org prefix the gateway already enforces — its own deploy/, cells/
-// and fleet/ — with no change to the gateway's key rewriting: the org stays
-// the trust boundary, the folder is the deployment boundary. Empty keeps the
-// org root, which is what every existing cell has.
+// A WORKER IS A FOLDER, AND THE FOLDER IS THE TRUST BOUNDARY. celld reads one
+// deploy/current.json from its bucket root, so a Worker's cells are rooted at
+// workers/<name> under the org prefix — its own deploy/, cells/ and fleet/.
+//
+// This used to say "the org stays the trust boundary, the folder is the
+// deployment boundary", and the gateway fenced at the org. That made every
+// cell a holder of every sibling Worker's fleet bucket, which celld names as
+// control of that fleet (docs/security.md, "Protect the fleet bucket"). The
+// gateway now fences at the folder (cellS3Prefix), so the folder is both.
+// There is no worker-less cell any more: an empty name is refused.
 func validCellWorkerName(name string) bool {
 	if name == "" || len(name) > 63 {
 		return false
@@ -1056,21 +1371,20 @@ func validCellWorkerName(name string) bool {
 	return true
 }
 
-func cellWorkerBucket(bucket, worker string) string {
-	if worker == "" {
-		return "s3://" + bucket
-	}
-	return "s3://" + bucket + "/workers/" + worker
+// cellWorkerBucket is the guest's bucket URL: the bucket plus the fleet's folder
+// (cellS3Fleet.guestRoot without its trailing separator). The gateway admits
+// keys under exactly that folder, so this and the fence must agree.
+func cellWorkerBucket(bucket string, f cellS3Fleet) string {
+	return "s3://" + bucket + "/" + strings.TrimSuffix(f.guestRoot(), "/")
 }
 
+// cellS3GuestEnv takes the Worker from the IDENTITY, not from a separate
+// argument, so the folder the guest is told to use and the folder the gateway
+// admits cannot disagree.
 func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
-	return cellS3GuestEnvFor(id, cfg, "")
-}
-
-func cellS3GuestEnvFor(id *cellS3Identity, cfg cellS3Config, worker string) map[string]string {
 	endpoint := fmt.Sprintf("http://%s:%d", hostGwIP, cellS3Port)
 	env := map[string]string{
-		"CELLD_BUCKET": cellWorkerBucket(cfg.Bucket, worker),
+		"CELLD_BUCKET": cellWorkerBucket(cfg.Bucket, id.fleet()),
 		// BOTH spellings of the endpoint.
 		//
 		// celld's own `--help` lists `S3_ENDPOINT` as the variable it reads;
@@ -1089,6 +1403,13 @@ func cellS3GuestEnvFor(id *cellS3Identity, cfg cellS3Config, worker string) map[
 		// Fleet-unique node id. Without this celld-boot.sh falls back to the
 		// guest address, which repeats on every host — see cellNodePrefix.
 		"CELLD_NODE_PREFIX": cellNodePrefix(id.SandboxID),
+	}
+	// The operator token a patched celld requires on its operator routes
+	// (cell_operator.go). Absent only if the host secret is unreadable, and
+	// then the mint above has already failed; prepareCellStorage refuses the
+	// spawn rather than boot a node whose operator API is open.
+	if tok, err := cellOperatorToken(id.SandboxID); err == nil {
+		env["CELLD_OPERATOR_TOKEN"] = tok
 	}
 	// NO CELLD_VAR_* — not one. celld 0.5+ refuses to START while any is set
 	// (`celld --version` included), and these used to carry this identity to
@@ -1117,17 +1438,20 @@ func cellRuntimeManagesStorage(runtime string) bool { return runtime == "cell" }
 // environment reads the ambient one instead — which on this host is nothing, so
 // it would come up, report healthy, and silently never replicate. Refusing to
 // start is the only outcome that surfaces the problem while it is still cheap.
-func prepareCellStorage(sandboxID, orgID string) (map[string]string, error) {
-	return prepareCellStorageFor(sandboxID, orgID, "")
-}
-
-func prepareCellStorageFor(sandboxID, orgID, worker string) (map[string]string, error) {
+func prepareCellStorage(sandboxID, orgID, worker string) (map[string]string, error) {
 	if orgID == "" {
 		// Without an org there is no prefix, and without a prefix the fence has
 		// nothing to fence against. A CP too old to send it lands here.
-		return nil, fmt.Errorf("no org on the create payload — cannot scope this sandbox's storage")
+		return nil, fmt.Errorf("no org on the payload — cannot scope this sandbox's storage")
 	}
-	if worker != "" && !validCellWorkerName(worker) {
+	if worker == "" {
+		// The org root holds every Worker's folder, so a worker-less cell could
+		// only be scoped to all of them. The CP refuses to create one
+		// (worker_required); this refuses to START one, which is what an older
+		// row or an older CP would ask for.
+		return nil, fmt.Errorf("no worker on the payload — a cell's storage is its Worker's folder, and the org root would reach every other Worker's")
+	}
+	if !validCellWorkerName(worker) {
 		return nil, fmt.Errorf("worker %q: a worker name is 1-63 of [a-z0-9-], not starting with '-'", worker)
 	}
 	cfg := cellS3ConfigFromEnv()
@@ -1143,35 +1467,131 @@ func prepareCellStorageFor(sandboxID, orgID, worker string) (map[string]string, 
 	// yet — allocIP runs later, in startVM. bindCellS3IdentityIP closes it the
 	// moment the TAP exists, which is before cloud-hypervisor launches and
 	// therefore before the guest could send anything.
-	id, err := mintCellS3Identity(sandboxID, orgID, "")
+	id, err := mintCellS3Identity(sandboxID, orgID, worker, "")
 	if err != nil {
 		return nil, err
 	}
-	// The marker recovery reads after a restart. It holds the ORG and nothing
-	// else — the credential is derived, so there is no secret material on disk
-	// per sandbox. It lives in the jaildir, which means it dies with the
-	// sandbox: a marker cannot outlive the thing it describes, so recovery can
-	// never resurrect a credential for a sandbox that is gone.
-	if err := writeCellOrgMarker(sandboxID, orgID); err != nil {
+	// The record recovery reads after a restart: the FLEET and nothing else —
+	// the credential is derived, so there is no secret material on disk per
+	// sandbox. See cellFleetMarkerPath for why it is outside the jail.
+	if err := writeCellFleetMarker(sandboxID, id.fleet()); err != nil {
 		return nil, err
 	}
-	return cellS3GuestEnvFor(id, cfg, worker), nil
+	env := cellS3GuestEnv(id, cfg)
+	if env["CELLD_OPERATOR_TOKEN"] == "" {
+		return nil, fmt.Errorf("no celld operator token could be derived for %s", sandboxID)
+	}
+	return env, nil
 }
 
-// cellOrgMarkerPath is inside the sandbox's jaildir on purpose. See above.
-func cellOrgMarkerPath(sandboxID string) string {
+// cellFleetMarkerDir holds one file per running cell naming its fleet.
+//
+// OUTSIDE THE JAIL, and that is the fix, not a tidy-up. It used to be
+// <jail>/cell-org, and the per-VM uid allocator lchowns the WHOLE jail tree to
+// that VM's cloud-hypervisor uid before every launch (ch_pervm_uid.go). So the
+// file that decided which org a credential reaches was writable by the one
+// process the per-VM uid exists to contain: a guest that escaped into its VMM
+// could name any org, and the next agent restart (every deploy) re-minted the
+// same derived credential inside that org's prefix. Root-owned, 0700, beside
+// the host's other root-only state.
+func cellFleetMarkerDir() string { return filepath.Join(dataRoot, "cell-fleet") }
+
+// cellFleetMarkerPath maps a sandbox id onto its marker. The id names a file,
+// so it must be one plain segment; sandbox ids are `sbx_` + a ULID.
+func cellFleetMarkerPath(sandboxID string) (string, error) {
+	if !validCellS3OrgID(sandboxID) {
+		return "", fmt.Errorf("sandbox id %q is not usable as a file name", sandboxID)
+	}
+	return filepath.Join(cellFleetMarkerDir(), sandboxID), nil
+}
+
+// legacyCellOrgMarkerPath is where agents before the fleet fence recorded the
+// org, inside the jail. Read only to say why such a cell is not recovered, and
+// removed whenever this sandbox is prepared again.
+func legacyCellOrgMarkerPath(sandboxID string) string {
 	return filepath.Join(dataRoot, "vms", sandboxID, "cell-org")
 }
 
-func writeCellOrgMarker(sandboxID, orgID string) error {
-	p := cellOrgMarkerPath(sandboxID)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return fmt.Errorf("cell org marker dir: %w", err)
+type cellFleetMarker struct {
+	Org    string `json:"org"`
+	Worker string `json:"worker"`
+}
+
+func writeCellFleetMarker(sandboxID string, f cellS3Fleet) error {
+	p, err := cellFleetMarkerPath(sandboxID)
+	if err != nil {
+		return err
 	}
-	if err := os.WriteFile(p, []byte(orgID), 0o600); err != nil {
-		return fmt.Errorf("cell org marker: %w", err)
+	if err := f.validate(); err != nil {
+		return fmt.Errorf("cell fleet marker: %w", err)
 	}
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("cell fleet marker dir: %w", err)
+	}
+	// MkdirAll leaves an existing directory's mode alone; this one must be
+	// root-only whatever created it.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("cell fleet marker dir: %w", err)
+	}
+	b, err := json.Marshal(cellFleetMarker{Org: f.Org, Worker: f.Worker})
+	if err != nil {
+		return err
+	}
+	// Write-then-rename: recovery must never read half a marker, because half a
+	// marker is either a refusal (a cell that stops replicating) or, worse, a
+	// shorter worker name that is somebody else's folder.
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return fmt.Errorf("cell fleet marker: %w", err)
+	}
+	if err := fsyncFileAndParent(tmp); err != nil {
+		return fmt.Errorf("cell fleet marker sync: %w", err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return fmt.Errorf("cell fleet marker: %w", err)
+	}
+	if err := fsyncFileAndParent(p); err != nil {
+		return fmt.Errorf("cell fleet marker sync: %w", err)
+	}
+	// The pre-fence marker is not consulted any more; leaving it would only
+	// mislead whoever reads the jail.
+	_ = os.Remove(legacyCellOrgMarkerPath(sandboxID))
 	return nil
+}
+
+// readCellFleetMarker returns the fleet a running cell was prepared for. A
+// marker that does not parse into a valid fleet is an error, never a guess.
+func readCellFleetMarker(sandboxID string) (cellS3Fleet, error) {
+	p, err := cellFleetMarkerPath(sandboxID)
+	if err != nil {
+		return cellS3Fleet{}, err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return cellS3Fleet{}, err
+	}
+	var m cellFleetMarker
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return cellS3Fleet{}, fmt.Errorf("cell fleet marker %s: %w", p, err)
+	}
+	f := cellS3Fleet{Org: m.Org, Worker: m.Worker}
+	if err := f.validate(); err != nil {
+		return cellS3Fleet{}, fmt.Errorf("cell fleet marker %s: %w", p, err)
+	}
+	return f, nil
+}
+
+func removeCellFleetMarker(sandboxID string) {
+	p, err := cellFleetMarkerPath(sandboxID)
+	if err != nil {
+		return
+	}
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		log.Printf("[cell-s3] WARN could not remove the fleet marker for %s: %v", sandboxID, err)
+	}
 }
 
 // recoverCellS3Identities re-registers every cell this host is still running.
@@ -1183,30 +1603,57 @@ func writeCellOrgMarker(sandboxID, orgID string) error {
 // request forever — replication silently stopped while the cell kept serving
 // reads from memory and reporting healthy.
 //
+// MUST RUN BEFORE the command loop: it removes the markers of sandboxes that
+// are not running, and a create in flight would be one of those.
+//
 // It is safe to run when there are no cells: it starts nothing and touches
 // nothing.
 func recoverCellS3Identities() {
 	vmsMu.Lock()
 	type cell struct{ id, ip string }
 	var found []cell
+	running := map[string]bool{}
 	for id, v := range vms {
 		if v == nil {
 			continue
 		}
 		found = append(found, cell{id: id, ip: v.ip})
+		running[id] = true
 	}
 	vmsMu.Unlock()
 
+	// A marker for a sandbox that is not running is a leftover — a stop or a
+	// delete the agent did not live to finish. The next start writes a fresh
+	// one, so removing it costs nothing, and keeping it is a fleet record for a
+	// sandbox this host may never run again.
+	if entries, err := os.ReadDir(cellFleetMarkerDir()); err == nil {
+		for _, e := range entries {
+			name := strings.TrimSuffix(e.Name(), ".tmp")
+			if !running[name] || name != e.Name() {
+				_ = os.Remove(filepath.Join(cellFleetMarkerDir(), e.Name()))
+			}
+		}
+	}
+
 	recovered := 0
 	for _, c := range found {
-		b, err := os.ReadFile(cellOrgMarkerPath(c.id))
+		f, err := readCellFleetMarker(c.id)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[cell-s3] ERROR %s: %v — its storage stays closed; restart the cell to re-scope it", c.id, err)
+				continue
+			}
+			if _, lerr := os.Stat(legacyCellOrgMarkerPath(c.id)); lerr == nil {
+				// Spawned by an agent that fenced at the ORG and recorded only
+				// that, in a file its own VMM could rewrite. Neither half can be
+				// trusted to rebuild a FLEET scope: the worker was never written
+				// down, and the org came from a jail file. So its storage stays
+				// closed — it keeps serving from memory and stops replicating —
+				// until a stop/start, which re-mints from the sandbox row.
+				log.Printf("[cell-s3] ERROR %s was spawned before the fleet fence and recorded only an org, inside its jail; "+
+					"its storage stays closed until it is restarted (stop + start re-scopes it to its Worker)", c.id)
+			}
 			continue // not a cell; the overwhelmingly common case
-		}
-		org := strings.TrimSpace(string(b))
-		if org == "" {
-			log.Printf("[cell-s3] WARN %s has an empty org marker — cannot scope its storage, leaving it unregistered", c.id)
-			continue
 		}
 		if recovered == 0 {
 			// This host HAS cells on disk. If the secret was minted by this
@@ -1243,7 +1690,7 @@ func recoverCellS3Identities() {
 				return
 			}
 		}
-		if _, err := mintCellS3Identity(c.id, org, c.ip); err != nil {
+		if _, err := mintCellS3Identity(c.id, f.Org, f.Worker, c.ip); err != nil {
 			log.Printf("[cell-s3] WARN could not restore the credential for %s: %v", c.id, err)
 			continue
 		}

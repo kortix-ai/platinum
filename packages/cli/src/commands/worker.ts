@@ -114,7 +114,7 @@ const deploy = defineCommand({
     const needs = celldOnlyKeys(wrangler);
     if (needs.length) {
       throw new CliError(`this project declares ${needs.join(', ')} — only \`celld deploy\` can deploy ${needs.length === 1 ? 'it' : 'them'}`,
-        'install celld v0.6.2 (https://github.com/denoland/celld/releases/tag/v0.6.2) and esbuild on PATH, or set PT_CELLD to its path');
+        'install celld v0.6.3 (https://github.com/denoland/celld/releases/tag/v0.6.3) and esbuild on PATH, or set PT_CELLD to its path');
     }
     if (args['dry-run']) throw new CliError('--dry-run needs celld', 'install celld or set PT_CELLD');
     const bundlePath = resolve(dir, String(args.bundle ?? wrangler.main ?? ''));

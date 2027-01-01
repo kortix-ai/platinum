@@ -23,7 +23,12 @@ async function prepareLLMText(page: LLMPage): Promise<PreparedLLMText> {
     (data.description ? `${data.description}\n` : '') +
     `URL: ${page.url}\n`;
   if (typeof data.getText === 'function') {
-    let body: string = await data.getText('raw').catch(() => '');
+    // A failed read is logged: swallowed, it served every /md guide as its header
+    // alone on prod for months (app/md/[...slug]/route.ts).
+    let body: string = await data.getText('raw').catch((e: unknown) => {
+      console.error(`llms: no markdown for ${page.url}: ${e instanceof Error ? e.message : String(e)}`);
+      return '';
+    });
     // The header already carries title/description — drop the raw frontmatter
     // block so the copied markdown doesn't state them twice.
     body = body.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
@@ -48,6 +53,13 @@ function renderLLMText(text: PreparedLLMText, canonicalLocation?: string): strin
     return `${text.header}\n\`\`\`json\n${text.bundledSchema}\n\`\`\``;
   }
   return text.header;
+}
+
+/** The /md params to write at build: the guides, whose text is a file only the build machine has. */
+export function guideParams(pages: Iterable<LLMPage>): { slug: string[] }[] {
+  return Array.from(pages)
+    .filter((p) => typeof (p.data as any).getText === 'function')
+    .map((p) => ({ slug: p.slugs }));
 }
 
 export async function getLLMText(page: LLMPage): Promise<string> {

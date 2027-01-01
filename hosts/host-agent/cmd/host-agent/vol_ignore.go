@@ -291,6 +291,10 @@ func volIgnoreOfImage(ctx context.Context, fs *volimg.Volfs, img vold.ImageView)
 	if err != nil || e == nil || e.Type != volimg.TypeFile {
 		return volIgnoreDef
 	}
+	if err := volImageGuard(ctx, img).Content(e); err != nil {
+		log.Printf("[host-agent] drive log: %s: %v; using the default ignores", volIgnoreFile, err)
+		return volIgnoreDef
+	}
 	n := int64(e.Size)
 	if n > volIgnoreMaxBytes {
 		n = volIgnoreMaxBytes

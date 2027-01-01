@@ -61,15 +61,17 @@ mock.module('../core/auth', () => ({
 }));
 
 mock.module('../../orgTombstone', () => ({ isOrgTombstoned: async () => false }));
+let suspended: { reason: string; expiresAt: Date } | null = null;
+mock.module('../../orgSuspension', () => ({ getOrgSuspension: async () => suspended }));
 
 const { e2bControlPlane } = await import('./controlPlane');
 
 const savedSecret = process.env.PT_COMPAT_TOKEN_SECRET;
-const post = (path: string, body?: unknown) =>
+const post = (path: string, body?: unknown, headers: Record<string, string> = {}) =>
   e2bControlPlane.request(path, {
     method: 'POST',
     body: body === undefined ? undefined : JSON.stringify(body),
-    headers: { 'content-type': 'application/json', authorization: 'Bearer pt_live_test' },
+    headers: { 'content-type': 'application/json', authorization: 'Bearer pt_live_test', ...headers },
   });
 
 beforeEach(() => {
@@ -197,4 +199,33 @@ describe('resume', () => {
     expect(res.status).toBe(200);
     expect(resumeCalls).toEqual([{ id: 'abc123', opts: { waitForRunning: true } }]);
   });
+});
+
+// The vendor host (e2bControlPlane.fetch straight from Bun's fetch handler)
+// never passed server.ts's compatTombstoneGate, so a suspended org still
+// created and drove sandboxes through it (review 2026-11-16).
+describe('a suspended org on the vendor host', () => {
+  it('is refused a write; a read still answers', async () => {
+    suspended = { reason: 'abuse review', expiresAt: new Date(Date.now() + 3600_000) };
+    try {
+      const r = await e2bControlPlane.request('/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'pt_live_test' }, body: '{}' });
+      expect(r.status).toBe(403);
+      expect(((await r.json()) as any).message).toContain('suspended');
+    } finally { suspended = null; }
+  });
+});
+
+describe('regional canary excludes unfenced adapter creates', () => {
+  for (const path of ['/sandboxes', '/v2/sandboxes']) {
+    it(`${path} refuses before native create, token mint and cleanup`, async () => {
+      const config = await import('../../config');
+      config.__setConfigValueForTest('flags.regional_create_idempotency', true);
+      try {
+        const res = await post(path, { templateID: 'pt-base' }, { 'idempotency-key': 'e2b-fenced-canary' });
+        expect(res.status).toBe(409);
+        expect(createSpecs).toHaveLength(0);
+        expect(deleted).toHaveLength(0);
+      } finally { config.__setConfigValueForTest('flags.regional_create_idempotency', undefined); }
+    });
+  }
 });

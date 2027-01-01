@@ -192,6 +192,27 @@ set_if_absent() { if [ -z "$(env_get "$1")" ]; then env_set "$1" "$2"; fi; }
 
 env_set PT_DOMAIN "$DOMAIN"
 [ "$SET_SBX" = 0 ] || env_set PT_SBX_DOMAIN "$SBX_DOMAIN"
+if [ "$SET_CONSOLE" = 1 ]; then
+  CONSOLE_DOMAIN="${CONSOLE_DOMAIN#https://}"; CONSOLE_DOMAIN="${CONSOLE_DOMAIN%/}"
+  # Compose derives https://<PT_CONSOLE_DOMAIN>. A plain-HTTP console needs its
+  # origin written out, or sign-in answers INVALID_ORIGIN.
+  old_console="$(env_get PT_CONSOLE_DOMAIN)"
+  case "$old_console" in
+    http://*) [ "$(env_get PT_PUBLIC_APP_ORIGIN)" != "$old_console" ] || env_del PT_PUBLIC_APP_ORIGIN ;;
+  esac
+  env_set PT_CONSOLE_DOMAIN "$CONSOLE_DOMAIN"
+  case "$CONSOLE_DOMAIN" in http://*) set_if_absent PT_PUBLIC_APP_ORIGIN "$CONSOLE_DOMAIN" ;; esac
+fi
+if [ "$SET_SBX" = 1 ]; then
+  SBX_DOMAIN="${SBX_DOMAIN#https://}"; SBX_DOMAIN="${SBX_DOMAIN%/}"
+  # http://<name>: previews over plain HTTP, for a private network without TLS.
+  case "$SBX_DOMAIN" in
+    http://*) SBX_DOMAIN="${SBX_DOMAIN#http://}"
+      env_set PT_SBX_HTTP_SITE "http://*.$SBX_DOMAIN"; env_set PT_SBX_PUBLIC_PORT 80 ;;
+    *) if [ -n "$(env_get PT_SBX_HTTP_SITE)" ]; then env_del PT_SBX_HTTP_SITE; env_del PT_SBX_PUBLIC_PORT; fi ;;
+  esac
+  env_set PT_SBX_DOMAIN "$SBX_DOMAIN"
+fi
 [ "$SET_CONSOLE" = 0 ] || env_set PT_CONSOLE_DOMAIN "$CONSOLE_DOMAIN"
 if [ -n "$EMAIL" ]; then
   # Let's Encrypt refuses contact addresses on reserved domains: leave it unset.
@@ -215,7 +236,10 @@ IP_NOTE=""
 if [ -n "$PRIVATE_IP" ]; then
   env_set PT_PRIVATE_IP "$PRIVATE_IP"
 elif [ -z "$OLD_IP" ]; then
-  PRIVATE_IP="$(detect_ip)"
+  # An address in --domain is the one hosts are given. The default route can be
+  # on another network of this machine.
+  PRIVATE_IP="${DOMAIN#http://}"; PRIVATE_IP="${PRIVATE_IP%:*}"
+  { is_ipv4 "$PRIVATE_IP" && is_private_ipv4 "$PRIVATE_IP"; } || PRIVATE_IP="$(detect_ip)"
   [ -n "$PRIVATE_IP" ] || die "could not detect this machine's address; pass --private-ip"
   env_set PT_PRIVATE_IP "$PRIVATE_IP"
   IP_NOTE="detected"
@@ -224,13 +248,18 @@ PRIVATE_IP="$(env_get PT_PRIVATE_IP)"
 
 # ── Images ────────────────────────────────────────────────────────────────
 # Build mode is remembered as COMPOSE_FILE, so plain `docker compose` commands
-# pick up docker-compose.build.yml with no -f flags.
-BUILD_FILES="docker-compose.yml:docker-compose.build.yml"
+# pick up docker-compose.build.yml with no -f flags. Any other file listed there
+# (docker-compose.single-server.yml) is kept, after the base and build files.
+compose_files="$(env_get COMPOSE_FILE)"
+EXTRA_FILES="$(printf '%s' "$compose_files" | awk -v RS=: '$0 != "" && $0 != "docker-compose.yml" && $0 != "docker-compose.build.yml" { printf "%s%s", (n++ ? ":" : ""), $0 }')"
 if [ -z "$BUILD" ]; then
-  if [ "$(env_get COMPOSE_FILE)" = "$BUILD_FILES" ]; then BUILD=1; else BUILD=0; fi
+  case ":$compose_files:" in *:docker-compose.build.yml:*) BUILD=1 ;; *) BUILD=0 ;; esac
 fi
+compose_files="docker-compose.yml"
+[ "$BUILD" = 0 ] || compose_files="$compose_files:docker-compose.build.yml"
+[ -z "$EXTRA_FILES" ] || compose_files="$compose_files:$EXTRA_FILES"
+if [ "$compose_files" = docker-compose.yml ]; then env_del COMPOSE_FILE; else env_set COMPOSE_FILE "$compose_files"; fi
 if [ "$BUILD" = 1 ]; then
-  env_set COMPOSE_FILE "$BUILD_FILES"
   env_set PLATINUM_VERSION local
   # The stamp for the image and its host agent, as git:<12 hex>: the server
   # serves the host bundle only when the agent carries exactly this stamp.
@@ -244,7 +273,6 @@ if [ "$BUILD" = 1 ]; then
   if [ -n "$SOURCE_VERSION" ]; then env_set PT_VERSION "$SOURCE_VERSION"
   elif [ -z "$(env_get PT_VERSION)" ]; then die "not a git checkout: pass --source-version git:<12 hex commit>"; fi
 else
-  env_del COMPOSE_FILE
   env_del PT_VERSION
   if [ -z "$VERSION" ] && command -v git >/dev/null 2>&1 && git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then
     t="$(git -C "$HERE" describe --tags --exact-match HEAD 2>/dev/null || true)"
@@ -310,6 +338,16 @@ if has_profile s3; then
   secret PT_S3_ACCESS_KEY "$(rand_hex 16)"
   secret PT_S3_SECRET_KEY "$(rand_hex 32)"
 fi
+# Drives keep file contents in object storage, so they come with it: the bundled
+# store, or your own once its settings are in .env.
+if [ -n "$(env_get PT_S3_BUCKET)" ] && [ -n "$(env_get PT_S3_ACCESS_KEY)" ] && { has_profile s3 || [ -n "$(env_get PT_S3_ENDPOINT)" ]; }; then
+  secret PT_SHAREDFS_FILES_TOKEN "$(rand_hex 32)"
+  add_profile drives
+else
+  # Not deleted: it is the key of any Drives this install already has.
+  del_profile drives
+fi
+env_set COMPOSE_PROFILES "$profiles"
 
 # The console and the API on sibling names share the session cookie, which the
 # console's terminal needs (it connects to the API directly).
@@ -339,9 +377,12 @@ fi
 say "  profiles:   $(or_else COMPOSE_PROFILES '(none)')"
 [ -z "$GENERATED" ] || say "  generated:  ${GENERATED# }"
 [ -z "$KEPT" ] || say "  kept:       ${KEPT# }"
-if ! is_private_ipv4 "$PRIVATE_IP" && [ "$PRIVATE_IP" != "127.0.0.1" ]; then
+# The single-server override publishes nothing on PT_PRIVATE_IP.
+case ":$compose_files:" in *:docker-compose.single-server.yml:*) PUBLISHED=0 ;; *) PUBLISHED=1 ;; esac
+if [ "$PUBLISHED" = 1 ] && ! is_private_ipv4 "$PRIVATE_IP" && [ "$PRIVATE_IP" != "127.0.0.1" ]; then
   say ""
-  s3note=""; if has_profile s3; then s3note=" and the S3 store (:$(or_else PT_S3_PORT 9000))"; fi
+  s3note=""; if has_profile s3; then s3note=", the S3 store (:$(or_else PT_S3_PORT 9000))"; fi
+  if has_profile drives; then s3note="$s3note, Drive metadata (:7600, :7601)"; fi
   say "NOTE: $PRIVATE_IP is a public address. Postgres (:$(or_else PT_POSTGRES_PORT 5432))$s3note"
   say "are published on it so sandbox hosts can reach them. Docker-published ports bypass ufw:"
   say "allow only your hosts in the DOCKER-USER chain, or use a private network (WireGuard,"

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { AuthCtx } from './auth';
 import type { Server } from 'bun';
 import type { Sql } from 'postgres';
-import { workersRoute, forgetWorkerList } from './api/workers';
+import { workersRoute, forgetWorkerList, __setVersionsListMaxForTests } from './api/workers';
 import { makeClient, s3Cfg } from './s3';
 import { DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeOrg } from './test/factories';
@@ -103,6 +103,55 @@ paginationTest('HTTP version enumeration includes every native page, preserves n
   expect(body).toEqual({ name: target, active, versions: expectedVersions });
   expect(body.versions.filter(row => row.active).map(row => row.version)).toEqual([active]);
   expect(JSON.parse(await client.file(root(otherOrg, target) + `versions/${ids[0]}.json`).text())).toEqual({ script_name: 'foreign', bytes: 999, uploaded_at: uploadedAt(0) });
+}, 30_000);
+
+paginationTest('the version listing is bounded: past the cap it says truncated, still marks the active version, and one walk serves concurrent asks', async () => {
+  // 2026-11-18 review: versions/<hex>.json is writable through /v1/worker-storage,
+  // and the listing read one object per version with no cap and no sharing.
+  const cfg = s3Cfg()!;
+  const signer = new AwsClient({ accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3', retries: 0 });
+  const originalEndpoint = process.env.PT_S3_ENDPOINT;
+  let indexReads = 0;
+  const source = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    const url = new URL(request.url);
+    if (/\/versions\/[0-9a-f]{16}\.json$/.test(url.pathname)) indexReads++;
+    const upstream = await signer.fetch(`${endpoint}${url.pathname}${url.search}`, { method: request.method });
+    const headers = new Headers(upstream.headers);
+    headers.delete('content-encoding');
+    headers.delete('content-length');
+    return new Response(upstream.body, { status: upstream.status, headers });
+  } });
+  __setVersionsListMaxForTests(5);
+  try {
+    process.env.PT_S3_ENDPOINT = `http://127.0.0.1:${source.port}`;
+    const [a, b, c] = await Promise.all([1, 2, 3].map(() => fetch(`${baseUrl}/${target}/versions`)));
+    for (const r of [a, b, c]) expect(r.status).toBe(200);
+    const body = await a.json() as any;
+    expect(body.truncated).toBe(true);
+    expect(body.versions.length).toBe(6);                       // the first 5 keys, plus the active one
+    expect(body.versions.filter((v: any) => v.active).map((v: any) => v.version)).toEqual([active]);
+    expect(await b.json()).toEqual(body);
+    expect(await c.json()).toEqual(body);
+    expect(indexReads).toBe(6);                                 // one walk for three asks, 5 + the active index
+  } finally {
+    __setVersionsListMaxForTests(null);
+    process.env.PT_S3_ENDPOINT = originalEndpoint;
+    source.stop(true);
+  }
+}, 30_000);
+
+paginationTest('activate refuses a version whose index names a script outside [a-z0-9-]', async () => {
+  // The index is writable through /v1/worker-storage; its script name becomes
+  // part of the keys activate reads and writes.
+  const client = makeClient(s3Cfg()!);
+  const evil = 'ffffffffffffff01';
+  const key = root(org, target) + `versions/${evil}.json`;
+  writes.push([key, '']);
+  await client.write(key, JSON.stringify({ script_name: '../../../../org_x/workers/w/deploy/s', bytes: 1, uploaded_at: uploadedAt(0) }));
+  const r = await fetch(`${baseUrl}/${target}/activate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: evil }) });
+  expect(r.status).toBe(400);
+  expect(((await r.json()) as any).code).toBe('bad_request');
+  await client.delete(key);
 }, 30_000);
 
 paginationTest('a later native LIST failure makes both HTTP enumerations fail instead of certifying a partial list', async () => {

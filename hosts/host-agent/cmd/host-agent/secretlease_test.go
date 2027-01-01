@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1543,7 +1545,7 @@ func TestAcceptedCapabilityLogRecordsTransitionsOnly(t *testing.T) {
 	if strings.Count(got, "capability heartbeat accepted: secretsV=0") != 2 {
 		t.Fatalf("zero transition count != 2:\n%s", got)
 	}
-	if strings.Count(got, "capability heartbeat accepted: secretsV=2") != 1 {
+	if strings.Count(got, fmt.Sprintf("capability heartbeat accepted: secretsV=%d", secretsWireVersion)) != 1 {
 		t.Fatalf("wire-version transition count != 1:\n%s", got)
 	}
 }
@@ -1664,14 +1666,26 @@ func TestImmediateCapabilityHeartbeatPrecedesRecoveredLease(t *testing.T) {
 // The two halves of the contract must agree on the number. A CP that speaks a
 // version the fleet does not advertise refuses every placement; the reverse
 // hands credentials to a host whose datapath does not match the wire.
+//
+// The CP has two floors: SECRETS_WIRE_VERSION for a header-mode binding and
+// SECRETS_PLACEHOLDER_WIRE_VERSION for a placeholder-mode one. The newest of
+// them is what this binary implements, so it must equal what the host
+// advertises, and the older one must not exceed it.
 func TestWireVersionMatchesTheControlPlane(t *testing.T) {
 	b, err := os.ReadFile("../../../../apps/api/src/orgSecrets/lease.ts")
 	if err != nil {
 		t.Skipf("control-plane source not available: %v", err)
 	}
-	want := fmt.Sprintf("export const SECRETS_WIRE_VERSION = %d;", secretsWireVersion)
+	want := fmt.Sprintf("export const SECRETS_PLACEHOLDER_WIRE_VERSION = %d;", secretsWireVersion)
 	if !strings.Contains(string(b), want) {
 		t.Fatalf("orgSecrets/lease.ts does not declare %q — the host advertises secretsV=%d and the CP gates on a different number",
 			want, secretsWireVersion)
+	}
+	m := regexp.MustCompile(`export const SECRETS_WIRE_VERSION = (\d+);`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("orgSecrets/lease.ts declares no SECRETS_WIRE_VERSION")
+	}
+	if v, _ := strconv.Atoi(string(m[1])); v > secretsWireVersion {
+		t.Fatalf("the CP's header-mode floor (%d) is above what this host implements (%d)", v, secretsWireVersion)
 	}
 }

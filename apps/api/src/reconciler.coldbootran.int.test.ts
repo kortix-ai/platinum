@@ -70,6 +70,31 @@ dbTest('a sandbox that ran is never cold-booted from its template after a failed
   if (by.get(fresh).state === 'provisioning') expect(by.get(fresh).host_id).not.toBe(hostA);
 });
 
+// A template can be pinned to a host and still have its S3 manifest: any host can fetch it.
+dbTest('a first boot that failed on the host its template is pinned to is retried on another', async () => {
+  const { reconcileFailedColdBoots } = await import('./reconciler');
+  const err = 'ch api.sock never reached pingable state (cloud-hypervisor exited after 21ms)';
+  const pinned = await makeTemplate(pg, { hostId: hostA });
+  try {
+    await pg`UPDATE templates SET manifest_s3_key = ${`templates/${pinned}/manifest.json`} WHERE id = ${pinned}`;
+    await pg`UPDATE hosts SET last_heartbeat = now() WHERE id = ${hostB}`;
+    const id = await makeSandbox(pg, { orgId, templateId: pinned, hostId: hostA }, { state: 'failed-start' });
+    made.push(id);
+    await pg`UPDATE sandboxes SET started_at = NULL, stopped_at = now(), error_message = ${err} WHERE id = ${id}`;
+    await makeHostCommand(pg, { hostId: hostA, sandboxId: id }, { op: 'sandbox.create', status: 'failed', errorMessage: err });
+    await reconcileFailedColdBoots();
+    const [row] = await pg`SELECT state, host_id FROM sandboxes WHERE id = ${id}`;
+    expect(row.state).toBe('provisioning');
+    expect(row.host_id).not.toBe(hostA);
+    const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id} AND host_id = ${row.host_id} AND op = 'sandbox.create' AND status = 'pending'`;
+    expect(cmd.payload.manifestS3Key).toBe(`templates/${pinned}/manifest.json`);
+  } finally {
+    for (const s of made) await pg`DELETE FROM host_commands WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandboxes WHERE template_id = ${pinned}`;
+    await pg`DELETE FROM templates WHERE id = ${pinned}`;
+  }
+});
+
 // The retry is a cold boot from the template, so it is held to the template's
 // guest kernel like a create (guestKernel.ts). It called schedule() without
 // one and re-placed a 6.8.0-100 template onto a 6.8.0-88 host, whose guest

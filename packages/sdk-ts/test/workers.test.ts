@@ -39,6 +39,27 @@ describe('manifestFromWrangler', () => {
     const m = manifestFromWrangler({ name: 'w', vars: { Z: '1', A: '2' }, durable_objects: { bindings: [{ name: 'D', class_name: 'C' }] } });
     expect((m.raw_metadata.bindings as any[]).map((b) => b.name)).toEqual(['D', 'A', 'Z']);
   });
+  test('compatibility_flags reach the manifest as celld deploy writes them (js_rpc and friends change run time behavior)', () => {
+    const m = manifestFromWrangler({ name: 'w', compatibility_date: '2025-01-01', compatibility_flags: ['js_rpc', 'nodejs_compat'] });
+    expect(m.raw_metadata.compatibility_flags).toEqual(['js_rpc', 'nodejs_compat']);
+    expect(manifestFromWrangler({ name: 'w' }).raw_metadata.compatibility_flags).toBeUndefined();
+    expect(() => manifestFromWrangler({ name: 'w', compatibility_flags: 'js_rpc' as any })).toThrow(/array of strings/);
+    expect(() => manifestFromWrangler({ name: 'w', compatibility_flags: [1] as any })).toThrow(/array of strings/);
+  });
+
+  test('limits.cpu_ms and limits.subrequests reach the manifest as celld deploy writes them; anything else is refused', () => {
+    expect(manifestFromWrangler({ name: 'w', limits: { cpu_ms: 120000 } }).raw_metadata.limits).toEqual({ cpu_ms: 120000 });
+    expect(manifestFromWrangler({ name: 'w' }).raw_metadata.limits).toBeUndefined();
+    expect(() => manifestFromWrangler({ name: 'w', limits: { cpu_ms: 0 } })).toThrow(/from 1 to 300000/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: { cpu_ms: 300001 } })).toThrow(/from 1 to 300000/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: { cpu_ms: 1.5 } })).toThrow(/whole number/);
+    expect(manifestFromWrangler({ name: 'w', limits: { subrequests: 50 } }).raw_metadata.limits).toEqual({ subrequests: 50 });
+    expect(manifestFromWrangler({ name: 'w', limits: { cpu_ms: 100, subrequests: 10_000_000 } }).raw_metadata.limits).toEqual({ cpu_ms: 100, subrequests: 10_000_000 });
+    expect(() => manifestFromWrangler({ name: 'w', limits: { subrequests: 0 } })).toThrow(/from 1 to 10000000/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: { subrequests: 10_000_001 } })).toThrow(/from 1 to 10000000/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: { memory_mb: 128 } as any })).toThrow(/limits.memory_mb. is not supported/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: 5 as any })).toThrow(/must be an object/);
+  });
   test('a config without a name is refused', () => {
     expect(() => manifestFromWrangler({ name: '' })).toThrow(/name/);
   });

@@ -69,6 +69,9 @@ type mountWB struct {
 	reserved int
 	// dying: staged shas let go while a seed reads them.
 	dying map[string]*stagePin
+	// wholeThrough: epochs up to this one may have bytes stored outside
+	// their commits' own writes (settle.go).
+	wholeThrough int
 }
 
 type writeBehind struct {
@@ -124,11 +127,12 @@ func (w *writeBehind) loop() {
 			if m.st.ReadOnly || m.closed.Load() {
 				continue
 			}
-			if !m.stageOK(m.st) && (!m.st.Policy.WriteBehind || m.st.Policy.Format >= FormatChunked) {
+			p := m.policy()
+			if !m.stageOK(p) && (!p.WriteBehind || p.Format >= FormatChunked) {
 				continue
 			}
 			w.scanGuarded(m)
-			if m.stageOK(m.st) {
+			if m.stageOK(p) {
 				// Off the loop: both return at once when there is nothing to do.
 				go w.refreshStaged(m)
 				w.seedStaged(m)
@@ -155,7 +159,7 @@ func (w *writeBehind) scan(m *Mount) {
 		}
 	}()
 	a := ls.active
-	if a == nil || len(ls.frozen) > 0 || a.bm.wseq == nil {
+	if a == nil || len(ls.frozen) > 0 || !a.bm.wb {
 		// With an epoch waiting for its commit, the layers under the active
 		// one are not the base the commit will compose on.
 		return
@@ -164,7 +168,7 @@ func (w *writeBehind) scan(m *Mount) {
 	if len(dirty) < wbMinDirty {
 		return
 	}
-	if m.stageOK(m.st) && !m.stageRoom() {
+	if m.stageOK(m.policy()) && !m.stageRoom() {
 		return // nothing more is staged until a commit frees the bound
 	}
 	s := &m.wb
@@ -256,7 +260,10 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 	ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), time.Minute)
 	defer cancel()
 	q := a.bm.wseqOf(blk)
-	base := ls.base.Blocks[blk]
+	if err := ls.base.Ready(ctx, blk, blk+1); err != nil {
+		return // its map segment: the next scan tries again
+	}
+	base := ls.base.At(blk)
 	buf := make([]byte, BlockSize)
 	sha, err := m.composeBlock(ctx, a, ls.base, blk, buf)
 	if err != nil {
@@ -267,7 +274,7 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 		return // written while composed: the next scan tries again
 	}
 	staged := false
-	if m.stageOK(m.st) {
+	if m.stageOK(m.policy()) {
 		if !sha.IsZero() && sha != base {
 			var over bool
 			if staged, over = w.stage(ctx, m, a.id, blk, base.IsZero(), sha, buf); over {
@@ -277,6 +284,9 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 			// still takes the sha (and pins the block at its ack).
 		}
 	} else if !sha.IsZero() {
+		s.mu.Lock()
+		s.wholeThrough = max(s.wholeThrough, a.id) // stored whole, whatever its commit stores
+		s.mu.Unlock()
 		var up bool
 		if fs, ok := m.d.cfg.Store.(freshPutter); ok {
 			_, up, err = fs.PutFresh(ctx, m.org(), buf)
@@ -306,14 +316,14 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 // write-behind stored exactly what a compose would produce now.
 func (m *Mount) wbReuse(ctx context.Context, e *epoch, base *ImageMap, blk int64, buf []byte) (Sha, bool) {
 	w := m.d.wb
-	if !w.on() || e.rp() != nil || e.bm.wseq == nil {
+	if !w.on() || e.rp() != nil || !e.bm.wb {
 		return Sha{}, false
 	}
 	s := &m.wb
 	s.mu.Lock()
 	r, ok := s.recs[blk]
 	s.mu.Unlock()
-	if !ok || r.epoch != e.id || r.wseq != e.bm.wseqOf(blk) || r.base != base.Blocks[blk] || time.Since(r.at) > wbMaxAge {
+	if !ok || r.epoch != e.id || r.wseq != e.bm.wseqOf(blk) || r.base != base.At(blk) || time.Since(r.at) > wbMaxAge {
 		return Sha{}, false
 	}
 	if w.verifyPct > 0 && rand.IntN(100) < w.verifyPct {

@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "exact-upload-memory-seed",
+  "pr": 3481,
+  "commit": "dd8b11e432a9c220f343de96b2355880a9f94164",
+  "claim": "Exact verified upload-memory seed reuse reduces paired remote-restore host time549 to478.1ms; full-population gate and correctness holds decide shipping.",
+  "metrics": [
+    {
+      "name": "restore_ms",
+      "unit": "ms",
+      "before": 549,
+      "after": 478.1,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "climb x3 official scorecard edf378361549 against c8b624b08231. Three runs per side; zero restore failures. Full population including confirmation judged by bench ship."
+    },
+    {
+      "name": "create_ms",
+      "unit": "ms",
+      "before": 435,
+      "after": 434,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "bench",
+      "source": "Hold runs20261116T024239-c8b624b08231-13000 and20261116T025154-edf378361549-4339. Zero failures; not a claimed gain."
+    },
+    {
+      "name": "resume_cold_load_ms",
+      "unit": "ms",
+      "before": 182,
+      "after": 169,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "Same hold runs024239/025154. Zero failures; one hold pair, not an established latency gain."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/cas/memory_seed_test.go::TestMemorySeedExactMaterializeAndIdentityMiss",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./internal/cas -run '^TestMemorySeedExactMaterializeAndIdentityMiss$' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Shipping tree dd8b11e4 disabling only clone dispatch retaining tests fails seed missed GETs=3. Restoring exact candidate passes. Existing tests unchanged."
+    },
+    {
+      "id": "hosts/host-agent/internal/cas/memory_seed_test.go",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test -race ./internal/cas -run TestMemorySeed -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent full guard",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test ./...",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.resume_keeps_a_live_process_and_its_memory",
+      "kind": "giga",
+      "command": "bench giga-status lifecycle.resume_keeps_a_live_process_and_its_memory edf378361549",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "edf378361549658f039382af1a52eb88f58b1c8d",
+      "result": "pass",
+      "detail": "x3 KEPT restore549\u2192478.1ms (12.9%); failures0, local resume hold passed. Mutation/cancellation/admission/identity/expiry/partial-clone fallback tests pass. Shipping create/cold-load checks verify zero failures.",
+      "source": "climb x3; bench diff021918/022528; hold results024239/025154."
+    },
+    {
+      "kind": "giga",
+      "commit": "edf378361549658f039382af1a52eb88f58b1c8d",
+      "result": "pass",
+      "detail": "PASS lifecycle.resume_keeps_a_live_process_and_its_memory26.1s stop_start_resume311ms. Development runs main, proving the oracle rather than candidate effect.",
+      "source": "giga run20261116T024949-37a4db; bench giga-status lifecycle.resume_keeps_a_live_process_and_its_memory edf378361549"
+    },
+    {
+      "kind": "ci",
+      "commit": "dd8b11e432a9c220f343de96b2355880a9f94164",
+      "result": "pass",
+      "detail": "Shipping cherry-picks contain byte-identical CAS implementation and tests to measured edf378361549. Full host vet/tests and focused race passed on shipping tree. Top-level commit identifies shipping ancestry; bench eval retains original measured SHA.",
+      "source": "git diff edf378361549658f039382af1a52eb88f58b1c8d dd8b11e432a9c220f343de96b2355880a9f94164 -- hosts/host-agent/internal/cas is empty; shipping guard and clone-dispatch discrimination passed before gate."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production latency and cross-host seed hits",
+      "why": "No production access. Seed is process-local and opportunistic; cross-host/expired/mismatched data retain existing assembly. CAS restore is a small fraction of resumes."
+    }
+  ],
+  "rollback": "Revert shipping commits634c2b13 anddd8b11e4. No remote/disk format or config migration. Seed is unlinked; existing assembly remains fallback.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3481"
+  ]
+}

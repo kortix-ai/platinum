@@ -834,6 +834,8 @@ func TestSuppressionWindowsAreJittered(t *testing.T) {
 func TestRefusalAndReadCircuitWindowsLandInsideTheJitterBand(t *testing.T) {
 	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
+			// An admission refusal, as the node sends one: with Retry-After.
+			w.Header().Set("Retry-After", "1")
 			http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
 			return
 		}

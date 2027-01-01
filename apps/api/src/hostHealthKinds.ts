@@ -24,4 +24,3 @@
 // the property that stops this recurring.
 export const HOST_HEALTH_KINDS = ['self_test_fail', 'host_lost', 'proxy_unreachable'] as const;
 
-export type HostHealthKind = (typeof HOST_HEALTH_KINDS)[number];

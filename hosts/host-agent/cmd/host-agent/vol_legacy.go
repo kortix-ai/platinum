@@ -321,7 +321,7 @@ func guestFsFreezeOp(sandboxID string, payload map[string]any, timeout time.Dura
 	if !r.OK {
 		// Keeps the resident agent's answer in front: a stop treats a guest
 		// that cannot freeze this way like one without fs_freeze (it syncs).
-		return fmt.Errorf("%v; through exec: %s", err, strings.TrimSpace(r.Error+" "+r.Stderr))
+		return fmt.Errorf("%v; through exec: %s", err, guestText(strings.TrimSpace(r.Error+" "+r.Stderr)))
 	}
 	return nil
 }

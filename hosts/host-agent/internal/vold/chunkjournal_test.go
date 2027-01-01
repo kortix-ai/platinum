@@ -324,7 +324,7 @@ func runRestart(t *testing.T, c restartCase) {
 		t.Fatalf("%d packs claimed, want every one of the %d the journal kept", len(second.claims), want)
 	}
 	// It reads back, from the store, as written.
-	for _, s := range got.ls.Load().base.Blocks {
+	for _, s := range got.ls.Load().base.Range(0, got.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			got.d.l1.Evict("org", s.String())
 		}
@@ -696,7 +696,7 @@ func journalPoolMemory(observe func(int64)) func(context.Context, int64) error {
 	}
 }
 func journalPoolHold(ctx context.Context, r HoldReq) (context.Context, func() int64, error) {
-	return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks, r.Whole)
+	return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
 }
 
 // epochJournalMem reads the journal under jmu: a background retire can nil it.
@@ -801,7 +801,7 @@ func TestJournalReplayAdmissionRetainsPendingEpochs(t *testing.T) {
 		all = append(all, pending{m, e, cp, sha256.Sum256(b)})
 	}
 	volimg.SetMaxWalkBytes(16 << 20)
-	blockCtx, unblock, err := volimg.WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0, false)
+	blockCtx, unblock, err := volimg.WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -873,13 +873,13 @@ func TestJournalIndexRefusalKeepsBufferedPack(t *testing.T) {
 	beforePool := volimg.MaxWalkBytes()
 	defer volimg.SetMaxWalkBytes(beforePool)
 	volimg.SetMaxWalkBytes(48 << 20)
-	blockCtx, unblock, err := volimg.WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0, false)
+	blockCtx, unblock, err := volimg.WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	volimg.KeepHeld(blockCtx, 512<<20)
 	defer unblock()
-	hctx, release, err := volimg.WithCommitHold(context.Background(), time.Now(), 0, 0, false)
+	hctx, release, err := volimg.WithCommitHold(context.Background(), time.Now(), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -913,7 +913,7 @@ func TestJournalIndexRefusalKeepsBufferedPack(t *testing.T) {
 		t.Fatal("journal retained its refused attempt's RAM")
 	}
 	volimg.SetMaxWalkBytes(beforePool)
-	hctx, releaseRetry, err := volimg.WithCommitHold(context.Background(), time.Now(), 0, 0, false)
+	hctx, releaseRetry, err := volimg.WithCommitHold(context.Background(), time.Now(), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -963,7 +963,7 @@ func TestJournalMemoryRefusalCannotPublish(t *testing.T) {
 	if len(cp.reqs) != 1 {
 		t.Fatal("retry did not submit exactly one complete commit")
 	}
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			m.d.l1.Evict("org", s.String())
 		}
@@ -1036,4 +1036,14 @@ func TestJournalDropWaitsForConcurrentRemoval(t *testing.T) {
 	if _, err := os.Stat(journalPath(dir, 2)); !os.IsNotExist(err) {
 		t.Fatal("the dropped journal is still on disk")
 	}
+}
+
+func waitUntil(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
 }

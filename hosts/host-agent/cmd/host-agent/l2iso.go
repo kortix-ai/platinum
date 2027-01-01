@@ -29,10 +29,11 @@ import (
 	"bytes"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
@@ -55,10 +56,15 @@ var (
 )
 
 var (
-	l2Mu               sync.Mutex
+	// A sync.Mutex whose starts can go ahead of queued teardowns
+	// (netlocks_create_first.go).
+	l2Mu               createFirstMutex
 	antispoofInstalled bool
-	l2ModeBadLogged    bool
-	l2LastUncovered    string
+	// antispoofExempt is the exempt set's content as last armed: the bridge
+	// ports with no binding. Sorted. Empty in the steady state.
+	antispoofExempt []string
+	l2ModeBadLogged bool
+	l2LastUncovered string
 	// managedTaps spans the lifecycle gap between TAP creation and vms map
 	// registration. It remains populated until teardown so reconciliation can
 	// distinguish an agent-created TAP from an unaccounted bridge port. l2Mu
@@ -189,6 +195,7 @@ func ensureL2Isolation() error {
 			return fmt.Errorf("delete stale bridge table: %w: %s", err, bytes.TrimSpace(out))
 		}
 		antispoofInstalled = false
+		wakeFloodPin() // anti-spoof is gone with the table: stop dropping by source now
 		doc = &l2iso.Doc{}
 	}
 	if err := l2iso.VerifyL2(doc); err != nil {
@@ -243,6 +250,7 @@ func ensureL2Isolation() error {
 		removeNat6()
 	}
 	ensureBridgeGateway6(!guestIP6Disabled())
+	ensureBridgeNeighProbe(l2iso.BridgeIface)
 	setGuestIP6Status(guestIP6Status{On: ip6.On(), Uplink: ip6.Uplink, Reason: why})
 	ignoreGuestRouterAdverts()
 	return nil
@@ -296,6 +304,15 @@ func ignoreGuestRouterAdverts() {
 // 60s. Called BEFORE the TAP joins the bridge so no unprotected frame ever
 // reaches the segment.
 func addTapBindings(tap string, binds ...l2iso.Binding) {
+	adds := tapBindingAdds(binds)
+	if len(adds) == 0 {
+		return
+	}
+	addTapBindingAdds(tap, adds)
+}
+
+// tapBindingAdds is the set elements a TAP's bindings ask for.
+func tapBindingAdds(binds []l2iso.Binding) []tapBindingAdd {
 	var adds []tapBindingAdd
 	for _, b := range binds {
 		if b.IP != "" {
@@ -311,9 +328,12 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 			adds = append(adds, tapBindingAdd{l2iso.SetTapIP6, v6})
 		}
 	}
-	if len(adds) == 0 {
-		return
-	}
+	return adds
+}
+
+// addTapBindingAdds commits one TAP's elements: native, then one nft script,
+// then element by element.
+func addTapBindingAdds(tap string, adds []tapBindingAdd) {
 	if err := tryNativeTapBindings(tap, adds); err == nil {
 		return
 	}
@@ -344,10 +364,17 @@ func stageTapBindings(tap string, binds ...l2iso.Binding) {
 	if tap == "" {
 		return
 	}
-	l2Mu.Lock()
+	if l2BindGroupCommit.Load() {
+		stageTapBindingsGrouped(tap, binds) // l2_bind_group.go: the same critical section, shared by a round
+		return
+	}
+	l2Mu.LockStart()
 	defer l2Mu.Unlock()
 	managedTaps[tap] = struct{}{}
 	addTapBindings(tap, binds...)
+	// The new TAP's address is pinned now: the flood guard can drop for it
+	// without waiting for its next self-heal.
+	wakeFloodPin()
 }
 
 // releaseTapBindings removes the TAP declaration and nft elements atomically
@@ -358,6 +385,22 @@ func releaseTapBindings(tap string) {
 		return
 	}
 	l2Mu.Lock()
+	releaseTapBindingsLocked(tap)
+}
+
+// releaseTapBindingsBehindStarts is teardownTAP's call. Its two nft processes
+// let a queued start's one-millisecond staging go first
+// (netlocks_create_first.go).
+func releaseTapBindingsBehindStarts(tap string) {
+	if tap == "" {
+		return
+	}
+	l2Mu.LockBehindStarts()
+	releaseTapBindingsLocked(tap)
+}
+
+// releaseTapBindingsLocked does the release and unlocks l2Mu.
+func releaseTapBindingsLocked(tap string) {
 	defer l2Mu.Unlock()
 	delete(managedTaps, tap)
 	// PEER ELEMENTS FIRST, and this order is load-bearing rather than tidy.
@@ -474,13 +517,13 @@ func applyNftDeletes(dels []nftDelete) {
 // desiredBindings snapshots the running VMs. This is the truth the sets are
 // reconciled against.
 func desiredBindings() []l2iso.Binding {
-	// VMs held for recovery adoption are alive on the bridge too (see
-	// pendingBindings). Read BEFORE vms[] and never nested with it: adoption
-	// tracks the VM before it drops it from the pending set, so a VM adopted
-	// between the two reads is in vms[] by the second, and one cannot fall
-	// through both (an unaccounted port disarms the whole host).
-	held := pendingBindings()
+	// VMs held for recovery adoption, and those that are ending, are on the bridge
+	// too (see pendingBindings). One look at all of them under the lock that moves
+	// a VM from one to the other, so that none can fall through (an unaccounted
+	// port disarms the whole host).
 	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	held := pendingBindings()
 	out := make([]l2iso.Binding, 0, len(vms)+len(held))
 	for _, v := range vms {
 		if v == nil || v.tapName == "" {
@@ -489,12 +532,8 @@ func desiredBindings() []l2iso.Binding {
 		out = append(out, l2iso.Binding{Tap: v.tapName, IP: v.ip, MAC: v.mac})
 	}
 	for _, p := range held {
-		if _, tracked := vms[p.id]; tracked {
-			continue // adopted meanwhile: its entry above is the truth
-		}
 		out = append(out, l2iso.Binding{Tap: p.tap, IP: p.ip, MAC: p.mac})
 	}
-	vmsMu.Unlock()
 	return out
 }
 
@@ -539,7 +578,11 @@ func withManagedTaps(ports []string) []string {
 // every pt-* bridge port is covered. Coverage false is the guard for the case
 // recoverRunningVMs cannot cover: it silently skips a VM whose ch-remote probe
 // failed, and that VM is alive, on the bridge, and absent from the vms map.
-func reconcileL2Sets() (covered bool, err error) {
+//
+// uncovered lists the ports with no binding when the sets were applied without
+// a failure. After a failed element apply it is nil with covered false: the
+// plan's coverage cannot be trusted then, and the caller must disarm.
+func reconcileL2Sets() (covered bool, uncovered []string, err error) {
 	desired := desiredBindings()
 	ports, err := bridgePorts()
 	if err != nil {
@@ -550,7 +593,7 @@ func reconcileL2Sets() (covered bool, err error) {
 		if os.IsNotExist(err) && len(desired) == 0 {
 			ports = []string{}
 		} else {
-			return false, fmt.Errorf("read %s: %w", brifDir, err)
+			return false, nil, fmt.Errorf("read %s: %w", brifDir, err)
 		}
 	}
 	ports = withManagedTaps(ports)
@@ -596,64 +639,163 @@ func reconcileL2Sets() (covered bool, err error) {
 	if applyFailed {
 		log.Printf("[host-agent] l2iso: set reconcile had failures — reporting UNCOVERED so anti-spoof disarms " +
 			"rather than arming over a TAP with no binding (retried next cycle)")
-		return false, nil
+		return false, nil, nil
 	}
-	return plan.Covered(), nil
+	return plan.Covered(), plan.Uncovered, nil
 }
 
 // ensureAntispoof is PHASE B. It never gates schedulability and never returns
-// an error: the worst outcome it allows is anti-spoof staying off, which leaves
-// HOST-M5 open (a guest can still forge a source address to dodge its own
-// egress policy) but keeps every guest reachable.
+// an error.
+//
+// A bridge port with no binding (a VM the agent could not re-adopt) used to
+// disarm the whole chain, so EVERY guest on the host could forge a source
+// address and dodge its own egress policy. Now only that port is exempt
+// (l2iso.SetAntispoofExempt) and every bound TAP stays checked. The whole chain
+// is still emptied when the set apply itself failed: then no plan says which
+// TAPs hold a binding, and arming over one without would blackhole it.
+// antispoofEnforcing (the secrets gate) stays false while any port is exempt:
+// an exempt guest can forge a neighbour's address, and the proxy identifies a
+// tenant by source address.
 func ensureAntispoof() {
 	l2Mu.Lock()
 	defer l2Mu.Unlock()
+	// The flood guard drops only for sources this chain pins: tell it at once
+	// when what is pinned may have changed (runs before the unlock above).
+	wasArmed, wasExempt := antispoofInstalled, strings.Join(antispoofExempt, ",")
+	defer func() {
+		if antispoofInstalled != wasArmed || strings.Join(antispoofExempt, ",") != wasExempt {
+			wakeFloodPin()
+		}
+	}()
 
-	covered, err := reconcileL2Sets()
+	covered, uncovered, err := reconcileL2Sets()
 	if err != nil {
 		log.Printf("[host-agent] WARN l2iso: cannot reconcile anti-spoof sets: %v (anti-spoof left as-is)", err)
 		return
 	}
-	if !covered {
-		// Recompute the uncovered list for the log; Reconcile already applied
-		// everything it could.
-		ports, _ := bridgePorts()
-		ports = withManagedTaps(ports)
-		doc := listTable("bridge", l2iso.BridgeTable)
-		plan := l2iso.Reconcile(desiredBindings(), doc.Elements(l2iso.SetTapIP), doc.Elements(l2iso.SetTapMAC), ports)
-		list := strings.Join(plan.Uncovered, ",")
-		if list != l2LastUncovered {
-			l2LastUncovered = list
-			captureErr(fmt.Errorf("l2iso: anti-spoof disarmed, uncovered bridge ports: %s", list),
+	if !covered && len(uncovered) == 0 {
+		if l2LastUncovered != "?" {
+			l2LastUncovered = "?"
+			captureErr(fmt.Errorf("l2iso: anti-spoof disarmed, set apply failed"),
 				"l2iso-uncovered", map[string]string{"host": hostID})
 		}
-		log.Printf("[host-agent] l2iso: anti-spoof DISARMED — bridge ports with no binding: %s "+
-			"(cross-tenant drops stay up; egress policy is spoofable until this clears)", list)
+		log.Printf("[host-agent] l2iso: anti-spoof DISARMED — the set apply failed, so no TAP is proven bound " +
+			"(cross-tenant drops stay up; egress policy is spoofable and restrictive policies are refused until this clears)")
 		if out, ferr := runNftScript(l2iso.DisarmAntispoofScript()); ferr != nil {
 			log.Printf("[host-agent] WARN l2iso: could not flush anti-spoof chain: %v: %s", ferr, bytes.TrimSpace(out))
 		}
 		antispoofInstalled = false
+		antispoofExempt = nil
 		return
 	}
-	l2LastUncovered = ""
+	if list := strings.Join(uncovered, ","); list != l2LastUncovered {
+		l2LastUncovered = list
+		if list != "" {
+			captureErr(fmt.Errorf("l2iso: anti-spoof exempts uncovered bridge ports: %s", list),
+				"l2iso-uncovered", map[string]string{"host": hostID})
+		}
+	}
+	if len(uncovered) > 0 {
+		log.Printf("[host-agent] l2iso: anti-spoof EXEMPTS bridge ports with no binding: %s "+
+			"(every bound TAP stays checked; org secrets are withheld until this clears)", strings.Join(uncovered, ","))
+	}
 
 	mode := l2Mode()
 	doc := listTable("bridge", l2iso.BridgeTable)
-	if antispoofInstalled && doc.RuleCount(l2iso.AntispoofChain) == len(l2iso.AntispoofRules(mode)) {
+	// Verified by content, not by rule count: a count passed a chain an older
+	// agent armed without the EtherType allowlist (l2iso.AntispoofRules), so
+	// an upgraded host would have kept letting VLAN-tagged frames past.
+	if antispoofInstalled && equalStrings(antispoofExempt, uncovered) && l2iso.VerifyAntispoof(doc, mode) == nil {
 		return // steady state: no transaction
 	}
-	if out, err := runNftScript(l2iso.AntispoofScript(mode)); err != nil {
+	if out, err := runNftScript(l2iso.AntispoofScript(mode, uncovered...)); err != nil {
 		log.Printf("[host-agent] WARN l2iso: anti-spoof apply failed: %v: %s", err, bytes.TrimSpace(out))
 		antispoofInstalled = false
+		antispoofExempt = nil
 		return
 	}
-	if n := listTable("bridge", l2iso.BridgeTable).RuleCount(l2iso.AntispoofChain); n != len(l2iso.AntispoofRules(mode)) {
-		log.Printf("[host-agent] WARN l2iso: anti-spoof read-back shows %d rules, expected %d", n, len(l2iso.AntispoofRules(mode)))
+	if err := l2iso.VerifyAntispoof(listTable("bridge", l2iso.BridgeTable), mode); err != nil {
+		log.Printf("[host-agent] WARN l2iso: anti-spoof read-back: %v", err)
 		antispoofInstalled = false
+		antispoofExempt = nil
 		return
 	}
 	antispoofInstalled = true
-	log.Printf("[host-agent] l2iso: anti-spoof armed (mode=%s)", mode)
+	antispoofExempt = append([]string(nil), uncovered...)
+	log.Printf("[host-agent] l2iso: anti-spoof armed (mode=%s, exempt=%d)", mode, len(uncovered))
+}
+
+// antispoofCovers reports whether a forged source address from tap is dropped
+// right now: the chain is armed, in enforce mode, and tap is not exempt.
+func antispoofCovers(tap string) bool {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	if !antispoofInstalled || tap == "" || l2Mode() != l2iso.ModeEnforce {
+		return false
+	}
+	for _, p := range antispoofExempt {
+		if p == tap {
+			return false
+		}
+	}
+	return true
+}
+
+// antispoofPinnedSources lists the guest IPv4 sources that one TAP, and only
+// that TAP, can send from right now, or none and why. The flood guard drops
+// only for these (floodguard.go): it keys its buckets by source address, so a
+// source another guest could forge must never decide a drop.
+//
+// A source is pinned when anti-spoof is armed, in enforce mode, with no exempt
+// port (an exempt guest can forge ANY address), and exactly one TAP holds it in
+// tap_ip with no other TAP holding its derived IPv6 address in tap_ip6.
+func antispoofPinnedSources() ([]string, string) {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	switch {
+	case l2Mode() != l2iso.ModeEnforce:
+		return nil, "PT_L2_ISOLATION is not enforce, so anti-spoof only counts forged sources"
+	case !antispoofInstalled:
+		return nil, "anti-spoof is not armed on the bridge"
+	case len(antispoofExempt) > 0:
+		return nil, "anti-spoof exempts bridge ports with no binding (" + strings.Join(antispoofExempt, ",") + "), and a guest on one can send from any address"
+	}
+	doc := listTable("bridge", l2iso.BridgeTable)
+	taps := map[string]map[string]bool{} // IPv4 -> TAPs bound to it
+	for _, e := range doc.Elements(l2iso.SetTapIP) {
+		if taps[e.Val] == nil {
+			taps[e.Val] = map[string]bool{}
+		}
+		taps[e.Val][e.Tap] = true
+	}
+	taps6 := map[string]map[string]bool{} // IPv6 -> TAPs bound to it
+	for _, e := range doc.Elements(l2iso.SetTapIP6) {
+		v := e.Val
+		if a, err := netip.ParseAddr(v); err == nil {
+			v = a.String()
+		}
+		if taps6[v] == nil {
+			taps6[v] = map[string]bool{}
+		}
+		taps6[v][e.Tap] = true
+	}
+	var out []string
+	for ip, ts := range taps {
+		if len(ts) != 1 {
+			continue
+		}
+		ok := true
+		if v6, has := l2iso.GuestIP6(ip); has {
+			for t := range taps6[v6] {
+				ok = ok && ts[t]
+			}
+		}
+		if ok {
+			out = append(out, ip)
+		}
+	}
+	sort.Strings(out)
+	return out, ""
 }
 
 // ---------------------------------------------------------------------------
@@ -800,8 +942,9 @@ func peerGroupsEqual(a, b []peerGroupWire) bool {
 // the box, cell or not. That blast radius is the reason for a ceiling here
 // rather than trust in the sender.
 //
-// 8192 is ~4.5x the CP's worst case (32 groups x 112 = 3,584), so a legitimate
-// widening of the CP's policy does not trip it, while the pathological case
+// 8192 is 2x the CP's own element budget (peerGroups.ts
+// PEER_GROUP_ELEMENT_BUDGET = 4096, costed with the same 2·n·(n−1)), so a
+// stale or mis-resolved beat does not trip it, while the pathological case
 // stays bounded.
 //
 // Truncation drops WHOLE GROUPS, never part of one: half a group is an

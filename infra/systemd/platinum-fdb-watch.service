@@ -1,0 +1,19 @@
+[Unit]
+Description=Platinum FoundationDB watch (status json essentials and alerts; infra/fdb/fdb-watch.sh)
+# Run by platinum-fdb-watch.timer every minute on each FoundationDB box.
+After=foundationdb.service
+
+[Service]
+Type=oneshot
+# PT_SENTRY_DSN / PT_ONFAILURE_URL (the alert destinations) and
+# PT_FDB_PRIVATE_IP (to tell whether this box holds the cluster controller)
+# come from fdb-box.env, written by infra/fdb/install-fdb-box.sh; thresholds
+# from fdb-watch.env (optional).
+EnvironmentFile=-/etc/platinum/fdb-box.env
+EnvironmentFile=-/etc/platinum/fdb-watch.env
+ExecStart=/bin/bash /opt/platinum/infra/fdb/fdb-watch.sh
+# status json is bounded at 20 s, the canary write at 10 s.
+TimeoutStartSec=50
+# Every minute, so a healthy run must write nothing: findings are logged at
+# notice or above (<5>/<4>/<3> prefixes) and still get through.
+LogLevelMax=notice

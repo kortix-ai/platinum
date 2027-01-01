@@ -68,8 +68,11 @@ else
     cat > "$S/$n" <<EOF
 #!/bin/sh
 [ "\$1" = --help ] && { echo ' --map-users=<inneruid>:<outeruid>:<count>'; exit 0; }
-{ printf '>>> $n cwd=%s fd9=%s\n' "\$PWD" "\$( (true >&9) 2>/dev/null && echo open || echo closed)"
-  for a in "\$@"; do printf '%s\n' "\$a"; done; } >> "\$SHIMLOG"
+# The chroot's own host binary runs under env -i (no SHIMLOG): the log path
+# of the current run is also in $S/.log.
+log="\${SHIMLOG:-\$(cat '$S/.log')}"
+{ printf '>>> $n cwd=%s fd9=%s env=%s\n' "\$PWD" "\$( (true >&9) 2>/dev/null && echo open || echo closed)" "\$(env | grep -c '^PT_SECRET_PROBE=')"
+  for a in "\$@"; do printf '%s\n' "\$a"; done; } >> "\$log"
 if [ $n = unshare ] && [ "\$1 \$2 \$3 \$4" = "--mount --propagation private --" ]; then shift 4; exec "\$@"; fi
 exit 0
 EOF
@@ -90,7 +93,8 @@ mount_chroot_kfs "\$WORK/rfs"
 echo "range=\$_PT_USERNS"
 _chroot_sh 'apt-get install -y kmod'
 EOF
-    SHIMLOG="$T/$1.log" bash "$T/$1.sh" > "$T/$1.out" 2>&1
+    printf '%s' "$T/$1.log" > "$S/.log"
+    PT_SECRET_PROBE=leak SHIMLOG="$T/$1.log" bash "$T/$1.sh" > "$T/$1.out" 2>&1
   }
   rec() { awk -v n="$2" '/^>>> /{on=($2==n)} on' "$T/$1.log"; }   # every record of shim $2
 
@@ -103,7 +107,7 @@ EOF
      && [ "$(rec off unshare | tail -3 | tr '\n' '|')" = "pt-chroot|$T/off/rfs|apt-get install -y kmod|" ]; then
     pass "off: one unshare --mount --propagation private -- /bin/sh -c ... pt-chroot <rfs> <cmd>, nothing more"
   else bad "off: unshare argv is not today's:"; rec off unshare | sed 's/^/        /'; fi
-  if printf '%s' "$inner" | grep -qF 'exec chroot "$rfs" /bin/sh -c "$cmd"' && printf '%s' "$inner" | grep -qF 'mount -t proc  proc  "$rfs/proc"' \
+  if printf '%s' "$inner" | grep -qF 'exec env -i $_PT_CHROOT_ENV "$(command -v chroot)" "$rfs" /bin/sh -c "$cmd"' && printf '%s' "$inner" | grep -qF 'mount -t proc  proc  "$rfs/proc"' \
      && ! printf '%s' "$inner" | grep -qE -- '--user|X-mount.idmap'; then
     pass "off: the inner script is the host-PID-namespace chroot (proc mount, exec chroot, no user namespace)"
   else bad "off: inner script changed"; fi
@@ -115,6 +119,10 @@ EOF
   if [ "$(rec off chroot | sed -n '2p')" = "$T/off/rfs" ] && [ "$off_kfs" = 1 ] && [ ! -e "$T/locks" ]; then
     pass "off: chroot runs on the rootfs, /proc and /sys are mounted as today, no slot lock is taken"
   else bad "off: chroot/mount/lock differ from today (mounts: $off_mounts)"; fi
+
+  if [ "$(rec off chroot | head -1 | sed 's/.* env=//')" = 0 ]; then
+    pass "off: the image's /bin/sh never sees the build's environment (env -i)"
+  else bad "off: the chroot inherited the build's environment: $(rec off chroot | head -1)"; fi
 
   # ON, unprovisioned: refused before anything runs.
   run_chroot refuse 1 "$T/nowhere"
@@ -140,7 +148,7 @@ EOF
   if [ "$got" = "$want" ]; then pass "on: the chroot is unshare --user (the range) --setuid/--setgid 0 --pid --mount-proc --root=."
   else bad "on: inner unshare argv\n        got  $got\n        want $want"; fi
   hdr=$(rec on unshare | awk '/^>>> /{n++; if (n==2) print}')
-  if [ "$hdr" = ">>> unshare cwd=$T/on/rfs fd9=closed" ]; then pass "on: it starts from inside the rootfs and the slot lock fd is not inherited"
+  if [ "$hdr" = ">>> unshare cwd=$T/on/rfs fd9=closed env=0" ]; then pass "on: it starts from inside the rootfs, the slot lock fd is not inherited, and the build's environment is not either"
   else bad "on: inner unshare ran with '$hdr'"; fi
   mounts=$(rec on mount | tr '\n' ' ')
   case "$mounts" in

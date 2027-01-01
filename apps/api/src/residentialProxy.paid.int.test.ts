@@ -211,13 +211,16 @@ dbTest('POST /:id/network: refused for an unpaid org, asked of the sandbox\'s or
   expect(r.status, JSON.stringify(r.body)).toBe(402);
   expect(r.body.code).toBe('residential_proxy_requires_payment');
   expect(await commands(resi.trial, 'sandbox.network')).toBe(0);
-  // A policy without the proxy is not this check's business (stopped → the apply's own 409).
-  expect((await post(`/v1/sandboxes/${STOPPED_TRIAL}/network`, { deny_out: ['8.8.8.8'] })).status).toBe(409);
-  // A paid org passes it and reaches the apply.
+  // A policy without the proxy is not this check's business (stopped → stored
+  // for the next start, pending).
+  const plain = await post(`/v1/sandboxes/${STOPPED_TRIAL}/network`, { deny_out: ['8.8.8.8'] });
+  expect(plain.status, JSON.stringify(plain.body)).toBe(200);
+  expect(plain.body.pending).toBe(true);
+  // A paid org passes it and reaches the apply, which stores it on a stopped sandbox.
   as(ORG.paid);
   const ok = await post(`/v1/sandboxes/${STOPPED_PAID}/network`, { residential_proxy: true });
-  expect(ok.status, JSON.stringify(ok.body)).toBe(409);
-  expect(ok.body.code).toBe('sandbox_not_running');
+  expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+  expect(ok.body.pending).toBe(true);
 });
 
 // ── the prepaid-credit gate on snapshot and backup ──────────────────────────

@@ -37,6 +37,8 @@ type event struct {
 	// pending, if set, is cleared when the event is taken off a queue, so
 	// the writer queues the next one.
 	pending *atomic.Bool
+	// seq numbers the event in the receiving session's queue (enqueue).
+	seq uint64
 }
 
 func (s *Session) changedInode(volPath string, pending *atomic.Bool) {
@@ -67,11 +69,8 @@ func (s *Session) publish(ev event) {
 			}
 			e := ev
 			e.path = rel
-			select {
-			case peer.events <- e:
+			if peer.enqueue(e) {
 				queued = true
-			default:
-				peer.dropped.Add(1)
 			}
 		}
 		g.mu.RUnlock()
@@ -109,6 +108,9 @@ func (s *Session) notifier() {
 			}
 			switch ev.kind {
 			case evInode:
+				if n, ok := in.Operations().(*node); ok && n.coveredByOpen(ev.seq) {
+					continue
+				}
 				in.NotifyContent(0, 0)
 			case evEntry:
 				// The guest kernel acts on FUSE_NOTIFY_INVAL_ENTRY only for

@@ -48,12 +48,11 @@ import { hostname } from 'node:os';
 import { sql, sqlControl } from './db/client';
 import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 
-export { PT_REGION };
 
 const TTL_MS = 30_000;
 const RENEW_MS = 10_000;
 
-export interface Leader {
+interface Leader {
   /** Live leadership flag for this scope (e.g. a /health readiness field). */
   isLeader(): boolean;
   /** Register a singleton start; runs exactly once when this CP holds the lease. */
@@ -219,7 +218,6 @@ export const regionLeader: Leader = PT_REGION ? createLeader(`region:${PT_REGION
 // Backward-compat: the 'global' leader is the canonical "am I THE leader" signal
 // (casGC re-checks it at fire time; a legacy runAsLeader() runs under 'global').
 export const isLeader = (): boolean => globalLeader.isLeader();
-export function runAsLeader(start: () => void): void { globalLeader.runAsLeader(start); }
 export async function releaseLeadership(): Promise<void> {
   await globalLeader.release();
   if (regionLeader !== globalLeader) await regionLeader.release();

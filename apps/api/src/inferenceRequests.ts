@@ -3,12 +3,12 @@
 // planning. Written off the response path, retried like the meter, and never
 // allowed to fail or slow the caller. No prompt or response content.
 import { createHash } from 'node:crypto';
-import { lt, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
 import { inferenceRequests } from './db/schema';
 
-export const INFERENCE_REQUEST_RETENTION_DAYS = 90;
+const INFERENCE_REQUEST_RETENTION_DAYS = 90;
 
 export type AttemptOutcome =
   | 'served' | 'status' | 'error_frame' | 'header_timeout' | 'unreachable' | 'bad_body' | 'full' | 'skipped_open';
@@ -25,10 +25,10 @@ export type InferenceRequestRecord = {
   phases?: Record<string, number | undefined>;
 };
 
-export const sessionHash = (session: string) => createHash('sha256').update(session).digest('hex').slice(0, 16);
+const sessionHash = (session: string) => createHash('sha256').update(session).digest('hex').slice(0, 16);
 
 /** The class of a failure, from the last attempt (or the client). */
-export function errorClassOf(trail: Attempt[], status: RequestStatus): string | null {
+function errorClassOf(trail: Attempt[], status: RequestStatus): string | null {
   if (status === 'served') return null;
   if (status === 'aborted') return 'client_abort';
   if (status === 'request_error') return 'request_error';
@@ -83,7 +83,3 @@ export function recordInferenceRequest(r: InferenceRequestRecord, ts = new Date(
   })();
 }
 
-/** Test seam: delete everything older than `before`. */
-export async function __pruneInferenceRequestsForTest(before: Date): Promise<void> {
-  await db.delete(inferenceRequests).where(lt(inferenceRequests.ts, before));
-}

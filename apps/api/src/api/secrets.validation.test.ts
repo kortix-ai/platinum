@@ -18,7 +18,8 @@ import { test, expect, mock } from 'bun:test';
 // secrets.ts imports ../db/client transitively. Nothing here touches it, but a
 // stub keeps the file DB-free and fast.
 mock.module('../db/client', () => ({ db: {}, sql: {}, url: '' }));
-mock.module('../audit', () => ({ audit: async () => {} }));
+mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }), audit: async () => {} }));
 
 const {
   parseAllow, parseHeaderNames, parseOnEcho, parseSecretValue, parseSecretName, parseEnvName,
@@ -73,8 +74,11 @@ test(`allow: at most ${MAX_ALLOW_ENTRIES} entries`, () => {
   refuses(() => parseAllow([...ok, 'one.too.many.com']), `at most ${MAX_ALLOW_ENTRIES}`);
 });
 
-test('allow: schemes, ports, paths and IP literals are refused (normalizeDomain rules)', () => {
-  for (const bad of ['https://api.stripe.com', 'api.stripe.com:443', 'api.stripe.com/v1', '1.2.3.4']) {
+test('allow: schemes, ports, paths, IP literals and CIDRs are refused (normalizeDomain rules)', () => {
+  // An IP is refused in every form: verify/giga's agents.secret_on_own_host relies on it where the
+  // worker calls home to an IP.
+  for (const bad of ['https://api.stripe.com', 'api.stripe.com:443', 'api.stripe.com/v1', '1.2.3.4',
+    '1.2.3.4/32', '2001:db8::1', '[2001:db8::1]', '2001:db8::1/128']) {
     refuses(() => parseAllow([bad]));
   }
 });
@@ -287,7 +291,7 @@ test('publicSecret projects an explicit field list - an extra column cannot leak
   expect(JSON.stringify(out)).not.toContain('sk-live_LEAK');
   expect(Object.keys(out).sort()).toEqual([
     'allow', 'created_at', 'created_by', 'current_gen', 'description',
-    'headers', 'id', 'last_used_at', 'name', 'on_echo',
+    'headers', 'id', 'last_used_at', 'mode', 'name', 'on_echo',
   ]);
 });
 

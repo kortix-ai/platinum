@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "delete-terminal-tail",
+  "pr": 3320,
+  "commit": "47af567ba46500a92962935e7a3701216ea54b7b",
+  "claim": "DELETE database round trips3 to2; all default scenarios and pre-enqueue counts nonincreasing.",
+  "metrics": [
+    {
+      "name": "delete_db_rt",
+      "unit": "round trips",
+      "before": 3,
+      "after": 2,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "Official full-default RT base763db79e955c1c3dd06f5d459a7a08a089cb0a67 run20261113T055149-763db79e955c-25719; candidate47af567ba46500a92962935e7a3701216ea54b7b run20261113T070149-47af567ba465-27714. DELETE pre-enqueue2->2; START3, mounted START3, GET1, LIST1; every other scenario unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.delete-terminal-owner.int.test.ts::DELETE accumulator settlement drains its one terminal owner",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///platinum_c_test bun test src/api/sandboxes.delete-terminal-owner.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restored sandboxes.ts, audit.ts and hostCommandPolicy.ts to main763db79e with frozen regression retained: exit1, both prepared modes Expected1 Received2 at owner assertion. Restoring candidate passes2 tests16 assertions: finalized money, durable tombstone, one audit and drained pool."
+    },
+    {
+      "id": "verify/giga/checks_delete_terminal_tail.py::sandbox.delete_terminal_tail_burst",
+      "kind": "giga",
+      "command": "bench giga-request sandbox.delete_terminal_tail_burst 47af567ba46500a92962935e7a3701216ea54b7b; bench giga-status sandbox.delete_terminal_tail_burst 47af567ba465",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS4.3s; giga run20261113T071717-3de379 on Development main. Proves committed dynamic check, not deployed candidate effect. Six oracle negative controls pass."
+    },
+    {
+      "id": "terminal DELETE financial parity, refusal, ownership and lifecycle regression suites",
+      "kind": "integration",
+      "command": "Per-file pinned Bun1.4.2: terminal SQL/JS parity, financial refusal, DELETE lifecycle/ownership/burst, db commit-tail/protocol suites, db/audit mock consumers; tsc --noEmit; JSON-cast and ownership guards.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "47af567ba46500a92962935e7a3701216ea54b7b",
+      "result": "pass",
+      "detail": "Official full-default RT DELETE3->2, every other default scenario/pre-enqueue held; host/guest trees unchanged. Fresh guards_failed4 same as base: admin-ui-guards, config.policy, dashboard-ui-guards, exec.timeoutcap. ownership.lint and sweepChunkedReach pass in fresh official run.",
+      "source": "bench result20261113T055149-763db79e955c-25719; bench result20261113T070149-47af567ba465-27714"
+    },
+    {
+      "kind": "giga",
+      "commit": "47af567ba46500a92962935e7a3701216ea54b7b",
+      "result": "pass",
+      "detail": "PASS4.3s: twenty DELETE contenders, GET404, refused START, inventory exclusion, unrelated checkout progress. Development runs main, not candidate.",
+      "source": "giga run20261113T071717-3de379"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate deployed latency/release correctness",
+      "why": "Official RT counts dependency depth; Development validates committed test on main. Cloud-ships owns release and merge; no production access."
+    }
+  ],
+  "rollback": "Revert implementation1d44d672 and cast correction966bd4a6 (or merged squash); no migration/configuration changes; ordinary finalizer remains fallback."
+}

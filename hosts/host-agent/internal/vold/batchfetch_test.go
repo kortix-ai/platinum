@@ -37,7 +37,7 @@ func TestPrewarmBatchesFormat2(t *testing.T) {
 		t.Fatal("no batched read")
 	}
 	m, _, _ := d.loadImage(context.Background(), "org", "vol_1", ref)
-	for i, s := range m.Blocks {
+	for i, s := range m.Range(0, m.NBlocks()) {
 		if !s.IsZero() && !d.l1.Has("org", s.String()) {
 			t.Fatalf("block %d not in L1", i)
 		}

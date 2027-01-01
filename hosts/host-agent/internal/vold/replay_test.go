@@ -95,6 +95,9 @@ func TestReplayAfterHostLossKeepsEveryAckedFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(m2.closeFiles)
+	if !m2.ls.Load().active.unsure.Load() {
+		t.Fatal("the replayed epoch may report what it stored (settle.go)")
+	}
 	if got := deviceImage(t, m2); !bytes.Equal(got, acked) {
 		for blk := int64(0); blk < size/BlockSize; blk++ {
 			o := blk * BlockSize
@@ -354,6 +357,10 @@ func TestReplayWalkNeverReappliesACommittedChain(t *testing.T) {
 	}
 	head2 := m2.BaseRef()
 	m2.baseWG.Wait()
+	// The head commit set off the prune of the chain generation 2 sealed, in
+	// the background; it writes generation 2's state.json, so it must end
+	// before the test's directories are removed.
+	waitPruned(t, m2)
 	want := deviceImage(t, m2)
 	if err := cs.DeleteFlushChain(ctx, m2.org(), m2.st.VolumeID, m2.st.MountID, m2.st.Generation); err != nil {
 		t.Fatal(err)
@@ -368,6 +375,18 @@ func TestReplayWalkNeverReappliesACommittedChain(t *testing.T) {
 	sameImage(t, "after a committed chain was walked to", deviceImage(t, m4), want)
 	if a := m4.ls.Load().active; a != nil && len(a.bm.dirtyBlocks()) != 0 {
 		t.Fatalf("the replay laid %d blocks of a chain generation 2 had already committed", len(a.bm.dirtyBlocks()))
+	}
+}
+
+// waitPruned waits for m's background prune of its sealed chains to end.
+func waitPruned(t *testing.T, m *Mount) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for m.pruning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the sealed chains' prune did not end")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

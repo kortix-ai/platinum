@@ -129,3 +129,48 @@ func TestTransformCannotForgeHeadersThroughPolicy(t *testing.T) {
 		t.Fatal("a CRLF header value must be rejected at policy-parse time")
 	}
 }
+
+// TestRequestAddressRecognizesOnlyAnIPLiteral pins the half of the :80 decision
+// a request made by IP takes. RequestHost refuses such a request (an address is
+// not a domain), and before RequestAddress the proxy answered it 400 "missing
+// Host header" whatever the policy said, so `curl http://<allowed address>/`
+// failed on every sandbox whose policy arms the proxy.
+func TestRequestAddressRecognizesOnlyAnIPLiteral(t *testing.T) {
+	for raw, want := range map[string]string{
+		"GET / HTTP/1.1\r\nHost: 8.8.8.8\r\n\r\n":                        "8.8.8.8",
+		"GET / HTTP/1.1\r\nHost: 203.0.113.7:8080\r\n\r\n":               "203.0.113.7",
+		"GET http://203.0.113.7/p HTTP/1.1\r\nHost: 203.0.113.7\r\n\r\n": "203.0.113.7",
+		"GET http://203.0.113.7/p HTTP/1.1\r\n\r\n":                      "203.0.113.7",
+		"GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n":               "2001:db8::1",
+		"GET / HTTP/1.1\r\nHost: [::ffff:8.8.8.8]\r\n\r\n":               "8.8.8.8",
+		// Absolute form: net/http keeps only the URL's authority and sends that
+		// as Host (see TestAbsoluteFormDecidedHostIsTheHostSentUpstream).
+		"GET http://8.8.8.8/ HTTP/1.1\r\nHost: 9.9.9.9\r\n\r\n": "8.8.8.8",
+	} {
+		req := parseReq(t, raw)
+		got, ok := RequestAddress(req)
+		if !ok || got.String() != want {
+			t.Errorf("%q → %v %v, want %s", raw, got, ok, want)
+		}
+		if h := RequestHost(req); h != "" {
+			t.Errorf("%q: RequestHost = %q; an address must never reach the domain matcher", raw, h)
+		}
+	}
+	for _, raw := range []string{
+		"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: \r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: evil.com@8.8.8.8\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: 8.8.8.8@evil.com\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: 0x7f.1\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: 010.0.0.1\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: [fe80::1%25eth0]\r\n\r\n",
+	} {
+		req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+		if err != nil {
+			continue // net/http refused it outright, which is also a refusal
+		}
+		if got, ok := RequestAddress(req); ok {
+			t.Errorf("%q → %v, want no address", raw, got)
+		}
+	}
+}

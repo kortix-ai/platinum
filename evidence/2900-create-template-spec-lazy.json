@@ -3,7 +3,7 @@
   "feature": "create-template-spec-lazy",
   "pr": 2900,
   "commit": "bd1447ecc90ec23b8cd033df75db8293fffa618c",
-  "claim": "A create's template lookup no longer reads build_spec, so a cache miss on a VULCAN template stops transferring 119 KB. Create reads the spec only for a removed celld env key.",
+  "claim": "A create's template lookup no longer reads build_spec, so a cache miss on a CI-runner template stops transferring 119 KB. Create reads the spec only for a removed celld env key.",
   "metrics": [
     {
       "name": "test: bytes received by the create's template read, 200 KB build spec",
@@ -15,7 +15,7 @@
       "source": "egressMeter window in cellEnvRefusal.int.test.ts on Postgres 16, run on main's sandboxes.ts and on this change, local container"
     },
     {
-      "name": "prod: p_template on a cache miss, X1M9D9 vulcan-runner (119 KB build_spec), before this change",
+      "name": "prod: p_template on a cache miss, X1M9D9 CI-runner template (119 KB build_spec), before this change",
       "unit": "ms",
       "before": 75,
       "n": 596,

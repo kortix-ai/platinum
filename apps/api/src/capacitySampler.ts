@@ -15,15 +15,15 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { cfgNumber, K, orgPoolLimits, orgTierName, tierPoolCap } from './config';
-import { cpuAllocRatioFor, ramAllocRatioFor } from './scheduler';
+import { GUEST_RAM_SQL, cpuAllocRatioFor, ramAllocRatioFor } from './scheduler';
 import { publicRegionForDatacenter } from './regions';
 import {
   computeCapacityPlan, DEFAULT_PLAN_PARAMS,
   type CapacityPlan, type PlanHost, type PlanOrg, type PlanSample,
 } from './capacityPlan';
 
-export const SAMPLE_EVERY_MS = 5 * 60_000;
-export const SAMPLE_RETENTION_DAYS = 35;
+const SAMPLE_EVERY_MS = 5 * 60_000;
+const SAMPLE_RETENTION_DAYS = 35;
 export const PLAN_STATE_KEY = 'capacity.plan';
 const BACKFILL_STATE_KEY = 'capacity.backfilled_at';
 const BACKFILL_STEP = '15 minutes';
@@ -39,7 +39,8 @@ export async function sampleCapacity(ex: Exec = db): Promise<number> {
     INSERT INTO capacity_samples (ts, region, pool, org_id, sandboxes, cpu, ram_mb, disk_gb)
     SELECT to_timestamp(floor(extract(epoch FROM now()) / 300) * 300),
            COALESCE(region, 'unknown'), COALESCE(placed_pool, 'general'), org_id,
-           count(*)::int, COALESCE(sum(cpu), 0)::int, COALESCE(sum(ram_mb), 0)::bigint, COALESCE(sum(disk_gb), 0)::int
+           -- RAM: the guests' (a burst RAM sandbox's burst_ram_mb above its ram_mb), as the hosts and the pool count it.
+           count(*)::int, COALESCE(sum(cpu), 0)::int, COALESCE(sum(${GUEST_RAM_SQL}), 0)::bigint, COALESCE(sum(disk_gb), 0)::int
       FROM sandboxes
      -- The allocated set, stated verbatim as the live-disk partial indexes'
      -- predicate (liveDiskIndex.int.test.ts) and as orgPool.ts counts it.
@@ -129,20 +130,21 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
       SELECT region, COALESCE(pool, 'general') AS pool,
              (state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
                AND last_heartbeat > now() - interval '2 minutes') AS ready,
-             cpu_total, ram_total_mb, disk_total_gb, cpu_allocated, ram_allocated_mb, disk_allocated_gb
+             cpu_total, ram_total_mb, disk_total_gb, cpu_allocated, ram_allocated_mb, disk_allocated_gb, gpu_total
         FROM hosts WHERE state <> 'lost' AND state <> 'terminated'`),
     ex.execute(sql`
       SELECT ts, region, pool, org_id, cpu, ram_mb, disk_gb FROM capacity_samples
        WHERE ts > now() - make_interval(days => ${days})`),
     ex.execute(sql`
       SELECT org_id, sum(1 + COALESCE((metadata->>'suppressed')::int, 0))::int AS n FROM audit_events
-       WHERE action = 'sandbox.create.pool_exceeded' AND created_at > now() - interval '1 hour' AND org_id IS NOT NULL
+       WHERE action = 'sandbox.create.pool_exceeded' AND resource_id IS DISTINCT FROM 'gpus' AND created_at > now() - interval '1 hour' AND org_id IS NOT NULL
        GROUP BY org_id`),
   ]);
   const hosts: PlanHost[] = rows(hostRows).map((h) => ({
     region: regionOf(h.region), pool: String(h.pool), ready: Boolean(h.ready),
     cpuTotal: Number(h.cpu_total), ramTotalMb: Number(h.ram_total_mb), diskTotalGb: Number(h.disk_total_gb),
     cpuAllocated: Number(h.cpu_allocated), ramAllocatedMb: Number(h.ram_allocated_mb), diskAllocatedGb: Number(h.disk_allocated_gb),
+    gpuTotal: Number(h.gpu_total ?? 0),
   }));
   const samples: PlanSample[] = rows(sampleRows).map((s) => ({
     ts: new Date(s.ts).toISOString(), region: regionOf(s.region), pool: String(s.pool), orgId: String(s.org_id),
@@ -151,11 +153,16 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
   const denials = new Map<string, number>(rows(denialRows).map((r) => [String(r.org_id), Number(r.n)]));
   const orgIds = [...new Set([...samples.map((s) => s.orgId), ...denials.keys()])];
   const names = new Map<string, string>();
+  const archived = new Set<string>();
   if (orgIds.length) {
+    const ids = sql`ARRAY[${sql.join(orgIds.map((id) => sql`${id}`), sql`, `)}]::text[]`;
     const nameRows = rows(await ex.execute(sql`
-      SELECT id, name FROM bauth_organization
-       WHERE id = ANY(ARRAY[${sql.join(orgIds.map((id) => sql`${id}`), sql`, `)}]::text[])`));
-    for (const r of nameRows) names.set(String(r.id), String(r.name));
+      SELECT o.id, o.name, EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id) AS archived
+        FROM bauth_organization o WHERE o.id = ANY(${ids})`));
+    for (const r of nameRows) {
+      names.set(String(r.id), String(r.name));
+      if (r.archived === true) archived.add(String(r.id));
+    }
   }
   const orgs: PlanOrg[] = orgIds.map((id) => {
     const p = orgPoolLimits(id);
@@ -163,10 +170,14 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
       orgId: id, name: names.get(id) ?? null, tier: orgTierName(id),
       cap: { cpu: p.maxTotalCpu, ramMb: p.maxTotalRamMb, diskGb: p.maxTotalDiskGb },
       denials1h: denials.get(id) ?? 0,
+      archived: archived.has(id),
     };
   });
   const params = { ...DEFAULT_PLAN_PARAMS, fleetSharePct: cfgNumber(K.ORG_MAX_FLEET_SHARE_PCT), ramRatioFor: ramAllocRatioFor, cpuRatioFor: cpuAllocRatioFor };
-  const regions = [...new Set([...hosts.map((h) => h.region), ...samples.map((s) => s.region)])].sort();
+  // A region is one we run hosts in, or one whose samples name it. 'unknown' (a
+  // sandbox with no region: the warm pool, once, 2026-11-04 04:45) is neither,
+  // and planned on its own it read "critical, no hosts to buy" on every admin tab.
+  const regions = [...new Set([...hosts.map((h) => h.region), ...samples.map((s) => s.region).filter((r) => r !== 'unknown')])].sort();
   const signupPool = { cpu: tierPoolCap(null, 'maxTotalCpu'), ramMb: tierPoolCap(null, 'maxTotalRamMb'), diskGb: tierPoolCap(null, 'maxTotalDiskGb') };
   return regions.map((region) => computeCapacityPlan({
     region, now, signupPool,

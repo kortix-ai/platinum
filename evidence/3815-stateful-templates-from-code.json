@@ -1,0 +1,81 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "stateful-templates-from-code",
+  "pr": 3815,
+  "commit": "11fce07d58a59c9264e771a37e1bfef4959be207",
+  "claim": "from-spec (the route Template.build() posts to) keeps the capture fields, so sandboxes start from the warm capture with processes running; from-image reads capture_condition too.",
+  "metrics": [
+    {
+      "name": "create call to the template entrypoint's 20 s marker readable in the new sandbox",
+      "unit": "ms",
+      "before": 22799,
+      "after": 2576,
+      "n_before": 2,
+      "n_after": 1,
+      "where": "dev",
+      "source": "st-dry.py on api-dev (main c9096c372): debian:12-slim template whose entrypoint sleeps 20 s, writes a random /dev/shm marker, execs a long sleep; create with template defaults, poll the marker by exec. before = from-spec + capture fields: capture=none, both creates cold-boot, 25658 and 22799 ms (lower kept). after = same body via from-image + captureCondition, the warm path this opens to from-spec: via restore, marker at first exec 2576 ms, entrypoint PID alive"
+    },
+    {
+      "name": "templates built through from-spec with capture 'stateful' that keep it",
+      "unit": "templates",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/api/templates.capture-fields.int.test.ts in a Dev sandbox against postgres:16; before = main: the row reads capture=none; after = this commit: capture=stateful with the condition and env stored"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/templates.capture-fields.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres:pt@127.0.0.1:5432/platinum bun run db:migrate && bun test src/api/templates.capture-fields.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against main's templates.ts 3 of 5 fail: from-spec stores capture (Expected stateful, Received none), from-spec keeps capture_env out of the recipe, and from-image reads capture_condition (condition null); the 2 controls pass (from-spec without capture, from-image captureCondition)"
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts::Template builder stateful()",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/unit.test.ts -t 'Template builder'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Template has no stateful() method on main, so both new tests throw TypeError"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_unit.py::test_template_stateful_sends_capture_fields",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_unit.py -k template",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Template has no stateful() on main: AttributeError in both new tests"
+    },
+    {
+      "id": "verify/giga/checks_stateful_template.py::template.stateful_capture_warm_spawn",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check template.stateful_capture_warm_spawn on this head's PR lane (Benchmaxxer / dynamic); the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "11fce07d58a59c9264e771a37e1bfef4959be207",
+      "result": "pass",
+      "detail": "the api-int job on this commit: templates.capture-fields.int.test.ts against a migrated Postgres",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46107687003/job/140864140175"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "from-spec warm spawn on a live host",
+      "why": "template.stateful_capture_warm_spawn records stateful_spawn_ready_ms on the PR lane"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; from-spec drops the capture fields again and from-image reads only captureCondition. No schema change"
+}

@@ -47,7 +47,7 @@ export const BUILD_PRODUCING_OPS = [
   'template.patch',
 ] as const;
 
-export type BuildProducingOp = (typeof BUILD_PRODUCING_OPS)[number];
+type BuildProducingOp = (typeof BUILD_PRODUCING_OPS)[number];
 
 // The cancellation op. Named so callers can reference it explicitly and so the
 // invariant below (cancel is NOT a producing op) is enforced in code, not prose.
@@ -113,8 +113,27 @@ export const HOST_BUILD_SLOTS_SQL = sql`(CASE WHEN hosts.metadata->>'buildSlots'
 // replacement host on recovery, or (b) left sitting in a terminalized command's
 // payload as durable "terminal command history". Scrubbed by the reconciler when
 // it claims/terminalizes a build command, and stripped from any re-enqueued copy.
-// `token` is the private-repo access token (templates.ts /from-git).
-export const BUILD_SECRET_PAYLOAD_FIELDS = ['token'] as const;
+// `token` is the private-repo access token (templates.ts /from-git), `tokenSealed`
+// the same for a host that asks for it (buildToken.ts); `buildEnv`
+// is an app's build variables, which can be secrets.
+export const BUILD_SECRET_PAYLOAD_FIELDS = ['token', 'tokenSealed', 'buildEnv'] as const;
+
+/**
+ * A command's payload once it has ended, for the UPDATE that ends it: a build's without those fields. An app's keeps
+ * them a moment longer, until its log is masked by them (apps/platform.ts forgetBuildSecrets).
+ */
+export const ENDED_PAYLOAD_SQL = sql`CASE WHEN op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND NOT payload ? 'appId'
+  THEN payload${sql.join(BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql.raw(` - '${f}'`)), sql``)} ELSE payload END`;
+
+/**
+ * When a command's run began, for what a build is billed that its host did not report on: null when it did not.
+ * A host that asks for the build's token (buildToken.ts) or the login of its image (apps/imageLogin.ts) does nothing for
+ * the build before it has it. The fields read here stay in the payload when it ends, so the UPDATE that ends it can
+ * return this. A run that an older control plane told has no givenAt.
+ */
+export const RUN_BEGAN_SQL = sql`CASE WHEN NOT payload ? 'tokenGiven' AND payload->'login' IS DISTINCT FROM 'true'::jsonb THEN picked_at
+  WHEN COALESCE(payload->>'tokenGiven', payload->>'loginGiven') = extract(epoch FROM picked_at)::text
+    THEN COALESCE(to_timestamp((payload->>'givenAt')::float8), picked_at) END`;
 
 // Parse an integer env var SAFELY: reject NaN / non-finite / out-of-range and
 // fall back to the default with a warning, instead of silently propagating a NaN

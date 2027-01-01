@@ -31,8 +31,13 @@ test('the read sets its own statement timeout, above the server default, in its 
   expect(RETENTION_READ_TIMEOUT_MS).toBeGreaterThan(30_000);   // prod role default (db/client.ts)
   const src = readFileSync(join(import.meta.dir, 'gc.ts'), 'utf8');
   const body = src.slice(src.indexOf('export async function retainVolume'), src.indexOf('export function retentionFailureLine'));
-  expect(body).toMatch(/const rows = await sdb\.transaction\(async \(tx\) => \{\s+const set = tx\.execute\(sql`SET LOCAL statement_timeout = \$\{sql\.raw\(String\(RETENTION_READ_TIMEOUT_MS\)\)\}`\)/);
-  expect(body).toMatch(/\.from\(volumeCommits\)\.where\(and\(eq\(volumeCommits\.volumeId, volumeId\), isNull\(volumeCommits\.purgedAt\)\)\);\s+return \(await Promise\.all\(\[set, read\]\)\)\[1\];/);
+  // The SET LOCAL goes first in the visit's transaction, the setting's read pipelined behind it,
+  // and the commit read (a never_expire volume's: the ids of its expired commits) runs in the same
+  // transaction, under that timeout.
+  expect(body).toMatch(/const read = await sdb\.transaction\(async \(tx\) => \{\s+const set = tx\.execute\(sql`SET LOCAL statement_timeout = \$\{sql\.raw\(String\(RETENTION_READ_TIMEOUT_MS\)\)\}`\)/);
+  expect(body).toMatch(/const \[v\] = \(await Promise\.all\(\[set, setting\]\)\)\[1\];/);
+  expect(body).toMatch(/const expired = await tx\.select\(\{ id: volumeCommits\.id \}\)\.from\(volumeCommits\)/);
+  expect(body).toMatch(/const rows = await tx\.select\([\s\S]*?\.from\(volumeCommits\)\.where\(and\(eq\(volumeCommits\.volumeId, volumeId\), isNull\(volumeCommits\.purgedAt\)\)\);\s+return \{ applied, opts, rows, revive: null \};/);
 });
 
 test('a skipped volume is named with its step and time', async () => {
@@ -103,7 +108,7 @@ dbTest('the pass names a skipped volume and its step in the warn line', async ()
       if (id !== volId) return 0;
       throw Object.assign(new Error('canceling statement due to statement timeout'), { retentionStep: 'read', retentionMs: 31012 });
     };
-    const r = await runRetention(Date.now(), retain);
+    const r = await runRetention(Date.now(), retain, { all: true });
     expect(r.failed).toEqual([volId]);
     const line = warn.mock.calls.map((c) => String(c[0])).find((l) => l.startsWith('[vol] retention:'));
     expect(line).toContain(`skipped this pass: ${volId} at read after 31012 ms: canceling statement due to statement timeout`);

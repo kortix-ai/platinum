@@ -17,15 +17,15 @@
 import { and, eq, sql, type SQL } from 'drizzle-orm';
 import { hosts } from './db/schema';
 
-export const HOST_STATES = ['installing', 'verifying', 'ready', 'draining', 'quarantined', 'lost', 'gone'] as const;
-export type HostState = (typeof HOST_STATES)[number];
+const HOST_STATES = ['installing', 'verifying', 'ready', 'draining', 'quarantined', 'lost', 'gone'] as const;
+type HostState = (typeof HOST_STATES)[number];
 
 /**
  * States only a human (or the reconciler acting for one) puts a host in, and
  * only a human takes it out of. A host's own credential may never leave them,
  * and a spell in 'lost' must not either.
  */
-export const OPERATOR_HELD_STATES = ['draining', 'quarantined'] as const satisfies readonly HostState[];
+const OPERATOR_HELD_STATES = ['draining', 'quarantined'] as const satisfies readonly HostState[];
 
 /**
  * hosts.metadata key the silent-host demotion stamps with the operator state it
@@ -33,7 +33,7 @@ export const OPERATOR_HELD_STATES = ['draining', 'quarantined'] as const satisfi
  * rewrites it (or removes it), so a stale value on a host in any other state is
  * never read.
  */
-export const LOST_FROM_KEY = 'lostFromState';
+const LOST_FROM_KEY = 'lostFromState';
 
 const sqlList = (xs: readonly string[]) => sql.join(xs.map((x) => sql`${x}::text`), sql`, `);
 
@@ -86,11 +86,7 @@ export const HOST_REPORTED_TRANSITIONS = {
   ready: ['installing', 'verifying', 'ready', 'lost'],
   quarantined: ['installing', 'verifying', 'ready', 'lost', 'quarantined'],
 } as const satisfies Record<string, readonly HostState[]>;
-export type HostReportedState = keyof typeof HOST_REPORTED_TRANSITIONS;
 
-export function isHostReportedState(s: string): s is HostReportedState {
-  return Object.prototype.hasOwnProperty.call(HOST_REPORTED_TRANSITIONS, s);
-}
 
 /** The quarantine a host set on itself, which its own recovery may lift. */
 const SELF_QUARANTINE_LIFT = sql`(${effectiveHostState()} = 'quarantined' AND ${hosts.metadata}->>'selfQuarantined' = 'true')`;

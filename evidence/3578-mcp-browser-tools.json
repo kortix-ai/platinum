@@ -1,0 +1,102 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "mcp-browser-tools",
+  "pr": 3578,
+  "commit": "ecf57c2f1bb6404b51912c2bdaac082555765836",
+  "claim": "An agent on the Platinum MCP server gets 18 browser tools to create a browser and drive it (0 before), and no tool result carries the CDP URL (0 leaks in 102 calls).",
+  "metrics": [
+    {
+      "name": "browser tools an MCP client sees in tools/list with every group granted",
+      "unit": "tools",
+      "before": 0,
+      "after": 18,
+      "n": 1,
+      "where": "local",
+      "source": "tools/list over stdio from node packages/mcp/dist/index.js (node v22.22.3, PT_MCP_PERMISSIONS=read,exec,write,manage) at origin/main 01169bcb2 vs this commit; total tools 36 -> 54 (test/deltas.test.ts)"
+    },
+    {
+      "name": "tool results that contained a CDP URL or a minted token",
+      "unit": "results",
+      "after": 0,
+      "n": 102,
+      "where": "local",
+      "source": "every tools/call result made through the call() helper in packages/mcp/test/browsers.e2e.test.ts is searched for ws:// and each token the fake API minted; 25 tests, 102 such calls (counted with a temporary counter), bun test against Google Chrome headless on loopback"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_mcp_browsers.py::mcp.browser_tools",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target standin --check mcp.browser_tools (standin: a local stand-in target serving POST /mcp as apps/api/src/mcpHttp.ts does, a fresh buildServer(client) with default groups and newMcpTransport per request, without auth, and a fake /v1/browsers API backed by Google Chrome headless behind a token-checking proxy)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's packages/mcp/src/server.ts behind the same stand-in /mcp the run fails: tools/list lacks browser_click, browser_evaluate, browser_get, browser_list, browser_navigate, browser_pause and the other browser tools (0 pass, 1 fail). With the change: 3 of 3 runs pass, 0.5 to 0.6 s each."
+    },
+    {
+      "id": "packages/mcp/test/browsers.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd packages/mcp && bun test test/browsers.e2e.test.ts (bun 1.3.14, Google Chrome headless via a token-checking proxy and a fake /v1/browsers API): 25 pass, 3 runs in a row",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's src/server.ts (no browser registration) browsers.test.ts plus browsers.e2e.test.ts: 31 of 33 fail, browser_create answers Tool browser_create not found; restored: 33 pass"
+    },
+    {
+      "id": "packages/mcp/test/browsers.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/browsers.test.ts: 9 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's src/server.ts the lifecycle tests fail (tool not found); only the redact unit test and the confinement test pass"
+    },
+    {
+      "id": "packages/mcp/test/browsers.test.ts::BrowserPool nearRoute",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/browsers.test.ts: the pool dials the near route first with the CDP URL's Host, path and token, and falls back to the URL as given when the near route is refused",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before this commit the pool dialled every CDP URL as given: BrowserPoolOpts had no nearRoute and the near server saw no upgrade."
+    },
+    {
+      "id": "apps/api/src/mcpHttp.cdpRoute.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/mcpHttp.cdpRoute.test.ts src/mcpHttp.method.test.ts src/mcpTransport.test.ts: 8 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "loopbackCdpRoute did not exist: the hosted endpoint dialled the wss preview URL (port-id.PT_SBX_DOMAIN) through the public name and its certificate."
+    },
+    {
+      "id": "packages/mcp full suite",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun install && bun test: 257 pass, 0 fail (the tests.yml mcp job command)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ecf57c2f1bb6404b51912c2bdaac082555765836",
+      "result": "pass",
+      "detail": "local run of the mcp job: bun test 253 pass; the built dist/index.js under node v22.22.3 created, navigated, read, screenshotted, clicked and deleted a browser over stdio against a real Chromium; verify/giga unittest discovery 868 ok",
+      "source": "worktree feat/mcp-browser-tools on a macOS dev machine, bun 1.3.14, Google Chrome headless on 127.0.0.1"
+    },
+    {
+      "kind": "giga",
+      "commit": "6034e3b7f0519a7a090fdd4d5deba32761e8fbd7",
+      "result": "pass",
+      "detail": "giga runs 20261119T174908-93aeec, 174914-48b07a, 174915-6a99e6 of mcp.browser_tools: 3 pass. Over POST /mcp: tools/list offered the 16 read/exec browser tools and not browser_create or browser_delete; browser_list, then on a browser made over REST: navigate, read, click, screenshot (JPEG), evaluate, pause, wake by browser_tab_list (reported the wake), delete over REST; 0 CDP URLs in results. 33 /mcp POSTs served.",
+      "source": "scratch stand-in (not committed) on 127.0.0.1, Google Chrome headless, macOS dev machine, bun 1.3.14"
+    },
+    {
+      "kind": "giga",
+      "commit": "d87c03299beb7b0f5e445d3a925b37ff450323a2",
+      "result": "pass",
+      "detail": "mcp.browser_tools on the load lane against the PR head's control plane and a real data-plane browser, with the loopback CDP route: pass, wall 8,324 ms, 16 browser tools in tools/list, mcp_first_navigate 275.8 ms, mcp_wake_by_connect 953.7 ms (n=1). The earlier lane run of 99b40fb06, before the loopback route, failed at its first page tool.",
+      "source": "Benchmaxxer / dynamic lane run of PR #3578 at d87c03299, reported 2026-11-19T19:19:39Z (pr-dynamic JSON in the PR report comment, checks.mcp.browser_tools)"
+    }
+  ],
+  "rollback": "git revert of this PR; the browser tools disappear from the MCP server, nothing else reads them and there is no migration or config",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3578"
+  ]
+}

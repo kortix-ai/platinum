@@ -1,0 +1,104 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "org-disk-allowance",
+ "pr": 4066,
+ "commit": "d87c7f577e80a596cd872f357b43c292b9ebe863",
+ "claim": "An org with its own vmDiskMBps / vmDiskIOPS gets those numbers in place of each host's per-disk cap on every guest disk of every boot, restore and hot-plug; off unless set.",
+ "metrics": [
+  {
+   "name": "CH per-disk bandwidth bucket, org with vmDiskMBps 2000, host with PT_VM_DISK_MBPS=200",
+   "unit": "MB/s",
+   "before": 200,
+   "after": 2000,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd hosts/host-agent/cmd/host-agent && go test . -run 'OrgDiskLimits' -v (Go 1.26.10; flags 500/200/10000): with the override path disabled the cold-boot limits are {NetMbps:500 DiskMBps:200 DiskIOPS:10000} and the restore rewrites give bandwidth size 200000000; at d87c7f577e80 the disk specs carry bw_size=2000000000 and the restores size 2000000000, the NIC 62500000 B/s either way"
+  },
+  {
+   "name": "rootfs sequential write, 256 MB + sync, benchmark client in a 2 vCPU / 8 GB sandbox",
+   "unit": "MB/s",
+   "before": 365.5,
+   "n_before": 2,
+   "where": "prod",
+   "source": "a benchmark client's rootfs bench on prod, 2026-12-05: 345 and 386 MB/s; the host log for those boots reads 'boot with rate limits: net=500 Mb/s each way, disk=200 MB/s 10000 IOPS each' (one 200 MB bucket plus 200 MB/s refill)"
+  },
+  {
+   "name": "Dev hosts whose host agent sets PT_VM_DISK_MBPS",
+   "unit": "hosts",
+   "before": 0,
+   "n_before": 3,
+   "where": "dev",
+   "source": "2026-12-05 on 51.159.110.159, 51.159.221.6, 62.210.94.136: tr '\\0' '\\n' < /proc/$(systemctl show -p MainPID --value platinum-host-agent)/environ | grep ^PT_VM_ and grep ^PT_VM_ /etc/platinum/host.env: none; journalctl -u platinum-host-agent --since -24h | grep -c 'boot with rate limits': 0, 0, 0"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/vm_disklimits_test.go (6 tests)",
+   "kind": "unit",
+   "command": "cd hosts/host-agent/cmd/host-agent && go test . -run 'OrgDiskLimits|EveryGuestDiskPath' -count=1 (Go 1.26.10): 6 pass at d87c7f577e80",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "override ignored in vmRateLimitsFor: 5 fail (got DiskMBps:200 DiskIOPS:10000); startVMAt/resume/clone/volAddDisk back on vmRateLimitsFromEnv(): TestEveryGuestDiskPathUsesTheSandboxsLimits fails; handle() hook removed: it fails (note=-1)"
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/vm_ratelimit_test.go (11 tests, fences updated)",
+   "kind": "unit",
+   "command": "cd hosts/host-agent/cmd/host-agent && go test . -run 'VMRateLimits|SnapConfig|RestoreRewrites|EveryFreshBootArgv|VolDiskConfig|PrivDrop|SnapUpload|Prelaunch|JailDir' -count=1: pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/orgDiskLimits.test.ts (3 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/orgDiskLimits.test.ts (bun 1.4.2): 3 pass at d87c7f577e80",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "resolver returning undefined: 2 fail; validator and PATCH check removed: 'the stored map types the fields...' fails"
+  },
+  {
+   "id": "apps/api/src/hostCommandPolicy.diskLimits.test.ts (5 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/hostCommandPolicy.diskLimits.test.ts (bun 1.4.2): 5 pass at d87c7f577e80",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "commandRow without withDiskLimits: 3 fail (create, restore_clone and the six boot ops carry no diskLimits; a stale one is kept); resolver returning undefined: 2 fail"
+  },
+  {
+   "id": "verify/giga/checks_disk_limits.py::limits.org_disk_allowance",
+   "kind": "giga",
+   "command": "registered (light, needs fleet); its harness verify/giga/test_disk_limits.py drives org_disk_allowance end to end against a fake API and host: 8 pass. The lane run against a live API is in not_measured",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the grant PATCH is refused (vmDiskMBps is not patchable), so the check fails before the write; on a host that limits disk the root disk bucket stays 200000000 and the check fails"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "d87c7f577e80a596cd872f357b43c292b9ebe863",
+   "result": "pass",
+   "detail": "Go 1.26.10: go test ./cmd/host-agent/ passes but 5 TestVolSQLiteSet* that fail the same on the base 5cfc6826f on this box; internal/vold passes; vet, gofmt clean. tsc --noEmit -p apps/api clean. apps/api no-DB suite (bun 1.4.2): 9 of its files failed on this shared box: 3 lints and sweepBoundedSpill timed out and pass alone; sweepIncremental hits its 600 s limit; 2 browser e2e and 2 run-job.sh files failed there (timeouts, a browser answer missing); none is in this change",
+   "source": "the commands in tests[] on this commit on the PTXP box (Linux, 16 vCPU)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the giga check limits.org_disk_allowance on the lane, and a 1 GiB direct write in a sandbox of an org with vmDiskMBps 2000",
+   "why": "needs this control plane and host agent deployed; Dev hosts set no PT_VM_DISK_* (0 of 3), so only a host with prod's flags shows the change"
+  },
+  {
+   "what": "the pre-prod gate and a live-dev eval on this head",
+   "why": "the change is not deployed anywhere yet; it is committed locally for folding into #4066"
+  }
+ ],
+ "rollback": "Unset the org's vmDiskMBps / vmDiskIOPS (the admin org-overrides PATCH with unset): its next boot or resume gets the host flags. Or revert the commit: no org has the fields today, so every payload is as on main.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4066",
+  "apps/api/src/config.ts",
+  "apps/api/src/hostCommandPolicy.ts",
+  "hosts/host-agent/cmd/host-agent/vm_disklimits.go",
+  "hosts/host-agent/cmd/host-agent/vm_ratelimit.go",
+  "verify/giga/checks_disk_limits.py"
+ ]
+}

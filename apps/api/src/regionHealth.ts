@@ -23,7 +23,7 @@ const readReplication = createReplicationHealthReader({
   regional: (query) => db.execute(query), global: (query) => dbGlobal.execute(query),
 });
 
-export type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'replicationHeardAgeS' | 'replicationWorkerUp'> & {
+type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'replicationHeardAgeS' | 'replicationWorkerUp'> & {
   region: string;
   homeRegion: string;
   home: boolean;
@@ -147,7 +147,7 @@ export async function regionHealthLines(): Promise<string[]> {
       `# HELP platinum_audit_outbox_max_attempts Highest retry count among waiting audit rows; above 0 a batch is stuck.`,
       `# TYPE platinum_audit_outbox_max_attempts gauge`,
       `platinum_audit_outbox_max_attempts ${h.auditMaxAttempts}`,
-      `# HELP platinum_global_db_circuit_open 1 = calls to the global database are being refused immediately (it is unreachable).`,
+      `# HELP platinum_global_db_circuit_open 1 = the breaker tripped and no call has succeeded since: calls to the global database are refused, except one trial at a time.`,
       `# TYPE platinum_global_db_circuit_open gauge`,
       `platinum_global_db_circuit_open ${h.globalCircuitOpen ?? 0}`,
       `# HELP platinum_global_db_circuit_refused_total Calls refused by the breaker since this process started.`,

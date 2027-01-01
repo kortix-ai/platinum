@@ -2,16 +2,20 @@
 // writes host_commands directly, so run it where the control plane's
 // DATABASE_URL is. Dry run is the default; --execute starts conversions.
 //
-//   bun scripts/vol-convert-bulk.ts --vulcan-org <id|slug> --kortix-org <id|slug>            # plan
-//   bun scripts/vol-convert-bulk.ts --vulcan-org ... --kortix-org ... --execute --budget-gib-per-hour 200
+//   bun scripts/vol-convert-bulk.ts --ci-org <id|slug> --kortix-org <id|slug>            # plan
+//   bun scripts/vol-convert-bulk.ts --ci-org ... --kortix-org ... --execute --budget-gib-per-hour 200
+//   bun scripts/vol-convert-bulk.ts --abort vol_a,vol_b      # end their conversions before the flip; they stay format 1
+//   bun scripts/vol-convert-bulk.ts --preconvert-root vol_a --interval-min 10
+//     # root disks in running sandboxes: keep the newest durable commit converted, no flip, until the
+//     # sandbox's next natural start converts the delta and flips (runs until then; safe to stop and rerun)
 //
-// Flags: --include vulcan_source,kortix_drive,vulcan_fork,kortix_other,other
+// Flags: --include ci_source,kortix_drive,ci_fork,kortix_other,other
 //        --max-per-host N  --max-in-flight N  --budget-gib-per-hour N (0 = none)
-//        --max-attempts N  --max-volumes N  --allow-root  --poll-sec N
+//        --max-attempts N  --max-volumes N  --allow-root  --poll-sec N  --only vol_a,vol_b (a hand-picked batch)
 //        --state-file path (progress JSON, rewritten each pass)  --rows N  --json
 import { writeFileSync } from 'node:fs';
 import { loadConfig } from '../src/config';
-import { BULK_CLASS_ORDER, buildPlan, bulkDefaults, gib, listBulkCandidates, renderPlan, runBulkConvert, type BulkClass, type BulkOpts } from '../src/vol/convertBulk';
+import { abortBulk, BULK_CLASS_ORDER, buildPlan, bulkDefaults, gib, keepRootPreconverted, listBulkCandidates, renderPlan, runBulkConvert, type BulkClass, type BulkOpts } from '../src/vol/convertBulk';
 
 const argv = process.argv.slice(2);
 const flag = (n: string) => argv.includes(`--${n}`);
@@ -28,7 +32,7 @@ const num = (n: string, d: number) => {
 const include = val('include') ? list('include') as BulkClass[] : undefined;
 for (const c of include ?? []) if (!BULK_CLASS_ORDER.includes(c)) throw new Error(`--include: unknown class ${c}`);
 const opts: BulkOpts = bulkDefaults({
-  vulcanOrgs: list('vulcan-org'), kortixOrgs: list('kortix-org'), ...(include ? { include } : {}),
+  ciOrgs: list('ci-org'), kortixOrgs: list('kortix-org'), ...(include ? { include } : {}), only: list('only'),
   allowRoot: flag('allow-root'), maxPerHost: num('max-per-host', 2), maxInFlight: num('max-in-flight', 4),
   budgetBytesPerHour: num('budget-gib-per-hour', 200) * 2 ** 30, maxAttempts: num('max-attempts', 2), maxVolumes: num('max-volumes', 0),
   pollMs: num('poll-sec', 10) * 1000,
@@ -36,6 +40,17 @@ const opts: BulkOpts = bulkDefaults({
 if (opts.maxPerHost < 1 || opts.maxInFlight < 1) throw new Error('--max-per-host and --max-in-flight must be >= 1');
 
 await loadConfig();
+if (val('abort')) {
+  await abortBulk(list('abort'));
+  process.exit(0);
+}
+if (val('preconvert-root')) {
+  let stop = false;
+  for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { stop = true; });
+  const out = await keepRootPreconverted(list('preconvert-root'), { intervalMs: num('interval-min', 10) * 60_000, batchBlocks: val('batch-blocks') ? num('batch-blocks', 0) : undefined, parallel: val('parallel') ? num('parallel', 0) : undefined }, { shouldStop: () => stop });
+  console.log(JSON.stringify(out));
+  process.exit(0);
+}
 if (!flag('execute')) {
   const plan = buildPlan(await listBulkCandidates(opts), opts);
   if (flag('json')) console.log(JSON.stringify({ ...plan, eligible: plan.eligible.slice(0, num('rows', 50)) }, null, 2));

@@ -1,0 +1,55 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resume-on-call",
+  "pr": 3793,
+  "commit": "3d211998d580eef67914ccfbebc448be5fd24a36",
+  "claim": "With ?resume=true, exec, run-code, file and process calls start a stopped sandbox through POST /start and run in one call: 3 API calls to 1.",
+  "metrics": [
+    {
+      "name": "API calls a client makes to run one command on a stopped sandbox",
+      "unit": "calls",
+      "before": 3,
+      "after": 1,
+      "n": 4,
+      "where": "dev",
+      "source": "bun test src/api/sandboxes.resume-on-call.int.test.ts in Dev sandbox sbx_01M8EWNPPD61VD57V8F5EMD2AP against postgres:16, twice. before = gh/main's sandboxes.ts: exec answers 409 sandbox_not_running and enqueues no sandbox.start, so a client sends exec, then start?wait_for_state=running, then exec again. after = this commit: one exec?resume=true enqueues one sandbox.start and runs the command"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.resume-on-call.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum bun run db:migrate && bun test src/api/sandboxes.resume-on-call.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "3 of 4 fail against gh/main sandboxes.ts: files/stat and exec with resume=true enqueue no sandbox.start, and a sandboxes:read key gets 409 instead of 403"
+    },
+    {
+      "id": "verify/giga/checks_resume_on_call.py::lifecycle.resume_on_call",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check lifecycle.resume_on_call, on this head's PR lane (Benchmaxxer / dynamic); the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "3d211998d580eef67914ccfbebc448be5fd24a36",
+      "result": "pass",
+      "detail": "api-int on this commit, including the four resume-on-call integration tests against a migrated Postgres",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46033738777"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "time from a stopped sandbox to a command's output, one call against start then exec by hand",
+      "why": "lifecycle.resume_on_call records both as resume_on_call_exec_ms and manual_start_exec_ms on the PR lane; added in a follow-up commit once that run reports"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; the parameter is opt-in, so callers that never pass resume see no change"
+}

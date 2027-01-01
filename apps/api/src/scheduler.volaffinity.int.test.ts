@@ -33,7 +33,7 @@ async function reset() {
   await pg!`UPDATE hosts SET state = 'lost' WHERE state NOT IN ('lost','gone')`;
 }
 
-async function lottery(n: number, req: { preferHostIds?: string[]; preferHostId?: string }): Promise<Record<string, number>> {
+async function lottery(n: number, req: { preferHostIds?: string[]; preferHostId?: string; minVolV?: number; minSharedfsV?: number }): Promise<Record<string, number>> {
   const won: Record<string, number> = {};
   for (let i = 0; i < n; i++) {
     const p = await schedule({ cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0, ...req });
@@ -86,4 +86,15 @@ dbTest('a preferred host with no room loses the preference, the rest of the flee
   const B = await host();
   await pg!`UPDATE hosts SET ram_allocated_mb = ram_total_mb WHERE id = ${A}`;
   expect(await lottery(10, { preferHostIds: [A] })).toEqual({ [B]: 10 });
+});
+
+dbTest('a required shared-volume mount lands only on a host that reports sharedfsV', async () => {
+  await reset();
+  const A = await host();
+  const B = await host();
+  await pg!`UPDATE hosts SET vol_v = 9, metadata = metadata || '{"sharedfsV": 1}'::jsonb WHERE id = ${A}`;
+  await pg!`UPDATE hosts SET vol_v = 9, metadata = metadata || '{"sharedfsV": "x"}'::jsonb WHERE id = ${B}`;
+  expect(await lottery(20, { minVolV: 1, minSharedfsV: 1, preferHostId: B })).toEqual({ [A]: 20 });
+  await pg!`UPDATE hosts SET metadata = metadata - 'sharedfsV' WHERE id = ${A}`;
+  expect(await lottery(5, { minVolV: 1, minSharedfsV: 1 })).toEqual({});
 });

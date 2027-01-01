@@ -40,8 +40,8 @@ import { dbGlobal, onGlobalDbRecovered } from './db/global';
 import { useCredits } from './credits';
 import { cfgNumber, K } from './config';
 
-export type SettlementTarget = 'org' | 'user' | 'debit';
-export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference' | 'egress' | 'residential_proxy' | 'build' | 'snapshot' | 'worker_storage';
+type SettlementTarget = 'org' | 'user' | 'debit';
+export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference' | 'egress' | 'residential_proxy' | 'build' | 'snapshot' | 'worker_storage' | 'captcha';
 
 export type SettlementRow = {
   key: string;
@@ -59,24 +59,30 @@ export type SettlementRow = {
   metadata?: Record<string, unknown> | null;
 };
 
-/** Insert the rows a writer owes, inside the writer's own regional transaction. Duplicate keys are ignored. */
-export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
-  // Sent together, not one after another: the inserts are independent (one key each, ON CONFLICT
-  // DO NOTHING) and share the writer's transaction, which pipelines them into one round trip. A
-  // failure still aborts that transaction as before. A delete's finalize writes three (org, user,
-  // debit): two round trips fewer on every stop and delete (cp-roundtrips delete).
+/** Build the writer's final batch without starting any SQL. Keys include conflicts. */
+export function settlementBatch(rows: SettlementRow[]): { queries: SQL[]; keys: string[] } {
   const due = rows.map((r) => ({ r, micros: Math.round(r.micros) })).filter(({ micros }) => micros > 0);
-  await Promise.all(due.map(({ r, micros }) => tx.execute(sql`
+  const queries = due.map(({ r, micros }) => sql`
       INSERT INTO billing_settlement_outbox
         (key, kind, target, org_id, user_id, sandbox_id, period_start, micros, settles, bump_debited, metadata)
       VALUES (${r.key}, ${r.kind}, ${r.target}, ${r.orgId}, ${r.userId ?? null}, ${r.sandboxId ?? null},
               ${r.periodStart}::timestamptz, ${micros}, ${r.settles ?? 1}, ${r.bumpDebited ?? false},
               ${r.metadata ? JSON.stringify(r.metadata) : null}::jsonb)
-      ON CONFLICT (key) DO NOTHING`)));
-  return due.map(({ r }) => r.key);
+      ON CONFLICT (key) DO NOTHING`);
+  return { queries, keys: due.map(({ r }) => r.key) };
 }
 
-export type ShipOutcome =
+/** Insert the rows a writer owes, inside its regional transaction. Duplicate keys are ignored. */
+export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
+  const batch = settlementBatch(rows);
+  // The independent inserts share a flight. Drain all before an owning caller
+  // can roll back a SAVEPOINT, retaining the first statement's own error.
+  const results = await Promise.allSettled(batch.queries.map((q) => tx.execute(q)));
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
+  return batch.keys;
+}
+
+type ShipOutcome =
   | { status: 'shipped'; applied: boolean; debitedMicros: number }
   | { status: 'already' }
   | { status: 'missing' }
@@ -101,7 +107,7 @@ type OutboxRow = {
 // After QUARANTINE_AFTER failures (about five hours of them) the row is
 // quarantined: logged loudly once and retried only every six hours. It is
 // never deleted — it is money owed. The recovery pass still takes it, last.
-export const QUARANTINE_AFTER = 10;
+const QUARANTINE_AFTER = 10;
 const retryAt = (attempts: SQL) => sql`now() + CASE WHEN ${attempts} >= ${QUARANTINE_AFTER} THEN interval '6 hours'
   ELSE LEAST(interval '1 hour', interval '5 seconds' * power(4, ${attempts} - 1)) END`;
 
@@ -125,7 +131,7 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
     if (waiting.length) {
       // Due when its accrual is: a waiting debit left due now would take a
       // slot at the head of every pass while the accrual backs off.
-      const error = 'waiting for its accrual to ship';
+      const error = WAITING_FOR_ACCRUAL;
       await db.execute(sql`
         UPDATE billing_settlement_outbox SET last_error = ${error},
                next_attempt_at = (SELECT COALESCE(a.next_attempt_at, now()) FROM billing_settlement_outbox a WHERE a.key = ${row.key + '#org'})
@@ -209,7 +215,8 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
           : row.kind === 'residential_proxy' ? 'Residential proxy'
           : row.kind === 'build' ? 'Template build'
           : row.kind === 'snapshot' ? 'Snapshot storage'
-          : row.kind === 'worker_storage' ? 'Worker storage' : 'sandbox usage',
+          : row.kind === 'worker_storage' ? 'Worker storage'
+          : row.kind === 'captcha' ? 'Browser CAPTCHA solves' : 'sandbox usage',
         metadata: row.metadata ?? undefined,
         tx: g,
       });
@@ -276,6 +283,46 @@ export async function shipPendingWithPrefix(prefix: string): Promise<{ debitedMi
      WHERE shipped_at IS NULL AND key LIKE ${prefix.replace(/[%_\\]/g, (c) => '\\' + c) + '%'}
      ORDER BY created_at ASC, target = 'debit'`) as unknown as Array<{ key: string }>;
   return shipKeys(rows.map((r) => r.key));
+}
+
+/**
+ * A failure that was the link to the home region, not an answer from it: the global
+ * database breaker's refusal and deadline (db/breaker.ts), a connect timeout, a
+ * dropped or refused connection. Matched on last_error, which shipSettlement writes.
+ */
+export const LINK_FAILURE = 'unreachable|circuit (open|half-open)|did not answer within|CONNECT_TIMEOUT|CONNECTION_(CLOSED|ENDED|DESTROYED)|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH';
+
+/** The debit a held accrual kept waiting (shipSettlement): it ships right behind its accrual. */
+const WAITING_FOR_ACCRUAL = 'waiting for its accrual to ship';
+const LINK_RE = new RegExp(LINK_FAILURE, 'i');
+
+/**
+ * The rows a link failure held back, and the debits waiting on such an accrual,
+ * shipped now whatever their backoff (startSettlementShipper): every one of them,
+ * oldest first and each once, up to `max`. Stops at the first failure that is the
+ * link again: with it still down, each row after would only add an attempt, and a
+ * process restarting in a loop would quarantine them. Any other failure (an answer
+ * from the home region, a contended wallet) keeps its backoff and the drain goes on.
+ */
+export async function shipLinkHeldSettlements(max = 10_000): Promise<{ shipped: number; failed: number; stopped: boolean }> {
+  const rows = await db.execute(sql`
+    SELECT o.key FROM billing_settlement_outbox o
+     WHERE o.shipped_at IS NULL
+       AND (o.last_error ~* ${LINK_FAILURE}
+            OR (o.last_error = ${WAITING_FOR_ACCRUAL} AND EXISTS (
+                  SELECT 1 FROM billing_settlement_outbox a
+                   WHERE a.key = o.key || '#org' AND a.shipped_at IS NULL AND a.last_error ~* ${LINK_FAILURE})))
+     -- An accrual before the debit that waits on it (they share created_at).
+     ORDER BY o.created_at, o.target = 'debit', o.key
+     LIMIT ${max}`) as unknown as Array<{ key: string }>;
+  let shipped = 0, failed = 0;
+  for (const { key } of rows) {
+    const out = await shipSettlement(key).catch((e: any) => ({ status: 'failed', error: String(e?.message ?? e) } as ShipOutcome));
+    if (out.status !== 'failed') { shipped++; continue; }
+    failed++;
+    if (LINK_RE.test(out.error)) return { shipped, failed, stopped: true };
+  }
+  return { shipped, failed, stopped: false };
 }
 
 /** Ship every unshipped row that is due (see the backoff note on shipSettlement), soonest-due first. */
@@ -460,6 +507,19 @@ export function startSettlementShipper(): void {
   if (timer) return;
   timer = setInterval(() => { void pass(); }, TICK_MS);
   timer.unref?.();
+  // A process that starts (or becomes the region leader) has a closed breaker, so the
+  // hook above never fires for what an earlier process failed to ship while the link
+  // was down: those rows wait out a backoff computed from that outage, up to an hour.
+  // Prod us-east 2026-12-29: after the 23:58:39 restart the global database answered,
+  // and 1,558 rows that had failed on the stuck breaker stayed unshipped until
+  // 00:25-00:58. One pass now for exactly those rows; any other failure keeps its backoff.
+  // Beside the regular pass, not under its guard: a backlog like 12-29's (1,558 rows, ~0.45 s
+  // each across the ocean) takes minutes, and new settlements must not wait behind it. The
+  // regular pass takes only due rows and these are in backoff; a row both reach is settled
+  // once by its claim and ledger key.
+  void shipLinkHeldSettlements()
+    .then((r) => { if (r.shipped || r.failed) console.log(`[billing] start: ${r.shipped} settlement(s) held by a link failure shipped, ${r.failed} failed${r.stopped ? ' (the link is still down: the rest keep their backoff)' : ''}`); })
+    .catch((e: any) => console.warn(`[billing] start pass failed: ${e?.message ?? e}`));
   void pass();
   console.log(`[billing] settlement shipper started (every ${TICK_MS / 1000}s)`);
 }

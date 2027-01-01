@@ -227,17 +227,12 @@ func newHold(ctx context.Context, since time.Time) (context.Context, func() int6
 // plan now, before it reads any of them, and one that needed need bytes on
 // an earlier try (what release returned) fails busy now unless the pool
 // can hold them or it is the oldest large hold: a retry refused is refused
-// before it composes, indexes or uploads anything. whole: the blocks are
-// stored whole (format 3), a chunk each, as plannedChunks counts them.
-func WithCommitHold(ctx context.Context, since time.Time, need int64, blocks int, whole bool) (context.Context, func() int64, error) {
+// before it composes, indexes or uploads anything.
+func WithCommitHold(ctx context.Context, since time.Time, need int64, blocks int) (context.Context, func() int64, error) {
 	hctx, release := newHold(ctx, since)
 	r := holdOf(hctx)
 	if blocks > 0 {
-		per := chunksPerBlock
-		if whole {
-			per = 1
-		}
-		n := int64(blocks) * per * plannedChunkBytes
+		n := int64(blocks) * chunksPerBlock * plannedChunkBytes
 		r.plan.Store(n)
 		if err := r.charge(n); err != nil {
 			release()
@@ -538,6 +533,37 @@ func (b *PathBudget) Charge(n int) error {
 	}
 	return herr
 }
+
+// walkPathExtents is how many extents of a file walkCost covers: it was
+// measured on trees of small files, one extent or two each.
+const walkPathExtents = 2
+
+// HoldExtents counts the extent list of n extents a walk keeps (once per
+// inode), past the ones walkCost covers: it fails the walk like Join once what
+// the walk keeps passes its budget. Paths alone were charged, so a walk could
+// keep any number of extents (65k links of a 25k-extent file: 39 GB) under a
+// budget of GiBs.
+func (b *PathBudget) HoldExtents(n int) error {
+	if n <= walkPathExtents {
+		return nil
+	}
+	c := int64(n-walkPathExtents) * int64(extentSize)
+	b.used += c
+	herr := b.hold.charge(c) // the hold always counts what b.used does
+	if b.used > b.limit {
+		return fmt.Errorf("%w: over %d MiB for %d paths and their extents", ErrWalkTooLarge, b.limit>>20, b.kept)
+	}
+	if b.spare > 0 && b.used > b.spare {
+		return fmt.Errorf("%w: %d paths and their extents hold %d MiB, the host could spare %d MiB", ErrWalkBusy, b.kept, b.used>>20, b.spare>>20)
+	}
+	return herr
+}
+
+// ManyLinksOrExtents reports whether a walk should keep e's inode to share or
+// skip its extent list when another path names it: a file with links, or
+// enough extents that copying them per path costs more than the path. Its
+// nlink is the guest's to write, so a large list counts whatever it says.
+func ManyLinksOrExtents(e *Entry) bool { return e.Nlink > 1 || len(e.Extents) > 16 }
 
 // joinLen is the length of dir/name.
 func joinLen(dir, name string) int {

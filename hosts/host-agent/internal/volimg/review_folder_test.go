@@ -148,7 +148,7 @@ func TestReviewDriveLooseRuleOrder(t *testing.T) {
 	}})
 	t.Logf("loose rule (head older than base): head=%v skipped=%v ov=%v", got, sk, ov)
 	// Same ms tick from two hosts: not "after", so removed.
-	got, sk, ov = revRun(t, spec{"X": "d:" + rat(5, "C")}, []rjob{{
+	got, sk, _ = revRun(t, spec{"X": "d:" + rat(5, "C")}, []rjob{{
 		opts: PlanOpts{KeepBoth: true, SideVid: vidOf(side)},
 		B:    spec{"X": "d:" + own},
 		M:    spec{"": "d:" + side},
@@ -164,7 +164,6 @@ func TestReviewDriveXattrOnlyAfterRemoval(t *testing.T) {
 	ctx := context.Background()
 	st := NewMemStore()
 	v1, side := rat(1, "base"), rat(4, "side")
-	h := NewHeadView(buildIndex(t, st, spec{}))
 	b := buildIndex(t, st, spec{"X": "d:" + v1})
 	mx := &Entry{Path: "X", Type: TypeDir, Mode: 0o40755, Vid: vidOf(side), Xattrs: []byte("user.k\x00v")}
 	root := &Entry{Path: "", Type: TypeDir, Mode: 0o40755, Vid: vidOf("root")}
@@ -173,7 +172,7 @@ func TestReviewDriveXattrOnlyAfterRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, o := range []PlanOpts{{}, {KeepBoth: true, SideVid: vidOf(side)}} {
-		h = NewHeadView(buildIndex(t, st, spec{}))
+		h := NewHeadView(buildIndex(t, st, spec{}))
 		ch, _ := Diff(ctx, b, m)
 		if _, err := PlanJobOpts(ctx, h, b, m, ch, "", o); err != nil {
 			t.Fatal(err)

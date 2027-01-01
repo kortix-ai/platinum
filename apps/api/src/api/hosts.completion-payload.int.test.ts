@@ -20,7 +20,6 @@ import { db } from '../db/client';
 import { hostCommands } from '../db/schema';
 import { waitForCommandRow } from '../sandboxEvents';
 import { newCommitId, newVolumeId } from '../vol/paths';
-import { newReplicaId } from '../vol/nodeReplicas';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '';
@@ -74,7 +73,6 @@ afterAll(async () => {
   try {
     await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
     for (const v of VOLS) {
-      await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v}`;
       await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
       await pg`DELETE FROM volumes WHERE id = ${v}`;
     }
@@ -122,22 +120,3 @@ dbTest('POST /commands/complete hands the waiters a finalized logapply without i
   expect(await (await complete(id, { applied: 40, cursor: 49 })).json()).toEqual({ ok: true, duplicate: true });
 });
 
-dbTest('a replica\'s logapply that carried rows still records the cursor it reached (mountId and epoch survive)', async () => {
-  const volumeId = newVolumeId();
-  VOLS.push(volumeId);
-  await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq)
-            VALUES (${volumeId}, ${ORG}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${10 * 2 ** 30}, ${FP}, ${HOST}, 1, 1)`;
-  const head = newCommitId();
-  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-            VALUES (${head}, ${volumeId}, ${ORG}, 1, true, 'init', 'system', ${sha('a')}, ${sha('b')}, 1024, true)`;
-  const replica = newReplicaId();
-  await pg!`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${replica}, ${volumeId}, ${ORG}, ${HOST}, 3, 'open')`;
-  const id = await command('volume.logapply', { replicaId: replica, mountId: replica, epoch: 3, from: 10, prev: 9, last: 49, entries: ENTRIES });
-  const res = await complete(id, { applied: 40, kept: 0, skipped: 0, cursor: 49 });
-  expect(res.status).toBe(200);
-  const applied = await until(async () => {
-    const [r] = await pg!`SELECT applied_seq FROM volume_node_replicas WHERE id = ${replica}`;
-    return r?.applied_seq == null ? null : Number(r.applied_seq);
-  });
-  expect(applied).toBe(49);
-});

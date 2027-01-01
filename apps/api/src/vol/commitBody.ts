@@ -26,7 +26,7 @@ const PER_PENDING_JSON_BYTES = 64 + 3;
 export const COMMIT_BODY_MAX_DECODED_BYTES =
   META_INLINE_MAX_ENTRIES * PER_META_JSON_BYTES + 2 * PENDING_BLOCKS_MAX * PER_PENDING_JSON_BYTES + 1024 * 1024;
 
-export type CommitBodyRead =
+type CommitBodyRead =
   | { ok: true; json: unknown; wireBytes: number; rawBytes: number; encoding: 'zstd' | 'identity'; readMs: number }
   | { ok: false; status: 400 | 413 | 415; error: string; wireBytes: number; encoding: string; readMs: number };
 

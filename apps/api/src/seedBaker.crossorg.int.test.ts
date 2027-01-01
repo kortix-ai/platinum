@@ -27,7 +27,10 @@
 import { afterAll, beforeAll, expect, describe } from 'bun:test';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeOrg, makeTemplate } from './test/factories';
-import { refreshStatefulTemplates, snapshotConfigForTemplate } from './seedBaker';
+import { bakeSourceWhere, refreshStatefulTemplates, snapshotConfigForTemplate } from './seedBaker';
+import { db } from './db/client';
+import { templates } from './db/schema';
+import { sql } from 'drizzle-orm';
 
 const COLLIDE = 'collide-stateful-tpl';
 
@@ -90,6 +93,29 @@ describe('cross-org stateful snapshot resolution', () => {
     // …without it, no by-name guess (the secure default — a caller that cannot
     // name the id is not entitled to a stateful snapshot).
     expect(snapshotConfigForTemplate('solo-stateful-tpl')).toBeUndefined();
+  });
+});
+
+describe('the warm bake boots the template it names', () => {
+  dbTest("a newer same-named template in another org is never baked with the victim's capture_env", async () => {
+    // Before: the bake took the newest ready row with the NAME, any org. Org B derives a template under org A's
+    // stateful name; B's image would boot with A's capture_env and be saved as A's stateful-<id> snapshot.
+    const victim = await statefulTemplate(orgA, 'bake-victim-tpl');
+    await Bun.sleep(5);
+    const attacker = await statefulTemplate(orgB, 'bake-victim-tpl');
+    await refreshStatefulTemplates();
+    const cfg = snapshotConfigForTemplate('bake-victim-tpl', victim)!;
+    expect(cfg.templateId).toBe(victim);
+    const [picked] = await db.select({ id: templates.id }).from(templates)
+      .where(bakeSourceWhere(cfg)).orderBy(sql`created_at DESC`).limit(1);
+    expect(picked?.id).toBe(victim);
+    expect(picked?.id).not.toBe(attacker);
+    // A platform pool (no templateId) never resolves an org's template by name.
+    const [pool] = await db.select({ id: templates.id }).from(templates)
+      .where(bakeSourceWhere({ template: 'bake-victim-tpl' })).limit(1);
+    expect(pool).toBeUndefined();
+    expect(snapshotConfigForTemplate('kortix-computer', undefined, orgB)).toBeUndefined();
+    expect(snapshotConfigForTemplate('kortix-computer', undefined, null)?.snapshotName).toBe('warm-kortix-16g');
   });
 });
 

@@ -49,10 +49,17 @@ grep -Fq 'host-agent secret hardening is not effective' "$DEPLOY"
 grep -Fq 'credential arena armed' "$DEPLOY"
 grep -Fq 'initial capability heartbeat failed' "$DEPLOY"
 grep -Fq '[secrets\] capability heartbeat accepted: secretsV=' "$DEPLOY"
-grep -Fq 'control plane did not accept protected-secret capability secretsV=2' "$DEPLOY"
-grep -Fq 'secret capability gate: control plane accepted secretsV=2' "$DEPLOY"
+grep -Fq 'control plane did not accept protected-secret capability secretsV=$SECRETS_WIRE_V' "$DEPLOY"
+grep -Fq 'secret capability gate: control plane accepted secretsV=$SECRETS_WIRE_V' "$DEPLOY"
+# The expected capability is read from the agent source, never a literal: a
+# literal 2 failed every roll of the v3 agent.
+grep -Fq "SECRETS_WIRE_V=\"\$(sed -n 's/^const secretsWireVersion" "$DEPLOY"
+if grep -Eq "grep -q 'secretsV=[0-9]" "$DEPLOY"; then
+  echo 'capability gate must not pin a literal secretsV' >&2
+  exit 1
+fi
 grep -Fq 'PT_SECRET_CAPABILITY_STABILITY_SECONDS:-65' "$DEPLOY"
-grep -Fq 'secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation' "$DEPLOY"
+grep -Fq 'secret capability stability gate: secretsV=$SECRETS_WIRE_V survived a full anti-spoof reconciliation' "$DEPLOY"
 grep -Fq 'capability stability diagnostics: bridge ports' "$DEPLOY"
 grep -Fq 'capability stability diagnostics: tap_ip set' "$DEPLOY"
 grep -Fq 'PT_EXPECT_CONTROL_PLANE_URL' "$DEPLOY"
@@ -70,8 +77,10 @@ grep -Fq 'PT_EXPECT_CONTROL_PLANE_URL="$expected_origin" infra/deploy-hosts.sh "
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
-mkdir -p "$fixture/repo/infra" "$fixture/repo/dist" "$fixture/bin"
+mkdir -p "$fixture/repo/infra" "$fixture/repo/dist" "$fixture/bin" "$fixture/repo/hosts/host-agent/cmd/host-agent"
 cp "$DEPLOY" "$fixture/repo/infra/deploy-hosts.sh"
+# deploy-hosts reads the expected secretsV from the agent source it rolls.
+cp "$ROOT/hosts/host-agent/cmd/host-agent/secretlease.go" "$fixture/repo/hosts/host-agent/cmd/host-agent/secretlease.go"
 touch "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
 chmod +x "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
 printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "ELF 64-bit LSB executable, x86-64"' > "$fixture/bin/file"

@@ -336,12 +336,27 @@ func groupMembers(n int, at func(int) [32]byte, gi int) []SHA {
 // dropped when there are too many, and an image hints again when the
 // generation has moved (BundleGen). Cheap: one hash per group.
 func (s *S3Store) HintImage(org string, n int, at func(int) [32]byte) uint64 {
+	return s.HintImageSparse(org, n, at, nil)
+}
+
+// HintImageSparse is HintImage of an image that names, with next(i), the
+// first block at or after i that may hold data (n: none past i): the groups
+// between are holes and are not visited, so a hint costs the blocks the image
+// holds and not its size (164M groups at 10,000 TiB, each a 2 KiB
+// allocation). next nil visits every group.
+func (s *S3Store) HintImageSparse(org string, n int, at func(int) [32]byte, next func(int) int) uint64 {
 	type hint struct {
 		k knownKey
 		g *bundleGroup
 	}
 	hints := make([]hint, 0, min(n, 1<<16))
 	for gi := 0; gi*BundleBlocks < n && len(hints) < bundleHintMax; gi++ {
+		if next != nil {
+			if j := next(gi * BundleBlocks); j >= (gi+1)*BundleBlocks {
+				gi = j/BundleBlocks - 1
+				continue
+			}
+		}
 		members := groupMembers(n, at, gi)
 		var g *bundleGroup
 		for _, m := range members {

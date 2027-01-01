@@ -11,6 +11,7 @@
 // makes), and `pt login --org <id|slug|name>` preselects one via `?org=`.
 import { useEffect, useState } from 'react';
 import PtLogo from '@/components/pt-logo';
+import { Button } from '@/components/ui/button';
 import { activeOrgId, resolveOrg, switchOrg, type OrgRow } from './org-select';
 
 type Phase = 'loading' | 'need-login' | 'ready' | 'authorizing' | 'done' | 'error';
@@ -132,11 +133,11 @@ export default function CliAuth() {
 
               <div className="text-[12px] mb-4" style={{ border: '1px solid #1b1b1e' }}>
                 <div className="flex justify-between px-3 py-2" style={{ borderBottom: '1px solid #1b1b1e' }}>
-                  <span style={{ color: '#5e5e64' }}>account</span>
+                  <span style={{ color: '#86868d' }}>account</span>
                   <span style={{ color: '#c8c8ce' }}>{account}</span>
                 </div>
                 <div className="flex items-center justify-between gap-3 px-3 py-2">
-                  <label htmlFor="cli-auth-org" style={{ color: '#5e5e64' }}>org</label>
+                  <label htmlFor="cli-auth-org" style={{ color: '#86868d' }}>org</label>
                   {orgs.length > 1 ? (
                     <select
                       id="cli-auth-org"
@@ -160,14 +161,14 @@ export default function CliAuth() {
                 <p role="status" className="text-[12px] mb-4 leading-relaxed" style={{ color: '#f0b45c' }}>{notice}</p>
               )}
 
-              <p className="text-[11.5px] mb-5 leading-relaxed" style={{ color: '#5e5e64' }}>
+              <p className="text-[11.5px] mb-5 leading-relaxed" style={{ color: '#86868d' }}>
                 Creates a full-access API key in the org above · revoke it anytime under Dashboard → API&nbsp;Keys.
               </p>
 
               <div className="flex gap-2.5">
-                <button onClick={authorize} disabled={phase === 'authorizing' || switching} className="btn-primary">
+                <Button variant="primary" onClick={authorize} disabled={phase === 'authorizing' || switching}>
                   {phase === 'authorizing' ? 'Authorizing…' : switching ? 'Switching org…' : 'Authorize'}
-                </button>
+                </Button>
                 <a href="/dashboard" className="btn-secondary">Cancel</a>
               </div>
             </>
@@ -192,7 +193,7 @@ export default function CliAuth() {
 
         {phase !== 'done' && (
           <div className="px-6 py-3" style={{ borderTop: '1px solid #1b1b1e' }}>
-            <p className="text-[11px]" style={{ color: '#5e5e64' }}>
+            <p className="text-[11px]" style={{ color: '#86868d' }}>
               No browser? <code style={{ color: '#86868d' }}>pt login --token pt_live_…</code>
             </p>
           </div>

@@ -22,9 +22,14 @@ import (
 type rawClient struct {
 	t      *testing.T
 	conn   net.Conn
+	sess   *Session
 	unique uint64
 	seq    uint64
 	buf    []byte
+	// recv is the last reply Seq read, acknowledged on each request as a
+	// relay does; noAck leaves every reply unacknowledged.
+	recv  uint64
+	noAck bool
 }
 
 const (
@@ -68,8 +73,19 @@ func hello(t *testing.T, conn net.Conn, m nodefswire.HelloMsg) (nodefswire.Heade
 
 func dialRaw(t *testing.T, opts Options) *rawClient {
 	t.Helper()
-	hub := newTestHub()
+	return dialRawOn(t, newTestHub(), opts)
+}
+
+// dialRawOn is dialRaw on hub.
+func dialRawOn(t *testing.T, hub *Hub, opts Options) *rawClient {
+	t.Helper()
 	peer, id := grantRaw(t, opts)
+	return dialRawAs(t, hub, peer, id)
+}
+
+// dialRawAs opens a new session of peer on attachment id (granted).
+func dialRawAs(t *testing.T, hub *Hub, peer, id string) *rawClient {
+	t.Helper()
 	srv, cli, err := streamPair()
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +107,7 @@ func dialRaw(t *testing.T, opts Options) *rawClient {
 	if r.err != nil {
 		t.Fatal(r.err)
 	}
+	c.sess = r.s
 	init := make([]byte, 64)
 	binary.LittleEndian.PutUint32(init[0:], 7)
 	binary.LittleEndian.PutUint32(init[4:], 38)
@@ -109,7 +126,11 @@ func dialRaw(t *testing.T, opts Options) *rawClient {
 // send frames one raw FUSE request.
 func (c *rawClient) send(msg []byte) {
 	c.seq++
-	if _, err := c.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Request, c.seq, 0, msg)); err != nil {
+	var ack uint64
+	if !c.noAck {
+		ack = c.recv
+	}
+	if _, err := c.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Request, c.seq, ack, msg)); err != nil {
 		c.t.Fatal(err)
 	}
 }
@@ -133,6 +154,9 @@ func (c *rawClient) call(op uint32, nodeid uint64, payload ...[]byte) (syscall.E
 		h, p, err := nodefswire.ReadFrame(c.conn, c.buf)
 		if err != nil {
 			c.t.Fatalf("reply: %v", err)
+		}
+		if h.Type == nodefswire.Reply && h.Seq > c.recv {
+			c.recv = h.Seq
 		}
 		if h.Type != nodefswire.Reply || len(p) < 16 || binary.LittleEndian.Uint64(p[8:]) != c.unique {
 			continue // a notification or an ack
@@ -285,8 +309,9 @@ func TestSubdirOptionMustStayBelowTheRoot(t *testing.T) {
 	outside := t.TempDir()
 	os.Symlink(outside, filepath.Join(root, "link"))
 	hub := newTestHub()
-	for _, sub := range []string{"..", "../x", "/etc", "link", "missing"} {
-		peer, id := grantRaw(t, Options{Root: root, Subdir: sub})
+	for _, sub := range []string{"..", "../x", "/etc", "link", "link/x", "missing"} {
+		// A writable mount creates a missing folder; a read-only one cannot.
+		peer, id := grantRaw(t, Options{Root: root, Subdir: sub, ReadOnly: sub == "missing"})
 		srv, cli, err := streamPair()
 		if err != nil {
 			t.Fatal(err)
@@ -297,5 +322,26 @@ func TestSubdirOptionMustStayBelowTheRoot(t *testing.T) {
 		if err == nil {
 			t.Errorf("Subdir %q was accepted", sub)
 		}
+	}
+	if ents, _ := os.ReadDir(outside); len(ents) != 0 {
+		t.Fatalf("a refused subdir created %d entries outside the root", len(ents))
+	}
+	if _, err := os.Stat(filepath.Join(root, "missing")); err == nil {
+		t.Fatal("a read-only mount created its folder")
+	}
+}
+
+// A writable mount of a folder that does not exist yet starts it empty
+// (as a block volume's sub_path mount does) instead of failing the boot.
+func TestWritableMountCreatesAMissingSubdir(t *testing.T) {
+	needFuse(t)
+	root := t.TempDir()
+	hub := newTestHub()
+	g := mountGuest(t, hub, Options{Root: root, Subdir: "Users/new-person"})
+	if err := writeFile(g.path("hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "Users/new-person/hello.txt")); err != nil || string(b) != "hi" {
+		t.Fatalf("root has %q, %v", b, err)
 	}
 }

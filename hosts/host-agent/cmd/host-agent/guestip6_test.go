@@ -357,7 +357,7 @@ func TestIP6BindFailureDoesNotDisarm(t *testing.T) {
 	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
 	r.nextErr[`add element bridge pt_l2_v1 tap_ip6 { "pt-tap-1" . fd11:17ec:184c::a2a:5 }`] = fmt.Errorf("exit status 1")
 	l2Mu.Lock()
-	covered, err := reconcileL2Sets()
+	covered, _, err := reconcileL2Sets()
 	l2Mu.Unlock()
 	if err != nil || !covered {
 		t.Fatalf("covered=%v err=%v, want covered", covered, err)
@@ -412,7 +412,7 @@ func TestGuestIP6WiringFences(t *testing.T) {
 		t.Fatal("the IPv6 refusal must be skipped only for an open policy")
 	}
 	refuse := strings.Index(eg, `"meta", "nfproto", "ipv6", "counter", "reject"`)
-	filters := strings.Index(eg, "for _, r := range pol.FilterRules() {")
+	filters := strings.Index(eg, "for _, r := range pol.FilterRulesLogged(")
 	if refuse < 0 || filters < 0 || refuse > filters {
 		t.Fatal("a policy chain must refuse IPv6 before any of its (IPv4) rules")
 	}

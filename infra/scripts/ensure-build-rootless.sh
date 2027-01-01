@@ -19,15 +19,15 @@
 #            0750: pt-builder never traverses it, so it cannot reach a
 #            template, a sandbox disk or host.env.
 #   runtime  /run/pt-builder (tmpfiles.d), its XDG_RUNTIME_DIR.
-#   config   /etc/pt-builder/{containers,storage}.conf, root-owned, so an
+#   config   /etc/pt-builder/{containers,storage,own-store}.conf, root-owned, so an
 #            escaped build running as pt-builder cannot rewrite what the next
 #            build runs (runtime, hooks, storage). pt-builder-podman.sh
 #            points podman at them.
 #
 # host-install.sh and 01-bootstrap.sh run this at install, deploy-hosts.sh on
 # every roll. Test seams: PT_SUBID_DIR, PT_ROOTLESS_DATA, PT_ROOTLESS_ETC,
-# PT_ROOTLESS_SYSTEMD, PT_ROOTLESS_TMPFILES, PT_ROOTLESS_DRY (skip useradd,
-# chown, systemctl and mount).
+# PT_ROOTLESS_SYSTEMD, PT_ROOTLESS_TMPFILES, PT_ROOTLESS_HOME, PT_ROOTLESS_DRY
+# (skip useradd, chown, systemctl and mount).
 set -eu
 user=pt-builder
 ids="1073741824:268435456"
@@ -37,7 +37,7 @@ etc=${PT_ROOTLESS_ETC:-/etc/pt-builder}
 unitdir=${PT_ROOTLESS_SYSTEMD:-/etc/systemd/system}
 tmpfiles=${PT_ROOTLESS_TMPFILES:-/etc/tmpfiles.d}
 dry=${PT_ROOTLESS_DRY:-0}
-home=/var/lib/pt-builder
+home=${PT_ROOTLESS_HOME:-/var/lib/pt-builder}
 store="$data/pt-builder"
 unit='var-lib-pt\x2dbuilder.mount'
 
@@ -67,6 +67,13 @@ mkdir -p "$etc" "$unitdir" "$tmpfiles" "$store"
 chmod 0755 "$etc"
 chmod 0700 "$store"
 run chown "$user:$user" "$store"
+# Repair a store an older 01-bootstrap.sh re-run handed to platinum (its chown -R
+# of /var/platinum went through it): rootless podman then cannot open
+# storage/libpod/bolt_state.db and every build fails. Only what platinum owns is
+# changed; files of pt-builder's subordinate ids keep theirs.
+if [ "$dry" = 1 ] || id platinum >/dev/null 2>&1; then
+  run find "$store" -user platinum -exec chown -h "$user:$user" {} +
+fi
 
 cat > "$etc/storage.conf" <<EOF
 # Managed by platinum (ensure-build-rootless.sh). pt-builder's image store, on
@@ -90,7 +97,15 @@ events_logfile_max_size = 1048576
 # Committed layers are staged inside the store, on the data volume.
 image_copy_tmp_dir = "storage"
 EOF
-chmod 0644 "$etc/storage.conf" "$etc/containers.conf"
+cat > "$etc/own-store.conf" <<EOF
+# Managed by platinum (ensure-build-rootless.sh). On top of containers.conf for a
+# build with a store of its own (pt-builder-podman.sh --store).
+[engine]
+# podman's locks are otherwise one table per user, where a store deleted with its
+# build would keep the ones it took.
+lock_type = "file"
+EOF
+chmod 0644 "$etc/storage.conf" "$etc/containers.conf" "$etc/own-store.conf"
 
 printf 'd /run/pt-builder 0700 %s %s -\n' "$user" "$user" > "$tmpfiles/pt-builder.conf"
 chmod 0644 "$tmpfiles/pt-builder.conf"
@@ -119,7 +134,16 @@ if [ "$dry" != 1 ]; then
   install -d -m 0700 -o "$user" -g "$user" "$home"
   systemctl daemon-reload
   systemctl enable --now "$unit" >/dev/null 2>&1 || systemctl start "$unit"
+  # An active bind mount outlives its source: after the store dir is removed or
+  # the data volume re-created, $home still points at the old directory, and the
+  # install -d below fails with ENOENT. Remount only then, so a normal roll
+  # never touches a live mount.
+  if [ ! "$home" -ef "$store" ]; then
+    echo "build rootless: $home does not point at $store; remounting" >&2
+    systemctl restart "$unit"
+  fi
   mountpoint -q "$home" || { echo "build rootless: $home is not mounted" >&2; exit 1; }
+  [ "$home" -ef "$store" ] || { echo "build rootless: $home is mounted but is not $store" >&2; exit 1; }
   # The bind mount's root is the store dir itself; podman's dirs go inside it.
   install -d -m 0700 -o "$user" -g "$user" "$home/storage" "$home/tmp"
 fi

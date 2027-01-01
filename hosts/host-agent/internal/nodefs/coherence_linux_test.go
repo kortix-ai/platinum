@@ -45,26 +45,67 @@ func TestWriteCloseIsVisibleToThePeerAtOnce(t *testing.T) {
 	}
 }
 
+// B caches the file's attributes (a stat just before A's write), and its
+// open+read right after A's close still sees every byte: the open drops
+// what B cached (attr_linux.go). A stat alone sees the new size within
+// statBound.
 func TestGrowingFileIsVisibleToThePeerAtOnce(t *testing.T) {
 	_, a, b := pair(t, Options{})
 	f := "grow.txt"
 	var want []byte
 	for i := 0; i < 200; i++ {
+		if i > 0 {
+			if _, err := os.Stat(b.path(f)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		want = append(want, []byte(fmt.Sprintf("line %d\n", i))...)
 		if err := writeFile(a.path(f), want, 0o644); err != nil {
 			t.Fatal(err)
-		}
-		fi, err := os.Stat(b.path(f))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if fi.Size() != int64(len(want)) {
-			t.Fatalf("round %d: B sees size %d, want %d", i, fi.Size(), len(want))
 		}
 		got, _ := readFile(b.path(f))
 		if !bytes.Equal(got, want) {
 			t.Fatalf("round %d: B read %d bytes, want %d", i, len(got), len(want))
 		}
+		if i%2 == 0 {
+			// Not after a read of B's own: a stat right after A's write.
+			want = append(want, 'x')
+			if err := writeFile(a.path(f), want, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		statWithin(t, b.path(f), func(fi os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if fi.Size() != int64(len(want)) {
+				return fmt.Errorf("round %d: B sees size %d, want %d", i, fi.Size(), len(want))
+			}
+			return nil
+		})
+	}
+}
+
+// statBound is how long after a peer's change a stat (no open) may still
+// see what the guest cached before: fileAttrTimeout, rounded up to the
+// guest's clock tick, with room for a loaded test host.
+const statBound = fileAttrTimeout + 20*time.Millisecond
+
+// statWithin stats p until check passes, failing if it still does not
+// statBound after the first try.
+func statWithin(t *testing.T, p string, check func(os.FileInfo, error) error) {
+	t.Helper()
+	deadline := time.Now().Add(statBound)
+	for {
+		fi, err := os.Stat(p)
+		e := check(fi, err)
+		if e == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after %v: %v", statBound, e)
+		}
+		time.Sleep(100 * time.Microsecond)
 	}
 }
 
@@ -111,12 +152,17 @@ func TestNamespaceChangesAreVisibleToThePeerAtOnce(t *testing.T) {
 		if err := os.RemoveAll(a.path(d)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := os.Stat(b.path(d + "/sub/f")); !errors.Is(err, os.ErrNotExist) {
+		if _, err := readFile(b.path(d + "/sub/f")); !errors.Is(err, os.ErrNotExist) {
 			dumpDebug(t)
-			_, again := os.Stat(b.path(d + "/sub/f"))
 			_, host := os.Stat(filepath.Join(root, d))
-			t.Fatalf("round %d: B still sees the removed file: %v (again: %v, host: %v)", i, err, again, host)
+			t.Fatalf("round %d: B still opens the removed file: %v (host: %v)", i, err, host)
 		}
+		statWithin(t, b.path(d+"/sub/f"), func(_ os.FileInfo, err error) error {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("round %d: B still sees the removed file: %v", i, err)
+			}
+			return nil
+		})
 		// Moved, not removed: the inode lives on under another name.
 		if err := writeFile(a.path("mv-src"), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
@@ -127,9 +173,18 @@ func TestNamespaceChangesAreVisibleToThePeerAtOnce(t *testing.T) {
 		if err := os.Rename(a.path("mv-src"), a.path("mv-dst")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := os.Stat(b.path("mv-src")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("round %d: B still sees the old name: %v", i, err)
+		// An open of the old name fails at once (ESTALE, then the guest
+		// looks it up again); a stat may answer from attributes B cached
+		// for up to statBound.
+		if _, err := readFile(b.path("mv-src")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("round %d: B still opens the old name: %v", i, err)
 		}
+		statWithin(t, b.path("mv-src"), func(_ os.FileInfo, err error) error {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("round %d: B still sees the old name: %v", i, err)
+			}
+			return nil
+		})
 		os.Remove(a.path("mv-dst"))
 	}
 	ents, err := os.ReadDir(b.mnt)
@@ -449,7 +504,9 @@ func mustOpen(t *testing.T, p string, flags int) int {
 }
 
 // A file another guest deleted while this guest holds it open: stat by
-// path sees it gone at once, reads through the open fd keep working, and
+// path sees it gone within statBound (like any change a stat without an
+// open sees: the open may have kept the attributes its LOOKUP brought,
+// attr_linux.go), reads through the open fd keep working, and
 // fstat answers ESTALE (the server cannot tell it from a stat through the
 // stale name), as on NFS. Known P0 limitation, see the doc.
 func TestAFileDeletedByAPeerWhileOpen(t *testing.T) {
@@ -460,9 +517,12 @@ func TestAFileDeletedByAPeerWhileOpen(t *testing.T) {
 	if err := os.Remove(a.path("tmp")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(b.path("tmp")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stat by path: %v, want not-exist", err)
-	}
+	statWithin(t, b.path("tmp"), func(_ os.FileInfo, err error) error {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat by path: %v, want not-exist", err)
+		}
+		return nil
+	})
 	buf := make([]byte, 16)
 	if n, err := unix.Pread(fd, buf, 0); err != nil || string(buf[:n]) != "scratch" {
 		t.Fatalf("read of the unlinked file: %q, %v", buf[:n], err)

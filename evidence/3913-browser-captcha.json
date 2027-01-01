@@ -1,0 +1,165 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-captcha",
+  "pr": 3913,
+  "commit": "f4c37cd68c822b966059185ae3a6b408db8711b8",
+  "claim": "MCP agents detect CAPTCHAs and, with the opt-in solve group, pass Cloudflare Turnstile and the challenge page: 59/60 headful through the tools (0/18 before), never seeing the token.",
+  "metrics": [
+    {
+      "name": "pages passed via MCP navigate, detect and solve (6 Turnstile and Cloudflare challenge pages, headful)",
+      "unit": "%",
+      "before": 0.0,
+      "after": 98.3,
+      "n_before": 18,
+      "n_after": 60,
+      "where": "local",
+      "source": "cd packages/mcp && CHROME=$CHROME bun bench/captcha.ts --mode headful --target scrapingcourse-challenge,scrapingcourse-turnstile,nopecha-cloudflare,nopecha-turnstile,2captcha-turnstile,local-interactive --trials 10 (after, f4c37cd68c82); before: the same command with packages/mcp/src from main 552b38f6a, where every call answered \"Tool browser_captcha_detect not found\""
+    },
+    {
+      "name": "pages where browser_captcha_detect named the challenge before solving, same 6 pages, headful",
+      "unit": "pages",
+      "before": 0,
+      "after": 59,
+      "n_before": 18,
+      "n_after": 60,
+      "where": "local",
+      "source": "detected field of the bench rows above (browser_captcha_detect polled up to 10 s after browser_navigate)"
+    },
+    {
+      "name": "browser_captcha_solve time to pass the Cloudflare managed challenge (3 public pages), headful, p50",
+      "unit": "ms",
+      "after": 6591.0,
+      "n": 30,
+      "where": "local",
+      "source": "cd packages/mcp && CHROME=$CHROME bun bench/captcha.ts --mode headful --target scrapingcourse-challenge,scrapingcourse-turnstile,nopecha-cloudflare,nopecha-turnstile,2captcha-turnstile,local-interactive --trials 10: ms of the passing rows on scrapingcourse-challenge, scrapingcourse-turnstile, nopecha-cloudflare"
+    },
+    {
+      "name": "Cloudflare managed challenge passes through browser_captcha_solve on headless Chromium with Platinum flags",
+      "unit": "%",
+      "after": 0.0,
+      "n": 15,
+      "where": "local",
+      "source": "cd packages/mcp && CHROME=$CHROME bun bench/captcha.ts --mode headless --target scrapingcourse-challenge,scrapingcourse-turnstile,nopecha-cloudflare,nopecha-turnstile,2captcha-turnstile,local-interactive --trials 5: rows of the 3 challenge pages (3 clicks each, the widget stays on Verify you are human)"
+    },
+    {
+      "name": "Turnstile widgets (real sitekeys, 2 public pages) passed through browser_captcha_solve on headless Chromium",
+      "unit": "%",
+      "after": 100.0,
+      "n": 10,
+      "where": "local",
+      "source": "cd packages/mcp && CHROME=$CHROME bun bench/captcha.ts --mode headless --target scrapingcourse-challenge,scrapingcourse-turnstile,nopecha-cloudflare,nopecha-turnstile,2captcha-turnstile,local-interactive --trials 5: rows of nopecha-turnstile and 2captcha-turnstile"
+    },
+    {
+      "name": "challenge and widget passes with OS input (xdotool, path b) on 5 public pages, headful, the library bench",
+      "unit": "%",
+      "after": 100.0,
+      "n": 25,
+      "where": "local",
+      "source": "cd packages/captcha-turnstile && CHROME=$CHROME node bench/turnstile.ts --mode headful --input os --target scrapingcourse-challenge,scrapingcourse-turnstile,nopecha-cloudflare,nopecha-turnstile,2captcha-turnstile --trials 5"
+    },
+    {
+      "name": "challenge and widget passes with CDP input (path a) on the same 5 pages, headful, the library bench",
+      "unit": "%",
+      "after": 100.0,
+      "n": 25,
+      "where": "local",
+      "source": "cd packages/captcha-turnstile && CHROME=$CHROME node bench/turnstile.ts --mode headful --input cdp --target scrapingcourse-challenge,scrapingcourse-turnstile,nopecha-cloudflare,nopecha-turnstile,2captcha-turnstile --trials 5"
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/mcp/test/captcha.test.ts (9 tests: opt-in solve group, web_bot_auth refusal, detect shape, solve result mapping, timeout, reCAPTCHA refusal, CDP method allowlist)",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun install && bun run build && cd ../mcp && bun install && bun test test/captcha.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With packages/mcp/src/browserTools.ts and server.ts from main 552b38f6a: 0 pass, 9 fail; the web_bot_auth test received \"MCP error -32602: Tool browser_captcha_solve not found\" and tools/list had no browser_captcha_detect."
+    },
+    {
+      "id": "apps/api/src/mcpHttp.permissions.test.ts (hosted /mcp?permissions=)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/mcpHttp.permissions.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/mcpHttp.ts from main: 1 pass, 2 fail; /mcp?permissions=read,manage answered 200 instead of 400 and the server was built without the solve group."
+    },
+    {
+      "id": "packages/mcp/test/captcha.e2e.test.ts (real headless Chromium, Cloudflare Turnstile test sitekeys pass, block and interactive)",
+      "kind": "e2e",
+      "command": "cd packages/mcp && PT_CAPTCHA_E2E=1 CHROME_PATH=$CHROME bun test test/captcha.e2e.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/captcha-turnstile/test/cdp.test.ts and the existing unit tests (17 tests)",
+      "kind": "unit",
+      "command": "cd packages/captcha-turnstile && bun test",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/captcha-turnstile/test/e2e.node.ts (the Playwright API after the refactor: headful + OS input, headless + CDP input)",
+      "kind": "e2e",
+      "command": "cd packages/captcha-turnstile && PT_CAPTCHA_E2E=1 CHROME=$CHROME node --test test/e2e.node.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/mcp test suite (permissions, docs/agents.md tool table, browsers e2e on real Chromium)",
+      "kind": "unit",
+      "command": "cd packages/mcp && CHROME_PATH=$CHROME bun test",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_mcp_browser_captcha.py::mcp.browser_captcha",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic on PR head 9c48d3c93 (isolated load lane 0e729c): python3 verify/giga/giga.py run --target bench --check mcp.browser_captcha -> browser_captcha PASS (mcp_captcha_detect_first_seen 157 ms, mcp_captcha_solve 4446 ms); light 232/232, heavy+destructive 151/151",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "f4c37cd68c822b966059185ae3a6b408db8711b8",
+      "result": "pass",
+      "detail": "MCP tools on headful Chromium with Platinum flags: 59/60 passes on 6 pages, 30/30 on the Cloudflare challenge pages; headless 0/15 on the challenge pages; no tool result carried the token.",
+      "source": "cd packages/mcp && CHROME=$CHROME bun bench/captcha.ts --mode headful --target scrapingcourse-challenge,scrapingcourse-turnstile,nopecha-cloudflare,nopecha-turnstile,2captcha-turnstile,local-interactive --trials 10; cd packages/mcp && CHROME=$CHROME bun bench/captcha.ts --mode headless --target scrapingcourse-challenge,scrapingcourse-turnstile,nopecha-cloudflare,nopecha-turnstile,2captcha-turnstile,local-interactive --trials 5"
+    },
+    {
+      "kind": "ci",
+      "commit": "f4c37cd68c822b966059185ae3a6b408db8711b8",
+      "result": "pass",
+      "detail": "packages/mcp bun test, packages/cli bun test (294), packages/captcha-turnstile bun test and tsc, apps/api tsc --noEmit, verify/giga unit tests, run on this commit on a developer box",
+      "source": "the commands in tests[] plus cd apps/api && bunx tsc --noEmit and cd packages/cli && bun test"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate and live-dev eval of this head",
+      "why": "Not run from this box; the lane run of the PR head (Benchmaxxer / dynamic) runs mcp.browser_captcha, and Dev gets the tools after merge."
+    },
+    {
+      "what": "a solve on a real Platinum browser in a microVM",
+      "why": "Browsers answer 404 for the Dev org this box can reach; switching the flag is an operator action. The lane run of head 9c48d3c93 passed mcp.browser_captcha on a Platinum browser with the test sitekey."
+    },
+    {
+      "what": "pass rates from a residential or flagged exit",
+      "why": "All runs came from one datacenter IP; Cloudflare scores the exit too, so other exits will differ."
+    },
+    {
+      "what": "reCAPTCHA and hCaptcha solve rates",
+      "why": "Out of scope here: this PR detects them and hands them to a person; packages/captcha needs its CPU models and was not run."
+    }
+  ],
+  "rollback": "git revert of this PR. Nothing is migrated or stored; the solve group is off by default, so leaving it out of --permissions (or ?permissions=) disables solving without a deploy.",
+  "links": [
+    "packages/captcha-turnstile/src/cdp.ts",
+    "packages/mcp/src/browserTools.ts",
+    "packages/mcp/bench/captcha.ts",
+    "verify/giga/checks_mcp_browser_captcha.py",
+    "docs/browsers.md",
+    "https://github.com/kortix-ai/platinum/pull/3873"
+  ]
+}

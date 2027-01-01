@@ -1,0 +1,156 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-root-no-barrier",
+  "pr": 4205,
+  "commit": "bd473935006fbbea6b2a7b2cf4aa8cb853a4a0d0",
+  "claim": "A fresh browser sends its first page's request 91 ms after the navigation starts instead of 610 ms (p50, Dev direct; p90 3,588 to 490 ms), with no journal barriers.",
+  "metrics": [
+    {
+      "name": "first navigation of a fresh direct browser: main document request sent after the navigation began, p50 (before: no exec)",
+      "unit": "ms",
+      "before": 610,
+      "after": 91,
+      "n_before": 24,
+      "n_after": 48,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py; after = mount -o remount,barrier=0 / by exec before the navigation"
+    },
+    {
+      "name": "same, p90",
+      "unit": "ms",
+      "before": 3588,
+      "after": 490,
+      "n_before": 24,
+      "n_after": 48,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
+    },
+    {
+      "name": "same, the control arm: a read-only exec of the same round trip before the navigation, p50",
+      "unit": "ms",
+      "before": 269,
+      "after": 91,
+      "n_before": 24,
+      "n_after": 48,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py; control = exec of grep ' / ' /proc/mounts"
+    },
+    {
+      "name": "same, control arm, first navigations waiting over 1 s before the request",
+      "unit": "count",
+      "before": 3,
+      "after": 0,
+      "n_before": 24,
+      "n_after": 48,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
+    },
+    {
+      "name": "first navigation, fresh direct browser: main content on screen, p50, control arm vs after",
+      "unit": "ms",
+      "before": 1531,
+      "after": 1058,
+      "n_before": 24,
+      "n_after": 48,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
+    },
+    {
+      "name": "first navigation of a fresh managed-US browser: main document request sent, p90, control arm vs after",
+      "unit": "ms",
+      "before": 3802,
+      "after": 1909,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
+    },
+    {
+      "name": "first navigation of a fresh managed-US browser: main content on screen, p50, control arm vs after",
+      "unit": "ms",
+      "before": 3823,
+      "after": 3363,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
+    },
+    {
+      "name": "a later navigation in the same browser (HTTP cache cleared, sockets kept): main document request sent, p50, direct",
+      "unit": "ms",
+      "before": 6,
+      "n": 50,
+      "where": "dev",
+      "source": "sites.ts NAV2=1 baseline, 30 sites x 3 rounds, baseline.jsonl: the stall is the first navigation's alone"
+    },
+    {
+      "name": "one 4 KiB write with fsync in a fresh browser's guest, before the remount (dd conv=fsync, six in a row)",
+      "unit": "ms",
+      "before": 381,
+      "n": 6,
+      "where": "dev",
+      "source": "scratchpad gexec.ts on a fresh direct browser: 381, 24, 176, 22, 15, 25 ms; first navigations sampled with /proc/*/task/*/stat + wchan every 200 ms showed Chromium's ThreadPoolForeg threads in D on jbd2_log_wait_commit (diag3.ts)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/image.test.ts: a restored browser's root disk has no journal barriers: the supervisor remounts it before the capture hold, never fatally",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/image.test.ts src/browsers/liveImage.test.ts (72 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the two ${ROOT_NO_BARRIER} lines removed from image.ts: 70 pass, 2 fail; supervisor line 3 was the kc() function, not the remount"
+    },
+    {
+      "id": "apps/api/src/browsers/liveImage.test.ts: the builder: no DAD, sign-in off by policy, ... then captured (remount before Chromium)",
+      "kind": "unit",
+      "command": "same run",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "remount,barrier=0 not in LIVE_SH: indexOf -1"
+    },
+    {
+      "id": "verify/giga/checks_browsers_disk.py::browsers.root_no_barrier",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_disk (5 tests OK); python3 -I giga.py run --target dev --check browsers.root_no_barrier on the lane",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "image importers and source guards",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test: the 20 unit files importing browsers/image + json-builder-cast-guards + api/audit-coverage (259 pass, 0 fail); src/**/*guard*.test.ts (149 pass, 8 skip, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "bd473935006fbbea6b2a7b2cf4aa8cb853a4a0d0",
+      "result": "pass",
+      "detail": "the change's remount applied by exec to fresh Dev browsers (direct 48, managed US 24) against control arms: no first navigation over 806 ms before its request (direct), against up to 8,230 ms without",
+      "source": "scratchpad browser-sites-speed/sites.ts on Dev (api-dev.platinum.dev), 2026-12-06 21:56-22:20 UTC: POST /v1/browsers (headless; managed = proxy {type: managed, country: US}), raw CDP Page.navigate of the site, main document's Navigation Timing requestStart minus redirect time read from an isolated world; sites bbc, cnn, apple, npm, hackernews, reddit, target, zillow, craigslist, github, wikipedia, espn, 2 rounds per arm, interleaved; rows nobarrier.jsonl + nobarrier2.jsonl, summary nb.py"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.root_no_barrier on a template built from this commit",
+      "why": "Dev builds browser templates from main only; the check skips a guest whose supervisor predates the remount and runs on the lane and on Dev once this merges"
+    },
+    {
+      "what": "pre-preprod gate run on the PR head",
+      "why": "the gate runs on the bench lane, which development agents do not drive; the lane runs this PR's giga check"
+    },
+    {
+      "what": "the same first-navigation numbers with the remount baked into the template (no exec)",
+      "why": "measured after merge on Dev with sites.ts; the exec arm already includes the exec's own round trip, which the control arm matches"
+    }
+  ],
+  "rollback": "git revert of this PR: the next browser template build mounts the root disk with journal barriers again (no migration, no config)",
+  "links": [
+    "apps/api/src/browsers/image.ts",
+    "apps/api/src/runners/images/run-job.sh",
+    "verify/giga/checks_browsers_disk.py"
+  ]
+}

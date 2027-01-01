@@ -8,6 +8,8 @@
 //                                     onMergeCommandFailed)
 //   sandboxes_billable_cover_idx      the billing sampler's candidate walk, as
 //                                     an index-only scan
+//   sandboxes_created_org_idx,        orgs · activity (topOrgsQuery.ts)
+//   sandboxes_live_template_idx
 //
 // PROD 2026-10-28: each host_commands sweep was a parallel seq scan of 237k
 // rows (99.5% finished) to find a handful; every merge completion seq-scanned
@@ -37,6 +39,7 @@ import { db } from './db/client';
 import { sampleUptime } from './billing';
 import { billingReadDb } from './billingReadDb';
 import { K, loadConfig, setConfig } from './config';
+import { topOrgsQuery } from './topOrgsQuery';
 
 const src = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
 
@@ -231,6 +234,39 @@ describe('volume_merge_jobs: a command\'s jobs are found by index', () => {
   });
 });
 
+describe('orgs · activity reads only indexes of sandboxes', () => {
+  // The planner may prefer a scan of this small fixture, so enable_seqscan = off
+  // asks which index it would use. Prod's plans took the heap on every read
+  // without these: topOrgsQuery.ts has the numbers.
+  const planned = async () => {
+    const q = render(topOrgsQuery());
+    await pg!.unsafe('VACUUM ANALYZE sandboxes');
+    return on(await plan(q.sql, q.params as unknown[], ['enable_seqscan = off', 'enable_bitmapscan = off']), 'sandboxes');
+  };
+
+  dbTest('no read of sandboxes is a table scan', async () => {
+    const reads = await planned();
+    expect(reads.length).toBeGreaterThanOrEqual(5);
+    expect(reads.map((r) => r['Node Type'])).not.toContain('Seq Scan');
+  });
+
+  dbTest('archived rows come from the billing cover, index-only', async () => {
+    const reads = (await planned()).filter((r) => r['Index Name'] === 'sandboxes_billable_cover_idx');
+    expect(reads.map((r) => r['Node Type'])).toEqual(['Index Only Scan']);
+  });
+
+  dbTest('created counts come from sandboxes_created_org_idx, index-only', async () => {
+    const reads = (await planned()).filter((r) => r['Index Name'] === 'sandboxes_created_org_idx');
+    expect(reads.map((r) => r['Node Type'])).toEqual(['Index Only Scan']);
+  });
+
+  dbTest('a live child of a template comes from sandboxes_live_template_idx', async () => {
+    const refs = (await planned()).filter((r) => r['Alias'] === 'ref' || String(r['Alias'] ?? '').startsWith('ref_'));
+    expect(refs.length).toBe(2);
+    for (const r of refs) expect(r['Index Name']).toBe('sandboxes_live_template_idx');
+  });
+});
+
 describe('billing sampler: the candidate walk is an index-only scan of sandboxes_billable_cover_idx', () => {
   // The statement under test is the one sampleUptime renders, captured at
   // billingReadDb().execute and never run: the capture throws, so the cycle stops before it
@@ -275,6 +311,27 @@ describe('billing sampler: the candidate walk is an index-only scan of sandboxes
     return q;
   }
 
+  /** The candidate walk's reads of sandboxes. The statement's other one, `gpu_s`, is the GPU counts' (below). */
+  const walk = (nodes: Node[]) => on(nodes, 'sandboxes').filter((n) => n.Alias !== 'gpu_s');
+
+  dbTest('the GPU counts read no sandbox on a fleet without GPUs', async () => {
+    const q = await capture(true, 'dual');
+    const loops = async (gpus: number) => {
+      let out: any;
+      await pg!.begin(async (tx) => {
+        await tx.unsafe("UPDATE hosts SET gpu_total = 0, gpu_allocated = 0, metadata = metadata - 'gpus'");
+        await tx.unsafe('UPDATE hosts SET gpu_total = $1 WHERE id = $2', [gpus, hostId]);
+        const [row] = await tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${q.sql}`, q.params as any[]) as any[];
+        const find = (n: any): any => n.Alias === 'gpu_s' && n['Relation Name'] === 'sandboxes' ? n : (n.Plans ?? []).map(find).find(Boolean);
+        out = find(row['QUERY PLAN'][0].Plan);
+        throw new Error('undo');
+      }).catch((e: any) => { if (e.message !== 'undo') throw e; });
+      return Number(out['Actual Loops']);
+    };
+    expect(await loops(0)).toBe(0);
+    expect(await loops(1)).toBeGreaterThan(0);
+  });
+
   // Prod has ~64k candidates and takes 1,000 per batch, so the walk is in id
   // order. This fixture is small enough that the planner could just as well
   // sort a few thousand rows; enable_sort = off asks for the id-ordered path
@@ -283,7 +340,7 @@ describe('billing sampler: the candidate walk is an index-only scan of sandboxes
   for (const mode of ['events', 'dual'] as const) {
     dbTest(`bill_storage on, write mode ${mode}`, async () => {
       const q = await capture(true, mode);
-      const reads = on(await plan(q.sql, q.params, ['enable_sort = off']), 'sandboxes');
+      const reads = walk(await plan(q.sql, q.params, ['enable_sort = off']));
       expect(reads.length).toBe(1);
       expect(reads[0]!['Node Type']).toBe('Index Only Scan');
       expect(reads[0]!['Index Name']).toBe('sandboxes_billable_cover_idx');
@@ -310,7 +367,7 @@ describe('billing sampler: the candidate walk is an index-only scan of sandboxes
   // every row in id order.
   dbTest('bill_storage off', async () => {
     const q = await capture(false, 'events');
-    const reads = on(await plan(q.sql, q.params), 'sandboxes');
+    const reads = walk(await plan(q.sql, q.params));
     expect(reads.length).toBe(1);
     expect(reads[0]!['Node Type']).not.toBe('Seq Scan');
     expect(reads[0]!['Index Name']).not.toBe('sandboxes_pkey');

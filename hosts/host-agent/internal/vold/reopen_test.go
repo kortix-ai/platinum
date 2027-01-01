@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // gateCP holds SubmitCommit of one commit id until released.
@@ -483,4 +485,34 @@ func TestGivenUpReopenClearsItsDeviceID(t *testing.T) {
 		t.Fatalf("device starts saw ids %v, want the retry to see none", seen)
 	}
 	r.checkReopened(t, o.m)
+}
+
+// A generation a stop kept open, reattached by a start whose policy says
+// format 2 (its volume was converted while it was stopped), commits format 2
+// from its next commit boundary. The start does not wait for it.
+func TestReattachTakesTheConvertedFormat(t *testing.T) {
+	r := newReopenRig(t)
+	close(r.cp.release)
+	r.d.cfg.Chunks = &testChunker{st: volimg.NewMemStore()}
+	spec := r.freshSpec()
+	m, err := r.d.Open(context.Background(), spec)
+	if err != nil || m == nil {
+		t.Fatalf("open = %v, %v", m, err)
+	}
+	t.Cleanup(func() { m.stopLoop(); m.closeFiles(); m.baseWG.Wait() })
+	if f := m.snapshotState().Policy.Format; f != 0 {
+		t.Fatalf("opened format %d", f)
+	}
+	spec.Policy.Format = FormatChunked
+	again, err := r.d.Open(context.Background(), spec)
+	if err != nil || again != m {
+		t.Fatalf("reattach = %p, %v; want %p", again, err, m)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for m.snapshotState().Policy.Format != FormatChunked {
+		if time.Now().After(deadline) {
+			t.Fatal("the reattached generation never moved to format 2")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

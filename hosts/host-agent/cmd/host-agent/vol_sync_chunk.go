@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -21,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -47,7 +49,7 @@ var volKeepHeldEvery = vold.MaxHold / 3
 // it. It renews that holder's hold: renewed as another holder, the hold
 // outlived the sync that released its own by up to MaxHold, and the mount
 // committed nothing meanwhile.
-func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int, holder string) (stop func()) {
+func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int, holder string, held *volHeld) (stop func()) {
 	quit, exited := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(exited)
@@ -60,8 +62,11 @@ func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int, h
 			case <-ctx.Done():
 				return
 			case <-t.C:
+				at := monoclock.Now()
 				if err := c.HoldAs(ctx, mountID, gen, holder, vold.MaxHold); err != nil {
 					log.Printf("[host-agent] sync %s: renew commit hold: %v", mountID, err)
+				} else {
+					held.extend(at, vold.MaxHold)
 				}
 			}
 		}
@@ -127,16 +132,13 @@ type volFileGateT struct {
 	// logCur: the paths the change-log batches holding the gate reported,
 	// until it is released.
 	logCur []string
-	// id: the mount's (volSyncedTake: the stream's notes go into its synced
-	// files whenever someone takes the gate).
-	id string
 }
 
 func volFileGateOf(mountID string) *volFileGateT {
 	if v, ok := volFileGates.Load(mountID); ok {
 		return v.(*volFileGateT)
 	}
-	g := &volFileGateT{id: mountID}
+	g := &volFileGateT{}
 	g.cond.L = &g.mu
 	v, _ := volFileGates.LoadOrStore(mountID, g)
 	return v.(*volFileGateT)
@@ -160,7 +162,6 @@ func (g *volFileGateT) lock(log bool) {
 	}
 	g.held, g.logOnly = true, false
 	g.mu.Unlock()
-	volSyncedTake(g.id)
 }
 
 func (g *volFileGateT) unlock() {
@@ -233,7 +234,6 @@ func volFileGateYield(mountID string) bool {
 	g.otherWait--
 	g.held, g.otherTurn = true, false
 	g.mu.Unlock()
-	volSyncedTake(mountID)
 	return true
 }
 
@@ -446,7 +446,9 @@ type volStageItem struct {
 	expect string // the guarded batch's expect (volGuardOp)
 }
 
-type volChunkCounts struct{ applied, kept int }
+// volChunkCounts are the files of a chunk: applied, kept (the guest's own
+// version stays) and to be tried again (volSwapAnswer.again).
+type volChunkCounts struct{ applied, kept, again int }
 
 // volStagedTmps are, per mount, the temp files a sync staged and has not
 // yet renamed or removed (guest-absolute). A sync that died with some (the
@@ -766,7 +768,7 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		volNoteAdopting(mi.MountID, adopt, true)
 	}
-	res, ctimes, err := g.renameChunk(ctx, ops)
+	res, err := g.renameChunk(ctx, ops)
 	if err != nil {
 		cleanup(false, abs)
 		return n, err
@@ -783,16 +785,21 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 	}
 	volNoteStaged(mi.MountID, batch, false)
 	var placed []vold.AdoptEntry
-	for k, ok := range res {
-		if !ok {
-			n.kept++ // the guest changed the path meanwhile: its version stays
+	for k, r := range res {
+		if !r.done {
+			if r.again {
+				n.again++
+			} else {
+				n.kept++ // the guest changed the path meanwhile: its version stays
+			}
 			continue
 		}
 		n.applied++
-		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
-		volSeqHostPut(mi.MountID, items[opItem[k]].path, items[opItem[k]].e.Vid, ops[k].id)
+		if r.ctimeNs != volSwapTouched {
+			done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
+		}
 		pl := adopt[k]
-		pl.CtimeNs = ctimes[k]
+		pl.CtimeNs = r.ctimeNs
 		placed = append(placed, pl)
 	}
 	if g.record == nil {
@@ -896,10 +903,15 @@ func volChunkAnswers(stdout string, ops []volChunkOp) ([]bool, []int64, bool) {
 	return ok, ctimes, true
 }
 
-// renameChunk runs volChunkScript, 300 files per exec at most.
-func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, []int64, error) {
-	out := make([]bool, 0, len(ops))
-	ctimes := make([]int64, 0, len(ops))
+// renameChunk puts a chunk's staged copies in place: swap_files, or where
+// that is not to be had volChunkScript, 300 files per exec at most.
+func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]volSwapAnswer, error) {
+	if g.swap {
+		if out, err := g.swapChunk(ctx, ops); !errors.Is(err, errVolNoSwap) {
+			return out, err
+		}
+	}
+	out := make([]volSwapAnswer, 0, len(ops))
 	for i := 0; i < len(ops); i += volSyncChunkFiles {
 		part := ops[i:min(i+volSyncChunkFiles, len(ops))]
 		args := []string{"sh", "-c", volChunkScript, "sh"}
@@ -908,16 +920,17 @@ func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, 
 		}
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ok, cts, parsed := volChunkAnswers(r.Stdout, part)
 		if r.ExitCode != 0 || !parsed {
-			return nil, nil, fmt.Errorf("guest sync batch: exit %d, %d answers for %d: %s", r.ExitCode, strings.Count(r.Stdout, "\n"), len(part), strings.TrimSpace(r.Stderr))
+			return nil, fmt.Errorf("guest sync batch: exit %d, %d answers for %d: %s", r.ExitCode, strings.Count(r.Stdout, "\n"), len(part), strings.TrimSpace(r.Stderr))
 		}
-		out = append(out, ok...)
-		ctimes = append(ctimes, cts...)
+		for k := range part {
+			out = append(out, volSwapAnswer{done: ok[k], ctimeNs: cts[k]})
+		}
 	}
-	return out, ctimes, nil
+	return out, nil
 }
 
 // setMeta gives a file written in place head's owner and mtime.
@@ -933,7 +946,7 @@ func (g volGuestFS) setMeta(ctx context.Context, p string, e *volimg.Entry) erro
 // files it staged and its copies whose rename batch never reported back.
 func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi vold.MountInfo) {
 	volLoadSyncState(mi.MountID)
-	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	g := volGuestFS{sandboxID: sandboxID, mountID: mi.MountID, root: mi.MountPath}
 	g.dropStaged(ctx, mi.MountID)
 	volSweepTempsDue(ctx, g, mi.MountID, mi.Generation)
 	volReadopt(ctx, c, mi.MountID, mi.Generation)
@@ -942,9 +955,13 @@ func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi 
 // volTempSweepScript removes every temp file a drive sync, a change-log
 // batch or a read-only view's catch-up names (".pt-repl.sync*.tmp",
 // ".pt-repl.view*.tmp") under a mount, and prints each. The guest agent's
-// own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") are not
-// matched: one of those may be a replace in flight.
-const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + 2>/dev/null; exit 0`
+// own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") go once they are
+// an hour old: a younger one may be a replace in flight, an older one is what
+// a VM that was cut off left. A name swap_files gives a file it takes from its
+// path (".pt-keep.*") is printed too, never removed.
+const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-keep.*' -print -o \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + \) 2>/dev/null
+find "$1" -xdev -type f -name '.pt-repl.*.tmp' -mmin +60 -print -exec rm -f -- {} + 2>/dev/null
+exit 0`
 
 // volTempSweepEvery: how often a mount's tree is searched for orphaned temp
 // files, besides the first sync of each mount generation in a host agent's
@@ -970,10 +987,16 @@ func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int
 			return
 		}
 	}
-	n, err := g.sweepTemps(ctx)
+	n, kept, err := g.sweepTemps(ctx)
 	if err != nil {
 		log.Printf("[host-agent] %s: search for orphaned temp files: %v", mountID, err)
 		return
+	}
+	if len(kept) > 0 && g.mountID != "" { // a view, which names none, has what head has
+		if err := g.settle(ctx, kept); err != nil {
+			log.Printf("[host-agent] %s: %d files an unfinished swap left: %v", mountID, len(kept), err)
+			return
+		}
 	}
 	volTempSwept.Store(mountID, volSweepMark{gen: gen, at: time.Now()})
 	if n > 0 {
@@ -981,23 +1004,24 @@ func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int
 	}
 }
 
-// sweepTemps removes the orphaned sync temp files under g's root and
-// reports how many there were.
-func (g volGuestFS) sweepTemps(ctx context.Context) (int, error) {
+// sweepTemps removes the orphaned sync temp files under g's root. It reports
+// how many there were, and the files an unfinished swap_files left there.
+func (g volGuestFS) sweepTemps(ctx context.Context) (n int, kept []volSwapReq, err error) {
 	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: []string{"sh", "-c", volTempSweepScript, "sh", g.root}, TimeoutMs: 60_000}, nil, 65*time.Second)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if r.ExitCode != 0 {
-		return 0, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
+		return 0, nil, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
 	}
-	n := 0
 	for _, l := range strings.Split(r.Stdout, "\n") {
-		if l != "" {
+		if strings.HasPrefix(volimg.BaseOf(l), ".pt-keep.") {
+			kept = append(kept, volSwapReq{Path: l, Kept: true})
+		} else if l != "" {
 			n++
 		}
 	}
-	return n, nil
+	return n, kept, nil
 }
 
 // volPrepScript gives staged files head's metadata, then stats them all.
@@ -1065,18 +1089,7 @@ func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volSta
 	if r.ExitCode != 0 {
 		return nil, fmt.Errorf("guest sync prep: exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
 	}
-	want := make(map[string]bool, len(abs))
-	for _, a := range abs {
-		want[a] = true
-	}
-	out := make(map[string]string, len(abs))
-	for _, line := range strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n") {
-		f := strings.SplitN(line, "|", 5)
-		if len(f) != 5 || !want[f[4]] {
-			continue // a path with a newline in it: that file is kept back
-		}
-		out[f[4]] = strings.Join(f[:4], "|")
-	}
+	out := volNamedStats(r.Stdout, abs)
 	if metaDone {
 		for i, it := range items {
 			raw, ok := out[abs[i]]
@@ -1094,6 +1107,24 @@ func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volSta
 		}
 	}
 	return out, nil
+}
+
+// volNamedStats reads what stat -c '%s|%i|%F|%y|%n' says of names, in their
+// order: the line of each, without its name. One that is not there has none. A
+// name can hold a line break, and one that is no text comes back as the guest
+// got it (JSON).
+func volNamedStats(out string, names []string) map[string]string {
+	lines := make(map[string]string, len(names))
+	for _, name := range names {
+		f := strings.SplitN(out, "|", 5)
+		if len(f) != 5 {
+			break
+		}
+		if rest, ok := strings.CutPrefix(f[4], string([]rune(name))+"\n"); ok {
+			lines[name], out = strings.Join(f[:4], "|"), rest
+		}
+	}
+	return lines
 }
 
 // volTouchTimes renders an mtime for touch -d: with nanoseconds, and whole
@@ -1140,6 +1171,7 @@ type volStepHold struct {
 	holder  string
 	stop    func()
 	pinned  bool
+	held    volHeld
 }
 
 func (s *volStepHold) on() error {
@@ -1147,13 +1179,13 @@ func (s *volStepHold) on() error {
 		return nil
 	}
 	h := fmt.Sprintf("sync:%d", volSyncHolds.Add(1))
-	if err := s.c.HoldAs(s.ctx, s.mountID, s.gen, h, vold.MaxHold); err != nil {
+	if err := s.held.take(func(d time.Duration) error { return s.c.HoldAs(s.ctx, s.mountID, s.gen, h, d) }, vold.MaxHold); err != nil {
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = s.c.HoldAs(rctx, s.mountID, s.gen, h, 0) // its answer may be what was lost
 		cancel()
 		return fmt.Errorf("sync: hold commits: %w", err)
 	}
-	s.holder, s.stop = h, volKeepHeld(s.ctx, s.c, s.mountID, s.gen, h)
+	s.holder, s.stop = h, volKeepHeld(s.ctx, s.c, s.mountID, s.gen, h, &s.held)
 	return nil
 }
 
@@ -1181,14 +1213,19 @@ func (s *volStepHold) off() {
 	s.release()
 }
 
-// release ends the hold, pinned or not (the pass is over).
+// release ends the hold, pinned or not (the pass is over), or has it end
+// soon, if the guest agent may be at work still (volHeld).
 func (s *volStepHold) release() {
 	if s == nil || s.holder == "" {
 		return
 	}
 	s.stop()
+	var d time.Duration
+	if s.held.unsure.Load() {
+		d = volLogHoldLease
+	}
 	rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = s.c.HoldAs(rctx, s.mountID, s.gen, s.holder, 0)
+	_ = s.c.HoldAs(rctx, s.mountID, s.gen, s.holder, d)
 	s.holder, s.stop, s.pinned = "", nil, false
 }

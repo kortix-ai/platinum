@@ -29,10 +29,12 @@ describe('benign command failures', () => {
   });
 
   test('a delete deferral is severity-only, never the no-retry benign class', () => {
-    const deferred = 'sandbox.delete deferred: another command is still executing on sbx_x';
-    expect(isDeferredDeleteFailure('sandbox.delete', deferred)).toBe(true);
-    expect(isBenignCommandFailure('sandbox.delete', deferred)).toBe(false);
-    expect(isDeferredDeleteFailure('sandbox.backup', deferred)).toBe(false);
+    for (const why of ['another command is still executing on sbx_x', 'its VM has not ended: sandbox sbx_x: ...']) {
+      const deferred = `sandbox.delete deferred: ${why}`;
+      expect(isDeferredDeleteFailure('sandbox.delete', deferred), why).toBe(true);
+      expect(isBenignCommandFailure('sandbox.delete', deferred), why).toBe(false);
+      expect(isDeferredDeleteFailure('sandbox.backup', deferred), why).toBe(false);
+    }
   });
 
   test('a volume refusal the user was told about is benign (prod 2026-09-25)', () => {
@@ -42,6 +44,13 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('volume.commit', 'read_only_mount: mount is read-only')).toBe(true);
     expect(isBenignCommandFailure('volume.mount', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
     expect(isBenignCommandFailure('sandbox.create', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
+  });
+
+  test('a share attach to a guest agent from before shared volumes is benign (prod 2026-11-29)', () => {
+    expect(isBenignCommandFailure('volume.share.attach', 'template_lacks_shared_volume_support: the guest agent has no vol_share_mount')).toBe(true);
+    // A host before the code: the guest's raw answer.
+    expect(isBenignCommandFailure('volume.share.attach', 'guest vol_share_mount: unknown op: vol_share_mount ')).toBe(true);
+    expect(isBenignCommandFailure('volume.share.attach', 'guest vol_share_mount: mount_failed nope')).toBe(false);
   });
 
   test('a mount path the caller chose and the guest refused is benign (prod 2026-10-09)', () => {

@@ -22,12 +22,12 @@
 // (runnerKind / hostSupportsRuntime / capabilities) all resolve to today's
 // "every host runs microVMs" behaviour until a second backend lands.
 
-export type RuntimeStatus = 'available' | 'planned' | 'experimental';
+type RuntimeStatus = 'available' | 'planned' | 'experimental';
 // How finished an AVAILABLE runtime is, for people choosing one. Shown, never
 // gated on: status decides whether create boots it; stage only labels it.
-export type RuntimeStage = 'beta';
+type RuntimeStage = 'beta';
 
-export type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
+type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
 
 // The units src/billing.ts can actually meter. It reads cpu, ram_mb and disk_gb
 // from the sandbox row and nothing else — there is no request counter anywhere
@@ -50,10 +50,10 @@ export const BILLED_UNITS_IMPLEMENTED: ReadonlyArray<BilledUnit> = ['cpu', 'ram'
 // list of these strings would drift, and drift means a host advertising a
 // runner the CP silently drops, or accepting one nothing can run.
 export const RUNNER_KINDS = ['microvm', 'wasm', 'isolate', 'container'] as const;
-export type RunnerKind = typeof RUNNER_KINDS[number];
+type RunnerKind = typeof RUNNER_KINDS[number];
 
 // Isolation boundary — the security/placement story per runtime.
-export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oci-container';
+type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oci-container';
 
 // WHERE THE TENANT BOUNDARY ACTUALLY SITS, which is not the same question as
 // what the isolation technology is.
@@ -72,7 +72,7 @@ export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oc
 // below — but prose is not enforceable. Declared here, the scheduler can refuse
 // a placement instead of relying on whoever writes the next backend having read
 // the comment.
-export type TenantBoundary = 'workload' | 'runner';
+type TenantBoundary = 'workload' | 'runner';
 
 // WHERE A WORKLOAD'S DURABLE STATE LIVES WHEN IT IS NOT RUNNING, which decides
 // what stopping costs and whether scaling to zero is safe at all.
@@ -97,13 +97,13 @@ export type TenantBoundary = 'workload' | 'runner';
 // no snapshot of any kind, a replacement started against the same bucket, and
 // the first request rebuilt the cell from object storage in 104 ms with its
 // state intact.
-export type StatePersistence = 'snapshot' | 'replicated' | 'ephemeral';
+type StatePersistence = 'snapshot' | 'replicated' | 'ephemeral';
 
 // How a runtime meters resources. microVM = real vCPU + MiB RAM + GiB disk. A
 // WASM/isolate backend may meter CPU-ms + memory pages + per-request instead,
 // and pack many instances per host. The scheduler's capacity model and
 // billing.ts read this so a new backend doesn't inherit the microVM units.
-export interface ResourceModel {
+interface ResourceModel {
   cpuUnit: 'vcpu' | 'cpu-ms' | 'none';
   memoryUnit: 'mib' | 'pages' | 'none';
   hasPersistentDisk: boolean;                          // writable rootfs/volume that survives stop?

@@ -9,21 +9,24 @@
 
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
+import { operationMetrics, operationStageSeconds, syncReliabilityMetrics } from '../reliabilityMetrics';
+import { requestScope } from '../db/backgroundStatements';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
 import { sandboxVolumesRoute } from './volumes';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'a'.repeat(64);
 let ORG = '', hostId = '', tpl = '', volId = '', volName = '';
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', operationMetrics);
 app.use('*', async (c, next) => {
   c.set('auth', { role: 'user', orgId: ORG, orgRole: 'owner', apiKeyId: null, userId: null });
   await next();
@@ -58,8 +61,6 @@ const liveMounts = (sbx: string) => pg`SELECT id FROM volume_mounts WHERE sandbo
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  for (const k of FLAGS) await setConfig(k, true, 'volumes.attach.int');
   ORG = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
@@ -84,8 +85,6 @@ afterAll(async () => {
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbxIds)}`;
   await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbxIds)}`;
   await cleanupOrg(pg, ORG);
-  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
-  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'volumes.attach.int')`;
   await pg.end();
 });
 
@@ -153,4 +152,20 @@ dbTest('the same attach of a mount whose detach gave up answers 200 with it, not
   expect(again.status, await again.clone().text()).toBe(200);
   expect((await again.json() as any).id).toBe(a.id);
   expect(await mountCommands(sbx)).toBe(1);
+});
+
+
+dbTest('real attach observes DB and host completion wait, with no storage RPC when this path makes none', async () => {
+  const sbx = await sandbox(); syncReliabilityMetrics(true); operationStageSeconds.reset();
+  try {
+    const response = await requestScope.run(true, () => attach(sbx, { mount_path: '/metrics', volume: volName }));
+    expect(response.status).toBe(201);
+    const labels = (stage: string) => ({ operation: 'volume_attach', stage, outcome: 'ok' });
+    expect(operationStageSeconds.count(labels('api_total'))).toBe(1);
+    expect(operationStageSeconds.count(labels('db_driver_wait'))).toBeGreaterThan(0);
+    expect(operationStageSeconds.count(labels('db_assigned_round_trip'))).toBeGreaterThan(0);
+    expect(operationStageSeconds.count(labels('host_command_wait'))).toBe(1);
+    expect(operationStageSeconds.count(labels('storage_gateway_round_trip'))).toBe(0);
+    expect(operationStageSeconds.render().join('\n')).not.toMatch(new RegExp([sbx, ORG, volId, hostId].join('|')));
+  } finally { syncReliabilityMetrics(false); operationStageSeconds.reset(); }
 });

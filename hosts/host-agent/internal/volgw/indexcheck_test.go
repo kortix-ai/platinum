@@ -3,6 +3,7 @@ package volgw
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -20,11 +21,15 @@ func breakIndex(r *mergeRig, ref volimg.CommitRef, path string) volimg.CommitRef
 	return ref
 }
 
+var logMu sync.Mutex
+
 func checkingGateway(t *testing.T, r *mergeRig, logs *[]string, enforce bool) *Gateway {
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), IndexCheckEvery: 1, IndexCheckEnforce: enforce,
 		Logf: func(f string, a ...any) {
 			t.Logf(f, a...)
+			logMu.Lock() // an index audit logs from its own goroutine
 			*logs = append(*logs, f)
+			logMu.Unlock()
 		}})
 	r.must(err)
 	return g
@@ -53,8 +58,9 @@ func TestMergeIndexCheckRefusesADivergedSide(t *testing.T) {
 	}
 }
 
-// By default the check only reports: the same diverged side merges as it
-// would unchecked, and the merge says what the check saw (log and stats).
+// By default the check only reports, as an audit run after the merge: the
+// same diverged side merges as it would unchecked, the merge itself walks
+// nothing (no index_checked in its stats), and the audit logs the side.
 func TestMergeIndexCheckReportsADivergedSideByDefault(t *testing.T) {
 	r := newMergeRig(t, 0)
 	head := foldHead(r)
@@ -67,18 +73,69 @@ func TestMergeIndexCheckReportsADivergedSideByDefault(t *testing.T) {
 	out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
 		Jobs: []MergeJob{driveJob("a1", "mA", a1, head, false)}})
 	r.must(err)
-	if out.Stats["index_checked"] != true {
-		t.Fatalf("not checked: %v", out.Stats)
+	g.WaitAudits()
+	if _, ok := out.Stats["index_checked"]; ok {
+		t.Fatalf("the merge walked its images itself: %v", out.Stats)
 	}
-	if n, _ := out.Stats["index_diverged"].(int); n < 1 {
-		t.Fatalf("divergence not in the stats: %v", out.Stats)
-	}
-	reported := false
+	reported, audited := false, false
 	for _, l := range logs {
-		reported = reported || strings.Contains(l, "index_diverged: job")
+		reported = reported || strings.Contains(l, "index_diverged: %s")
+		audited = audited || strings.Contains(l, "index audit of merge")
 	}
-	if !reported {
-		t.Fatalf("divergence not logged: %q", logs)
+	if !reported || !audited {
+		t.Fatalf("divergence not reported by the audit: %q", logs)
+	}
+}
+
+// The audit tells an inherited difference apart as the gate does: the side
+// and the merged index each report it as inherited.
+func TestMergeIndexAuditReportsAnInheritedDivergence(t *testing.T) {
+	r := newMergeRig(t, 0)
+	head := breakIndex(r, foldHead(r), "a/f0")
+	a1 := r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "b/n1", benchBytes(3, 2000))
+	})
+	var logs []string
+	g := checkingGateway(t, r, &logs, false)
+	_, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
+		Jobs: []MergeJob{driveJob("a1", "mA", a1, head, false)}})
+	r.must(err)
+	g.WaitAudits()
+	inherited := 0
+	for _, l := range logs {
+		if strings.Contains(l, "index_diverged inherited") {
+			inherited++
+		}
+	}
+	if inherited != 2 {
+		t.Fatalf("%d inherited reports, want 2: %q", inherited, logs)
+	}
+}
+
+// A volume is audited at most once per indexAuditEvery, and never by two
+// audits at once: a busy volume's samples past the first are dropped.
+func TestMergeIndexAuditOncePerVolumeWindow(t *testing.T) {
+	r := newMergeRig(t, 0)
+	head := foldHead(r)
+	a1 := r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "a/n1", benchBytes(3, 2000))
+	})
+	var logs []string
+	g := checkingGateway(t, r, &logs, false)
+	for i := 0; i < 3; i++ {
+		_, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
+			Jobs: []MergeJob{driveJob("a1", "mA", a1, head, false)}})
+		r.must(err)
+	}
+	g.WaitAudits()
+	audits := 0
+	for _, l := range logs {
+		if strings.Contains(l, "index audit of merge") {
+			audits++
+		}
+	}
+	if audits != 1 {
+		t.Fatalf("%d audits of one volume within the window, want 1: %q", audits, logs)
 	}
 }
 

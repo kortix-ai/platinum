@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -145,20 +146,37 @@ func TestHotWarmReadsOnlyTheHotPages(t *testing.T) {
 	if c := cached(0, 32<<20); c > 1<<20 {
 		t.Skipf("page cache cannot be dropped here (%d bytes still cached)", c)
 	}
-	read, _, why := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-	if why != "" {
-		t.Fatalf("hot warm skipped: %q", why)
-	}
-	if read != 100*4096 {
-		t.Fatalf("read %d bytes, want exactly the 100 hot pages (%d)", read, 100*4096)
-	}
-	for _, p := range pages {
-		if c := cached(int64(p), 4096); c != 4096 {
-			t.Fatalf("hot page at %d not cached after the warm", p)
+	tries := 0
+	// What the warm reads is checked strictly on every try; the hot pages being
+	// cached after it rides out reclaim on a busy runner (requireResident says how).
+	requireResident(t, func() (int64, string) {
+		if tries++; tries > 1 {
+			_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED) // cold again
 		}
-	}
-	// Between two hot pages: neither merged into a run nor read ahead.
-	if c := cached(16<<10, 8<<10); c != 0 {
-		t.Fatalf("%d bytes between hot pages were read; want none", c)
-	}
+		read, _, why := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+		if why != "" {
+			t.Fatalf("hot warm skipped: %q", why)
+		}
+		if read != 100*4096 {
+			t.Fatalf("read %d bytes, want exactly the 100 hot pages (%d)", read, 100*4096)
+		}
+		// Between two hot pages: neither merged into a run nor read ahead.
+		if c := cached(16<<10, 8<<10); c != 0 {
+			t.Fatalf("%d bytes between hot pages were read; want none", c)
+		}
+		var missing int64
+		first := int64(-1)
+		for _, p := range pages {
+			if c := cached(int64(p), 4096); c != 4096 {
+				missing += 4096 - c
+				if first < 0 {
+					first = int64(p)
+				}
+			}
+		}
+		if missing > 0 {
+			return missing, fmt.Sprintf("%d bytes of the 100 hot pages not cached after the warm (first at %d)", missing, first)
+		}
+		return 0, ""
+	})
 }

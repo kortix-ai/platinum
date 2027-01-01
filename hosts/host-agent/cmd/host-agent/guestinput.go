@@ -84,6 +84,7 @@ func guestInputConfig() (l2iso.GuestInput, []string) {
 	return l2iso.GuestInput{
 		Mode:       mode,
 		ProxyPort:  proxyPort,
+		DNSPort:    dnsPort,
 		CellS3Port: cellS3Port,
 		EdgeTCP:    edge,
 		ExtraTCP:   extra,

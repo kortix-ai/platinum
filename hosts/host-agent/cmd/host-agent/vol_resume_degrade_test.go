@@ -132,6 +132,31 @@ func TestResumeWithAFailedReopenColdBoots(t *testing.T) {
 	}
 }
 
+// A stop that died between the memory snapshot and its volumes' finish (the
+// host agent killed) leaves an image whose VM config still holds the volume
+// devices but no vol-meta.json. Restored, CH exits on the missing device
+// node and the start fails: it boots cold instead. An image with no volume
+// device and no vol-meta.json is an ordinary one.
+func TestResumeOfAnImageWithVolumeDevicesButNoVolMetaColdBoots(t *testing.T) {
+	setVoldClient(t, nil)
+	snap := t.TempDir()
+	cfg := `{"disks":[{"path":"/jail/rootfs.ext4","id":"_disk0"},{"path":"/jail/vol/vm_a.g2","id":"vol-vm_a-g2"}]}`
+	if err := os.WriteFile(filepath.Join(snap, "config.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cold, why := volPrepareForRestore(context.Background(), "sbx_resume_nometa", snap)
+	if !cold || !strings.Contains(why, "vol-vm_a-g2") {
+		t.Fatalf("cold=%v why=%q; want a cold boot naming the volume device", cold, why)
+	}
+	plain := t.TempDir()
+	if err := os.WriteFile(filepath.Join(plain, "config.json"), []byte(`{"disks":[{"path":"/jail/rootfs.ext4","id":"_disk0"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cold, why := volPrepareForRestore(context.Background(), "sbx_resume_novol", plain); cold {
+		t.Fatalf("an image without volumes cold-boots: %q", why)
+	}
+}
+
 // The cold boot a resume falls back to never fails on a volume it may run
 // without: a mount whose device cannot be opened, required or not, is left out
 // and reported, and the sandbox starts with the rest. A required one is parked

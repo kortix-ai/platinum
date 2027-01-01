@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "code-contexts",
+  "pr": 3818,
+  "commit": "0446c4cc8ea9060bd4132dc88b8d57de0316f926",
+  "claim": "run-code with a context runs in a named Python interpreter that keeps its variables between calls and answers rich results and structured exceptions.",
+  "metrics": [
+    {
+      "name": "run-code calls on one sandbox that share a variable (x = 41, then x + 1)",
+      "unit": "calls",
+      "before": 1,
+      "after": 2,
+      "n": 1,
+      "where": "dev",
+      "source": "cc-before.sh and cc-dry.py on api-dev (pt --profile default api, pt-base). before = main: run-code with context main drops the field, call 2 exits 1 with NameError: name 'x' is not defined. after = the guest steps this route takes (KERNEL_PY as a managed process, CLIENT_PY through exec): call 2 answers results [text/plain 42], and after stop (memory_saved true) and start x is still 41"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/codeContext.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/codeContext.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "codeContext.ts does not exist on main: the 12 tests fail at import"
+    },
+    {
+      "id": "apps/api/src/api/runCode.context.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/runCode.context.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main the handler ignores context: no interpreter starts, no results or exception come back, and the refusals (context_requires_python, code_too_large, too_many_contexts) are not answered"
+    },
+    {
+      "id": "verify/giga/checks_code_context.py::exec.run_code_context_keeps_state",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check exec.run_code_context_keeps_state on this head's PR lane (Benchmaxxer / dynamic); the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "0446c4cc8ea9060bd4132dc88b8d57de0316f926",
+      "result": "pass",
+      "detail": "the api-unit job on this commit: codeContext.test.ts (real python3) and runCode.context.test.ts",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46112051959/job/140877665283"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "cell latency in a running context on live hosts",
+      "why": "exec.run_code_context_keeps_state records run_code_context_cell_ms on the PR lane"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; run-code ignores context again. No schema change; running interpreters exit with their sandbox's next cold boot"
+}

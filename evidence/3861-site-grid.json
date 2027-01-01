@@ -1,0 +1,96 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "site-grid",
+ "pr": 3861,
+ "commit": "e44e842ec095c26e66eab98771e15e8ce101a484",
+ "claim": "platinum.dev's 9 public pages move onto one cell grid with the shared header and a mono wordmark (0 to 9 pages), and /pricing becomes its own page (307 to 200).",
+ "metrics": [
+  {
+   "name": "public pages on the cell grid with the shared header and the wordmark class",
+   "unit": "pages",
+   "before": 0,
+   "after": 9,
+   "n": 9,
+   "where": "local",
+   "source": "verify/giga giga.py run --target lanesim --check web.grid_pages on a next start build: a detached worktree of origin/main 2b7489a9e (run 20261129T220207-817113, FAIL: / has no 'pl-root', /pricing -> 307, /blog has no 'pl-root' ...) vs this head e44e842ec (run 20261129T220137-d66728, PASS, metric grid_pages 9)"
+  },
+  {
+   "name": "HTTP status of GET /pricing",
+   "unit": "status code",
+   "before": 307,
+   "after": 200,
+   "n": 1,
+   "where": "local",
+   "source": "web.grid_pages page_problems for /pricing in the same two lanesim runs: origin/main 2b7489a9e answers 307 to /#pricing; this head answers 200 with id=\"pricing\", class=\"pl-price\" and the pl-row-wave call to action"
+  },
+  {
+   "name": "home page scripts loaded up front that carry three.js (WebGLRenderer)",
+   "unit": "chunks",
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "web.home_defers_webgl on the next start build of this head (lanesim run 20261129T220137-d66728, metric home_upfront_three_chunks 0): every /_next/static script in the served home HTML fetched and searched for WebGLRenderer"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_grid.py::web.grid_pages",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=lanesim.json (api http://127.0.0.1:9, no public web) python3 -I giga.py run --target lanesim --check web.grid_pages: builds this checkout with next build, serves it with next start on 127.0.0.1, PASS 7.1 s",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same lanesim run from a detached origin/main 2b7489a9e worktree with only checks_web_grid.py copied in (run 20261129T220207-817113): FAIL web.grid_pages, / has no 'pl-root'; / has no 'pt-wordmark'; /pricing -> 307, wanted 200; /blog has no 'pl-root'"
+  },
+  {
+   "id": "verify/giga/test_web_grid.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_web_balance_art test_web_blog test_web_brand test_web_cm test_web_dashboard test_web_docs_seo test_web_home test_web_landing_webgl test_web_site test_web_grid (110 pass)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web/test",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test (583 pass, 0 fail across 105 files)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "e44e842ec095c26e66eab98771e15e8ce101a484",
+   "result": "pass",
+   "detail": "lanesim run 20261129T220137-d66728 on a next start build of this head: 12 pass, 0 fail (web.grid_pages, web.site_chrome, web.contact_booking, web.cm_qr_link, web.design_system, web.blog, web.docs_seo, web.home_images, web.home_defers_webgl, web.balance_art, web.dashboard_components, web.dashboard_settings_rows).",
+   "source": "verify/giga/giga.py run --target lanesim on feat/landing-redesign, macOS, bun and Next.js from apps/web/package.json"
+  },
+  {
+   "kind": "ci",
+   "commit": "e44e842ec095c26e66eab98771e15e8ce101a484",
+   "result": "pass",
+   "detail": "apps/web: bun test test 583 pass, 0 fail. verify/giga: python3 -m unittest of the 10 web test modules 110 pass.",
+   "source": "feat/landing-redesign checkout on macOS"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "a web-only change (apps/web, verify/giga, no apps/api/src, hosts or guest): the lane bench runs once the PR is labelled ready-for-test, after this file is committed"
+  },
+  {
+   "what": "live-dev eval on dev.platinum.dev",
+   "why": "the PR is not merged, so Development still serves main; web.grid_pages runs against dev.platinum.dev once main deploys"
+  },
+  {
+   "what": "page weight and load time before and after the redesign",
+   "why": "the redesign adds a WebGL hero; this pass measured that three.js stays out of the first scripts, not the bytes or timings a phone sees after load"
+  }
+ ],
+ "rollback": "Revert this PR on main and promote. The pages return to their earlier layouts and /pricing to its redirect to /#pricing. No data or API change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3861",
+  "verify/giga/checks_web_grid.py",
+  "apps/web/app/_landing/grid.css",
+  "apps/web/app/pricing/page.tsx"
+ ]
+}

@@ -22,6 +22,8 @@ const cases: Array<[string, string, Date | undefined, boolean]> = [
   ['quarantined',        'quarantined', undefined, true ],   // a fault, always counted
   ['lost',               'lost',        stale,     true ],
   ['gone',               'gone',        undefined, false],
+  ['installing',         'installing',  stale,     false],   // a host being installed is not capacity yet
+  ['verifying',          'verifying',   undefined, false],   // nor before its first self-test passes
 ];
 
 beforeAll(async () => {
@@ -35,7 +37,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('COUNTED_HOST counts faults and down hosts, not an operator drain that is alive', async () => {
+dbTest('COUNTED_HOST counts faults and down hosts, not an operator drain that is alive nor a host still joining', async () => {
   const where = new PgDialect().sqlToQuery(COUNTED_HOST);
   const rows = await pg!.unsafe(`SELECT id FROM hosts WHERE id LIKE '${P}%' AND (${where.sql})`, where.params as any[]);
   const counted = new Set(rows.map((r: any) => r.id));

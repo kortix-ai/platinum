@@ -17,6 +17,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { reapNeverUsedTemplates } from './reconciler';
+import { __setCurrentBrowserTemplatesForTest } from './browsers/currentTemplates';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '';
@@ -127,4 +128,22 @@ dbTest('the sweep is BOUNDED per tick — a big backlog drains, it does not stam
   await reapNeverUsedTemplates();
   const after = (await Promise.all(ids.map(stateOf))).filter(s => s === 'deprecated').length;
   expect(after).toBeGreaterThan(reaped);
+});
+
+dbTest('the pinned current browser templates are never reaped, however long unused; another global template is', async () => {
+  // Fake names through the hook: a ready global row under a real browser template name or prefix
+  // would serve the creates of browser int files running in parallel on this database.
+  const tag = `zz-pin-${Math.random().toString(36).slice(2, 10)}`;
+  __setCurrentBrowserTemplatesForTest([`${tag}-current`]);
+  try {
+    const current = await tpl({ daysOld: 30 });
+    const other = await tpl({ daysOld: 30 });
+    await pg!`UPDATE templates SET name = ${`${tag}-current`} WHERE id = ${current}`;
+    await pg!`UPDATE templates SET name = ${`${tag}-other`} WHERE id = ${other}`;
+    await reapNeverUsedTemplates();
+    expect(await stateOf(current)).toBe('ready');
+    expect(await stateOf(other)).toBe('deprecated');
+  } finally {
+    __setCurrentBrowserTemplatesForTest(null);
+  }
 });

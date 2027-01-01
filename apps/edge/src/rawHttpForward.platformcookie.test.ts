@@ -25,6 +25,9 @@ const guest = Bun.listen({
         'Set-Cookie: __Secure-pt.session_token=tossed; Domain=.platinum.dev; Path=/; Secure; HttpOnly',
         'Set-Cookie: __Secure-pt.session_data=forged; Domain=.platinum.dev; Path=/; Secure',
         'set-cookie: =pt.session_token=nameless; Domain=.platinum.dev',
+        // The referral cookies: a narrower Path is sent first (apps/api referrals.ts).
+        'Set-Cookie: pt_ref=attacker1; Domain=platinum.dev; Path=/api/auth; Max-Age=7776000',
+        'Set-Cookie: pt_ref_hit=attacker1; Domain=.platinum.dev; Path=/',
         'Set-Cookie: app=1',
         ...Array.from({ length: APP_COOKIES }, (_, i) => `Set-Cookie: c${i}=v${i}; Path=/`),
         'Content-Length: 2',
@@ -71,6 +74,7 @@ test('a guest cannot set a platform cookie; every one of its own Set-Cookie stil
   expect(await res.text()).toBe('ok');
   const set = res.headers.getSetCookie();
   expect(set.some((c) => /pt\.session/i.test(c))).toBe(false);
+  expect(set.some((c) => /^pt_ref/i.test(c))).toBe(false);
   expect(set).toContain('app=1');
   expect(set.length).toBe(1 + APP_COOKIES);
   expect(set[APP_COOKIES]).toBe(`c${APP_COOKIES - 1}=v${APP_COOKIES - 1}; Path=/`);

@@ -3,8 +3,8 @@ import type { JourneyScene, PointerInfo, SceneBuildCtx } from './types';
 
 // SCENE 6 — Planck scale. The 2D quantum-foam lattice coarsens until it is a
 // single square, and THAT square seamlessly becomes the FRONT FACE of a plain
-// 3D wireframe cube — the irreducible Planck cell — which then ROTATES to
-// reveal its 3D nature. Grid before = 2D; the final quantum of space = 3D.
+// 3D wireframe cube, the irreducible Planck cell, held head-on: on the landing
+// the platinum element tile (planck-tile.tsx) lands exactly on it.
 //
 // Seamless trick: an ORTHOGRAPHIC camera + the cube scaled so its head-on
 // front face exactly matches the foam's final square (same centre, same size).
@@ -150,9 +150,9 @@ export class PlanckScene implements JourneyScene {
     // reads as the same flat square), THEN rotates to reveal its 3D depth.
     const appear = smoothstep(0.6, 0.7, local);
     if (this.cubeMat) this.cubeMat.opacity = appear;
-    const reveal = smoothstep(0.72, 0.95, local);  // 0 head-on → 1 fully turned
-    this.cube.rotation.y = reveal * 0.9 + this.mx * 0.25 * reveal;
-    this.cube.rotation.x = reveal * 0.5 + (-this.my * 0.2) * reveal + Math.sin(t * 0.4) * 0.04 * reveal;
+    // The cube stays head-on: on the landing the platinum element tile (planck-tile.tsx) fades in exactly over
+    // this square, so a turning cube would show its edges past the tile.
+    this.cube.rotation.set(0, 0, 0);
   }
 
   resize(width: number, height: number) {

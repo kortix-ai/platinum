@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -58,6 +59,41 @@ type volHelperListener struct {
 	mu     sync.Mutex
 	tokens float64
 	last   time.Time
+	// conns: connections open now (volHelperMaxConns).
+	conns int
+}
+
+// The vol helper listens on a port every guest can open (vsock 18049), so
+// what one connection may cost is the guest's to choose. A request is four
+// short fields (volHelperReq), so a frame is bounded at 64 KiB, checked before
+// anything is allocated; it used to be readJSON's 16 MiB, before the rate
+// limit, on any number of connections: about 16 GiB of host memory per VM.
+// Connections are capped too. The guest helper opens one per command, so a
+// handful is normal; past volHelperMaxConns a connection is answered
+// rate_limited (the guest retries), and past twice that it is closed unread.
+const (
+	volHelperMaxFrame = 64 << 10
+	volHelperMaxConns = 32
+)
+
+// enter counts a new connection: 0 serve it, 1 answer it rate_limited, 2 drop it.
+func (h *volHelperListener) enter() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.conns++
+	switch {
+	case h.conns <= volHelperMaxConns:
+		return 0
+	case h.conns <= 2*volHelperMaxConns:
+		return 1
+	}
+	return 2
+}
+
+func (h *volHelperListener) leave() {
+	h.mu.Lock()
+	h.conns--
+	h.mu.Unlock()
 }
 
 var (
@@ -66,7 +102,7 @@ var (
 )
 
 func volHelperSocket(sandboxID string) string {
-	return filepath.Join(jailDirFor(sandboxID), "vsock.sock_18049")
+	return filepath.Join(jailDirFor(sandboxID), "vsock.sock_"+strconv.Itoa(volHelperPort))
 }
 
 // volEnsureHelperListener starts the sandbox's helper socket if it is not
@@ -148,9 +184,21 @@ func (h *volHelperListener) serve(sandboxID string) {
 
 func (h *volHelperListener) handle(sandboxID string, conn net.Conn) {
 	defer conn.Close()
+	defer h.leave()
+	switch h.enter() {
+	case 1:
+		var req volHelperReq
+		if readJSONMax(conn, &req, 5*time.Second, volHelperMaxFrame) == nil {
+			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_ = writeJSON(conn, volHelperResp{Error: "too many connections", Code: "rate_limited"})
+		}
+		return
+	case 2:
+		return
+	}
 	for {
 		var req volHelperReq
-		if err := readJSON(conn, &req, 60*time.Second); err != nil {
+		if err := readJSONMax(conn, &req, 60*time.Second, volHelperMaxFrame); err != nil {
 			return
 		}
 		var resp volHelperResp
@@ -417,6 +465,7 @@ func volStartup(ctx context.Context) {
 	volGatewayInit()
 	defer volShareStartup()
 	startVolSupervisor(ctx)
+	startSharedfsSupervisor(ctx)
 	if volClient() == nil {
 		if volDaemonRecovering.Load() {
 			// The daemon is still waiting for a device to come back: its
@@ -467,7 +516,7 @@ func volMountIDsOnDisk() map[string]bool {
 func volReconcileStartup(only map[string]bool) {
 	seen := map[string]bool{}
 	var remount []vold.MountInfo
-	chProcs, chOK := scanCHProcs()
+	byVM, sure := scanVMs()
 	deadVMs := map[string]bool{}
 	all := volAllMounts()
 	if all != nil {
@@ -476,9 +525,6 @@ func volReconcileStartup(only map[string]bool) {
 		volViewLogSweep(all)
 	}
 	for _, m := range all {
-		if vold.IsReplicaOwner(m.SandboxID) {
-			continue // a node replica: no VM, the daemon re-adopted it
-		}
 		if only != nil && !only[m.MountID] {
 			continue
 		}
@@ -497,7 +543,14 @@ func volReconcileStartup(only map[string]bool) {
 			// (releaseDeadVM): its last writes land if it is still the
 			// writer, and a root disk's are fenced if the sandbox has been
 			// started elsewhere since.
-			if chOK && !isPendingRecovery(m.SandboxID) && chProcs[filepath.Join(jailDirFor(m.SandboxID), "api.sock")] == 0 {
+			//
+			// One that is ending is dead once it cannot run any more. The rest
+			// of its end is followed (vm_end.go), its volumes if need be.
+			dead := sure && len(byVM[m.SandboxID]) == 0 && !isPendingRecovery(m.SandboxID)
+			if vmEnding(m.SandboxID) {
+				dead = !vmMayRun(m.SandboxID)
+			}
+			if dead {
 				deadVMs[m.SandboxID] = true
 			}
 			continue

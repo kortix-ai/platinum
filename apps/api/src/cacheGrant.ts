@@ -33,7 +33,7 @@ export const CACHE_GRANT_TTL_SECONDS = 45;
 // Tightening further (per-grant chunk allow-lists, or intra-org dedup) would
 // cost the cross-region, cross-org hit rate the L2 exists to provide; it is a
 // deliberate trade, revisited only if a host compromise becomes in-scope.
-export type CacheGrantPayload = {
+type CacheGrantPayload = {
   v: 1;
   purpose: typeof CACHE_GRANT_PURPOSE;
   host_id: string;
@@ -42,12 +42,12 @@ export type CacheGrantPayload = {
   exp: number;
 };
 
-export type IssuedCacheGrant = {
+type IssuedCacheGrant = {
   token: string;
   expiresAt: string;
 };
 
-export type CacheGrantPublicKey = { kid: string; public_key: string };
+type CacheGrantPublicKey = { kid: string; public_key: string };
 
 type Signer = CacheGrantPublicKey & { privateKey: ReturnType<typeof createPrivateKey> };
 type KeySet = { signer: Signer | null; publicKeys: CacheGrantPublicKey[] };

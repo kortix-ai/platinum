@@ -771,3 +771,44 @@ func TestBundlesFilledByReaders(t *testing.T) {
 	}
 	t.Fatalf("%d recipe GETs of 55 blocks after the readers filled the bundle: they did not converge", got)
 }
+
+// A hint that skips the holes names the same groups as one that visits every
+// group of the image, and visits only the groups that hold blocks.
+func TestHintImageSparseNamesWhatTheWholeWalkNames(t *testing.T) {
+	const n = 1 << 20 // 1 TiB of 1 MiB blocks
+	shas := make([]SHA, n)
+	r := rand.New(rand.NewPCG(9, 10))
+	for k := 0; k < 300; k++ {
+		i := r.IntN(n)
+		shas[i][0], shas[i][1], shas[i][2] = byte(k), byte(k>>8), 1
+	}
+	at := func(i int) [32]byte { return shas[i] }
+	next := func(i int) int {
+		for ; i < n; i++ {
+			if !shas[i].IsZero() {
+				return i
+			}
+		}
+		return n
+	}
+	whole, sparse := newFakeStoreOnly(t), newFakeStoreOnly(t)
+	whole.HintImage("org", n, at)
+	var visits int
+	sparse.HintImageSparse("org", n, func(i int) [32]byte { visits++; return at(i) }, next)
+	if len(whole.bundles.of) != len(sparse.bundles.of) || len(whole.bundles.of) == 0 {
+		t.Fatalf("whole walk hinted %d blocks, sparse %d", len(whole.bundles.of), len(sparse.bundles.of))
+	}
+	for k, g := range whole.bundles.of {
+		if h := sparse.bundles.of[k]; h == nil || h.key != g.key {
+			t.Fatalf("block %x: sparse hint differs", k.sha[:4])
+		}
+	}
+	if visits > 300*BundleBlocks {
+		t.Fatalf("sparse walk read %d blocks", visits)
+	}
+}
+
+func newFakeStoreOnly(t *testing.T) *S3Store {
+	st, _ := newFakeStore(t)
+	return st
+}

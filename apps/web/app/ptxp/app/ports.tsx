@@ -10,6 +10,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from '@/lib/toast';
 import { type Box, type Port, errText, exposePort, listPorts } from './lib';
 import { Dots, Glyph, cx } from './ui';
+import { Button } from '@/components/ui/button';
 
 const POLL_MS = 5000;
 
@@ -56,7 +57,7 @@ export function PortsPanel({ box }: { box: Box }) {
       {err ? (
         <div className="flex items-center gap-2 px-3 py-3 text-[12px] text-[var(--x-dim)]">
           <span className="text-[var(--x-err)]">✗</span><span className="min-w-0 flex-1 truncate" title={err}>{err}</span>
-          <button className="btn-ghost text-[11px]" onClick={load}>retry</button>
+          <Button variant="ghost" size="sm" onClick={load}>retry</Button>
         </div>
       ) : ports === null ? (
         <div className="px-3 py-3"><Dots /></div>
@@ -78,10 +79,10 @@ export function PortsPanel({ box }: { box: Box }) {
                 </span>
               )}
               {p.loopback && <span className="hidden shrink-0 text-[10px] uppercase tracking-[0.16em] text-[var(--x-faint)] sm:inline" title="Bound to 127.0.0.1 / ::1 only">loopback</span>}
-              <button className={cx('btn-secondary h-7 shrink-0 px-2.5 text-[11px]')} disabled={opening != null} onClick={() => open(p.port)}
+              <Button variant="secondary" className="shrink-0" disabled={opening != null} onClick={() => open(p.port)}
                 title={`Open a private preview of port ${p.port}`}>
                 {opening === p.port ? 'opening…' : <>Open {Glyph.external(11)}</>}
-              </button>
+              </Button>
             </li>
           ))}
         </ul>

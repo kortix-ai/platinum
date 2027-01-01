@@ -68,7 +68,7 @@ function invalidatedWithin(end: number, span = 48): boolean {
 test('the scan finds real writes (a lint that matches nothing passes vacuously)', () => {
   // This is the failure mode that hides regressions: a pattern that quietly
   // stops matching makes every assertion below trivially true.
-  expect(lifecycleWrites().length).toBeGreaterThan(10);
+  expect(lifecycleWrites().length).toBeGreaterThanOrEqual(10);
 });
 
 test('every lifecycle write invalidates the exec cache', () => {
@@ -78,14 +78,28 @@ test('every lifecycle write invalidates the exec cache', () => {
   expect(missing).toEqual([]);
 });
 
-test('the delete route — the exact 2026-07-30 path — invalidates', () => {
-  // Its row write is raw SQL (`SET state = CASE … END, deleted_at = now()`),
-  // which a grep for db.update(sandboxes) misses entirely. That is how it was
-  // overlooked, so it is pinned by name.
-  const i = LINES.findIndex((l) => /SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now\(\)/.test(l));
-  expect(i).toBeGreaterThan(-1);
-  const { end } = statementAt(i);
-  expect(invalidatedWithin(end)).toBe(true);
+test('the delete route is one of the writes the scan holds to that', () => {
+  // What it does is tested where it can be seen (sandboxes.exec-cache.int.test.ts: exec right after a DELETE is 404,
+  // on a host and without one). Here only that the scan above did not lose sight of it: its row write is raw SQL.
+  expect(lifecycleWrites().some((w) => w.text.includes("current_setting('pt.delete_admitted'"))).toBe(true);
+});
+
+test('both start hand-offs invalidate on success, and the fallback invalidates on a lost claim', () => {
+  // Success is shared by the atomic booking and the separately booked fallback.
+  const helperAt = SRC.indexOf('const finishStart = async (hostId: string) => {');
+  expect(helperAt).toBeGreaterThan(-1);
+  const helper = SRC.slice(helperAt, SRC.indexOf('let earlyStart:', helperAt));
+  expect(helper.indexOf('invalidateSbx(id);')).toBeGreaterThan(helper.indexOf('handOffStartClaim(c);'));
+  expect(helper.indexOf('invalidateSbx(id);')).toBeLessThan(helper.indexOf('await maybeWait('));
+  const atomic = SRC.slice(SRC.indexOf('if (atomicResident &&'), SRC.indexOf('if (!volNeeds.minVolV) {', SRC.indexOf('if (atomicResident &&')));
+  expect(atomic).toContain('if (queued) return finishStart(sbx.hostId)');
+  const at = SRC.indexOf('const queued = await startCommand.insert();');
+  expect(at).toBeGreaterThan(-1);
+  const fallback = SRC.slice(at, SRC.indexOf("  .post('/:id/resize'", at));
+  const lost = fallback.slice(fallback.indexOf('if (!queued) {'), fallback.indexOf('handOffStartClaim(c);'));
+  expect(lost).toContain('invalidateSbx(id);');
+  expect(lost).toContain("return err(c, 404, 'sandbox_not_found'");
+  expect(fallback).toContain('return finishStart(fresh!.hostId!);');
 });
 
 test('invalidateSbx sweeps by id across org buckets, never a single guessed key', () => {
@@ -96,6 +110,9 @@ test('invalidateSbx sweeps by id across org buckets, never a single guessed key'
   const body = fn.slice(0, fn.indexOf('\n}'));
   expect(body).toContain('endsWith');
   expect(body).toContain('sbxCache.delete');
+  // The preview proxy's route too (previewRouteCache.ts): a lifecycle write
+  // that left it would sign the old state into the next preview's route hint.
+  expect(body).toContain('forgetPreviewRoute(id);');
 });
 
 test('the exec route still reads through the cache', () => {

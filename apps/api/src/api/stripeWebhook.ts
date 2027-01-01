@@ -48,6 +48,8 @@ import { captureCardFromCheckoutSession, captureCardFromSetupSession } from '../
 import { isTopupPaymentIntent, reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
 import { upsertInvoice } from '../billingInvoices';
 import { maybeEvaluateOrg } from '../tierUpgrade';
+import { afterCashMoved } from '../referralHook';
+import { captureMessage } from '../observability';
 import {
   handleDisputeClosed, handleDisputeCreated, handleDisputeFundsReinstated,
   handleDisputeFundsWithdrawn, handleRefund,
@@ -107,21 +109,21 @@ type BodyRead =
   | { ok: false; tooLarge: false; reason: string };
 
 /**
- * Read the request body as EXACT bytes, aborting past MAX_WEBHOOK_BYTES.
+ * Read the request body as EXACT bytes, aborting past `max` (MAX_WEBHOOK_BYTES).
  *
  * The bytes must be exact because that is what the signature covers — one
  * re-encode round trip through a lossy decode would fail verification on any
  * non-ASCII payload. So we accumulate Uint8Array chunks and hand Stripe a Buffer
  * over them, never a decoded-then-re-encoded string.
  */
-export async function readBoundedBody(c: Context): Promise<BodyRead> {
+export async function readBoundedBody(c: Context, max = MAX_WEBHOOK_BYTES): Promise<BodyRead> {
   // Fast path: an honest oversize Content-Length lets us refuse without reading a
   // byte. NOT a substitute for the streaming cap — a chunked or lying request has
   // no usable header, which is exactly why the cap below is unconditional.
   const cl = c.req.header('content-length');
   if (cl) {
     const n = Number(cl);
-    if (Number.isFinite(n) && n > MAX_WEBHOOK_BYTES) return { ok: false, tooLarge: true };
+    if (Number.isFinite(n) && n > max) return { ok: false, tooLarge: true };
   }
 
   const stream = c.req.raw.body;
@@ -131,7 +133,7 @@ export async function readBoundedBody(c: Context): Promise<BodyRead> {
     // length is re-checked after the fact regardless.
     try {
       const ab = await c.req.raw.arrayBuffer();
-      if (ab.byteLength > MAX_WEBHOOK_BYTES) return { ok: false, tooLarge: true };
+      if (ab.byteLength > max) return { ok: false, tooLarge: true };
       return { ok: true, payload: Buffer.from(new Uint8Array(ab)) };
     } catch (e: any) {
       return { ok: false, tooLarge: false, reason: String(e?.message ?? e) };
@@ -147,7 +149,7 @@ export async function readBoundedBody(c: Context): Promise<BodyRead> {
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
-      if (total > MAX_WEBHOOK_BYTES) {
+      if (total > max) {
         // Stop pulling immediately — do not buffer the rest to find out how big it is.
         await reader.cancel().catch(() => {});
         return { ok: false, tooLarge: true };
@@ -235,6 +237,38 @@ async function applyPurchaseGrant(
 }
 
 /**
+ * Page an operator about an order Stripe was paid for and we did not credit.
+ * Never throws: the alert must not turn a refused grant into a Stripe retry.
+ */
+function alertOrderHeld(orgId: string, orderId: string, cause: string, detail: Record<string, unknown>): void {
+  try {
+    captureMessage('[billing] a paid order was not credited and is held for an operator', 'error', {
+      alertKey: 'billing.order_held', orgId, orderId, cause, ...detail,
+    });
+  } catch { /* alerting must not fail the webhook */ }
+}
+
+/**
+ * Run the grant; on a PERMANENT error (the one the handler acks 200, so Stripe
+ * never redelivers), move the order to 'held' and page before rethrowing. It
+ * used to stay 'paid' forever: no credit, no retry, and every refund or dispute
+ * of the payment looping on "grant pending".
+ */
+async function grantOrHold<T>(order: { id: string; orgId: string }, grant: () => Promise<T>): Promise<T> {
+  try {
+    return await grant();
+  } catch (e: any) {
+    if (isPermanent(e)) {
+      await markOrderState(order.id, 'held').catch(() => false);
+      alertOrderHeld(order.orgId, order.id, 'grant_permanent_error', {
+        error: String(e?.message ?? e).slice(0, 300), pg_code: e?.code ?? e?.cause?.code ?? null,
+      });
+    }
+    throw e;
+  }
+}
+
+/**
  * Shared grant path for checkout.session.completed (card) and
  * async_payment_succeeded (SEPA/ACH/OXXO once settled). Stripe's contract says
  * these are mutually exclusive per session; the ledger's idempotency key defends
@@ -293,15 +327,22 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
         },
         status: 'error',
       });
-      // Terminal: a refused order is no longer owed a grant. Left 'quoted', a
-      // refund of this payment (the operator making the customer whole) read it
-      // as "grant pending" and returned 5xx on every retry for Stripe's 72h.
-      await markOrderState(order.id, 'canceled');
+      // 'held', not 'quoted': a refused order is no longer owed a grant. Left
+      // 'quoted', a refund of this payment (the operator making the customer
+      // whole) read it as "grant pending" and returned 5xx on every retry for
+      // Stripe's 72h. And 'held', not 'canceled': the customer WAS charged, so
+      // this is money an operator has to give back or credit, not a dead quote.
+      // It used to be recorded only as an audit row nobody was paged for.
+      await markOrderState(order.id, 'held');
+      alertOrderHeld(order.orgId, order.id, 'order_mismatch', {
+        checkout_session: s.id, amount: settledAmount, quoted: order.quotedChargeCents,
+        currency: sessionCurrency, quoted_currency: order.currency,
+      });
       return;                                                // 200 — retrying cannot fix a mismatch
     }
 
     await markOrderState(order.id, 'paid');
-    const res = await applyPurchaseGrant({
+    const res = await grantOrHold(order, () => applyPurchaseGrant({
       orgId: order.orgId,
       amountMicros: order.quotedCreditMicros,                // EXACTLY the frozen quote
       // REAL cash (USD cents). The mismatch guards above proved settledAmount ===
@@ -327,9 +368,10 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
         charge_cents: order.quotedChargeCents,
         source_event: event.type,
       },
-    }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
+    }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id }));
     await markOrderState(order.id, 'granted');
     void maybeEvaluateOrg(order.orgId);
+    afterCashMoved(order.orgId);          // the referrer's commission on this payment (referrals.ts)
     console.log(
       `[stripe] ${event.type} org=${order.orgId} order=${order.id} +${order.quotedCreditMicros}µ$ ` +
       `(charged ${order.quotedChargeCents}¢) applied=${res.applied} balance=${res.balanceMicros}µ$`,
@@ -415,6 +457,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     },
   }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
   void maybeEvaluateOrg(orgId);
+  afterCashMoved(orgId);
   console.warn(
     `[stripe] LEGACY PATH ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} ` +
     `balance=${res.balanceMicros}µ$ — no billing_orders row for session ${s.id}`,

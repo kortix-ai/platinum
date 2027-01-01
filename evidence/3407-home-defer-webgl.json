@@ -1,0 +1,85 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "home-defer-webgl",
+ "pr": 3407,
+ "commit": "6c8e66d6d4ce8a27473568448adc8238ba060b62",
+ "claim": "A phone no longer fetches the home page's 3D code before a scroll: 157 KB of script on load instead of 377 KB; three.js loads as the reader nears it.",
+ "metrics": [
+  {
+   "name": "script bytes a 390px phone fetches on the home page before any scroll",
+   "unit": "KB",
+   "before": 377,
+   "after": 157,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "Playwright Chromium 390x844 isMobile (SwiftShader WebGL), CDP Network.loadingFinished encodedDataLength summed over Script responses until networkidle + 3 s: platinum.dev 11 scripts 377 KB (largest 146 KB, the three.js chunk); next start of this head 9 scripts 157 KB"
+  },
+  {
+   "name": "WebGL canvases on a 390px phone before any scroll",
+   "unit": "canvases",
+   "before": 2,
+   "after": 0,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "same Playwright run, document.querySelectorAll('.pt-left canvas').length after load; after scrolling to the pane this head has 2, three.js fetched"
+  },
+  {
+   "name": "WebGL canvases on a 1440px desktop on load",
+   "unit": "canvases",
+   "before": 2,
+   "after": 2,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "same run at 1440x900: the pane is on screen from the start, three.js loads on load on both"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_landing_webgl.py::web.home_defers_webgl",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target lanesim --check web.home_defers_webgl, where lanesim has no public web (api http://127.0.0.1:9) so the check builds and serves this checkout; --target prodweb (api https://api.platinum.dev) reads platinum.dev",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against platinum.dev the check fails: none of the 9 scripts the home page loads up front waits for the WebGL box to come near (IntersectionObserver, rootMargin '150% 0px'): a phone fetches three.js on load"
+  },
+  {
+   "id": "apps/web/test/landing-webgl-defer.test.mjs",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/landing-webgl-defer.test.mjs (3 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's app/_landing/webgl-only.tsx: 0 pass 3 fail (it mounts the scene at once, with no observer)"
+  },
+  {
+   "id": "verify/giga/test_web_landing_webgl.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_web_landing_webgl.py (5 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "a page whose chunks hold only the eager mount (useEffect probe, no observer) fails; an observer with another margin is not enough"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "6c8e66d6d4ce8a27473568448adc8238ba060b62",
+   "result": "pass",
+   "detail": "lanesim run 20261115T101008-e2dcb2 at this commit: web.home_defers_webgl PASS (9 up-front scripts); prodweb run 20261115T101007-d2a55d on platinum.dev: FAIL",
+   "source": "verify/giga/giga.py run on the PTXP box, worktree kubet/landing-defer-webgl"
+  },
+  {
+   "kind": "ci",
+   "commit": "6c8e66d6d4ce8a27473568448adc8238ba060b62",
+   "result": "pass",
+   "detail": "apps/web bun test test 333 pass; bun run typecheck 0 errors; eslint clean on webgl-only.tsx; bun run build pass",
+   "source": "worktree kubet/landing-defer-webgl on the PTXP box, bun 1.3"
+  }
+ ],
+ "rollback": "revert this PR on main and promote: WebGLOnly probes and mounts on its first effect again, and web.home_defers_webgl goes with it.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3407"
+ ]
+}

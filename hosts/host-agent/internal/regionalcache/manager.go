@@ -444,6 +444,7 @@ func addMetrics(a, b Metrics) Metrics {
 		FillsStored:  a.FillsStored + b.FillsStored,
 		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
 		FillsSuppressed: a.FillsSuppressed + b.FillsSuppressed,
+		PinWaits:        a.PinWaits + b.PinWaits,
 		FillTimeouts:    a.FillTimeouts + b.FillTimeouts,
 		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
 		RunnerUpHits: a.RunnerUpHits + b.RunnerUpHits, ReadRepairs: a.ReadRepairs + b.ReadRepairs,
@@ -523,6 +524,19 @@ func (m *Manager) PutTo(ctx context.Context, node, sha string, blob []byte, clas
 		return c.PutTo(ctx, node, sha, blob, class)
 	}
 	return ErrDisabled
+}
+
+// Ready reports whether a ring is selected now, so a write can reach a node.
+// It is false on a host never given a ring (a region without an L2), once its
+// dynamic ring has expired, and after Close: every write then fails at once
+// with ErrDisabled.
+func (m *Manager) Ready() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return !m.closed && m.selected() != nil
 }
 
 // Topology identifies the selected ring (endpoints, weights, pins); it changes

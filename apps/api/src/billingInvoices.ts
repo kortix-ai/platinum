@@ -18,12 +18,13 @@ import { sql } from 'drizzle-orm';
 import { billingAudit } from './billingOrders';
 
 export type InvoiceStatus = 'draft' | 'open' | 'paid' | 'void' | 'uncollectible';
-export type InvoiceSource = 'purchase' | 'topup' | 'other';
+type InvoiceSource = 'purchase' | 'topup' | 'usage' | 'other';
 
 const STATUSES = new Set<InvoiceStatus>(['draft', 'open', 'paid', 'void', 'uncollectible']);
-const SOURCES = new Set<InvoiceSource>(['purchase', 'topup', 'other']);
+// 'usage': a monthly usage statement (usageInvoices.ts), total $0.
+const SOURCES = new Set<InvoiceSource>(['purchase', 'topup', 'usage', 'other']);
 
-export interface InvoiceRow {
+interface InvoiceRow {
   id: string;
   org_id: string;
   number: string | null;

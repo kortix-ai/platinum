@@ -84,6 +84,13 @@ test('public route (/health) has no bearer security + ops tag', () => {
   expect(g.paths['/health'].get.tags).toEqual(['ops']);
 });
 
+test('what a signature or a key of its own opens is not said to take an API key; the routes beside it do', () => {
+  const app = new Hono().post('/v1/apps/:id/git-push', (c) => c.text('')).post('/v1/apps/:id/deploy-hook/run', (c) => c.text('')).post('/v1/apps/:id/deploy-hook', (c) => c.text(''));
+  const op = (path: string) => (generateOpenApi(app).paths as any)[`/v1/apps/{id}/${path}`].post;
+  expect([op('git-push').security, op('deploy-hook/run').security, op('deploy-hook').security]).toEqual([[], [], [{ bearerAuth: [] }]]);
+  expect(op('git-push').parameters.find((p: any) => p.in === 'header' && p.required)?.name).toBe('X-Hub-Signature-256');
+});
+
 test('routeCoverage lists every operation', () => {
   const cov = routeCoverage(makeApp());
   expect(cov.total).toBeGreaterThan(6);
@@ -97,7 +104,10 @@ test('registry overlay: request bodies, typed responses, query params, component
   // list: the filters the SDKs expose are declared, so a consumer generating
   // a client from this spec gets the same surface the hand-written ones have.
   const listQ = s.paths['/v1/sandboxes'].get.parameters.filter((p: any) => p.in === 'query').map((p: any) => p.name);
-  expect(listQ).toEqual(expect.arrayContaining(['state', 'runtime']));
+  expect(listQ).toEqual(expect.arrayContaining(['state', 'runtime', 'name']));
+  const listed = s.paths['/v1/sandboxes'].get.responses;
+  expect(listed['200'].content['application/json'].schema.oneOf.map((o: any) => o.type)).toEqual(['object', 'array']);
+  expect(listed['400'].content['application/json'].schema.$ref).toBe('#/components/schemas/ApiError');
   expect(s.components.schemas.SandboxState?.properties?.runtime ?? s.components.schemas.Sandbox?.properties?.runtime).toBeTruthy();
 
   // request body from the registry (curated create)
@@ -166,4 +176,18 @@ test('a wildcard handler emits the operations the registry names for it, with th
   expect(bare.paths['/v1/inference/chat/completions']).toBeUndefined();
   // Hidden prefixes still hide it.
   expect((generateOpenApi(new Hono().route('/v1/inference', inference), ['/v1/inference']) as any).paths['/v1/inference/chat/completions']).toBeUndefined();
+});
+
+test('only the schemas of the operations shown: a hidden namespace is not told of by its schemas', () => {
+  const app = new Hono()
+    .route('/v1/apps', new Hono().get('/:id/previews', (c) => c.text('p')).get('/:id/alerts', (c) => c.text('a')))
+    .route('/v1/sandboxes', new Hono().get('/:id', (c) => c.text('get')).post('/', (c) => c.text('create')));
+  const schemas = (hidden: string[]) => Object.keys((generateOpenApi(app, hidden) as any).components.schemas);
+  // AppPullRequest is named by AppPreviews alone, not by an operation.
+  expect(schemas([])).toEqual(expect.arrayContaining(['AppAlert', 'AppPreviews', 'AppPullRequest', 'SandboxState']));
+  const shown = schemas(['/v1/apps']);
+  expect(shown.filter((name) => name.startsWith('App'))).toEqual([]);
+  expect(shown).toEqual(expect.arrayContaining(['SandboxState', 'SandboxCreated', 'SecretAttach']));
+  // Each one that is named is there.
+  for (const [, name] of JSON.stringify(generateOpenApi(app, ['/v1/apps'])).matchAll(/"#\/components\/schemas\/([^"]+)"/g)) expect(shown).toContain(name!);
 });

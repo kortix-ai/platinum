@@ -1,0 +1,131 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-sidebar",
+  "pr": 3668,
+  "commit": "02a2bb2ca345493564868d594186044b179e1b23",
+  "claim": "Runners opens into its own sidebar with a first-day flow, an overview, usage and a workflow converter whose totals the control plane adds up, and GitHub's install redirect lands on Runners.",
+  "metrics": [
+    {
+      "name": "Runners sections reachable for an org with jobs (the in-page tab strip before, the drilled-in sidebar after)",
+      "unit": "sections",
+      "before": 5,
+      "after": 10,
+      "n": 1,
+      "where": "local",
+      "source": "Chrome on localhost:3094/dashboard#runners (next dev) against a control plane on localhost:3093, scratch Postgres seeded with 449 runs and 1,278 jobs over the week, 11 live VMs and 3 spawn failures; before: the main build's tab strip (Runs, Live, Labels, Repositories, Performance); after: Overview, Runs, Live, Performance, Repositories, Machines, Migrate, Usage, Logs, Cache"
+    },
+    {
+      "name": "requests per minute while Runners Overview is open on the seeded org",
+      "unit": "requests/min",
+      "before": 14.5,
+      "after": 8,
+      "n": 1,
+      "where": "local",
+      "source": "before (0f071ee23): the 24h job list (1 page of 200) every 8 s plus the 7-day list (7 pages) every 60 s; after: /v1/runners/overview and one 200-job page, each every 15 s while visible; counted with curl against localhost:3093 on 1,232 jobs in 7 days"
+    },
+    {
+      "name": "bytes per minute while Runners Overview is open on the seeded org",
+      "unit": "KB/min",
+      "before": 1476,
+      "after": 333,
+      "n": 1,
+      "where": "local",
+      "source": "curl sizes against localhost:3093: 24h page 81,540 B, 7-day pages 864,984 B in all, /v1/runners/overview 1,679 B, /v1/runners/usage?range=7d 2,167 B; before 7.5x81.5 KB + 865 KB a minute, after 4x(1.7 + 81.5) KB"
+    },
+    {
+      "name": "latency of /v1/runners/usage?range=7d over 1,232 jobs, uncached",
+      "unit": "ms",
+      "after": 22,
+      "n": 1,
+      "where": "local",
+      "source": "curl -w %{time_total} against localhost:3093 on Postgres 16; /v1/runners/overview answered in 5 ms"
+    },
+    {
+      "name": "GitHub install redirect opens Runners and relays the callback (1 yes, 0 no)",
+      "unit": "yes (0/1)",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Chrome on localhost:3094/dashboard?installation_id=123&setup_action=install&state=demo&code=x: the page opened #runners, the query was dropped from the URL, and POST /v1/runners/installations/callback was sent (refused by the demo control plane, which has no OAuth client configured)"
+    },
+    {
+      "name": "runs-on lines the converter moves in its sample workflow (5 jobs, one macOS)",
+      "unit": "lines moved",
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "the Migrate page on the same local stack: 4 jobs move, 1 stays (macos-latest, with the reason)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.dashboard_reads",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<local targets.json> python3 -I verify/giga/giga.py run --target local --check runners.dashboard_reads (control plane on localhost:3093, the seeded org's API key)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from main, /v1/runners/usage and /v1/runners/overview answer 404"
+    },
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: usage adds up finished job minutes and their price here and on GitHub-hosted runners, for this org only",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3446c bun test ./src/api/runnersHistory.int.test.ts: 7/7",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GET /v1/runners/usage does not exist before this change: 404"
+    },
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: the overview counts the last 24 hours by state, per hour, with the queue median and the 7-day saving",
+      "kind": "integration",
+      "command": "same run: 7/7",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GET /v1/runners/overview does not exist before this change: 404"
+    },
+    {
+      "id": "apps/web/test/runners-format.test.ts: a workflow moves to Platinum one runs-on line at a time, and macOS stays",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/runners-format.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "convertWorkflow does not exist before this change: the import fails"
+    },
+    {
+      "id": "dashboard Runners sidebar and pages, loaded by hand",
+      "kind": "visual",
+      "command": "NEXT_PUBLIC_API_ORIGIN=http://localhost:3093 bunx next dev -p 3094, one user in two orgs: a day-one org (Get started at 0/4, then 1/4 and 2/4 as GitHub was linked and a repository turned on) and the seeded org (Overview, Runs, Live, Performance, Repositories, Machines, Migrate, Usage, Logs, Cache), in dark and light themes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ead3cb81120be794554ddb7f28655f7029efa6a6",
+      "result": "pass",
+      "detail": "web typecheck exit 0; web tests 479/479; eslint clean on RunnersTab.tsx; giga runners.dashboard_reads pass against the local control plane (50 jobs on the first 1d page); no API or schema change",
+      "source": "cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx"
+    },
+    {
+      "kind": "ci",
+      "commit": "02a2bb2ca345493564868d594186044b179e1b23",
+      "result": "pass",
+      "detail": "after moving the totals to the control plane: api typecheck exit 0; runnersHistory.int 7/7, runners.int 5/5, runnersWebhook.int 10/10, ownership 5/5; web typecheck exit 0, web tests 479/479, eslint clean; giga runners.dashboard_reads pass (119 jobs in 24h, 6,228 minutes in 7 days)",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && bun test per file; cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx; giga.py run --target local --check runners.dashboard_reads"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Usage and the saving as a bill",
+      "why": "they are list-price estimates from finished job time; runner minutes are not metered by the billing pipeline yet"
+    },
+    {
+      "what": "the install redirect against a real GitHub App",
+      "why": "no deployment has a runner GitHub App configured yet; the redirect was exercised with a fabricated query"
+    }
+  ],
+  "rollback": "git revert of the PR; it adds two read-only routes and changes the web dashboard, no schema",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3668"
+  ]
+}

@@ -635,7 +635,7 @@ Each scenario lists:
   - **The bench CP is also the preview hop** (Caddy + Bun on 4 vCPU, `/health` p99 341 ms under load). Loaded p99 measures that topology, not a prod host edge.
 
 **L13 `load.file_io`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results below)
-- **Why:** the files API carries agents' code and data. The upload spool refuses at <1 GiB free disk (seen on bench 2026-10-16). The single PUT cap is 16 MiB.
+- **Why:** the files API carries agents' code and data. The upload spool refuses at <1 GiB free disk (seen on bench 2026-10-16). The single PUT cap is 128 MiB less 4 KiB on prod; `files.deep.upload_cap_and_throughput` reads it from the API.
 - **Load:** 16 concurrent clients, each uploading 200 MB in parts and downloading it back, across 8 boxes.
 - **Measure:**
   - MB/s per client and aggregate;

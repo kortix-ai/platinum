@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { applyWarmCap, armWarm, isLifecycleRequest, pinWarm, warmCapFor, warmOptsFor, warmPinned, WARM_DEFAULT, WARM_MAX } from './warmOnOpen';
+import { applyWarmCap, armWarm, isLifecycleRequest, pinWarm, warmCapFor, warmOptsFor, warmPadFor, warmPinned, WARM_DEFAULT, WARM_MAX, WARM_PAD_DEFAULT, WARM_PAD_MAX, WARM_PAD_SUGGESTED } from './warmOnOpen';
 
 test('PT_DB_WARM_ON_OPEN: unset is the default, 0 or junk is off, a number caps it', () => {
   expect(warmCapFor(undefined)).toBe(WARM_DEFAULT);
@@ -18,6 +18,23 @@ test('an unprepared pool (PgBouncer, PT_DB_PREPARE=0) never warms', () => {
   const on = warmOptsFor('cp', true, undefined);
   expect(on.warm_statements).toBe(WARM_DEFAULT);
   expect(typeof on.onwarm).toBe('function');
+});
+
+test('PT_DB_WARM_PAD_BYTES: unset is OFF until measured, 0 or junk is off, a number sizes it up to 1 MiB', () => {
+  expect(warmPadFor(undefined)).toBe(WARM_PAD_DEFAULT);
+  expect(WARM_PAD_DEFAULT).toBe(0);
+  expect(warmPadFor(String(WARM_PAD_SUGGESTED))).toBe(192 * 1024);
+  expect(warmPadFor('')).toBe(WARM_PAD_DEFAULT);
+  expect(warmPadFor('0')).toBe(0);
+  expect(warmPadFor('off')).toBe(0);
+  expect(warmPadFor('-1')).toBe(0);
+  expect(warmPadFor('65536')).toBe(65536);
+  expect(warmPadFor('99999999')).toBe(WARM_PAD_MAX);
+  // A warming pool carries it; one that does not warm sends no primer either (it rides the warm-up).
+  expect(warmOptsFor('cp', true, undefined, undefined).warm_pad_bytes).toBe(0);
+  expect(warmOptsFor('cp', true, undefined, '196608').warm_pad_bytes).toBe(196608);
+  expect(warmOptsFor('cp', true, undefined, '0').warm_pad_bytes).toBe(0);
+  expect(warmOptsFor('cp', true, '0', undefined)).toEqual({});
 });
 
 test('an armed pool starts cold; the live cap opens it up to its env ceiling and closes it again', () => {
@@ -121,6 +138,19 @@ test('a pin survives a swap', () => {
   const pinned = { ...entry('select p from t where id = $1', c.options.warm.min_score * 8), pin: true };
   seedWarm(c, [pinned], 0);
   expect(warmEntries(c).find((e) => e.string === pinned.string)!.pin).toBe(true);
+});
+
+test('a pinned statement under the rate floor stays in the snapshot and the seed on its rank; an unpinned one does not', () => {
+  const c = fakeClient();
+  const warm = c.options.warm as { pin_min_rank?: number };
+  warm.pin_min_rank = 0.5;
+  const rare = c.options.warm.min_score / 4;   // about one use in the last minutes
+  const pinned = { ...entry('insert into m (id) values ($1)', rare, [25], true), rank: 3, pin: true };
+  const plain = { ...entry('select q from t where id = $1', rare), rank: 3 };
+  expect(seedWarm(c, [pinned, plain], 0)).toBe(1);
+  expect(warmEntries(c).map((e) => e.string)).toEqual([pinned.string]);
+  delete warm.pin_min_rank;                       // an old driver build: the rate floor alone, as before
+  expect(warmEntries(c)).toEqual([]);
 });
 
 test('a statement the new process already ran keeps its own count', () => {

@@ -10,7 +10,7 @@ import { db } from '../db/client';
 import { myDatacenters } from '../regions';
 
 /** The volRecipeSpansV a host advertises once it reads recipes of up to 32768 spans. */
-export const VOL_RECIPE_SPANS_V = 1;
+const VOL_RECIPE_SPANS_V = 1;
 
 /** The heartbeat's volRecipeSpansV of a host row (hosts.metadata), 0 when absent. */
 export function hostRecipeSpansV(host: { metadata?: unknown } | null | undefined): number {

@@ -39,7 +39,7 @@ const { s3Cfg, makeClient } = await import('./s3');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
 
 const ACTOR = 'workerStorage.billing.int';
-const CFG_KEYS = [K.BILLING_WRITE_MODE, K.WORKER_STORAGE_PRICE];
+const CFG_KEYS = [K.BILLING_WRITE_MODE, K.WORKER_STORAGE_PRICE, K.CELL_RUNTIME];
 let pg: ReturnType<typeof postgres> | null = null;
 let snapshot: any[] = [];
 const orgs: string[] = [];
@@ -78,6 +78,7 @@ beforeAll(async () => {
            VALUES (${K.BILLING_WRITE_MODE}, ${pg.json('dual' as any)}, ${ACTOR}, now())
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
   await setConfig(K.WORKER_STORAGE_PRICE, 40_000, ACTOR);   // 40000 µ$/GiB, so a write accrues
+  await setConfig(K.CELL_RUNTIME, true, ACTOR);             // a storage credential needs Workers on
   await loadConfig();
   __resetSpendGate();
   _setKeyStatusForTests(async () => true);

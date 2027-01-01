@@ -28,6 +28,7 @@ type behindHoldChunker struct {
 	// failWith fails every write with this error.
 	failWith atomic.Pointer[error]
 	calls    atomic.Int32
+	uploaded atomic.Int64 // by the last behind write
 }
 
 func (c *behindHoldChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
@@ -48,7 +49,11 @@ func (c *behindHoldChunker) WriteChunked(ctx context.Context, r ChunkedReq) (Chu
 	if c.failAll.Load() {
 		return ChunkedResult{}, errors.New("the object store is away")
 	}
-	return c.testChunker.WriteChunked(ctx, r)
+	res, err := c.testChunker.WriteChunked(ctx, r)
+	if r.ClaimBase {
+		c.uploaded.Store(res.UploadedBytes)
+	}
+	return res, err
 }
 
 func (c *behindHoldChunker) hold(id string) {
@@ -86,6 +91,9 @@ type behindRig struct {
 	idx *filesIndex
 }
 
+// behindRigCP, when set, wraps the control plane of the next rigs.
+var behindRigCP func(*fastCP) CPClient
+
 // newBehindRig is a format 2 mount with fast ack on, a regional cache and a
 // chunk writer.
 func newBehindRig(t *testing.T, size int64) *behindRig {
@@ -100,8 +108,11 @@ func newBehindRig(t *testing.T, size int64) *behindRig {
 	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, idx
 	m.st.Policy.Format = FormatChunked
 	m.st.Policy.L2, m.st.Policy.FastAck = true, true
-	go m.d.flushedLoop()
-	go m.d.fastAckLoop()
+	if behindRigCP != nil {
+		m.d.cfg.CP = behindRigCP(cp)
+	}
+	goLoop(t, m.d, m.d.flushedLoop)
+	goLoop(t, m.d, m.d.fastAckLoop)
 	return &behindRig{m: m, cp: cp, ms: ms, l2: l2, ch: ch, idx: idx}
 }
 
@@ -153,7 +164,7 @@ func behindTextBytes(rng *rand.Rand, n int) []byte {
 }
 
 func behindEvictBase(m *Mount) {
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			m.d.l1.Evict("org", s.String())
 		}
@@ -311,10 +322,8 @@ func TestBehindFreshDaemonRecoversFromDisk(t *testing.T) {
 	}
 	pending := r.cp.reqs[0].PendingBlocks
 	m.d.cancel() // the old process is gone
-	l1, err := newL1(filepath.Join(m.d.cfg.DataDir, "l1"), 0, pendingPins(m.d.cfg.DataDir))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rebootHost(t, m.d.l1.dir)
+	l1 := openL1(t, filepath.Join(m.d.cfg.DataDir, "l1"), 0, pendingPins(m.d.cfg.DataDir)...)
 	cfg := m.d.cfg
 	cfg.L2 = nil
 	d2 := &Daemon{cfg: cfg, l1: l1, mounts: map[string]*Mount{}, raSem: make(chan struct{}, 8), s3Queue: make(chan fastAckPut, 8)}
@@ -351,7 +360,7 @@ func TestBehindFreshDaemonRecoversFromDisk(t *testing.T) {
 			t.Fatalf("block %s has no recipe after the recovery", sha)
 		}
 	}
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			l1.Evict("org", s.String())
 		}
@@ -468,11 +477,11 @@ func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, e2); err != nil {
 		t.Fatal(err)
 	}
-	if p := r.cp.reqs[1].PendingBlocks; len(p) != 1 || p[0] != m.ls.Load().base.Blocks[8].String() || m.behind.bytes.Load() != 4*BlockSize {
+	if p := r.cp.reqs[1].PendingBlocks; len(p) != 1 || p[0] != m.ls.Load().base.At(8).String() || m.behind.bytes.Load() != 4*BlockSize {
 		t.Fatalf("second commit: pending %v, mount %d", p, m.behind.bytes.Load())
 	}
 	for blk := int64(9); blk < 11; blk++ {
-		if !r.hasRecipe(m.ls.Load().base.Blocks[blk].String()) {
+		if !r.hasRecipe(m.ls.Load().base.At(blk).String()) {
 			t.Fatalf("block %d has no recipe at the ack of a commit over the bound", blk)
 		}
 	}
@@ -483,7 +492,7 @@ func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.cp.reqs[2].PendingBlocks) != 0 || !r.hasRecipe(m.ls.Load().base.Blocks[12].String()) {
+	if len(r.cp.reqs[2].PendingBlocks) != 0 || !r.hasRecipe(m.ls.Load().base.At(12).String()) {
 		t.Fatalf("a commit at the bound went behind with %d pending", len(r.cp.reqs[2].PendingBlocks))
 	}
 	r.ch.letGo()
@@ -524,7 +533,7 @@ func TestBehindL2RefusalKeepsTheCommitSynchronous(t *testing.T) {
 		t.Fatalf("acknowledged %d blocks the L2 refused", len(r.cp.reqs[0].PendingBlocks))
 	}
 	for blk := int64(1); blk < 3; blk++ {
-		if !r.hasRecipe(r.m.ls.Load().base.Blocks[blk].String()) {
+		if !r.hasRecipe(r.m.ls.Load().base.At(blk).String()) {
 			t.Fatalf("block %d has no recipe", blk)
 		}
 	}
@@ -735,5 +744,102 @@ func TestBehindTryKeepsTheGCMargin(t *testing.T) {
 		if sum := volimg.PackTrustedFor + c.d; sum >= gcTrashFloor {
 			t.Fatalf("a pack trusted for %s plus a %s of %s is %s, not inside the %s trash window", volimg.PackTrustedFor, c.name, c.d, sum, gcTrashFloor)
 		}
+	}
+}
+
+// pageSeenObjects closes seen when the first index page reaches the store.
+type pageSeenObjects struct {
+	*memObjects
+	seen chan struct{}
+	once sync.Once
+}
+
+func (o *pageSeenObjects) PutIdx(ctx context.Context, org string, raw []byte) error {
+	o.once.Do(func() { close(o.seen) })
+	return o.memObjects.PutIdx(ctx, org, raw)
+}
+
+// pageGateL2 takes no write before the commit's first index page is stored.
+type pageGateL2 struct {
+	memL2
+	seen <-chan struct{}
+}
+
+func (l *pageGateL2) Put(ctx context.Context, key string, b []byte) error {
+	return l.PutProducer(ctx, key, b)
+}
+
+func (l *pageGateL2) PutProducer(ctx context.Context, key string, b []byte) error {
+	select {
+	case <-l.seen:
+		return l.memL2.PutProducer(ctx, key, b)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// A commit going behind the ack stores its index pages beside its pins, not
+// after them: pins that wait for the first page still make the ack. Awaited
+// in turn, the pins run out their budget and the save goes before the ack.
+func TestBehindIndexPagesUploadBesideThePins(t *testing.T) {
+	ctx := context.Background()
+	r := newBehindRig(t, 8*BlockSize)
+	m := r.m
+	m.st.Policy.InlineMeta = false
+	objs := &pageSeenObjects{memObjects: m.d.cfg.Objects.(*memObjects), seen: make(chan struct{})}
+	m.d.cfg.Objects = objs
+	l2 := &pageGateL2{memL2: memL2{m: map[string][]byte{}}, seen: objs.seen}
+	m.d.cfg.L2, m.d.l2 = l2, newL2Tier(m.d.ctx, l2)
+	data := behindTextBytes(rand.New(rand.NewSource(7)), 2*BlockSize)
+	if err := m.writeAt(ctx, data, BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "fast" || len(r.cp.reqs) != 1 {
+		t.Fatalf("outcome %q, %d submits", res.Outcome, len(r.cp.reqs))
+	}
+	if n := len(r.cp.reqs[0].PendingBlocks); n != 2 {
+		t.Fatalf("%d blocks behind the ack, want both: the pins waited for the pages' turn", n)
+	}
+	// The two blocks still upload behind the ack. Let them finish, or they
+	// write into the rig's maps dir while the test's TempDir is removed
+	// ("unlinkat .../maps: directory not empty", Dev deploy-hosts 11-18).
+	r.waitIdle(t)
+}
+
+// A mount opened before the operator turned fast ack on follows the flag from
+// the commit whose answer carries it: that commit is stored before its ack,
+// the next goes behind it. The flag turned off again takes the mount back.
+func TestLiveMountFollowsTheAckPolicy(t *testing.T) {
+	ctx := context.Background()
+	r := newBehindRig(t, 8*BlockSize)
+	m := r.m
+	m.st.Policy.L2, m.st.Policy.FastAck = false, false
+	r.cp.ack = &AckPolicy{L2: true, FastAck: true}
+	rng := rand.New(rand.NewSource(3))
+	commit := func(off int64) []string {
+		t.Helper()
+		if err := m.writeAt(ctx, behindTextBytes(rng, 2*BlockSize), off); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+			t.Fatal(err)
+		}
+		r.waitIdle(t)
+		return r.cp.reqs[len(r.cp.reqs)-1].PendingBlocks
+	}
+	if p := commit(0); len(p) != 0 {
+		t.Fatalf("the commit that learns the flag went behind its ack: %d pending", len(p))
+	}
+	if p := commit(2 * BlockSize); len(p) != 2 {
+		t.Fatalf("after the flag: %d blocks behind the ack, want 2", len(p))
+	}
+	r.cp.ack = &AckPolicy{L2: true, FastAck: false}
+	commit(4 * BlockSize) // learns it
+	if p := commit(6 * BlockSize); len(p) != 0 {
+		t.Fatalf("after the flag went off: %d blocks behind the ack", len(p))
 	}
 }

@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "memory-clone",
+  "pr": 3797,
+  "commit": "b70ce0631074b96df28517d54a7d986918847bb5",
+  "claim": "A fork with memory:true of a stopped sandbox starts up to 8 sandboxes from its stop's memory image: processes continue under their PIDs.",
+  "metrics": [
+    {
+      "name": "memory forks admitted for a stopped sandbox whose stop saved memory",
+      "unit": "forks",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "dev",
+      "source": "bun test src/api/sandboxes.memory-clone.int.test.ts in a Dev sandbox against postgres:16, count=2. before = gh/main's sandboxes.ts: memory is ignored and the stopped source answers 409 sandbox_not_running, 0 forks. after = this commit: 201 with 2 resuming forks, one sandbox.clone {memory: true} each, the source still stopped"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.memory-clone.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum bun run db:migrate && bun test src/api/sandboxes.memory-clone.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "measured on the first four tests in a Dev sandbox: 3 of 4 fail against gh/main sandboxes.ts (the flag-off and admission tests got 409 sandbox_not_running instead of 403 and 201; the refusal test timed out). The fifth (source hold) was added after that run and was not re-run against main"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/memclone_test.go: TestPinStopImage*",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run TestPinStopImage -count=1 (linux)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the first version hung for 600 s: pinStopImage took the snapshot lifecycle fence and then awaitSnapStaging, the same mutex; fixed by taking the fence once"
+    },
+    {
+      "id": "verify/giga/checks_memory_clone.py::snapshot.memory_clone_processes_survive",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check snapshot.memory_clone_processes_survive, on this head's PR lane (Benchmaxxer / dynamic), flag switched on with the lane's operator key; the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "b70ce0631074b96df28517d54a7d986918847bb5",
+      "result": "pass",
+      "detail": "api-int and api-unit on this commit, including the five memory-fork integration tests (admission, refusals, source hold on start/archive/delete) against a migrated Postgres",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46054441374"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "time from the fork call to the first command in each fork on a live host",
+      "why": "snapshot.memory_clone_processes_survive records memory_fork_to_first_command_ms on the PR lane; added in a follow-up commit once that run reports"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; the flag is off by default, so nothing uses the new op until it is switched on"
+}

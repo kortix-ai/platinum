@@ -91,10 +91,10 @@ func TestSourceGuardOnlyThePerSandboxPathTakesTheShortcut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fn := string(src)[strings.Index(string(src), "func applyEgressPolicyToTap("):]
+	fn := string(src)[strings.Index(string(src), "func applyEgressPolicyToTapGated("):]
 	fn = fn[:strings.Index(fn, "\n}\n")]
 	if !strings.Contains(fn, "ensureEgressGuardFresh()") {
-		t.Fatal("applyEgressPolicyToTap no longer uses ensureEgressGuardFresh")
+		t.Fatal("applyEgressPolicyToTapGated no longer uses ensureEgressGuardFresh")
 	}
 	mainSrc, err := os.ReadFile("main.go")
 	if err != nil {

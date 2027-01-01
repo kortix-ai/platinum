@@ -46,7 +46,7 @@ const CHECK_INTERVAL_MS = 5 * 60_000;
 const escalated = new Map<string, number>();
 let started = false;
 
-export type UnpairedCellRow = {
+type UnpairedCellRow = {
   hostId: string;
   orgId: string;
   worker: string | null;

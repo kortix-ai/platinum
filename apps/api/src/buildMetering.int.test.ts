@@ -1,7 +1,8 @@
 // Template build minutes, through the real completion route: a build that ends
 // ready bills the wall-clock of its final attempt once, a build failed by the
-// tenant's own step bills too, a platform fault is forgiven, and the time a
-// build waited for a host build slot is not billed.
+// tenant's own step bills too (a step the host killed at its active-time
+// ceiling included), a platform fault is forgiven, and
+// the time a build waited for a host build slot is not billed.
 //
 // Run:
 //   DATABASE_URL=... bun test src/buildMetering.int.test.ts
@@ -65,12 +66,12 @@ afterAll(async () => {
   await pg.end();
 }, 60_000);
 
-/** A building org template and its final-attempt build command, picked up 90 s ago. */
-async function build(): Promise<{ tpl: string; cmd: string }> {
+/** A building org template and its build command (the final attempt unless told), picked up 90 s ago. */
+async function build(attempts = BUILD_MAX_ATTEMPTS - 1): Promise<{ tpl: string; cmd: string }> {
   const tpl = await makeTemplate(pg!, { state: 'building' });
   await pg!`UPDATE templates SET org_id = ${ORG}, created_by = 'usr_build_int' WHERE id = ${tpl}`;
   const cmd = await makeHostCommand(pg!, { hostId: HOST, templateId: tpl },
-    { op: 'template.build_from_image', status: 'in_progress', attempts: BUILD_MAX_ATTEMPTS - 1, maxAttempts: 1 });
+    { op: 'template.build_from_image', status: 'in_progress', attempts, maxAttempts: 1 });
   await pg!`UPDATE host_commands SET picked_at = now() - interval '90 seconds' WHERE id = ${cmd}`;
   return { tpl, cmd };
 }
@@ -128,6 +129,39 @@ dbTest('a tenant fault bills; a platform fault is forgiven', async () => {
   expect(await billedSecs(platform.tpl)).toEqual([]);
 });
 
+// The app's owner did nothing wrong: no host that can build their app took it.
+dbTest('a build its host refused for want of Railpack is not billed; a Dockerfile the app names and lacks is', async () => {
+  const said = 'Containerfile refused: there is no "Dockerfile" in the repository';
+  const report = async (noDockerfile: boolean) => {
+    const b = await build();
+    if (noDockerfile) await pg!`UPDATE host_commands SET payload = payload || '{"noDockerfile":true}'::jsonb WHERE id = ${b.cmd}`;
+    await complete({ commandId: b.cmd, status: 'failed', errorMessage: said, result: { templateId: b.tpl, buildLogs: said } });
+    const [t] = await pg!`SELECT state, build_logs FROM templates WHERE id = ${b.tpl}`;
+    return { ...b, state: t.state, logs: t.build_logs as string };
+  };
+  const ours = await report(true), theirs = await report(false);
+  await settled(theirs.cmd); // the later one: the other had its time
+  expect([ours.state, theirs.state]).toEqual(['failed', 'failed']);
+  expect([(await billedSecs(ours.tpl)).length, (await billedSecs(theirs.tpl)).length]).toEqual([0, 1]);
+  expect(ours.logs).not.toContain('refused');
+  expect(theirs.logs).toContain(said);
+});
+
+dbTest('a build its host had no room for is not billed; one that needed more disk than its own store has is', async () => {
+  const report = async (said: string) => {
+    const b = await build();
+    await pg!`UPDATE host_commands SET payload = payload || '{"store":"own"}'::jsonb WHERE id = ${b.cmd}`;
+    await complete({ commandId: b.cmd, status: 'failed', errorMessage: said, result: { templateId: b.tpl, buildLogs: said } });
+    const [t] = await pg!`SELECT state FROM templates WHERE id = ${b.tpl}`;
+    expect(t.state).toBe('failed');
+    return b;
+  };
+  const ours = await report('no room on this host for a build with a store of its own: it and its template take up to 79 GiB, and of the 90 GiB free, 40 GiB are kept');
+  const theirs = await report('the build ran out of disk space, of which it can use 64 GiB: podman build: exit status 125');
+  await settled(theirs.cmd); // the later one: the other had its time
+  expect([(await billedSecs(ours.tpl)).length, (await billedSecs(theirs.tpl)).length]).toEqual([0, 1]);
+});
+
 dbTest('the wait for a build slot is not billed', async () => {
   // Picked up 90 s ago, but the agent ran the build for 30 s of it.
   const { tpl, cmd } = await build();
@@ -135,4 +169,50 @@ dbTest('the wait for a build slot is not billed', async () => {
     result: { templateId: tpl, manifestS3Key: `local/templates/${tpl}/manifest.json`, buildActiveMs: 30_000 } });
   await settled(cmd);
   expect(await billedSecs(tpl)).toEqual([30]);
+});
+
+// The host kills a build after 45 minutes of unpaused work (buildio.go
+// buildActiveCeiling). No such kill was ever billed, so a Dockerfile whose RUN
+// step never ends bought 3 x 45 minutes of build compute per build start for
+// free. It is still retried (an apt mirror stall, prod 2026-08-05, is what the
+// retry is for), and the attempt that ends the build is billed for the time the
+// host reports it ran. The 90-minute wall backstop, which prints the same words
+// when the host froze the build for guest boots, stays free.
+const ceilingKill = (active: string, wall: string) =>
+  `podman build: build killed: exceeded active-time ceiling 45m0s (active≈${active}, wall=${wall}, paused excluded) — treated as hung; signal: killed`;
+const rowsFor = (tpl: string) => pg!`SELECT id, status, attempts FROM host_commands WHERE payload->>'templateId' = ${tpl}`;
+
+dbTest('a step killed at the active-time ceiling is retried; the attempt that ends the build bills', async () => {
+  // First attempt: retried, not billed.
+  const first = await build(0);
+  await complete({ commandId: first.cmd, status: 'failed', errorMessage: ceilingKill('45m3s', '46m10s'),
+    result: { templateId: first.tpl, buildLogs: 'STEP 2/3: RUN apt-get update\n', buildActiveMs: 60_000 } });
+  const [t1] = await pg!`SELECT state FROM templates WHERE id = ${first.tpl}`;
+  expect(t1.state).toBe('building');
+  expect((await rowsFor(first.tpl)).map((r: any) => [r.status, r.attempts])).toEqual([['pending', 1]]);
+  await Bun.sleep(200);
+  expect(await billedSecs(first.tpl)).toEqual([]);
+
+  // Final attempt: the build fails and that attempt is billed.
+  const { tpl, cmd } = await build();
+  const res = await complete({ commandId: cmd, status: 'failed', errorMessage: ceilingKill('45m3s', '46m10s'),
+    result: { templateId: tpl, buildLogs: 'STEP 2/3: RUN ./run-forever.sh\n', buildActiveMs: 60_000 } });
+  expect(res.status).toBe(200);
+  const [t] = await pg!`SELECT state FROM templates WHERE id = ${tpl}`;
+  expect(t.state).toBe('failed');
+  await settled(cmd);
+  expect(await billedSecs(tpl)).toEqual([60]);           // the run time the host reported
+});
+
+dbTest('the wall backstop (the host froze the build) is retried and not billed', async () => {
+  const { tpl, cmd } = await build(0);
+  await complete({ commandId: cmd, status: 'failed', errorMessage: ceilingKill('20m4s', '1h30m5s'),
+    result: { templateId: tpl, buildLogs: 'STEP 2/3: RUN apt-get update\n', buildActiveMs: 60_000 } });
+  const [t] = await pg!`SELECT state FROM templates WHERE id = ${tpl}`;
+  expect(t.state).toBe('building');
+  const rows = await rowsFor(tpl);
+  expect(rows.map((r: any) => [r.status, r.attempts])).toEqual([['pending', 1]]);
+  expect(rows[0].id).not.toBe(cmd);                      // re-queued under a fresh id
+  await Bun.sleep(200);
+  expect(await billedSecs(tpl)).toEqual([]);
 });

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.CalculatorTest" tests="3" skipped="1" failures="1" errors="0" timestamp="2026-10-14T09:40:03" hostname="vm" time="0.052">
+  <properties/>
+  <testcase name="adds()" classname="com.example.CalculatorTest" time="0.011"/>
+  <testcase name="divides by zero()" classname="com.example.CalculatorTest" time="0.032">
+    <failure message="org.opentest4j.AssertionFailedError: expected: &lt;ArithmeticException&gt; but was: &lt;null&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;ArithmeticException&gt; but was: &lt;null&gt;
+	at app//org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:38)
+	at app//com.example.CalculatorTest.dividesByZero(CalculatorTest.java:21)
+</failure>
+  </testcase>
+  <testcase name="multiplies()" classname="com.example.CalculatorTest" time="0.0">
+    <skipped/>
+  </testcase>
+  <system-out><![CDATA[Calculator booted <ok>
+]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

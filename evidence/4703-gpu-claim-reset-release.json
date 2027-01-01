@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-claim-reset-release",
+  "pr": 4703,
+  "commit": "89b5075a22019b0a2bd67ed490218b3ddb504f33",
+  "claim": "With this host agent 4 of 4 sandboxes asking for a GPU booted and saw 1 device each (0 of 4 before), on a VFIO rig with emulated display devices, not NVIDIA GPUs.",
+  "metrics": [
+    {
+      "name": "creates with gpus 1 that reached running, on emulated display devices behind vfio-pci",
+      "unit": "creates",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "4 x POST /v1/sandboxes {cpu 1, ram_mb 1024, disk_gb 4, gpus 1}, state polled, one at a time; host agent of cd441ae5e (before) and 89b5075a2 (after), default privilege drop, same nested KVM VM with an emulated IOMMU and 2 bochs-display devices, same private control plane. Before, each ended failed-start: 'cloud-hypervisor was denied a host file (permission denied)'; a create without a GPU ran on both agents"
+    },
+    {
+      "name": "display devices in the guest after a stop and a start (1 before the stop)",
+      "unit": "devices",
+      "after": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "exec in the guest: count of class 0x03 in /sys/bus/pci/devices, after POST stop and POST start; same rig, host agent of 89b5075a2. The agent of cd441ae5e has no number here: none of its GPU sandboxes booted"
+    },
+    {
+      "name": "devices held by 2 live VMs after an agent restart between their creates (2 = one each)",
+      "unit": "devices",
+      "after": 2,
+      "n_after": 1,
+      "where": "local",
+      "source": "create with gpus 1, systemctl restart platinum-host-agent, create with gpus 1, then the distinct /sys/bus/pci/devices paths on the cloud-hypervisor command lines (0000:01:00.0 and 0000:02:00.0); agent log: '0000:01:00.0 is held by ...: adopted'; same rig, 89b5075a2"
+    },
+    {
+      "name": "kernel function reset of a real card, slower of 2 NVIDIA RTX PRO 4500 Blackwell (not run by this agent)",
+      "unit": "ms",
+      "after": 108,
+      "n_after": 2,
+      "where": "bench",
+      "source": "plain host tools on 2026-12-21, no agent, no VM: echo flr > reset_method; echo 1 > reset, in /sys/bus/pci/devices/, NVIDIA driver unloaded: 108 and 102 ms"
+    },
+    {
+      "name": "kernel bus reset of a real card, slower of 2 NVIDIA RTX PRO 4500 Blackwell (not run by this agent)",
+      "unit": "ms",
+      "after": 248,
+      "n_after": 2,
+      "where": "bench",
+      "source": "plain host tools on 2026-12-21, no agent, no VM: echo bus > reset_method; echo 1 > reset, in /sys/bus/pci/devices/, NVIDIA driver unloaded: 248 and 246 ms"
+    },
+    {
+      "name": "of 2,086,010,880 records written per real card, found after a driver reload alone (before) and with a reset (after)",
+      "unit": "records",
+      "before": 0,
+      "after": 0,
+      "n": 2,
+      "where": "bench",
+      "source": "plain host tools on 2026-12-21, no agent, no VM: a CUDA program fills 33,376,174,080 bytes per card and scans them after rmmod and modprobe of the 595.112.07 driver, without a reset, then with an flr and with a bus reset; marked 0 in every scan. The reload alone already leaves 0, so this does not show what the reset clears"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_gpu.py::gpu.create_or_refuse",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --cost light,heavy --match gpu.create_or_refuse",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the host agent of cd441ae5e on the same rig (run 20261221T023529-e3b1b9): a sandbox with a GPU did not start: cloud-hypervisor was denied a host file (permission denied)"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/gpu_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -v -run 'TestGPU|TestBootReleasesItsCloneSlot|TestBootGraceOutlastsAGPUBoot' ./cmd/host-agent: 21 pass, 0 fail, 1 skip (TestGPUScrubbingAgent, a helper process of other tests)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "89b5075a22019b0a2bd67ed490218b3ddb504f33",
+      "result": "pass",
+      "detail": "Run 20261221T023434-d95fa4, host agent and control plane both built from this commit: a create with gpus 1 ran, the guest saw exactly 1 display device, and 1 again after stop and start. The device is an emulated bochs-display on vfio-pci in a nested KVM VM with an emulated IOMMU, not an NVIDIA GPU.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --cost light,heavy --match gpu.create_or_refuse"
+    },
+    {
+      "kind": "ci",
+      "commit": "89b5075a22019b0a2bd67ed490218b3ddb504f33",
+      "result": "pass",
+      "detail": "Every suite job that ran passed, the go-host-agent shards among them. The run's gate job is red because the PR had no feature label or evidence file yet.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/50710689601"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real GPU inside a sandbox: nvidia-smi, CUDA, and this agent's claim, reset and release of a real card",
+      "why": "the one machine with real cards had the IOMMU off in its firmware, so no card there could be passed to a VM; its numbers above come from plain host tools, not from this agent"
+    },
+    {
+      "what": "whether a reset clears a card's memory for a guest that brings its own driver",
+      "why": "the NVIDIA driver clears memory when it loads (ECC on), and every scan needs that driver: the control without a reset also found 0 records"
+    },
+    {
+      "what": "the failure paths on hardware: a failed reset, a scrub that hangs, a VM that outlives its kill",
+      "why": "proven only by the Go tests, over a fake sysfs tree; none was provoked on the rig or on a real card"
+    },
+    {
+      "what": "Dev, staging and the pre-prod gate",
+      "why": "no lane has a GPU host; there gpu.create_or_refuse proves only that a GPU create is refused by name, and says so in a note"
+    }
+  ],
+  "rollback": "Revert the PR and roll the host agent. Hosts without GPUs report none, before and after.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4703"
+  ]
+}

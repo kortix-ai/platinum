@@ -89,21 +89,11 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.replica() {
-		// A node replica (vol_replica_sync.go): applied into its host
-		// filesystem, at the epoch the control plane sent it for.
-		rctx, release, skip := volReplicaApplyBegin(ctx, p)
-		defer release()
-		if skip != "" {
-			return map[string]any{"skipped": skip}, nil
-		}
-		ctx = rctx
-	}
 	volLogCursorLoad(p.MountID)
 	volLogMu.Lock()
 	if _, ok := volLogCursors[p.MountID]; !ok {
 		// No cursor of this host's: where the control plane last saw this
-		// replica, else just before the append that sent this.
+		// mount, else just before the append that sent this.
 		switch {
 		case p.Cursor > 0:
 			volLogCursors[p.MountID] = p.Cursor
@@ -144,12 +134,10 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			go func() { _, _ = volCmdLogApply(context.Background(), p.plain()) }()
 		}
 		// A run that changed the guest, or left entries to the merge, owes
-		// the mount a sync once its log goes quiet (vol_logsettle.go). A
-		// node replica's catch-ups are the control plane's.
+		// the mount a sync once its log goes quiet (vol_logsettle.go).
 		switch {
 		case gone:
 			volLogSettle(p.SandboxID, p.MountID, false)
-		case p.replica():
 		case volLogRunOwesSettle(total):
 			volLogSettle(p.SandboxID, p.MountID, true)
 		}
@@ -890,11 +878,12 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		// The run's first round, or the mount moved to a new disk since.
 		a = &volLogApplier{c: c, gw: gw, sandboxID: sandboxID, mountID: mountID, gen: mi.Generation, org: mi.OrgID, volumeID: mi.VolumeID,
 			srcs: map[string]*volLogSrc{}, gate: &st.gate, view: view}
-		a.g = volGuestFS{sandboxID: sandboxID, root: root, stepHold: a.hold, logApplied: true}
+		a.g = volGuestFS{sandboxID: sandboxID, mountID: mountID, root: root, stepHold: a.hold, held: &a.held, logApplied: true}
 		if view {
 			a.g.stepHold, a.g.record = nil, a.recordView
 		}
-		a.g.noReplace, a.g.batchStage = volGuestStageCaps(ctx, sandboxID)
+		a.g.noReplace, a.g.batchStage, a.g.swap = volGuestStageCaps(ctx, sandboxID)
+		a.g.swap = a.g.swap && !view // nothing in the guest writes to a view
 		st.a = a
 	}
 	a.n = n
@@ -993,14 +982,18 @@ func (g *volLogGate) drop() {
 }
 
 // volGuestStageCaps reads the guest agent's capabilities once: noReplace
-// (no replace_file: stage with write_file) and batch (stage_files). An agent
-// that cannot say stages one file per call, as before.
-func volGuestStageCaps(ctx context.Context, sandboxID string) (noReplace, batch bool) {
+// (no replace_file: stage with write_file), batch (stage_files) and swap
+// (swap_files). An agent that cannot say stages one file per call, as before.
+func volGuestStageCaps(ctx context.Context, sandboxID string) (noReplace, batch, swap bool) {
 	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
 	if err != nil {
-		return false, false
+		return false, false, false
 	}
-	return !slices.Contains(caps, vold.GuestCap), slices.Contains(caps, volGuestStageCap)
+	return volStageCaps(caps)
+}
+
+func volStageCaps(caps []string) (noReplace, batch, swap bool) {
+	return !slices.Contains(caps, vold.GuestCap), slices.Contains(caps, volGuestStageCap), slices.Contains(caps, volGuestSwapCap)
 }
 
 type volLogSrc struct {
@@ -1021,6 +1014,7 @@ type volLogApplier struct {
 	srcs               map[string]*volLogSrc // commitID ->
 	gate               *volLogGate           // nil: each batch takes the gate itself
 	view               bool                  // a read-only view (stepView)
+	held               volHeld               // the batch's hold (hold)
 	// lag: for each entry applied since the last [perf] line, how long
 	// after its append it landed in the guest (ms).
 	lag []int64
@@ -1077,7 +1071,7 @@ func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 	holder := fmt.Sprintf("%s%d", vold.StepHolderPrefix, volLogHolds.Add(1))
 	hctx, cancel := context.WithTimeout(context.Background(), volLogHoldWait)
 	defer cancel()
-	if err := a.c.HoldAs(hctx, a.mountID, a.gen, holder, volLogHoldLease); err != nil {
+	if err := a.held.take(func(d time.Duration) error { return a.c.HoldAs(hctx, a.mountID, a.gen, holder, d) }, volLogHoldLease); err != nil {
 		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = a.c.HoldAs(rctx, a.mountID, a.gen, holder, 0)
 		rcancel()
@@ -1087,6 +1081,9 @@ func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 		return nil, fmt.Errorf("logapply: hold commits: %w", err)
 	}
 	return func() {
+		if a.held.unsure.Load() {
+			return // the guest agent may be at work still: the hold lapses
+		}
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = a.c.HoldAs(rctx, a.mountID, a.gen, holder, 0)
@@ -1256,6 +1253,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	// relabels: copies the guest holds as the stream version an entry is
 	// again (StreamVid): the same bytes, recorded under the entry's vid.
 	var relabels []vold.AdoptEntry
+	relabelOf := map[string]string{} // path -> the stream version relabelled
 	over := func(e *volLogEff, local volLocal) bool {
 		cur, known := volLogCurOf(ctx, a.mountID, mIdx, done, e.Path, local)
 		switch {
@@ -1263,6 +1261,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			return false // already there
 		case known && e.Op == "put" && e.StreamVid != "" && cur == e.StreamVid && local.exists && !local.isDir && local.raw != "":
 			relabels = append(relabels, vold.AdoptEntry{Path: e.Path, Vid: e.Vid, Size: local.size, MtimeMs: local.mtimeMs, Ino: local.ino, LogAt: time.Now().UnixMilli()})
+			relabelOf[e.Path] = e.StreamVid
 			return false
 		case !known || !e.bases[cur]:
 			n["kept"]++ // the guest's own version, or another base: the merge decides
@@ -1367,7 +1366,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			recs[r.Path] = volLogRec{op: "put", vid: vid, at: time.Now()}
 			n["applied"]++
 		}
-		volLogNote(a.mountID, recs)
+		volLogNoteRelabels(a.mountID, recs, relabelOf)
 	}
 	if len(items) == 0 {
 		return nil
@@ -1381,7 +1380,9 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 		volFromHead(ctx, c, mi, p.src.img, e)
 		return a.gw.Read(ctx, a.org, p.src.img, e, 0, int64(e.Size), w)
 	}, done)
-	n["applied"], n["kept"] = n["applied"]+cn.applied, n["kept"]+cn.kept
+	// A file to be tried again counts as kept: the sync that a run with one
+	// owes the mount (volLogRunOwesSettle) goes on until it is in place.
+	n["applied"], n["kept"] = n["applied"]+cn.applied, n["kept"]+cn.kept+cn.again
 	if err != nil {
 		return err
 	}

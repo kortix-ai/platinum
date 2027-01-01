@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
+/** key=value pairs on one line, for a gauge in the log. */
+function kv(o: object): string {
+  return Object.entries(o).map(([k, v]) => `${k}=${typeof v === 'object' && v !== null ? JSON.stringify(v) : v}`).join(' ');
+}
+
 export type RequestPolicy = Readonly<{
   sandbox_id: string; org_id: string; user_id: string | null;
   ts: string; unit: number; rows_enabled: boolean; accumulators: boolean; enforced: boolean;
@@ -11,7 +16,7 @@ type Stream = { policy: RequestPolicy; id: string; acknowledged: number; active:
 /** A stream's cumulative served count, as the crash journal records it. */
 export type RequestJournalEntry = Readonly<RequestPolicy & { id: string; quantity: number }>;
 export type RequestReservation = { served(): void; release(): void };
-export type Settlement = { sandboxId: string; quantity: number };
+type Settlement = { sandboxId: string; quantity: number };
 
 /** Aggregated process memory only. Reservations bound admission BEFORE upstream work.
  * One immutable pending batch per hourly stream; active counts never change it. */
@@ -223,10 +228,11 @@ export class RequestBuffer {
     // times a minute, all of them healthy (pending 0, failing 0, rejected 0).
     // Failures have their own sampled line below; refusals log in reserve().
     if ((d.active || d.pending) && this.clock() - this.lastDiagnostic >= 60_000) {
-      console.warn('[request-meter] backlog', d); this.lastDiagnostic = this.clock();
+      // One line: an object argument prints one key per line, twelve log events a minute.
+      console.warn(`[request-meter] backlog ${kv(d)}`); this.lastDiagnostic = this.clock();
     }
     if (failures.length && this.clock() - this.lastFailureDiagnostic >= 60_000) {
-      console.warn('[request-meter] failed streams (sample)', failures); this.lastFailureDiagnostic = this.clock();
+      console.warn(`[request-meter] failed streams (sample) ${JSON.stringify(failures)}`); this.lastFailureDiagnostic = this.clock();
     }
     if (failure) throw Object.assign(new Error('request settlement failed', { cause: failure }), { settled: written });
     return written;
@@ -243,7 +249,7 @@ export class RequestBuffer {
       if (Date.now() < deadline) await new Promise(r => setTimeout(r, Math.min(50, deadline - Date.now())));
     }
     const remaining = this.diagnostics();
-    console.warn('[request-meter] drain deadline; unpersisted usage can be lost', remaining);
+    console.warn(`[request-meter] drain deadline; unpersisted usage can be lost ${kv(remaining)}`);
     return remaining;
   }
 }

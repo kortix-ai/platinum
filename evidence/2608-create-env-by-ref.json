@@ -12,7 +12,7 @@
    "n": 27,
    "where": "prod",
    "window": "2026-11-03T19:40Z/2026-11-03T20:30Z",
-   "source": "pt-cp journal [create-timing] (read-only), 5-min medians 168-223 ms for ETZ3FV; VULCAN 1-15 ms with 600-1,000 byte payloads; after value from the same lines once it ships"
+   "source": "pt-cp journal [create-timing] (read-only), 5-min medians 168-223 ms for ETZ3FV; the CI-runner org 1-15 ms with 600-1,000 byte payloads; after value from the same lines once it ships"
   },
   {
    "name": "prod: sandbox.create payload size, tenant ETZ3FV",

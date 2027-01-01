@@ -246,12 +246,11 @@ func TestResumeIndependentVolumesGoTogetherBesideRoot(t *testing.T) {
 // resumeFakeVold serves open and close on a unix socket: mount ids in cold answer
 // not_restorable, in fail answer an error, and every open and close is recorded.
 type resumeFakeVold struct {
-	mu      sync.Mutex
-	opens   []string
-	closes  []string
-	cold    map[string]bool
-	fail    map[string]bool
-	opening atomic.Int32
+	mu     sync.Mutex
+	opens  []string
+	closes []string
+	cold   map[string]bool
+	fail   map[string]bool
 }
 
 func startResumeFakeVold(t *testing.T, node string, fv *resumeFakeVold) {

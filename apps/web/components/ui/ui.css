@@ -1,0 +1,298 @@
+/* Platinum UI primitives (components/ui/*). The product surface's component layer: the dashboard and admin
+ * move onto these.
+ *
+ * Theme: dark by default. Light is the product surface's own mechanism, a `.pt-light` ancestor (the dashboard
+ * wraps the SPA in one) or `html.pt-boot-light` (set on <html> by the boot script and the SPA, so portaled
+ * layers at <body> follow it too). Values: the Platinum palette (DESIGN_SYSTEM.md).
+ *
+ * Hard rules held here and pinned by test/ui-zero-radius.test.ts: zero corner radius on every element and
+ * pseudo-element; status is a square plus a word; the loader is three square cells; violet marks only focus,
+ * the selected item and code strings; the primary button is inverted platinum, never violet. */
+
+/* The --ui-* tokens live in components/ui/tokens.css, loaded on every page through app/globals.css. */
+
+
+
+/* ── the hard rules, enforced once for every primitive ─────────────────────── */
+
+[class*='ui-'],
+[class*='ui-']::before,
+[class*='ui-']::after { border-radius: 0; }
+
+
+/* focus: the accent ring. A bordered control turns its border accent and grows a 3px halo of
+ * accent at 15% (`focus:border-ring focus:ring-3 focus:ring-ring/15 focus:outline-none`).
+ * A control without a visible border draws a 1px accent line in its place, so the
+ * indicator never rests on the faint halo alone (WCAG 2.4.7 / 1.4.11).
+ * Fields show it on any focus; everything else on keyboard focus only.
+ * Overrides globals.css `input:focus`. */
+[class*='ui-'] { --ui-focus-field: 0 0 0 3px var(--ui-ring); --ui-focus: 0 0 0 1px var(--ui-accent), 0 0 0 4px var(--ui-ring); }
+.ui-focus:focus { outline: none; }
+.ui-focus:focus-visible { outline: none; box-shadow: var(--ui-focus); }
+@media (forced-colors: active) {
+  [class*='ui-']:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
+
+.ui-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+
+/* ── button: components/base/button.tsx owns the look (Tailwind classes) ─── */
+
+/* ── loader: three square cells, one brighter in turn ─────────────────────── */
+
+.ui-loader { display: inline-flex; gap: 3px; align-items: center; vertical-align: middle; }
+.ui-loader > span {
+  width: 5px; height: 5px; background: currentColor; opacity: .28;
+  animation: ui-step 900ms steps(1, end) infinite;
+}
+.ui-loader > span:nth-child(2) { animation-delay: 300ms; }
+.ui-loader > span:nth-child(3) { animation-delay: 600ms; }
+.ui-loader[data-size='md'] > span { width: 7px; height: 7px; }
+.ui-loader[data-size='md'] { gap: 4px; }
+@keyframes ui-step {
+  0% { opacity: 1; }
+  33.333% { opacity: .28; }
+}
+
+/* ── button group: segmented and split ────────────────────────────────────── */
+
+
+.ui-split { display: inline-flex; }
+.ui-split > .ui-btn + .ui-btn { border-left-color: color-mix(in srgb, var(--ui-page) 30%, transparent); }
+.ui-split > .ui-btn[data-variant='secondary'] + .ui-btn[data-variant='secondary'] { border-left-color: var(--ui-ctl); margin-left: -1px; }
+
+/* ── avatar ───────────────────────────────────────────────────────────────── */
+
+
+/* ── badge and status ─────────────────────────────────────────────────────── */
+
+[data-tone='ok'] { --tone: var(--ui-ok); }
+[data-tone='warn'] { --tone: var(--ui-warn); }
+[data-tone='danger'] { --tone: var(--ui-danger); }
+[data-tone='info'] { --tone: var(--ui-info); }
+[data-tone='neutral'] { --tone: var(--ui-muted); }
+
+.ui-status { display: inline-flex; align-items: center; gap: 8px; font-family: var(--ui-mono); font-size: 13px; color: var(--ui-body); white-space: nowrap; }
+.ui-square { width: 8px; height: 8px; flex-shrink: 0; background: var(--tone, var(--ui-muted)); }
+
+/* ── field: label, help, error ────────────────────────────────────────────── */
+
+.ui-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ui-label {
+  font-family: var(--ui-mono); font-size: 12px; line-height: 16px; font-weight: 500;
+  letter-spacing: .06em; text-transform: uppercase; color: var(--ui-body);
+}
+.ui-label-opt { color: var(--ui-muted); text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 6px; }
+.ui-help { font-family: var(--ui-sans); font-size: 13px; line-height: 20px; color: var(--ui-muted); }
+.ui-error-text { display: flex; gap: 8px; align-items: baseline; font-family: var(--ui-sans); font-size: 13px; line-height: 20px; color: var(--ui-danger); }
+.ui-error-text .ui-square { transform: translateY(-1px); --tone: var(--ui-danger); }
+
+/* ── input, textarea, native select ───────────────────────────────────────── */
+
+
+
+
+.ui-count { font-family: var(--ui-mono); font-size: 12px; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+
+/* ── custom select and combobox share the trigger and the listbox ── */
+
+
+
+
+/* ── menus (dropdown + submenu) ───────────────────────────────────────────── */
+
+
+/* ── tabs ─────────────────────────────────────────────────────────────────── */
+
+
+/* ── tooltip, popover ─────────────────────────────────────────────────────── */
+
+/* the tooltip is inverted (light on dark): its keycaps invert too, and the gap sits before the
+ * whole chord, not between its keys */
+.ui-tooltip > .ui-kbd, .ui-tooltip > .ui-kbd-combo { margin-left: 10px; }
+.ui-tooltip .ui-kbd {
+  min-width: 18px; height: 18px; padding: 0 4px; font-size: 10.5px; color: var(--ui-page);
+  border-color: color-mix(in srgb, var(--ui-page) 28%, transparent);
+  background: color-mix(in srgb, var(--ui-page) 6%, transparent);
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--ui-page) 18%, transparent);
+}
+
+/* ── dialog, alert dialog ─────────────────────────────────────────────────── */
+
+
+/* ── enter and exit: opacity plus at most 4px, toward the trigger ─────────── */
+
+
+/* ── alert: components/base/alert.tsx owns the look ─────────────────────────── */
+
+/* ── toast ────────────────────────────────────────────────────────────────── */
+
+
+/* ── table ────────────────────────────────────────────────────────────────── */
+
+.ui-table-wrap { overflow-x: auto; border: 1px solid var(--ui-hair); background: var(--ui-page); }
+.ui-table { width: 100%; border-collapse: collapse; font-family: var(--ui-mono); font-size: 13px; color: var(--ui-body); }
+.ui-table th {
+  height: 40px; padding: 0 12px; text-align: left; white-space: nowrap;
+  font-size: 11px; font-weight: 500; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--ui-muted); background: var(--ui-surface); border-bottom: 1px solid var(--ui-hair);
+}
+.ui-table td { height: 40px; padding: 0 12px; border-bottom: 1px solid var(--ui-hair); white-space: nowrap; }
+.ui-table tbody tr:last-child td { border-bottom: 0; }
+.ui-table tbody tr { transition: background-color var(--ui-t-press) var(--ui-ease); }
+.ui-table tbody tr:hover { background: var(--ui-surface); }
+.ui-table tbody tr[data-selected] { background: color-mix(in srgb, var(--ui-accent) 9%, var(--ui-page)); }
+.ui-table [data-num] { text-align: right; font-variant-numeric: tabular-nums; }
+.ui-table [data-check] { width: 44px; padding-right: 0; }
+.ui-table .ui-id { color: var(--ui-head); }
+.ui-sort {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0; margin: 0;
+  font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; background: none; border: 0;
+}
+.ui-sort svg { width: 12px; height: 12px; opacity: .55; }
+.ui-sort[data-active] { color: var(--ui-head); }
+.ui-sort[data-active] svg { opacity: 1; color: var(--ui-accent); }
+[data-num] .ui-sort { flex-direction: row-reverse; }
+
+/* ── pagination, breadcrumb, kbd, separator ───────────────────────────────── */
+
+
+
+/* a keycap: components/base/kbd.tsx. In a menu row: one step smaller, and it brightens with the row it belongs to */
+.ui-menu-shortcut .ui-kbd { min-width: 18px; height: 18px; padding: 0 4px; font-size: 10.5px; color: var(--ui-muted); }
+.ui-menu-item[data-highlighted] .ui-menu-shortcut .ui-kbd { color: var(--ui-body); border-color: var(--ui-ctl); }
+.ui-menu-item[data-disabled] .ui-menu-shortcut .ui-kbd { opacity: .5; }
+
+
+/* ── checkbox, radio, switch ──────────────────────────────────────────────── */
+
+
+
+
+/* ── slider, progress, skeleton: the base components own them; the value reading stays here ── */
+
+.ui-value { font-family: var(--ui-mono); font-size: 13px; color: var(--ui-head); font-variant-numeric: tabular-nums; }
+
+
+/* ── card / panel, empty state, code block ────────────────────────────────── */
+
+
+
+.ui-code { position: relative; border: 1px solid var(--ui-hair); background: var(--ui-page); min-width: 0; }
+.ui-code-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 40px; padding: 0 4px 0 12px; border-bottom: 1px solid var(--ui-hair); }
+.ui-code-lang { font-family: var(--ui-mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--ui-muted); }
+.ui-code pre { margin: 0; padding: 12px; overflow-x: auto; font-family: var(--ui-mono); font-size: 13px; line-height: 20px; color: var(--ui-body); }
+.ui-code pre code { white-space: pre; }
+.ui-tok-str { color: var(--ui-accent); }
+.ui-tok-dim { color: var(--ui-muted); }
+.ui-tok-kw { color: var(--ui-head); }
+
+/* ── reduced motion: drop the movement, keep the fades ────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-loader > span { animation-duration: 1500ms; }
+}
+
+/* ── number input (number-input.tsx) ──────────────────────────────────────── */
+/* One bordered box: [−] value [+]. Steppers are ghost squares on the edges; the value is centred between them. The box
+ * shows focus and the invalid state; the inner field has no border or ring of its own. */
+.ui-number { display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; }
+.ui-number-group {
+  position: relative; display: flex; align-items: stretch; width: 100%;
+  height: var(--ctl-h, var(--ui-h)); border: 1px solid var(--dx-ctl, var(--ui-ctl)); background: var(--dx-page, var(--ui-page));
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.ui-number[data-size='sm'] .ui-number-group { height: var(--ui-h-sm); }
+.ui-number-group:focus-within { border-color: var(--ui-accent); box-shadow: 0 0 0 3px var(--ui-ring); }
+.ui-number[data-invalid] .ui-number-group { border-color: var(--ui-danger); }
+.ui-number[data-invalid] .ui-number-group:focus-within { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-danger) 18%, transparent); }
+.ui-number-group[data-disabled] { opacity: .5; pointer-events: none; }
+.ui-number-input,
+.ui-number-input:focus {
+  flex: 1; min-width: 0; height: 100%; padding: 0 4px; border: 0; outline: none; box-shadow: none; background: transparent;
+  color: var(--dx-text, var(--ui-head)); font: inherit; font-size: 14px; text-align: center; font-variant-numeric: tabular-nums;
+}
+.ui-number-input::placeholder { color: var(--dx-muted, var(--ui-muted)); }
+.ui-number-step {
+  position: relative; flex: none; width: 32px; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: transparent; color: var(--dx-muted, var(--ui-muted)); cursor: pointer;
+  transition: color 150ms ease, background-color 150ms ease;
+}
+.ui-number-step svg { display: block; }
+@media (hover: hover) and (pointer: fine) {
+  .ui-number-step:not(:disabled):hover { color: var(--dx-text, var(--ui-head)); background: var(--dx-hover, var(--ui-raised)); }
+}
+/* A key step (↑ ↓ + −) shows the same press on the matching button, so the keyboard change is visible. */
+.ui-number-step[data-active]:not(:disabled) { color: var(--dx-text, var(--ui-head)); background: var(--dx-hover, var(--ui-raised)); }
+.ui-number-step:disabled { opacity: .35; cursor: default; }
+@media (pointer: coarse) { .ui-number-step::after { content: ''; position: absolute; inset: 50% auto auto 50%; width: 44px; height: 44px; transform: translate(-50%, -50%); } }
+.ui-number-scrub { display: inline-flex; cursor: ew-resize; user-select: none; }
+.ui-number-scrub .ui-label { cursor: ew-resize; }
+.ui-number-prefix { flex: none; align-self: center; padding-left: 6px; color: var(--dx-muted, var(--ui-muted)); font-size: 14px; }
+.ui-number-group[data-prefix] .ui-number-input { text-align: left; padding-left: 2px; }
+
+/* ── code tabs (code-tabs.tsx): the landing's install-snippet frame, for the dashboard ─────────────────────────────
+ * One hairline box. Header: language tabs (mono, uppercase, wide tracking; the selected one is brighter and
+ * underlined, never bolder) and Copy on the right. Body: Shiki tokens coloured by the --ui-code-* vars below. */
+.ui-codetabs {
+  --ui-code-fg: var(--ui-body);
+  --ui-code-kw: var(--ui-head);
+  --ui-code-str: var(--ui-accent);
+  --ui-code-dim: var(--ui-muted);
+  --ui-code-arg: color-mix(in oklab, var(--ui-body) 78%, var(--ui-muted));
+  border: 1px solid var(--ui-hair);
+  background: color-mix(in oklab, var(--ui-page) 70%, black);
+  min-width: 0;
+}
+:is(html.pt-boot-light, .pt-light) .ui-codetabs { background: var(--ui-raised); }
+.ui-codetabs-head { display: flex; align-items: stretch; border-bottom: 1px solid var(--ui-hair); min-width: 0; }
+.ui-codetabs-list { display: flex; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.ui-codetabs-list::-webkit-scrollbar { display: none; }
+.ui-codetabs-tab {
+  display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0;
+  height: 40px; padding: 0 16px; margin-bottom: -1px;
+  font-family: var(--ui-mono); font-size: 11px; letter-spacing: .14em; text-transform: uppercase;
+  color: var(--ui-muted); border-bottom: 1px solid transparent; background: none; cursor: pointer;
+  transition: color .15s ease, border-color .15s ease;
+}
+.ui-codetabs-tab svg { flex-shrink: 0; opacity: .85; }
+@media (hover: hover) and (pointer: fine) { .ui-codetabs-tab:not([data-static]):hover { color: var(--ui-body); } }
+.ui-codetabs-tab[aria-selected='true'] { color: var(--ui-head); border-bottom-color: var(--ui-head); }
+.ui-codetabs-tab[data-static] { cursor: default; color: var(--ui-muted); }
+.ui-codetabs-copy {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  height: 40px; padding: 0 14px;
+  font-family: var(--ui-mono); font-size: 10px; letter-spacing: .14em; text-transform: uppercase;
+  color: var(--ui-muted); background: none; cursor: pointer; transition: color .15s ease;
+}
+@media (hover: hover) and (pointer: fine) { .ui-codetabs-copy:hover { color: var(--ui-head); } }
+.ui-codetabs-copy[data-copied] { color: var(--ui-ok); }
+.ui-codetabs-code {
+  margin: 0; padding: 18px 20px; overflow-x: auto; white-space: pre;
+  font-family: var(--ui-mono); font-size: 13px; line-height: 1.75; color: var(--ui-code-fg);
+  overscroll-behavior-x: contain;
+}
+.ui-codetabs-code code { white-space: pre; font: inherit; }
+.ui-codetabs-code:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ui-accent), inset 0 0 0 4px var(--ui-ring); }
+
+/* ── time range picker (components/time-range-picker.tsx) ─────────────────── */
+.pt-range-trigger { gap: 8px; white-space: nowrap; }
+.pt-range-trigger .pt-range-caret { color: var(--ui-muted); margin-left: 2px; transition: rotate 150ms var(--ui-ease, ease); }
+.pt-range-trigger[data-popup-open] .pt-range-caret { rotate: 180deg; }
+.pt-range-menu { min-width: 200px; }
+.pt-range-cal { margin: 0 auto; }
+@media (prefers-reduced-motion: reduce) { .pt-range-trigger .pt-range-caret { transition: none; } }
+/* The dashboard paints every <thead>; the calendar's weekday row is a plain label row. */
+.pt-range-cal thead, .pt-range-cal thead tr, .pt-range-cal thead th { background: transparent !important; border: 0 !important; }
+.pt-range-cal thead th { color: var(--ui-muted); font-weight: 500; text-transform: none; letter-spacing: 0; }
+/* Days after today are dimmed, not struck through. */
+.pt-range-cal [data-disabled] button { text-decoration: none; opacity: .35; }
+/* The two months fill the panel edge to edge, lined up with the title and the buttons: the dialog is 600px, its
+   panel 552px inside its padding, so each of the 14 day columns is (552 - 8px between the months) / 14. */
+@media (min-width: 640px) { .pt-range-cal { --cell-size: 38.72px !important; } }
+/* Selected days use the accent: the two ends filled, the days between tinted. */
+.pt-range-cal [data-selected] button { background: var(--ui-accent) !important; color: var(--ui-on-accent) !important; }
+.pt-range-cal .range-middle[data-selected] button { background: color-mix(in srgb, var(--ui-accent) 14%, transparent) !important; color: var(--ui-head) !important; }
+.pt-range-cal .range-middle[data-selected] { background: transparent; }

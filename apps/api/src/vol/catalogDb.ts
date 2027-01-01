@@ -10,7 +10,8 @@
 //
 // Here at most CATALOG_DB_MAX calls run at once and the rest wait for a
 // connection. A call that waits past its time answers without the catalog, which
-// costs dedup on that batch and never data (chunks.ts withinBudget).
+// costs dedup on that batch and never data (chunks.ts withinBudget). A claim
+// waits at most CATALOG_WAIT_MS for one: it is on the commit's path.
 //
 // PT_DB_CATALOG_MAX=0 shares the request pool again.
 import * as dbClient from '../db/client';

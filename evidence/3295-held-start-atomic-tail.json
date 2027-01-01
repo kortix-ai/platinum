@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "held-start-atomic-tail",
+  "pr": 3295,
+  "commit": "af9988d991b7375312947ebec2b812c27f417427",
+  "claim": "All-held resident mounted START and its pre-enqueue dependency depth fall from four database round trips to three, preserving fenced admission, mounts and atomic rollback.",
+  "metrics": [
+    {
+      "name": "start_mounts_db_rt",
+      "unit": "round trips",
+      "before": 4,
+      "after": 3,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "Full-default rt: base 1539d03a15552546f6babf152929c4aac4769368 run20261112T160133-1539d03a1555-1301; candidate af9988d991b7375312947ebec2b812c27f417427 run20261112T172037-af9988d991b7-9191. Mounted pre-enqueue4->3; every other default scenario and pre-enqueue identical."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/hostCommandPolicy.atomic-held-tail.int.test.ts::atomic held tail: real START route bypasses separate reservation and late mount reads",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///platinum_c_test bun test src/hostCommandPolicy.atomic-held-tail.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restored four implementation files to main1539d03a with regression retained: exit1, Expected number of calls0 Received1 for reserveResidentStart. Restoring candidate passes21 tests89 assertions, prepared ON and OFF."
+    },
+    {
+      "id": "verify/giga/checks_held_start.py::volume.deep.speculative_held_start_cycles",
+      "kind": "giga",
+      "command": "bench giga-request volume.deep.speculative_held_start_cycles af9988d991b7375312947ebec2b812c27f417427; bench giga-status volume.deep.speculative_held_start_cycles af9988d991b7",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS35.8s; giga run20261112T173420-04a40c on Development main. Verifies committed public contract, not candidate deployed effect."
+    },
+    {
+      "id": "API START regression, ownership and typecheck",
+      "kind": "integration",
+      "command": "bunx tsc --noEmit; pinned Bun1.4.2 per-file tests: atomic-held-tail, held-start, mounted-start, sandboxStartClaim, sandboxes.start-{atomic,capacity-relocate,lifecycle,opening,restore-signal}, vol/startMountPins, hostCommandPolicy.{prepare,start-prepare}, db/ownership.lint",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "af9988d991b7375312947ebec2b812c27f417427",
+      "result": "pass",
+      "detail": "Mounted START4->3 with every other full-default count unchanged. Host/guest trees unchanged. RT exit0; same five known archive/timeout source-guard failures as base; shipping gate must judge them, not treated as green guards.",
+      "source": "bench result20261112T172037-af9988d991b7-9191; bench result20261112T160133-1539d03a1555-1301"
+    },
+    {
+      "kind": "giga",
+      "commit": "af9988d991b7375312947ebec2b812c27f417427",
+      "result": "pass",
+      "detail": "PASS volume.deep.speculative_held_start_cycles35.8s on Development main; two optional mounted stop/start cycles preserve row identities and dirty bytes. Not candidate-deployment evidence.",
+      "source": "giga run20261112T173420-04a40c; bench giga-status volume.deep.speculative_held_start_cycles af9988d991b7"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed effect and release lane",
+      "why": "Development check runs main, not candidate. Cloud-ships owns release correctness and merge. No production access."
+    }
+  ],
+  "rollback": "Revert af9988d991b7375312947ebec2b812c27f417427. No migration or configuration changes."
+}

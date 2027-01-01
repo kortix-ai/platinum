@@ -17,7 +17,7 @@
 import { K, cfgJson, cfgNumber } from '../config';
 import { limitRefusal } from './limits';
 
-export type TransferStats = {
+type TransferStats = {
   inflight_bytes: number; inflight_requests: number;
   bytes_in: number; bytes_out: number; requests: number; refused: number;
 };
@@ -49,20 +49,20 @@ function evictIdle(): void {
 }
 
 /** The volume cap in bytes; 0 = none. */
-export function volumeInflightCap(): number {
+function volumeInflightCap(): number {
   const n = cfgNumber(K.VOL_TRANSFER_VOLUME_INFLIGHT);
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 /** The org cap in bytes; 0 = none. */
-export function orgInflightCap(orgId: string): number {
+function orgInflightCap(orgId: string): number {
   let map: Record<string, number> | null = null;
   try { map = cfgJson<Record<string, number>>(K.VOL_TRANSFER_ORG_INFLIGHT); } catch { map = null; }
   const n = Number(map?.[orgId] ?? map?.['*'] ?? 0);
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-export type TransferTicket = { release(bytesIn?: number): void };
+type TransferTicket = { release(bytesIn?: number): void };
 
 /**
  * Admit `bytes` of request body for one volume of `orgId`, or throw the

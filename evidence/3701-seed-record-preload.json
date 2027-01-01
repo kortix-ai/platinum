@@ -1,0 +1,86 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "seed-record-preload",
+  "pr": 3701,
+  "commit": "b43a7e4ddc37d94d209c7f5b46c49e2689aaa700",
+  "claim": "Joining immutable seed record loading with manifest fetch reduced whole remote restore 9.1% across six interleaved pairs with zero failures.",
+  "metrics": [
+    {
+      "name": "restore_ms",
+      "unit": "ms",
+      "before": 224.1,
+      "after": 205.8,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "climb root23 x2 paired:229.2/208.9,215.9/212.8,227.2/206.8,219.5/199.4,241.6/204.8,227.4/197.5; 24 remote trials per run; 9.1% gain beyond6.2% noise. Gate judges full population."
+    },
+    {
+      "name": "create_ms",
+      "unit": "ms",
+      "before": 419,
+      "after": 416,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "bench",
+      "source": "Official holds215828-8a2a888d vs220509-b43a7e4d; failures0."
+    },
+    {
+      "name": "resume_cold_load_ms",
+      "unit": "ms",
+      "before": 177,
+      "after": 179,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "Same official hold runs; failures0. Single hold pair, not an independent gain."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/cas/seed_preload_order_linux_test.go::TestSeedRecordReadStartsBeforeManifestReturns",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./internal/cas -run ^TestSeedRecordReadStartsBeforeManifestReturns$ -count=1 -timeout 30s",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Real FIFO witness fails target GET returned without any concurrent seed record reader when only production dispatch is restored to serial loading; restoring exact candidate passes."
+    },
+    {
+      "id": "verify/giga/checks_memory_cache_source.py::integrity.memory_cache_source_generations",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status integrity.memory_cache_source_generations a44c24d9d485",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "host vet tests and CAS race",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test $(go list ./... | grep -v '/internal/vold$') && go test -race ./internal/cas -run 'TestSeed|TestCompactSeed|TestMaterializeManifest' -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b43a7e4ddc37d94d209c7f5b46c49e2689aaa700",
+      "result": "pass",
+      "detail": "x2 KEPT whole-restore9.1% beyond6.2% paired noise, failures0 and local resume hold passed; required solo/cold-load holds verified with no failures. Full-population ship gate remains authoritative.",
+      "source": "climb root23 x2; bench diff212423-base vs211000-candidate rootfs68 to50ms, fetch103 to78ms, resume124 to122ms; hold215828/220509."
+    },
+    {
+      "kind": "giga",
+      "commit": "a44c24d9d485",
+      "result": "pass",
+      "detail": "PASS integrity.memory_cache_source_generations33.6s, run20261122T220118-3e9338 on Development. Dev runs main: this proves the test, not candidate deployment effect.",
+      "source": "bench giga-status integrity.memory_cache_source_generations a44c24d9d485"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate deployment effect and production latency",
+      "why": "Twin verifies candidate; Dev Giga proves committed lifecycle oracle on main. Release lane owns candidate deployment validation."
+    }
+  ],
+  "rollback": "Revert seed record preload changes to restore serial record loading after manifest validation. No persistent format, schema or guest change."
+}

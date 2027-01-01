@@ -14,7 +14,6 @@ process.env.PT_S3_ACCESS_KEY ??= 'test';
 process.env.PT_S3_SECRET_KEY ??= 'test';
 
 const pg = intPg();
-const DAY = 86_400_000;
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 let orgId = '';
 let badVol = '';

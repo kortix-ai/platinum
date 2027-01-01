@@ -100,7 +100,7 @@ describe('the allowlist is still a deny-by-default list', () => {
     // vol_cp.go joins "/internal/hosts/%s/vol/" with a format per call, so the
     // literal scan above never sees these paths.
     const base = '/internal/hosts/host_abc/vol';
-    const posts = ['intents', 'intents/vi_1/release', 'commits', 'mounts/vm_1/report', 'merges/complete', 'merges/cmd_1/extend',
+    const posts = ['intents', 'intents/vi_1/release', 'commits', 'mounts/vm_1/report', 'mounts/vm_1/ext4-features', 'merges/complete', 'merges/cmd_1/extend',
       'commits/vc_1/meta-flushed', 'blocks/flushed'];
     for (const p of posts) {
       expect(hostConfinementDenial(HOST_AUTH, 'POST', `${base}/${p}`), p).toBeNull();

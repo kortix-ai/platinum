@@ -252,3 +252,35 @@ describe('stop memory parsing (unit)', () => {
     expect(memorySavedFromRow({ metadata: {}, startedAt: null })).toBeNull();
   });
 });
+
+// POST /stop {"memory":"discard"} (or ?memory=discard) asks the host for a stop
+// without a memory image; an unknown value is refused before anything stops.
+describe('the stop route: memory option', () => {
+  const stopPayload = async (id: string) =>
+    ((await pg!`SELECT payload FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`) as any[]).map((r) => r.payload);
+
+  dbTest('an unknown value answers 400 invalid_memory and the box keeps running, with no stop queued', async () => {
+    const id = await runningBox();
+    const res = await userApp.request(`/v1/sandboxes/${id}/stop`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memory: 'bogus' }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).code).toBe('invalid_memory');
+    expect(((await pg!`SELECT state FROM sandboxes WHERE id = ${id}`)[0] as any).state).toBe('running');
+    expect(await stopPayload(id)).toHaveLength(0);
+  });
+
+  dbTest('"discard" in the body or the query reaches the host command; a plain stop does not carry it', async () => {
+    const body = await runningBox();
+    const query = await runningBox();
+    const plain = await runningBox();
+    expect((await userApp.request(`/v1/sandboxes/${body}/stop`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memory: 'discard' }),
+    })).status).toBeLessThan(300);
+    expect((await userApp.request(`/v1/sandboxes/${query}/stop?memory=discard`, { method: 'POST' })).status).toBeLessThan(300);
+    expect((await userApp.request(`/v1/sandboxes/${plain}/stop`, { method: 'POST' })).status).toBeLessThan(300);
+    expect(await stopPayload(body)).toEqual([expect.objectContaining({ discardMemory: true })]);
+    expect(await stopPayload(query)).toEqual([expect.objectContaining({ discardMemory: true })]);
+    expect((await stopPayload(plain))[0]).not.toHaveProperty('discardMemory');
+  });
+});

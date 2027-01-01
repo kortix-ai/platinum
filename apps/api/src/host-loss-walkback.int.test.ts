@@ -77,6 +77,16 @@ dbTest('a host-loss row whose disk the returning host lists goes back to stopped
   expect(await row(id)).toEqual({ state: 'stopped', error_message: null });
 });
 
+dbTest('a stale-backup host-loss row whose disk the returning host lists goes back to stopped', async () => {
+  // prod us-east 2026-11-19: §1.5's other keep-the-disk branch. Five boxes with
+  // hourly backups sat failed-start 3 h on a healthy host because only the
+  // no-backup mark was walked back. Their kept rootfs was newer than S3.
+  const id = await failedStart(HOST, 'backup too stale to restore (last completed 143 min ago, interval=60 min)'
+    + ' — disk left INTACT on that host, backup still in S3');
+  await heartbeat(HOST, [id]);
+  expect(await row(id)).toEqual({ state: 'stopped', error_message: null });
+});
+
 dbTest('a host-loss row whose disk the host does not list stays failed-start', async () => {
   const id = await failedStart(HOST, LOST);
   const other = await failedStart(HOST, LOST);

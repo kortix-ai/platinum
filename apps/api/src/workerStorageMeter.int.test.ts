@@ -14,7 +14,8 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeCreditAccount, cleanupOrg } from './test/factories';
 import { K, loadConfig, setConfig, __resetPolicyForTest } from './config';
-import { measureWorkerStorage, measuresOwnBucket, type ListClient } from './workerStorageMeter';
+import { measureWorkerStorage, measuresOwnBucket, uploadFolder, type ListClient } from './workerStorageMeter';
+import { WORKER_UPLOAD_ABORT_MS, type UploadsClient, type WorkerUpload } from './workerUploads';
 
 const ACTOR = 'workerStorageMeter.int';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -110,6 +111,73 @@ dbTest('a failed listing keeps the last measurement: nothing is marked gone on a
   expect((await open(org)).map((i) => Number(i.b))).toEqual([4096]);
   expect((await usage(org))[0].gone_at).toBeNull();
 }, 60_000);
+
+/** Unfinished uploads held in memory, listed by prefix the way S3 (not MinIO) lists them. */
+function uploadStore(uploads: Array<WorkerUpload & { bytes: number }>, opts: { failList?: boolean } = {}): UploadsClient & { live: typeof uploads } {
+  const live = [...uploads];
+  return {
+    live,
+    async list(prefix) {
+      if (opts.failList) throw new Error('ListMultipartUploads HTTP 503');
+      return { uploads: live.filter((u) => u.key.startsWith(prefix)).map(({ key, uploadId, initiated }) => ({ key, uploadId, initiated })) };
+    },
+    async partBytes(key, uploadId) { return live.find((u) => u.key === key && u.uploadId === uploadId)?.bytes ?? 0; },
+    async abort(key, uploadId) { const i = live.findIndex((u) => u.key === key && u.uploadId === uploadId); if (i >= 0) live.splice(i, 1); },
+  };
+}
+
+// 2026-11-16 abuse audit: an unfinished multipart upload's parts are stored
+// and billed to Platinum, but an object LIST does not show them, so a Worker
+// could keep up to 10,000 x 5 GiB per upload unmeasured, for good.
+dbTest('unfinished uploads are measured into their Worker folder, and one older than seven days is aborted', async () => {
+  const org = await makeOrg(pg!); ORGS.push(org);
+  await makeCreditAccount(pg!, org, 1_000_000);
+  const now = new Date();
+  const s3 = bucket({ [`orgs/${org}/workers/shop/deploy/current.json`]: 100 });
+  const up = uploadStore([
+    { key: `orgs/${org}/workers/shop/r2/big.bin`, uploadId: 'u-new', initiated: now.getTime() - 3_600_000, bytes: 5_000_000 },
+    { key: `orgs/${org}/workers/shop/r2/old.bin`, uploadId: 'u-old', initiated: now.getTime() - WORKER_UPLOAD_ABORT_MS - 60_000, bytes: 9_000_000 },
+    // A folder that holds nothing but an upload, in an org with no object at all under orgs/<org>/.
+    { key: `orgs/${org}/workers/parts-only/x`, uploadId: 'u-only', initiated: now.getTime(), bytes: 42 },
+    { key: `orgs/${org}/volumes/v/chunk`, uploadId: 'u-vol', initiated: 0, bytes: 1 },          // not a Worker folder: untouched
+  ]);
+  const r = await measureWorkerStorage({ client: s3, uploads: up, now });
+  expect(r.uploads).toEqual({ seen: 3, aborted: 1, failed: 0, bytes: 5_000_042 });
+  expect(up.live.map((u) => u.uploadId).sort()).toEqual(['u-new', 'u-only', 'u-vol']);
+  expect((await usage(org)).map((u) => [u.worker, Number(u.b), u.objects])).toEqual([['parts-only', 42, 0], ['shop', 5_000_100, 1]]);
+  expect((await open(org)).map((i) => [i.resource_id, Number(i.b)])).toEqual([[`${org}/parts-only`, 42], [`${org}/shop`, 5_000_100]]);
+  expect(r.bytes).toBeGreaterThanOrEqual(5_000_142);
+}, 60_000);
+
+dbTest('an org whose only Worker storage is unfinished uploads is measured, and stops billing once they go', async () => {
+  const org = await makeOrg(pg!); ORGS.push(org);
+  await makeCreditAccount(pg!, org, 1_000_000);
+  const up = uploadStore([{ key: `orgs/${org}/workers/w/x`, uploadId: 'u1', initiated: Date.now(), bytes: 1_000 }]);
+  await measureWorkerStorage({ client: bucket({}), uploads: up });
+  expect((await open(org)).map((i) => [i.resource_id, Number(i.b)])).toEqual([[`${org}/w`, 1_000]]);
+  up.live.length = 0;
+  await measureWorkerStorage({ client: bucket({}), uploads: up });
+  expect(await open(org)).toEqual([]);
+  expect((await usage(org))[0].gone_at).not.toBeNull();
+}, 60_000);
+
+dbTest('an upload listing that fails leaves the pass to objects alone, as before uploads were counted', async () => {
+  const org = await makeOrg(pg!); ORGS.push(org);
+  await makeCreditAccount(pg!, org, 1_000_000);
+  const r = await measureWorkerStorage({ client: bucket({ [`orgs/${org}/workers/api/a`]: 10 }), uploads: uploadStore([], { failList: true }) });
+  expect(r.uploads.listFailed).toBe(true);
+  expect(r.failedOrgs).toEqual([]);
+  expect((await usage(org)).map((u) => [u.worker, Number(u.b)])).toEqual([['api', 10]]);
+}, 60_000);
+
+dbTest('an upload key names its folder only under orgs/<org>/workers/<worker>/', () => {
+  expect(uploadFolder('orgs/org_1/workers/shop/r2/a')).toBe('org_1/shop');
+  expect(uploadFolder('orgs/org_1/workers/shop')).toBeNull();                 // no folder below it
+  expect(uploadFolder('orgs/org_1/workers/Shop/a')).toBeNull();               // not a Worker name
+  expect(uploadFolder('orgs/org_1/volumes/shop/a')).toBeNull();
+  expect(uploadFolder('xorgs/org_1/workers/shop/a')).toBeNull();
+  expect(uploadFolder('orgs/../workers/shop/a')).toBeNull();
+});
 
 dbTest('outside the home region the meter runs only on a bucket of its own', () => {
   expect(measuresOwnBucket({}, true)).toBe(true);

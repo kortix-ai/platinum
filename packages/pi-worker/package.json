@@ -1,0 +1,26 @@
+{
+  "name": "@platinum-dev/pi-worker",
+  "private": true,
+  "version": "0.1.0",
+  "description": "The Platinum Agents worker: one stock PI session per small VM, configured entirely by its agent version, with its transcript on a state volume.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/main.ts",
+  "scripts": {
+    "start": "bun src/main.ts",
+    "build": "bun build src/main.ts --outfile=dist/worker.js --target=bun --format=esm --external '@earendil-works/*' --external typebox",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "embed": "bun scripts/embed.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.4.0",
+    "@earendil-works/pi-ai": "1.4.0",
+    "@earendil-works/pi-coding-agent": "1.4.0",
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "5.9.3"
+  }
+}

@@ -59,10 +59,10 @@ export const POLL_MS = Math.min(10_000, Math.max(200, parseInt(process.env.PT_AU
 /** How far behind the newest seen row each poll re-reads, for revokes that
  *  committed after a later one. A revoke transaction's insert is its last
  *  statement, so the real skew is one round trip; a minute is ample. */
-export const OVERLAP_MS = 60_000;
+const OVERLAP_MS = 60_000;
 /** Rows per poll. Prod revokes a handful of credentials a day; reaching this
  *  inside one overlap window flushes the cache rather than paging. */
-export const BATCH_LIMIT = 5_000;
+const BATCH_LIMIT = 5_000;
 /** Older rows are worthless (every entry they could describe has expired by
  *  TTL) and are pruned by the global leader. */
 const RETENTION = sql`interval '1 hour'`;
@@ -85,9 +85,13 @@ const ALERT_AFTER_MS = 30_000;
  */
 export async function recordAuthInvalidations(tx: any, keys: Iterable<string>): Promise<void> {
   const unique = [...new Set(keys)].filter((k) => k.length > 0);
-  if (unique.length === 0) return;
-  await tx.insert(authInvalidations).values(unique.map((cacheKey) => ({ cacheKey })));
+  // In slices, so a revoke of tens of thousands of keys never passes the
+  // driver's limit on parameters per statement (postgres.js: 65534).
+  for (let i = 0; i < unique.length; i += INVALIDATION_INSERT_BATCH) {
+    await tx.insert(authInvalidations).values(unique.slice(i, i + INVALIDATION_INSERT_BATCH).map((cacheKey) => ({ cacheKey })));
+  }
 }
+const INVALIDATION_INSERT_BATCH = 1000;
 
 export type InvalidationRow = { id: string | number | bigint; cache_key: string; created_at: Date | string };
 

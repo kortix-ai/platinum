@@ -93,7 +93,8 @@ test('allocationHeadroom accepts a per-host CPU ratio', () => {
 test('no call site multiplies CPU by the bare global ratio', () => {
   const files = ['scheduler.ts', 'status.ts', 'publicCapacity.ts', 'workerFleetHost.ts',
     'templatePrewarm.ts', 'api/admin.ts', 'server.ts', 'orgPool.ts', 'capacitySampler.ts',
-    'seedBaker.ts', 'adminCapacity.ts', 'capacityPlan.ts'];
+    'seedBaker.ts', 'adminCapacity.ts', 'capacityPlan.ts',
+    'browsers/capacity.ts', 'browsers/poolCapacity.ts', 'browsers/service.ts'];
   for (const f of files) {
     const src = readFileSync(join(import.meta.dir, f), 'utf8').replace(/^\s*\/\/.*$/gm, '');
     expect(src, f).not.toContain('${cpuAllocRatio()}');

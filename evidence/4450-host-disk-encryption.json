@@ -1,0 +1,167 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "host-disk-encryption",
+ "pr": 4450,
+ "commit": "4dab97ec282dde072aa001d410a5f37fbddb2807",
+ "claim": "Hosts installed with PT_DATA_CRYPT=1 keep data, swap, /tmp and journal under LUKS2 with a TPM2-sealed key; RAM-disk cost: cold 4 KiB boot reads +3.3 us, buffered writes -10%.",
+ "metrics": [
+  {
+   "name": "cold random 4 KiB boot reads, 4096 of them on XFS reflink (plain before, LUKS2 no_read_workqueue after)",
+   "unit": "ms",
+   "before": 24.9,
+   "after": 38.5,
+   "n": 10,
+   "where": "local",
+   "source": "sudo REPS=3 RUNTIME=10 RREPS=10 bash infra/scripts/data-crypt-bench.sh /tmp/crypt-bench (RAM disk brd 4 GiB; AMD EPYC 8434P microVM, kernel 6.8.0-88-generic, cryptsetup 2.8.4, fio 3.41; 2026-12-11T14:05Z) -> restore.jsonl rand_read_4096x4k_ms median"
+  },
+  {
+   "name": "cold read of a 1 GiB memory image, 1 MiB reads (plain before, LUKS2 no_read_workqueue after)",
+   "unit": "ms",
+   "before": 176.0,
+   "after": 540.0,
+   "n": 10,
+   "where": "local",
+   "source": "sudo REPS=3 RUNTIME=10 RREPS=10 bash infra/scripts/data-crypt-bench.sh /tmp/crypt-bench (RAM disk brd 4 GiB; AMD EPYC 8434P microVM, kernel 6.8.0-88-generic, cryptsetup 2.8.4, fio 3.41; 2026-12-11T14:05Z) -> restore.jsonl mem_read_1g_ms median"
+  },
+  {
+   "name": "reflink clone of a 1 GiB rootfs, restore_clone (plain before, LUKS2 no_read_workqueue after)",
+   "unit": "ms",
+   "before": 31.7,
+   "after": 29.6,
+   "n": 10,
+   "where": "local",
+   "source": "sudo REPS=3 RUNTIME=10 RREPS=10 bash infra/scripts/data-crypt-bench.sh /tmp/crypt-bench (RAM disk brd 4 GiB; AMD EPYC 8434P microVM, kernel 6.8.0-88-generic, cryptsetup 2.8.4, fio 3.41; 2026-12-11T14:05Z) -> restore.jsonl clone_ms median"
+  },
+  {
+   "name": "buffered write through XFS, 8 jobs, end_fsync (plain before, LUKS2 no_read_workqueue after)",
+   "unit": "MB/s",
+   "before": 7819,
+   "after": 7064,
+   "n": 3,
+   "where": "local",
+   "source": "sudo REPS=3 RUNTIME=10 RREPS=10 bash infra/scripts/data-crypt-bench.sh /tmp/crypt-bench (RAM disk brd 4 GiB; AMD EPYC 8434P microVM, kernel 6.8.0-88-generic, cryptsetup 2.8.4, fio 3.41; 2026-12-11T14:05Z) -> fio-*-bufwrite-r*.json median"
+  },
+  {
+   "name": "buffered write through XFS, 8 jobs: plain before, LUKS2 with both workqueues off (the dropped flag) after",
+   "unit": "MB/s",
+   "before": 7819,
+   "after": 2505,
+   "n": 3,
+   "where": "local",
+   "source": "sudo REPS=3 RUNTIME=10 RREPS=10 bash infra/scripts/data-crypt-bench.sh /tmp/crypt-bench (RAM disk brd 4 GiB; AMD EPYC 8434P microVM, kernel 6.8.0-88-generic, cryptsetup 2.8.4, fio 3.41; 2026-12-11T14:05Z) -> fio-*-bufwrite-r*.json median"
+  },
+  {
+   "name": "random 4 KiB read QD1 p50 completion latency (plain before, LUKS2 no_read_workqueue after)",
+   "unit": "us",
+   "before": 0.9,
+   "after": 1.0,
+   "n": 3,
+   "where": "local",
+   "source": "sudo REPS=3 RUNTIME=10 RREPS=10 bash infra/scripts/data-crypt-bench.sh /tmp/crypt-bench (RAM disk brd 4 GiB; AMD EPYC 8434P microVM, kernel 6.8.0-88-generic, cryptsetup 2.8.4, fio 3.41; 2026-12-11T14:05Z) -> fio-*-randread-qd1-r*.json clat p50 median"
+  },
+  {
+   "name": "random 4 KiB read QD1 p50 latency, kernel default kcryptd queues (plain before, LUKS2 default after)",
+   "unit": "us",
+   "before": 0.9,
+   "after": 22.7,
+   "n": 3,
+   "where": "local",
+   "source": "sudo REPS=3 RUNTIME=10 RREPS=10 bash infra/scripts/data-crypt-bench.sh /tmp/crypt-bench (RAM disk brd 4 GiB; AMD EPYC 8434P microVM, kernel 6.8.0-88-generic, cryptsetup 2.8.4, fio 3.41; 2026-12-11T14:05Z) -> fio-*-randread-qd1-r*.json clat p50 median"
+  },
+  {
+   "name": "random 4 KiB read QD32 x 4 jobs (plain before, LUKS2 no_read_workqueue after)",
+   "unit": "kIOPS",
+   "before": 855.7,
+   "after": 490.9,
+   "n": 3,
+   "where": "local",
+   "source": "sudo REPS=3 RUNTIME=10 RREPS=10 bash infra/scripts/data-crypt-bench.sh /tmp/crypt-bench (RAM disk brd 4 GiB; AMD EPYC 8434P microVM, kernel 6.8.0-88-generic, cryptsetup 2.8.4, fio 3.41; 2026-12-11T14:05Z) -> fio-*-randread-r*.json median"
+  },
+  {
+   "name": "aes-xts-plain64 512-bit cipher throughput on one core (cryptsetup benchmark, decrypt)",
+   "unit": "MiB/s",
+   "after": 2080.4,
+   "n": 3,
+   "where": "local",
+   "source": "cryptsetup benchmark -c aes-xts-plain64 -s 512 (3 runs: 2077.7, 2083.8, 2080.4 MiB/s decrypt; same machine)"
+  },
+  {
+   "name": "boot unlock: systemd-cryptsetup attach with the written crypttab line, TPM2 token only (software TPM)",
+   "unit": "ms",
+   "after": 105,
+   "n": 1,
+   "where": "local",
+   "source": "sudo bash infra/test/setup-data-crypt-loop.sh /tmp/crypt-e2e (loop devices, md RAID0, swtpm via tpm_vtpm_proxy)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/test/setup-data-crypt.test.sh",
+   "kind": "shell",
+   "command": "bash infra/test/setup-data-crypt.test.sh",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the merge base: 'FAIL: .../setup-data-crypt.sh is missing (no encryption at rest in the installer)', exit 1; with only the new script and no installer wiring: '61 passed, 20 failed' (setup-data-dir.sh has no data_crypt_dev, 01-bootstrap.sh would chown the bound /tmp, raid0 preflight/LVM/teardown missing, host-install carry missing)"
+  },
+  {
+   "id": "verify/giga/checks_host_disk_crypt.py::hosts.data_crypt_contract",
+   "kind": "giga",
+   "command": "giga.py list registers it (correctness, hosts, light); cd verify/giga && python3 -m unittest test_host_disk_crypt: 13 tests OK (judging, probe parses and only reads, registration, skip without host access, every host probed); its probe run on a machine without the switch printed MODE=plain RC=0. On the lane it probes every host at the pre-prod gate",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the merge base the giga unit tests error: ModuleNotFoundError: No module named 'checks_host_disk_crypt'"
+  },
+  {
+   "id": "infra/test/setup-data-crypt-loop.sh",
+   "kind": "e2e",
+   "command": "sudo bash infra/test/setup-data-crypt-loop.sh /tmp/crypt-e2e (root; real cryptsetup, systemd-cryptenroll, systemd-cryptsetup, systemd generators; loop devices, swtpm)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "infra/test/host-install-*.test.sh, setup-data-dir-fstab.test.sh, fstab-drop-stale.test.sh, grep-q-pipefail-guard.test.sh",
+   "kind": "shell",
+   "command": "for t in host-install-hardening-carry host-install-net-carry host-install-s3-carry host-install-second-restart host-install-vm-net-carry setup-data-dir-fstab fstab-drop-stale grep-q-pipefail-guard; do bash infra/test/$t.test.sh; done",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "4dab97ec282dde072aa001d410a5f37fbddb2807",
+   "result": "pass",
+   "detail": "The PR's Tests run on this commit: infra-sh ran every infra/test suite, 115 passed and 0 failed, setup-data-crypt.test.sh 80 passed; build-rootless and cpu-performance-pin OK; test-guards passed",
+   "source": "https://github.com/kortix-ai/platinum/actions/runs/48806212325/job/150057600699"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "hosts.data_crypt_contract against an encrypted host",
+   "why": "no lane host is installed with PT_DATA_CRYPT=1, so at the gate the check holds the lane hosts to the switch-off side (none of the pieces); the encrypted side is proven by setup-data-crypt-loop.sh with real cryptsetup/systemd and a software TPM"
+  },
+  {
+   "what": "pre-prod gate eval",
+   "why": "install-time change: no lane host is installed with the switch, so the gate would measure hosts this change does not touch"
+  },
+  {
+   "what": "NVMe throughput and latency, encrypted vs plain, and a real Cloud Hypervisor boot (waitGuestReady) and snapshot restore on an encrypted host",
+   "why": "no host hardware under the task's rules (Production/Staging off limits, Dev hosts read-only for agents, no doc allows agent benchmarks on Dev or bench hosts); the microVM has no /dev/kvm. Runbook step 4 runs data-crypt-bench.sh on the first drained Dev host"
+  },
+  {
+   "what": "a hardware TPM2 unseal time at boot",
+   "why": "only a software TPM (swtpm) was available; runbook step 7 reboots the first encrypted host and checks systemd-cryptsetup@ptdata"
+  },
+  {
+   "what": "TPM2 presence per provider (Scaleway Elastic Metal, OVH, Hivelocity, Redfox)",
+   "why": "no fleet host was inspected; the installer refuses a host without /dev/tpmrm0 and the design doc gives the read-only survey command"
+  }
+ ],
+ "rollback": "Revert the PR: installers lose PT_DATA_CRYPT and nothing else changes for hosts installed without it. A host built with the switch stays encrypted until it is re-provisioned without it (docs/internal/host-disk-encryption-runbook.md, Undo).",
+ "links": [
+  "docs/internal/host-disk-encryption.md",
+  "docs/internal/host-disk-encryption-runbook.md",
+  "infra/scripts/setup-data-crypt.sh",
+  "infra/scripts/data-crypt-bench.sh"
+ ]
+}

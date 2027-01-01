@@ -11,9 +11,9 @@
 // since its mounted commit reached its subtree, so it is sent no sync, and it
 // already shows that head.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumeCommits, volumeMounts } from '../db/schema';
+import { volumeCommits } from '../db/schema';
 import { VolConflict } from './commits';
 import { appliedKey, waitUntil } from './events';
 import { ATTACHED_MOUNT_STATES } from './volumeMountState';
@@ -24,8 +24,8 @@ const ATTACHED: readonly string[] = ATTACHED_MOUNT_STATES;
 /** The longest one wait request holds: under the server's idle timeout. Clients loop. */
 export const HANDOFF_MAX_WAIT_MS = 50_000;
 
-export type MountApplied = { mount_id: string; sandbox_id: string; mounted_commit_id: string | null; applied: boolean };
-export type WaitResult = { commit_id: string; head_commit_id: string | null; applied: boolean; mounts: MountApplied[] };
+type MountApplied = { mount_id: string; sandbox_id: string; mounted_commit_id: string | null; applied: boolean };
+type WaitResult = { commit_id: string; head_commit_id: string | null; applied: boolean; mounts: MountApplied[] };
 
 /**
  * The seq of the first head commit that contains `commitId`: its own when it
@@ -67,30 +67,46 @@ async function mountsApplied(volumeId: string, mountId: string | null, target: n
 }
 
 /**
- * Wait until `mountId` (or every attached mount of the volume) has applied
- * `commitId`, for up to `timeoutMs`. Applied false means the wait ran out.
+ * The backstop between reads while no notify arrives. It stays 250 ms because
+ * the notify does not cover every write that can end a wait: notifyVol is
+ * in-process only (events.ts; no LISTEN/NOTIFY, commandWake.ts), so a host
+ * report or merge that another CP process handles (the second process of a
+ * blue-green swap, a host routed to the old one) never wakes this one; and on
+ * this process a merge that puts the commit on head notifies headKey, not
+ * appliedKey (vol/commits.ts), as do a mount's base and sub_path heads. A
+ * longer backstop would be that much added latency on each of those.
  */
-export async function waitApplied(volumeId: string, commitId: string, mountId: string | null, timeoutMs: number): Promise<WaitResult> {
+const HANDOFF_BACKSTOP_MS = 250;
+
+/**
+ * Wait until `mountId` (or every attached mount of the volume) has applied
+ * `commitId`, for up to `timeoutMs`. Applied false means the wait ran out, or
+ * `signal` aborted (the client went away): then it stops reading at once.
+ */
+export async function waitApplied(volumeId: string, commitId: string, mountId: string | null, timeoutMs: number, signal?: AbortSignal): Promise<WaitResult> {
   const wait = Math.max(0, Math.min(HANDOFF_MAX_WAIT_MS, timeoutMs));
-  const check = async () => {
-    const t = await containingSeq(volumeId, commitId);
+  type Check = { t: { seq: number; id: string } | null; mounts: MountApplied[]; done: boolean };
+  // The first head that contains the commit cannot change once there is one:
+  // on_head is never cleared and head seqs only grow (a later head that holds
+  // it has a higher seq). So it is read until found, then never again.
+  const seen: { target: Check['t']; last: Check | null } = { target: null, last: null };
+  const check = async (): Promise<Check> => {
+    seen.target ??= await containingSeq(volumeId, commitId);
+    const t = seen.target;
     const mounts = await mountsApplied(volumeId, mountId, t?.seq ?? null);
-    return { t, mounts, done: t != null && mounts.every((m) => m.applied) };
+    return (seen.last = { t, mounts, done: t != null && mounts.every((m) => m.applied) });
   };
   // A mount reporting the head it shows wakes this at once (appliedKey);
-  // the backstop re-reads every 250 ms for anything that does not notify.
-  const got = await waitUntil(appliedKey(volumeId), wait, async () => {
+  // the backstop re-reads for anything that does not notify (above).
+  const got = await waitUntil<Check | 'abandoned'>(appliedKey(volumeId), wait, async () => {
+    if (signal?.aborted) return 'abandoned';
     const r = await check();
     return r.done ? r : null;
-  }, 250);
+  }, HANDOFF_BACKSTOP_MS);
+  if (got === 'abandoned') {
+    return { commit_id: commitId, head_commit_id: seen.last?.t?.id ?? null, applied: false, mounts: seen.last?.mounts ?? [] };
+  }
   const r = got ?? await check();
   return { commit_id: commitId, head_commit_id: r.t?.id ?? null, applied: r.done, mounts: r.mounts };
 }
 
-/** The live mount `mountId` of this volume, or a 404. */
-export async function liveMountOf(volumeId: string, mountId: string) {
-  const [m] = await db.select().from(volumeMounts)
-    .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt))).limit(1);
-  if (!m) throw new VolConflict(404, 'mount_not_found', `volume has no live mount ${mountId}`);
-  return m;
-}

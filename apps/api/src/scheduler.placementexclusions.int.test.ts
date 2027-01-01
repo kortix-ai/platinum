@@ -39,7 +39,7 @@ beforeAll(async () => {
 });
 
 describe('request-sized allocation exclusions', () => {
-  const req = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 };
+  const req = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0, gpuType: null };
   const reason = async (id: string, request: PlacementExclusionRequest = req) =>
     (await placementExclusions(null, undefined, request)).find((r) => r.host_id === id)?.reason ?? null;
   const capacityHost = async () => {
@@ -103,6 +103,19 @@ describe('request-sized allocation exclusions', () => {
     await pg!`UPDATE hosts SET ram_allocated_mb = 102400 WHERE id = ${id}`;
     expect(await reason(id)).toBeNull();
     expect(captured.ram_allocated_mb).toBe(307200);
+  });
+
+  dbTest('a host that cannot mount the volumes says so ahead of its RAM; one that can says RAM', async () => {
+    const vol = { minVolV: 1, volFingerprint: 'f'.repeat(64) };
+    const capable = await capacityHost();
+    const incapable = await capacityHost();
+    await pg!`UPDATE hosts SET ram_allocated_mb = 307200, vol_v = 1, vol_config_fingerprint = ${'f'.repeat(64)} WHERE id = ${capable}`;
+    await pg!`UPDATE hosts SET ram_allocated_mb = 307200, vol_v = 0 WHERE id = ${incapable}`;
+    expect(await reason(capable, { ...req, vol })).toBe('ram_allocation_limit');
+    expect(await reason(incapable, { ...req, vol })).toBe('volume_host_unsupported');
+    await pg!`UPDATE hosts SET vol_config_fingerprint = ${'e'.repeat(64)} WHERE id = ${capable}`;
+    expect(await reason(capable, { ...req, vol })).toBe('volume_host_unsupported');
+    expect(await reason(capable)).toBe('ram_allocation_limit');
   });
 
   dbTest('heartbeat diagnostics match the free and pinned placement windows', async () => {

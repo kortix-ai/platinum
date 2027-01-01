@@ -18,6 +18,7 @@ import { liveManifestKeysClocked, liveManifestKeysSince, liveSnapsSince, REVALID
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '';
 const ids: string[] = [];
+const FILLER = `sbx_delta_${process.pid}_`;
 
 async function snapshotted(stampSql: string): Promise<string> {
   const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
@@ -41,7 +42,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM sandboxes WHERE id = ANY(${ids}::text[])`;
+  await pg`DELETE FROM sandboxes WHERE id = ANY(${ids}::text[]) OR id LIKE ${`${FILLER}%`}`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await cleanupOrg(pg, ORG);
@@ -70,6 +71,16 @@ dbTest('a delta read has what was published since, within the slack, or unstampe
 });
 
 dbTest('the delta query can use sandboxes_snap_refs_uploaded_idx', async () => {
+  // Rows that a delta leaves out, as on prod. On a near-empty table every index
+  // of live rows ties at the same cost and the newest one wins, which says
+  // nothing about the index this query is meant to read.
+  await pg!.unsafe(`
+    INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at, runtime,
+                           snap_refs_bucket, snap_refs_rootfs_key, snap_refs_uploaded_at)
+    SELECT '${FILLER}' || g, '${ORG}', '${TPL}', '${HOST}', 'stopped', 1, 512, 2, now(), 'microvm',
+           'b', 'vms/filler/rootfs.manifest', now() - interval '30 days'
+      FROM generate_series(1, 3000) g`);
+  await pg!.unsafe('ANALYZE sandboxes');
   const [{ t }] = await pg!`SELECT now()::text AS t` as any[];
   const plan = await pg!.begin(async (tx: any) => {
     await tx`SET LOCAL enable_seqscan = off`;

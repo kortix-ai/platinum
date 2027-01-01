@@ -342,7 +342,7 @@ func (g *Gateway) foldJobs(ctx context.Context, jobs []MergeJob, subs []string, 
 				g.cfg.Logf("[volgw] merge: folding %d jobs from %s failed, merging them one by one: %v", len(chain), jobs[i].JobID, err)
 				return
 			}
-			in := jobInput{b: f.b1, bImg: f.b1Img, m: last.m, sideMap: last.sideMap, side: last.side, changes: cs, fold: f}
+			in := jobInput{b: f.b1, bImg: f.b1Img, m: last.m, sideMap: last.sideMap, side: last.side, guard: last.guard, changes: cs, fold: f}
 			in.sideReads = sideReads(in)
 			mu.Lock()
 			built[i] = in

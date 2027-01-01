@@ -1,0 +1,85 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "create-total-stack",
+  "pr": 3517,
+  "commit": "4f8404149990cd76933eb6d1d99bc25d6116d3b2",
+  "claim": "Stack bounded CREATE scope admission, direct reflink and readiness retries: scored host-ex-materialize429 to417ms; fixed replication complete, independent whole-total gate decides acceptance.",
+  "metrics": [
+    {
+      "name": "create host excluding materialize scored pair",
+      "unit": "ms",
+      "before": 429,
+      "after": 417,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "Official solo:24 base20261116T162512-877ea28f8023-21664 versus candidate20261116T164358-4f8404149990-7663; climb x7 KEPT. Fixed extra base165518-2955=431 and170907-8144=428; candidate165954-24698=415 and171823-8810=413. All runs retained by gate."
+    },
+    {
+      "name": "create client scored pair",
+      "unit": "ms",
+      "before": 529.6,
+      "after": 498.9,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "Same official162512/164358 scored pair. Client improvement is not substituted for independent host-total gate."
+    },
+    {
+      "name": "cold load resume hold",
+      "unit": "ms",
+      "before": 186,
+      "after": 171,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "Official resume_cold_load:6 base20261116T180109-877ea28f8023-9443 and candidate20261116T180723-4f8404149990-9153. Both6/6 verified, failures0; hold only."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/spawn_reflink_linux_test.go::TestSpawnCloneSuccessAndPrivateDestination",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./cmd/host-agent -run '^TestSpawnCloneSuccessAndPrivateDestination$' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Previously recorded mutation on this unchanged clone implementation: return false at cloneSpawnFile entry causes FAIL regular exclusive clone declined, restored candidate passes. /tmp/a-native-scope-clone-mutation.log. Fresh exact4f840414 focused native/spawn/readiness suite passes."
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.create_wait_running",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status lifecycle.create_wait_running b59788108719",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Verified existing Development witness PASS lifecycle.create_wait_running0.9s create_wait_api704ms/create_wait_to_get825ms; giga run20261115T130725-03e0bf. Same unchanged lifecycle check from earlier retained scope+clone stack. Dev runs main: proves TEST/contract, NOT candidate effect. Fresh4f840414 request pending."
+    },
+    {
+      "id": "host-agent-package-vet-and-tests",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test ./...",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Exact measured stack full-package vet/tests pass, cmd/host-agent369.013s and all remaining packages including vold pass; /tmp/a-create-total-stack-tests.log. Fresh focused native/spawn/readiness/backoff suite passes0.217s."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "4f8404149990cd76933eb6d1d99bc25d6116d3b2",
+      "result": "pass",
+      "detail": "Climb x7 kept whole CREATE host-ex-materialize429\u2192417ms, fails0. Fixed replication complete: all3 CREATE runs per side,3 candidate lifecycle holds against existing3 base lifecycle runs and1 cold-load hold per side. No tree edits/env overrides/automatic retries. No ship acceptance claimed until independent gate answers.",
+      "source": "solo base162512/165518/170907; candidate164358/165954/171823. Candidate lifecycle20261116T172843-4f8404149990-11026,173454-31976,174746-23245. Cold-load180109 base/180723 candidate. bench diff170907\u2192171823 inspected."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate deployed effect, release-lane acceptance and production hold-out",
+      "why": "No candidate deployment/release approval claimed. Dev witness tests main's contract only; fresh exact-commit witness pending. Production probe must validate the release carrying this change."
+    },
+    {
+      "what": "Large real-guest cold working sets",
+      "why": "Twin primed cold-load hold is not representative of all production working sets; no production cold-resume benefit claimed."
+    }
+  ],
+  "rollback": "Revert4f8404149,21229e3de,7cc377865 and21d58c13c together to restore ordinary readiness cadence, cp foreground clone and classic scoped launcher. No schema, guest, kernel or persistent format changes."
+}

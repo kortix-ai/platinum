@@ -214,3 +214,31 @@ dbTest('a full-day anchor still produces a real deadline when growth is real', a
   expect(d).toBeGreaterThan(0);
   expect(d).toBeLessThan(DISK_DAYS_WARN);
 });
+
+// ── 2026-11-29: the fleet's growth charged to its smallest host ──────────────
+//
+// A 1.7 TiB host at 65% beside 6.8 TiB hosts paged "~0.1 days": the smallest
+// host's headroom divided by the growth of the whole fleet. Each host now gets
+// its share of the growth by capacity.
+
+dbTest('the fleet slope is shared by capacity, not charged to the smallest host', async () => {
+  await fleet(4.0); // 6.78 TiB at 59%: 0.256 of its disk to the valve
+  const small = await makeHost(pg!, { state: 'ready' });
+  HOSTS.push(small);
+  await pg!`UPDATE hosts
+               SET metadata = jsonb_build_object('diskUsage', jsonb_build_object(
+                     'fsTotalBytes', ${Math.round(1.7 * TiB)}::bigint,
+                     'fsAvailBytes', ${Math.round(0.6 * TiB)}::bigint))
+             WHERE id = ${small}`;
+  try {
+    // 5.1 TiB used of 8.48; +1 TiB over 24 h. The small host has 0.6 - 0.255 =
+    // 0.345 TiB to its valve (0.203 of its disk) and takes 1.7/8.48 of the
+    // growth: 0.345 / 0.2 = ~1.72 days. Charged all of it, it read 0.345 days.
+    await anchor(4.1, 24);
+    const d = await days();
+    expect(d).toBeGreaterThan(1.6);
+    expect(d).toBeLessThan(1.85);
+  } finally {
+    await pg!`UPDATE hosts SET state = 'lost' WHERE id = ${small}`;
+  }
+});

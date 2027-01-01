@@ -14,6 +14,7 @@ import {
   opStats, phaseMedians, spawnKind,
 } from './metrics-data';
 import { CopyCmd, Dots, ErrorLine, Label, cx } from './ui';
+import { Button } from '@/components/ui/button';
 
 const RANGES: [number, string][] = [[1, '24h'], [7, '7d'], [30, '30d'], [90, '90d']];
 const RANGE_KEY = 'ptxp.metrics.range';
@@ -96,7 +97,7 @@ export function MetricsSection() {
           ))}
         </div>
       )}
-      <button className="btn-ghost ml-auto text-[11px]" onClick={load} disabled={busy}>{busy ? 'reading…' : 'refresh'}</button>
+      <Button variant="ghost" size="sm" className="ml-auto" onClick={load} disabled={busy}>{busy ? 'reading…' : 'refresh'}</Button>
     </div>
   );
 

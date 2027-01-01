@@ -167,7 +167,7 @@ export function PtxpLogo({ suffix }: { suffix?: string }) {
   return (
     <span className="inline-flex items-center gap-3">
       <span aria-hidden className="block h-3 w-3 shrink-0 bg-[var(--x-accent)]" />
-      <span style={{ fontFamily: "var(--font-jetbrains), var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace", fontSize: 12, letterSpacing: '0.22em', lineHeight: 1, whiteSpace: 'nowrap' }}>
+      <span style={{ fontFamily: "var(--font-obel), var(--font-mono), ui-monospace, Menlo, monospace", fontSize: 12, letterSpacing: '0.22em', lineHeight: 1, whiteSpace: 'nowrap' }}>
         PTXP{suffix && <span className="text-[var(--x-mut)]"> {suffix}</span>}
       </span>
     </span>

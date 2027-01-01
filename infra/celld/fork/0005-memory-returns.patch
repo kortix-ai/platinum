@@ -1,0 +1,281 @@
+From 7f24f783f0708532e3beac64aa45709da1949e98 Mon Sep 17 00:00:00 2001
+From: kubet <41026612+kubet@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:12:09 +0000
+Subject: [PATCH] celld: freed ArrayBuffer memory leaves the process, and the
+ guard keeps an absolute reserve
+
+On a 2 GiB Platinum cell (prod's size), pt.4 still lost its node. After the
+budget-refused attacks (typed arrays, fetch bodies, AES-GCM outputs), the
+next attack drove the guest into zram thrash. The node missed its lease and
+fenced itself (rc=3) four times in three minutes. Two things held memory the
+process had already freed:
+
+- glibc keeps freed blocks of 256 KiB and up inside its heap, because its
+  mmap threshold grows to the largest block freed. The budget had refused
+  the attack, and the gigabyte was still resident.
+- jemalloc keeps freed pages for dirty_decay_ms (10 s). Bytes celld hands to
+  JavaScript live in Rust Vecs, so a terminated request's fetch bodies sat
+  there.
+
+And 85%/15% of 2 GiB leaves less than the ~300 MiB that dockerd, the in-VM
+agent and the kernel hold whatever the cell's size.
+
+- ArrayBuffers of 256 KiB and up get pages of their own (mmap/munmap). V8
+  passes Free the length it gave Allocate, so the length picks the path.
+- The guard purges jemalloc (decay times to 0 and back, per arena) after its
+  GC and before it measures.
+- Defaults keep 384 MiB: the line is min(85%, memory - 384 MiB) and the
+  floor is max(15%, 384 MiB), each bounded by half.
+
+Build box: a 2 GiB cgroup, a resident 350 MiB hog standing in for the
+guest's other processes, and a 2 GiB cell's budget 983 / line 1582. All 8
+attacks were handled, 0 process deaths. 16 unit tests.
+---
+ README.md                           |  4 +-
+ crates/celld/array_buffer_budget.rs | 61 +++++++++++++++++++++++++++--
+ crates/celld/main/cli.rs            |  4 +-
+ crates/celld/memory_guard.rs        | 57 ++++++++++++++++++++++-----
+ 4 files changed, 109 insertions(+), 17 deletions(-)
+
+diff --git a/README.md b/README.md
+index f433ca8..4931f0e 100644
+--- a/README.md
++++ b/README.md
+@@ -382,9 +382,9 @@ missing its lease.
+ Resizable ArrayBuffers and WebAssembly memory do not go through that
+ allocator, so a memory guard backs it up. When the process holds more than
+ `CELLD_MEMORY_LIMIT_MB` (resident plus swapped; default 85% of the node's
+-memory, 0 disables the guard), or while it holds at least half that and the
++memory and at least 384 MiB below all of it, 0 disables the guard), or while it holds at least half that and the
+ machine has less than `CELLD_MEMORY_FLOOR_MB` available (default 15% of its
+-memory, 0 disables this line), running JavaScript is terminated with "Worker
++memory and at least 384 MiB, 0 disables this line), running JavaScript is terminated with "Worker
+ exceeded its memory limit" after a garbage collection fails to bring the
+ process back under the line. If memory stays over the line for 10 seconds
+ after a termination, because a Worker keeps it across requests, the node
+diff --git a/crates/celld/array_buffer_budget.rs b/crates/celld/array_buffer_budget.rs
+index c7d10c3..494b290 100644
+--- a/crates/celld/array_buffer_budget.rs
++++ b/crates/celld/array_buffer_budget.rs
+@@ -176,13 +176,43 @@ pub fn allocator() -> v8::UniqueRef<v8::Allocator> {
+     unsafe { v8::new_rust_allocator(budget() as *const Budget, &VTABLE) }
+ }
+ 
++/// ArrayBuffers this large get pages of their own (`mmap`/`munmap`) instead of
++/// `malloc`. glibc keeps freed blocks this size inside its heap, because its
++/// mmap threshold grows to the largest block freed. So after a refused 1 GiB
++/// of 1 MiB arrays, the process still held the gigabyte. Measured on a 2 GiB
++/// Dev cell: the next attack started from there, and the guest thrashed in zram
++/// past its lease before the memory guard could act. `munmap` returns the
++/// pages the moment V8 frees the buffer. V8 passes `Free` the length it gave
++/// `Allocate` (the `ArrayBuffer::Allocator` contract), so the length alone
++/// says which path a buffer took.
++pub const OWN_PAGES_BYTES: usize = 256 * 1024;
++
++fn own_pages(len: usize) -> *mut c_void {
++    // Anonymous private pages read as zero, so this serves both entry points.
++    let data = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            len,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            -1,
++            0,
++        )
++    };
++    if data == libc::MAP_FAILED {
++        std::ptr::null_mut()
++    } else {
++        data
++    }
++}
++
+ unsafe extern "C" fn allocate(budget: &Budget, len: usize) -> *mut c_void {
+     if !budget.reserve(len) {
+         return std::ptr::null_mut();
+     }
+     // Zeroed, as V8's default allocator hands out (`calloc`). One byte for an
+     // empty buffer, so the pointer is never null for a granted request.
+-    let data = unsafe { libc::calloc(len.max(1), 1) };
++    let data = if len >= OWN_PAGES_BYTES { own_pages(len) } else { unsafe { libc::calloc(len.max(1), 1) } };
+     if data.is_null() {
+         budget.release(len);
+     }
+@@ -193,7 +223,7 @@ unsafe extern "C" fn allocate_uninitialized(budget: &Budget, len: usize) -> *mut
+     if !budget.reserve(len) {
+         return std::ptr::null_mut();
+     }
+-    let data = unsafe { libc::malloc(len.max(1)) };
++    let data = if len >= OWN_PAGES_BYTES { own_pages(len) } else { unsafe { libc::malloc(len.max(1)) } };
+     if data.is_null() {
+         budget.release(len);
+     }
+@@ -201,7 +231,11 @@ unsafe extern "C" fn allocate_uninitialized(budget: &Budget, len: usize) -> *mut
+ }
+ 
+ unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
+-    unsafe { libc::free(data) };
++    if len >= OWN_PAGES_BYTES {
++        unsafe { libc::munmap(data, len) };
++    } else {
++        unsafe { libc::free(data) };
++    }
+     budget.release(len);
+ }
+ 
+@@ -329,6 +363,27 @@ mod tests {
+         assert_eq!(budget.used(), 64 * MIB);
+     }
+ 
++    #[test]
++    fn large_buffers_get_pages_of_their_own_zeroed_and_given_back() {
++        let budget = Budget::new(64 * MIB);
++        for len in [OWN_PAGES_BYTES - 1, OWN_PAGES_BYTES, 4 * MIB] {
++            for zeroed in [true, false] {
++                let data = unsafe {
++                    if zeroed { allocate(&budget, len) } else { allocate_uninitialized(&budget, len) }
++                } as *mut u8;
++                assert!(!data.is_null(), "len {len}");
++                let bytes = unsafe { std::slice::from_raw_parts_mut(data, len) };
++                if zeroed || len >= OWN_PAGES_BYTES {
++                    assert!(bytes.iter().all(|b| *b == 0), "len {len} reads as zero");
++                }
++                bytes.fill(7);
++                assert_eq!(budget.used(), len);
++                unsafe { free(&budget, data.cast(), len) };
++                assert_eq!(budget.used(), 0);
++            }
++        }
++    }
++
+     #[test]
+     fn the_default_is_half_the_memory_the_node_may_use() {
+         assert_eq!(default_limit(Some(2048 * MIB as u64)), 1024 * MIB);
+diff --git a/crates/celld/main/cli.rs b/crates/celld/main/cli.rs
+index e40cf80..9b7abf8 100644
+--- a/crates/celld/main/cli.rs
++++ b/crates/celld/main/cli.rs
+@@ -366,8 +366,8 @@ TUNING:
+   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
+   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
+   CELLD_ARRAY_BUFFER_LIMIT_MB     ArrayBuffer memory, whole process (default: half of memory)
+-  CELLD_MEMORY_LIMIT_MB           Process memory past which running JS is terminated (default: 85%; 0 disables)
+-  CELLD_MEMORY_FLOOR_MB           Machine memory available below which it is too (default: 15%; 0 disables)
++  CELLD_MEMORY_LIMIT_MB           Process memory past which running JS is terminated (default: 85%, 384 MiB below all; 0 disables)
++  CELLD_MEMORY_FLOOR_MB           Machine memory available below which it is too (default: 15%, at least 384 MiB; 0 disables)
+   CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
+   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
+   CELLD_TOKIO_THREADS             Tokio runtime worker threads
+diff --git a/crates/celld/memory_guard.rs b/crates/celld/memory_guard.rs
+index 3fd0904..c9e5c9d 100644
+--- a/crates/celld/memory_guard.rs
++++ b/crates/celld/memory_guard.rs
+@@ -270,6 +270,7 @@ fn judge(line: u64, floor: Option<u64>, held: Option<u64>, available: Option<u64
+ /// No `malloc_trim` here: tried, and in a guest at its memory limit with
+ /// zram it walked swapped heap on every interrupt and stalled the node.
+ pub fn still_over_after_collection() -> Option<Over> {
++    purge_allocator();
+     let deadline = Instant::now() + SETTLE_WAIT;
+     loop {
+         let over = over_line()?;
+@@ -280,6 +281,30 @@ pub fn still_over_after_collection() -> Option<Over> {
+     }
+ }
+ 
++/// Give jemalloc's dirty pages back to the kernel now. It keeps freed pages for
++/// `dirty_decay_ms` (10 s), and bytes celld hands to JavaScript (fetch bodies,
++/// storage reads) live in Rust Vecs, so a terminated request's buffers sat in
++/// the allocator for that long and kept the process over the line. Setting an
++/// arena's decay times to 0 purges it at once (madvise on jemalloc's own
++/// extent records, nothing swapped back in); the old times are put back.
++fn purge_allocator() {
++    let Ok(arenas) = tikv_jemalloc_ctl::arenas::narenas::read() else {
++        return;
++    };
++    for arena in 0..arenas {
++        for knob in ["dirty_decay_ms", "muzzy_decay_ms"] {
++            let name = format!("arena.{arena}.{knob}\0");
++            // SAFETY: an ssize_t mallctl, read and written with its own type.
++            unsafe {
++                if let Ok(old) = tikv_jemalloc_ctl::raw::read::<isize>(name.as_bytes()) {
++                    let _ = tikv_jemalloc_ctl::raw::write(name.as_bytes(), 0_isize);
++                    let _ = tikv_jemalloc_ctl::raw::write(name.as_bytes(), old);
++                }
++            }
++        }
++    }
++}
++
+ /// Count one termination; the sampler escalates only after one.
+ pub fn record_termination() {
+     TERMINATIONS.fetch_add(1, Ordering::Relaxed);
+@@ -369,11 +394,17 @@ fn floor_from_environment() -> Option<u64> {
+     }
+ }
+ 
+-/// 15% of the node's memory, never under 64 MiB.
++/// What the rest of a guest holds whatever its size: dockerd, the in-VM agent,
++/// the kernel. About 300 MiB on a Platinum cell. On a 2 GiB cell, 85%/15%
++/// left too little of it: the guest thrashed in zram before either line.
++const RESERVE_BYTES: u64 = 384 * 1024 * 1024;
++
++/// 15% of the node's memory, and at least `RESERVE_BYTES`, but never more
++/// than half.
+ fn default_floor(total_memory_bytes: Option<u64>) -> Option<u64> {
+     total_memory_bytes
+         .filter(|bytes| *bytes > 0)
+-        .map(|bytes| (bytes / 100 * 15).max(64 * 1024 * 1024))
++        .map(|bytes| (bytes / 100 * 15).max(RESERVE_BYTES).min(bytes / 2))
+ }
+ 
+ /// What the machine has left: the cgroup limit less its working set when the
+@@ -404,12 +435,13 @@ fn parse_meminfo_available(meminfo: &str) -> Option<u64> {
+         .map(|kb| kb.saturating_mul(1024))
+ }
+ 
+-/// 85% of the node's memory. 90% left too little room on a real guest (see
+-/// `SAMPLE_INTERVAL`).
++/// 85% of the node's memory, and at least `RESERVE_BYTES` below all of it,
++/// but never under half. 90% left too little room on a real guest (see
++/// `SAMPLE_INTERVAL`), and 85% too little on a 2 GiB one.
+ fn default_line(total_memory_bytes: Option<u64>) -> Option<u64> {
+     total_memory_bytes
+         .filter(|bytes| *bytes > 0)
+-        .map(|bytes| bytes / 100 * 85)
++        .map(|bytes| (bytes / 100 * 85).min(bytes.saturating_sub(RESERVE_BYTES)).max(bytes / 2))
+ }
+ 
+ /// Resident plus swapped memory of this process. Swapped pages count: in a
+@@ -453,8 +485,11 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_default_line_is_eighty_five_percent_of_the_node() {
+-        assert_eq!(default_line(Some(2 * 1024 * 1024 * 1024)), Some(2147483648 / 100 * 85));
++    fn the_default_line_is_eighty_five_percent_of_the_node_with_a_reserve() {
++        const MIB: u64 = 1024 * 1024;
++        assert_eq!(default_line(Some(4096 * MIB)), Some(4096 * MIB / 100 * 85), "big: 85%");
++        assert_eq!(default_line(Some(1966 * MIB)), Some(1966 * MIB - 384 * MIB), "a 2 GiB cell keeps 384 MiB");
++        assert_eq!(default_line(Some(512 * MIB)), Some(256 * MIB), "never under half");
+         assert_eq!(default_line(None), None, "unknown memory size: no guard");
+         assert_eq!(default_line(Some(0)), None);
+     }
+@@ -517,9 +552,11 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_default_floor_is_fifteen_percent_and_at_least_64_mib() {
+-        assert_eq!(default_floor(Some(4096 * 1024 * 1024)), Some(4096 * 1024 * 1024 / 100 * 15));
+-        assert_eq!(default_floor(Some(256 * 1024 * 1024)), Some(64 * 1024 * 1024));
++    fn the_default_floor_is_fifteen_percent_and_at_least_the_reserve() {
++        const MIB: u64 = 1024 * 1024;
++        assert_eq!(default_floor(Some(4096 * MIB)), Some(4096 * MIB / 100 * 15));
++        assert_eq!(default_floor(Some(1966 * MIB)), Some(384 * MIB), "a 2 GiB cell: the reserve");
++        assert_eq!(default_floor(Some(512 * MIB)), Some(256 * MIB), "never over half");
+         assert_eq!(default_floor(None), None);
+     }
+ 
+-- 
+2.47.3
+

@@ -73,7 +73,7 @@ export function generateCode(): string {
   return 'PT-' + groups.join('-');
 }
 
-export type PromoStatus = 'scheduled' | 'active' | 'exhausted' | 'expired' | 'disabled';
+type PromoStatus = 'scheduled' | 'active' | 'exhausted' | 'expired' | 'disabled';
 
 /** Computed lifecycle status. Order matters: disabled and expired outrank active. */
 export function promoStatus(p: {
@@ -105,7 +105,7 @@ export class BillingNotReadyError extends Error {
 // (email_unverified, sign_in_required) or about a PUBLIC code, whose existence
 // is printed (already_claimed, ended). A private code still answers every
 // code-side failure with PromotionUnavailableError.
-export type PromotionRefusal = 'email_unverified' | 'email_not_eligible' | 'sign_in_required' | 'already_claimed' | 'ended' | 'busy';
+type PromotionRefusal = 'email_unverified' | 'email_not_eligible' | 'sign_in_required' | 'already_claimed' | 'ended' | 'busy';
 const REFUSAL_TEXT: Record<PromotionRefusal, string> = {
   email_unverified: 'Verify your email address to claim this offer.',
   email_not_eligible: 'Use a permanent email address to claim this offer; disposable addresses are not eligible.',
@@ -118,7 +118,7 @@ export class PromotionRefusedError extends Error {
   constructor(public readonly code: PromotionRefusal) { super(REFUSAL_TEXT[code]); }
 }
 
-export interface RedeemResult {
+interface RedeemResult {
   applied: boolean;
   balanceMicros: number;
   creditMicros: number;
@@ -154,8 +154,6 @@ export async function promoGuardsReady(): Promise<boolean> {
   } catch { guardsOk = false; }
   return guardsOk;
 }
-/** Test seam: forget the cached answer. */
-export function _resetPromoGuardsForTest(): void { guardsOk = false; guardsCheckedAt = 0; }
 
 // One alert per group per hour: the breaker refuses every claim past the limit,
 // and each refusal must not page.
@@ -352,6 +350,65 @@ export async function publicPromotionPreview(raw: string): Promise<null | {
     starts_at: new Date(p.starts_at).toISOString(),
     ends_at: new Date(p.ends_at).toISOString(),
     status: s === 'active' ? 'active' : s === 'scheduled' ? 'scheduled' : 'ended',
+  };
+}
+
+interface ClaimStatus {
+  /** This person may not claim the offer again: redeemPromotion would answer already_claimed. */
+  claimed: boolean;
+  /** The claim that blocks it is on the asking org (else another org, user or account on the same inbox). */
+  on_this_org: boolean;
+  /** When that claim's credit expires; null = never, or not claimed. */
+  expires_at: string | null;
+  /** The expiry sweep already took that credit back. */
+  expired: boolean;
+}
+
+/**
+ * Has this person already claimed this PUBLIC offer? The claim page asks before
+ * it draws the Claim button, so a second visit says "Already claimed." instead
+ * of offering a button that can only answer 409.
+ *
+ * The same rule as the uniques redeemPromotion trips on: a redemption of this
+ * promotion, or of any promotion in its claim group, by this org, this user or
+ * this folded mailbox. Expired credit still counts (the uniques ignore expiry).
+ * Null for a code that is not public: the route answers the preview's 404, so a
+ * private code stays unfindable. Read on the GLOBAL database, where redeem
+ * writes, so a claim made a moment ago is never missed on a lagging replica.
+ */
+export async function promotionClaimStatus(args: {
+  code: string; orgId: string; userId: string | null;
+}): Promise<ClaimStatus | null> {
+  const codeNorm = normalizeCode(args.code);
+  if (!PUBLIC_CODE_RE.test(codeNorm)) return null;
+  const [p] = await dbGlobal.execute(sql`
+    SELECT id, claim_group FROM billing_promotions
+     WHERE code_normalized = ${codeNorm} AND is_public
+     LIMIT 1
+  `) as any[];
+  if (!p) return null;
+
+  let mailboxKey: string | null = null;
+  if (args.userId) {
+    const [u] = await db.execute(sql`SELECT email FROM bauth_user WHERE id = ${args.userId} LIMIT 1`) as any[];
+    if (u?.email) mailboxKey = mailboxHash(String(u.email));
+  }
+  // A NULL claim_group, user or mailbox matches nothing (= NULL is never true),
+  // exactly as NULLs bind nothing in the unique indexes.
+  const [r] = await dbGlobal.execute(sql`
+    SELECT r.org_id = ${args.orgId} AS on_this_org, r.expires_at, r.expired_at
+      FROM billing_promotion_redemptions r
+     WHERE (r.promotion_id = ${p.id} OR r.claim_group = ${p.claim_group ?? null})
+       AND (r.org_id = ${args.orgId} OR r.actor_user_id = ${args.userId} OR r.mailbox_key = ${mailboxKey})
+     ORDER BY (r.org_id = ${args.orgId}) DESC, r.redeemed_at DESC
+     LIMIT 1
+  `) as any[];
+  if (!r) return { claimed: false, on_this_org: false, expires_at: null, expired: false };
+  return {
+    claimed: true,
+    on_this_org: r.on_this_org === true,
+    expires_at: r.expires_at ? new Date(r.expires_at).toISOString() : null,
+    expired: r.expired_at != null,
   };
 }
 

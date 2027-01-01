@@ -72,9 +72,9 @@ Hosts use minio-go, from `hosts/host-agent/internal/{s3,cas,volgw,volimg}` and `
 | VPC, baremetal | 403 |
 | instance servers / rdb instances (prod, bench, dev projects) | 200 with **0 items, including the bench project, which has instances**, so lists are filtered to nothing: no visibility |
 
-Residual scope: IAM grants per project, so the key also sees `vulcan-production` (the other
+Residual scope: IAM grants per project, so the key also sees the CI-runner production project (the other
 bucket in project platinum-prod). Hardening it to `platinum-production` only takes a bucket
-policy on `vulcan-production` that denies application `f0647a97…`. Do that later, carefully:
+policy on the CI-runner production project that denies application `f0647a97…`. Do that later, carefully:
 a bucket policy restricts every principal not listed in it.
 
 ## 4. Rollout (after the fleet roll; each step reversible)

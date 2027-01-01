@@ -150,7 +150,7 @@ func newSynthExt4(t testing.TB, size, usedPerGroup int64, latency time.Duration)
 	}
 	for blk, f := range gens {
 		s := sum(f())
-		x.img.Blocks[blk] = s
+		x.img.Set(blk, s)
 		x.store.gen[s.String()] = f
 	}
 	return x
@@ -212,7 +212,7 @@ func TestMetaPrefetchFetchesNeighbours(t *testing.T) {
 	if err := m.readAt(context.Background(), p, x.inodeOff(20, 5)); err != nil {
 		t.Fatal(err)
 	}
-	has := func(g int64) bool { return m.d.l1.Has("org", x.img.Blocks[x.metaBlock(g)].String()) }
+	has := func(g int64) bool { return m.d.l1.Has("org", x.img.At(x.metaBlock(g)).String()) }
 	waitMeta(t, "the neighbours", func() bool {
 		for g := int64(12); g <= 52; g++ {
 			if !has(g) {
@@ -309,7 +309,7 @@ func TestMetaPrefetchStaysInItsShare(t *testing.T) {
 
 func TestMetaPrefetchNotExt4(t *testing.T) {
 	x := newSynthExt4(t, 1<<30, 100, 0)
-	x.img.Blocks[0] = Sha{} // no superblock
+	x.img.Set(0, Sha{}) // no superblock
 	m := metaMount(t, x)
 	p := make([]byte, 4096)
 	for g := int64(0); g < x.groups; g++ {

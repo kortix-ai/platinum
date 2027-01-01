@@ -50,11 +50,12 @@ import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
 import { residencySql } from './templateResidency';
 import { guestKernelMatchSql } from './guestKernel';
+import { templatePresenceSql } from './hostTemplatePresence';
 
 // Same internal org the seed baker uses, so a probe is excluded from billing,
 // from /status' user-facing counts, and from org quota — everything already
 // filters on this id.
-export const PROBATION_ORG_ID = 'org_pool_warm_internal';
+const PROBATION_ORG_ID = 'org_pool_warm_internal';
 
 // A probe is sized to be the CHEAPEST thing that still proves the real path:
 // it must pull the rootfs out of S3/CAS onto local disk and boot a guest.
@@ -268,10 +269,11 @@ type ProbeTemplate = {
 // Presence-confirmed first: a host_id pin can outlive an evicted rootfs.
 async function hostLocalTemplate(hostId: string, skip: string[]): Promise<ProbeTemplate | undefined> {
   const dir = sql`split_part(split_part(t.rootfs_path, '/templates/', 2), '/', 1)`;
+  const presence = templatePresenceSql(sql`h.metadata`, sql`h.template_presence`);
   const present = sql`EXISTS (
     SELECT 1 FROM jsonb_array_elements(
-             CASE WHEN jsonb_typeof(h.metadata->'templatePresence'->'templates') = 'array'
-                  THEN h.metadata->'templatePresence'->'templates' ELSE '[]'::jsonb END) p
+             CASE WHEN jsonb_typeof(${presence}->'templates') = 'array'
+                  THEN ${presence}->'templates' ELSE '[]'::jsonb END) p
      WHERE p->>'name' = ${dir} AND COALESCE((p->>'hasRootfs')::boolean, false))`;
   const [tpl] = await db.execute(sql`
     SELECT t.id, t.kernel_path, t.rootfs_path, NULL::text AS manifest_s3_key, t.total_size_bytes,

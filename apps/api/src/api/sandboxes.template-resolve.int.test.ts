@@ -114,9 +114,11 @@ dbTest('bare-admin cross-org resolution still sees every org (no isolation)', as
 // of bug can't silently regress if someone drops the org scope again.
 test('source guard: lookupTemplate is org-scoped (takes auth + org filter)', () => {
   const src = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
-  expect(src).toMatch(/async function lookupTemplate\(key: string, auth: AuthCtx\)/);
-  // The by-name query must be scoped to the caller's org OR globals.
-  expect(src).toMatch(/org_id = \$\{auth\.orgId\} OR org_id IS NULL/);
-  // The single call site must pass auth through.
+  const resolver = readFileSync(join(import.meta.dir, '../templateLookup.ts'), 'utf8');
+  expect(resolver).toMatch(/async function lookupTemplate\(key: string, auth: AuthCtx\)/);
+  // The shared by-name query must still scope to the caller's org OR globals.
+  expect(resolver).toMatch(/org_id = \$\{auth\.orgId\} OR org_id IS NULL/);
+  expect(src).toMatch(/import \{ lookupTemplate \} from '\.\.\/templateLookup'/);
+  // The fallback call site must pass auth through; the opening uses its validated org.
   expect(src).toMatch(/lookupTemplate\(raw\.template, auth\)/);
 });

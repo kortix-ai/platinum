@@ -20,7 +20,7 @@ export const TcpBindingsBody = z.object({
   opened: z.record(z.string().min(1).max(64), z.number().int().min(0).max(1_000_000)).default({}),
 });
 
-export type DirectTcpBinding = {
+type DirectTcpBinding = {
   sbx_id: string;
   port: number;
   public_port: number;

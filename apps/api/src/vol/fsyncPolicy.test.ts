@@ -2,6 +2,9 @@
 // mounts run fsync-class, and what their host is sent. No Postgres:
 // loadConfig() is fed in-memory app_config rows.
 import { test, expect, describe, mock, beforeAll, afterAll } from 'bun:test';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 let cfgRows: Array<{ key: string; value: unknown }> = [];
 mock.module('../db/client', () => {
@@ -12,9 +15,9 @@ mock.module('../db/client', () => {
 const mountsMod = await import('./mounts');
 const { fsyncMount, volMountPayload, withReplay } = mountsMod;
 const { VOL_V_FSYNC } = await import('./meta');
-const { loadConfig, K } = await import('../config');
+const { loadConfig } = await import('../config');
 
-beforeAll(async () => { cfgRows = [{ key: K.VOLUMES_ENABLED, value: true }, { key: K.VOL_V1_ENABLED, value: true }]; await loadConfig(); });
+beforeAll(async () => { cfgRows = []; await loadConfig(); });
 afterAll(async () => { cfgRows = []; await loadConfig(); });
 
 const row = (o: Record<string, unknown>) => ({
@@ -26,8 +29,12 @@ const ref = { commitId: 'c1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64)
 describe('fsync-class mounts', () => {
   test('a root disk and an exclusive mount of an fsync volume flush at peer on a host at VOL_V_FSYNC', () => {
     for (const r of [row({}), row({ mountPath: '/work', exclusive: true })]) {
-      expect(fsyncMount(r, 'git', 'fsync', VOL_V_FSYNC)).toBe(true);
-      expect(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync').policy.durability).toBe('peer');
+      for (const mode of ['git', 'drive']) {
+        const payload = volMountPayload(r, ref, VOL_V_FSYNC, mode, 2, 'fsync');
+        expect(payload.policy.durability).toBe('peer');
+        expect(payload.drive).toBeUndefined();
+        expect(payload.policy.driveLog).toBeUndefined();
+      }
     }
   });
 

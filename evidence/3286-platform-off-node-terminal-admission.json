@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "platform-off-node-terminal-admission",
+  "pr": 3286,
+  "commit": "aaceaaef3ddcdd43e272c8730a4d6e65664d682c",
+  "claim": "Eligible named keyed mounted creates take 3 instead of 4 sequential database round trips; the stacked plain keyed dependency takes 2 instead of 3, with the other 11 scenarios unchanged.",
+  "metrics": [
+    {
+      "name": "named keyed mounted create sequential database round trips",
+      "unit": "RT",
+      "before": 4,
+      "after": 3,
+      "n": 1,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt default13: base 20261112T124434-d8581f16d467-26389, candidate 20261112T130500-aaceaaef3ddc-23259; bench result confirms both finished; pre-enqueue also 4 to 3"
+    },
+    {
+      "name": "named keyed plain create sequential database round trips",
+      "unit": "RT",
+      "before": 3,
+      "after": 2,
+      "n": 1,
+      "where": "bench",
+      "source": "Same official default13 pair: base 20261112T124434-d8581f16d467-26389, candidate 20261112T130500-aaceaaef3ddc-23259; stacked keyed dependency; pre-enqueue also 3 to 2"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.terminal-mounts.int.test.ts::terminal platform-off node mounts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.terminal-mounts.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With only terminalPrivateMounts eligibility disabled, both fallback cases fail line 90: expected reserveHost 0 calls, received 1 (/tmp/pr3286-negative.log). Restoring the route gives 14 pass, 0 fail on migrated loopback Postgres, including replay, rollback, ambiguous COMMIT, name races and optional lock recovery."
+    },
+    {
+      "id": "verify/giga/checks_create_node_fallback.py::volume.deep.named_keyed_node_flag_off",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status volume.deep.named_keyed_node_flag_off",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS volume.deep.named_keyed_node_flag_off 27.0s; giga run 20261111T224226-949571 from proof commit 22cb985e3633. The check shipped in 565f62a9cd1c is byte-identical. Dev runs main: this proves the live fallback/bytes/replay/mismatch test, not candidate runtime or latency."
+    },
+    {
+      "id": "verify/giga/test_create_node_fallback.py::NodeFallbackCheckTests",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p test_create_node_fallback.py -v",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "aaceaaef3ddcdd43e272c8730a4d6e65664d682c",
+      "result": "pass",
+      "detail": "Official default13: mounted named keyed 4 to 3 RT, plain named keyed 3 to 2 RT; other 11 unchanged. Host/guest/infra trees identical to base. On unchanged runtime at 565f62a9, 125 focused API tests pass with zero failures/skips, typecheck passes, 5 Giga oracle tests and 26 evidence-validator tests pass.",
+      "source": "bench result 20261112T130500-aaceaaef3ddc-23259 and 20261112T124434-d8581f16d467-26389; /tmp/pr3286-*.log; . /workspace/bin/env.sh && cd apps/api && bunx tsc --noEmit"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "22cb985e3633be8bf7924ddde545e2581bf2ddc0",
+      "result": "pass",
+      "detail": "Dev main passed the candidate's exact dynamic test: 2 optional node subpaths fall back private with flag_off, preserve distinct seed bytes, replay one key and refuse changed-body reuse. This evaluates the test/public contract on main, not candidate runtime. Its check source is byte-identical in 565f62a9.",
+      "source": "bench giga-status volume.deep.named_keyed_node_flag_off: PASS volume.deep.named_keyed_node_flag_off 27.0s keyed_create=2940ms; giga run 20261111T224226-949571, test source from 22cb985e3633"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate release-lane runtime and pre-production gate",
+      "why": "The Development runner executes main, not the candidate. The release gate must run the check shipped on this PR against the candidate; no candidate live-runtime or contention pass is claimed here."
+    },
+    {
+      "what": "Production wall-clock latency and eligible-request hit rate",
+      "why": "The official instrument counts sequential database round trips, not production timing. Ineligible creates retain their existing paths."
+    }
+  ],
+  "rollback": "Revert this stack's route/test and keyed migration-journal changes; the additive key-miss function may remain unused. No host, guest, destructive migration or data rewrite."
+}

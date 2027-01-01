@@ -22,7 +22,7 @@ import { GENERAL_POOL } from './hostPools';
 import { DEFAULT_RUNTIME } from './runtimes';
 
 type Resource = { total: number; free: number; maxOneHost: number };
-export type PublicCapacity = { cpu: Resource; ramMb: Resource; diskGb: Resource; gpu: Resource };
+type PublicCapacity = { cpu: Resource; ramMb: Resource; diskGb: Resource; gpu: Resource };
 
 export async function publicCapacity(dbOrTx: { execute: (q: any) => Promise<any> } = db): Promise<PublicCapacity> {
   const rows = await dbOrTx.execute(sql`

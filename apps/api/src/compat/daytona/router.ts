@@ -9,6 +9,7 @@
 // preview/resize). Toolbox (process/fs/git) lands in P2/P3.
 
 import { Hono } from 'hono';
+import { unfencedCompatCreateRefused } from '../../fencedNativeCreate';
 import { authenticateCompat } from '../core/auth';
 import { CompatError } from '../core/sandboxService';
 import { parsePortParam } from '../../portParam';
@@ -53,12 +54,6 @@ function listQuery(c: any, name: string): string[] {
   return (c.req.queries(name) ?? []).flatMap((value: string) => value.split(',')).filter(Boolean);
 }
 
-// The Daytona state vocabulary lives in adapters.ts and is only reachable
-// through the Sandbox mapper. Borrowed rather than re-tabulated here: a second
-// copy of the mapping drifts the first time a native state is added.
-function daytonaStateOf(c: any, nativeState: unknown): string {
-  return String(mapped(c, svc.rowToNeutral({ id: '', state: nativeState })).state ?? '');
-}
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
@@ -155,6 +150,9 @@ daytonaCompatRoute.use('*', async (c, next) => {
 daytonaCompatRoute.post('/', async (c) => {
   try {
     const auth = c.get('auth');
+    if (await unfencedCompatCreateRefused(auth, c.req.header('idempotency-key'))) {
+      throw new CompatError(409, 'keyed compatibility creates are unavailable during the regional create canary', 'regional_create_unsupported');
+    }
     const body = await c.req.json().catch(() => ({}));
     // Inline image builds are the one create input with no native equivalent:
     // there is no path here that turns a Dockerfile in the request into a

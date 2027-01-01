@@ -179,3 +179,73 @@ func TestMultipleMultiLineRunsDoNotCollide(t *testing.T) {
 		t.Fatalf("expected two RUN instructions:\n%s", got)
 	}
 }
+
+// A spec value written into a Containerfile line as it is must not carry a line
+// break: it would add instructions the step list never had, a RUN --mount among
+// them. The API refuses these (templateSpecSteps.ts); the host refuses them too.
+func TestSpecValuesCannotAddContainerfileLines(t *testing.T) {
+	injected := "x\nRUN --mount=type=cache,id=../../x,target=/c true"
+	for name, steps := range map[string][]map[string]any{
+		"workdir path":     {{"op": "workdir", "path": "/app" + injected}},
+		"workdir CR":       {{"op": "workdir", "path": "/app\rRUN true"}},
+		"user":             {{"op": "user", "user": "app" + injected}},
+		"env key":          {{"op": "env", "key": "A" + injected, "value": "1"}},
+		"copy dst":         {{"op": "copy", "content_b64": "aGk=", "dst": "/etc/hi" + injected}},
+		"copy mode":        {{"op": "copy", "content_b64": "aGk=", "dst": "/etc/hi", "mode": "0644 /etc/hi" + injected}},
+		"apt package":      {{"op": "apt", "packages": []any{"curl", "git" + injected}}},
+		"pip package":      {{"op": "pip", "packages": []any{"requests" + injected}}},
+		"npm package":      {{"op": "npm", "packages": []any{"tsx" + injected}}},
+		"after a good one": {{"op": "workdir", "path": "/app"}, {"op": "user", "user": "root\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := specToDockerfile("alpine", steps, "", t.TempDir())
+			if err == nil || !strings.HasPrefix(err.Error(), containerfileRefusedPrefix+": step ") || !strings.Contains(err.Error(), "line break") {
+				t.Fatalf("got %v; want a Containerfile refusal naming the step", err)
+			}
+		})
+	}
+	if _, err := specToDockerfile("alpine\nRUN true", nil, "", t.TempDir()); err == nil || !strings.HasPrefix(err.Error(), containerfileRefusedPrefix+": base image") {
+		t.Fatalf("base image with a line break: got %v", err)
+	}
+}
+
+// Written after "RUN ", a single-line cmd starting with "--" is RUN flags.
+func TestSpecRunCannotPassRunFlags(t *testing.T) {
+	for _, cmd := range []string{
+		"--mount=type=cache,id=../../x,target=/c true",
+		"   --network=host true",
+		"\t--mount=type=bind,source=/,target=/h true",
+	} {
+		_, err := specToDockerfile("alpine", []map[string]any{{"op": "run", "cmd": cmd}}, "", t.TempDir())
+		if err == nil || !strings.HasPrefix(err.Error(), containerfileRefusedPrefix+": step 0 run") {
+			t.Fatalf("cmd %q: got %v; want a refusal", cmd, err)
+		}
+	}
+	// A flag later in the command, or a multi-line script whose first line
+	// starts with "--" (it becomes a script body, never flags), is fine.
+	for _, cmd := range []string{
+		"pip install --no-cache-dir --upgrade pip",
+		"echo -- --mount=type=cache,id=../x",
+		"--version 2>/dev/null || true\necho script",
+	} {
+		if _, err := specToDockerfile("alpine", []map[string]any{{"op": "run", "cmd": cmd}}, "", t.TempDir()); err != nil {
+			t.Fatalf("cmd %q: %v", cmd, err)
+		}
+	}
+}
+
+// What specToDockerfile writes passes the Containerfile guard: the guard never
+// refuses a spec the API accepted.
+func TestRenderedSpecPassesTheContainerfileGuard(t *testing.T) {
+	got := render(t, []map[string]any{
+		{"op": "env", "key": "PIP_CACHE_DIR", "value": "/root/.cache/pip"},
+		{"op": "workdir", "path": "/workspace"},
+		{"op": "run", "cmd": "set -eux\necho --mount=type=cache,id=../x\ncd .. && ls"},
+		{"op": "copy", "content_b64": "aGk=", "dst": "/etc/hi", "mode": "0644"},
+		{"op": "apt", "packages": []any{"curl"}},
+		{"op": "run", "cmd": "echo hi"},
+	})
+	if err := checkContainerfileText(got); err != nil {
+		t.Fatalf("%v\n--- Dockerfile ---\n%s", err, got)
+	}
+}

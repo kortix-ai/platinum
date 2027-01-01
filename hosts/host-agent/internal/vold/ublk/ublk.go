@@ -264,19 +264,6 @@ func Available() bool {
 	return err == nil
 }
 
-// Features returns the kernel's supported UBLK_F_* bits.
-func Features() (uint64, error) {
-	c, err := openCtrl()
-	if err != nil {
-		return 0, err
-	}
-	defer c.close()
-	var f uint64
-	err = c.cmd(iorCtrl(cmdGetFeatures), ctrlCmd{DevID: ^uint32(0), QueueID: 0xffff, Len: 8, Addr: uint64(uintptr(unsafe.Pointer(&f)))})
-	runtime.KeepAlive(&f)
-	return f, err
-}
-
 // GetInfo reads a device's info. A missing device returns ErrNoDevice.
 func GetInfo(id int) (DevInfo, error) {
 	c, err := openCtrl()
@@ -749,13 +736,14 @@ type queue struct {
 
 	mu       sync.Mutex
 	done     []completion
+	drainBuf []completion
 	closed   bool
 	wake     atomic.Bool
 	inflight sync.WaitGroup
-	// pending: the tags a handler holds, each with the sequence of its
-	// dispatch, so failPending can answer them and a handler's late answer
-	// to a tag already failed is dropped.
-	pending map[int]uint64
+	// pending: the tags a handler holds, indexed by tag, each with the
+	// sequence of its dispatch (0 = idle), so failPending can answer them
+	// and a handler's late answer to a tag already failed is dropped.
+	pending []uint64
 	seq     uint64
 }
 
@@ -795,6 +783,9 @@ func (q *queue) run(ready chan<- error) {
 		return
 	}
 	q.efd = int(efd)
+	q.done = make([]completion, 0, q.depth)
+	q.drainBuf = make([]completion, 0, q.depth)
+	q.pending = make([]uint64, q.depth)
 	defer func() {
 		// Workers still running write into bufs and signal efd. Fence them
 		// off before either goes away.
@@ -894,11 +885,12 @@ func (q *queue) drain() {
 	q.wake.Store(false)
 	q.mu.Lock()
 	done := q.done
-	q.done = nil
+	q.done = q.drainBuf[:0]
 	q.mu.Unlock()
 	for _, c := range done {
 		q.prepIO(ioCommitFetchReq, c.tag, c.res)
 	}
+	q.drainBuf = done[:0]
 }
 
 // complete hands a request's answer to the queue thread. seq 0 answers a
@@ -911,10 +903,10 @@ func (q *queue) complete(tag int, res int32, seq uint64) {
 		return
 	}
 	if seq != 0 {
-		if q.pending[tag] != seq {
+		if tag < 0 || tag >= len(q.pending) || q.pending[tag] != seq {
 			return
 		}
-		delete(q.pending, tag)
+		q.pending[tag] = 0
 	}
 	q.pushLocked(tag, res)
 }
@@ -932,10 +924,10 @@ func (q *queue) pushLocked(tag int, res int32) {
 func (q *queue) take(tag int) uint64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.pending == nil {
-		q.pending = map[int]uint64{}
-	}
 	q.seq++
+	if q.seq == 0 {
+		q.seq = 1
+	}
 	q.pending[tag] = q.seq
 	return q.seq
 }
@@ -950,8 +942,11 @@ func (q *queue) failPending() int {
 		return 0
 	}
 	n := 0
-	for tag := range q.pending {
-		delete(q.pending, tag)
+	for tag, seq := range q.pending {
+		if seq == 0 {
+			continue
+		}
+		q.pending[tag] = 0
 		q.pushLocked(tag, -int32(syscall.EIO))
 		n++
 	}

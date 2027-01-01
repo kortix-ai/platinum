@@ -26,7 +26,7 @@ const tag = crypto.randomUUID().slice(0, 8);
 const password = 'correct horse battery staple';
 let base = '';
 let server: ReturnType<typeof Bun.serve> | undefined;
-let authenticate: (t: string) => Promise<any>;
+let authenticate: (t: string, lane?: any, write?: boolean) => Promise<any>;
 let clearCache: () => void;
 let resetTombstones: () => void;
 
@@ -145,6 +145,46 @@ describe('a deleted org\'s API keys authenticate as nobody', () => {
     resetTombstones();
     expect(await authenticate(orgKey.token)).toBeNull();
     expect(await authenticate(userKey.token)).toBeNull();
+  });
+});
+
+describe('a write authenticates in one round trip with its suspension lookup', () => {
+  // The memo holds "not suspended" for 3 s, so a suspension written after a lookup
+  // stays out of sight. That is what shows who looked.
+  const suspend = (o: string) => pg`INSERT INTO org_suspensions (org_id, reason, expires_at)
+    VALUES (${o}, 'test', now() + interval '1 hour')`;
+
+  dbTest('a write\'s key check also reads the suspension, so the gate needs no round trip of its own', async () => {
+    const { getOrgSuspension, _resetOrgSuspensionCache } = await import('./orgSuspension');
+    _resetOrgSuspensionCache();
+    const o = await org();
+    const k = await mintKey(o, null);
+    clearCache();
+    resetTombstones();
+    expect(await authenticate(k.token, 'user', true)).not.toBeNull();
+    await suspend(o);
+    expect(await getOrgSuspension(o)).toBeNull();
+  });
+
+  dbTest('a read does not pay for a lookup it has no use for', async () => {
+    const { getOrgSuspension, _resetOrgSuspensionCache } = await import('./orgSuspension');
+    _resetOrgSuspensionCache();
+    const o = await org();
+    const k = await mintKey(o, null);
+    clearCache();
+    resetTombstones();
+    expect(await authenticate(k.token, 'user', false)).not.toBeNull();
+    await suspend(o);
+    expect((await getOrgSuspension(o))?.reason).toBe('test');
+  });
+
+  dbTest('a deleted org\'s write is still refused', async () => {
+    const o = await org();
+    const k = await mintKey(o, null);
+    await pg`INSERT INTO org_tombstones (org_id) VALUES (${o})`;
+    clearCache();
+    resetTombstones();
+    expect(await authenticate(k.token, 'user', true)).toBeNull();
   });
 });
 

@@ -100,8 +100,9 @@ func lockSnapLifecycleLogged(sandboxID, what string) func() {
 	start := time.Now()
 	log.Printf("[host-agent] sandbox %s: %s waits for the snapshot lifecycle fence (another stop, upload or restore of this sandbox holds it)", sandboxID, what)
 	acquired := make(chan struct{})
+	every := snapLifecycleWaitLogEvery // read here: a test restores it when it ends
 	go func() {
-		t := time.NewTicker(snapLifecycleWaitLogEvery)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			select {
@@ -594,7 +595,7 @@ func migratedSandboxDirCleanupAllowed(sandboxID, jailDir string, notAfterMs int6
 	if notAfterMs <= 0 {
 		return false, "missing-cutoff"
 	}
-	if snapshotSandboxRunning(sandboxID, jailDir) {
+	if !vmGone(sandboxID) {
 		return false, "sandbox-running"
 	}
 	if expectedCaptureToken != "" {
@@ -665,9 +666,9 @@ func runSnapshotStartLifecycleBy(
 		unlock()
 		return snapshotStartLifecycleResult{}, errors.New("a create of this sandbox is still running on this host")
 	}
-	if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
+	if vmRunsUntracked(sandboxID) {
 		unlock()
-		return snapshotStartLifecycleResult{}, errors.New("cloud-hypervisor already exists without a recovered VM entry")
+		return snapshotStartLifecycleResult{}, errEarlierVMRuns
 	}
 	resumedFrom := resumedFromLocal
 	if refs != nil && (refs.HasMemory() || refs.HasRootfs()) {
@@ -1018,7 +1019,7 @@ func recoverSnapshotRestoreTransaction(sandboxID, jailDir string) error {
 	}
 	// Checked before any quarantine: moving a live rootfs out from under a
 	// running guest is never a recovery.
-	if snapshotSandboxRunning(sandboxID, jailDir) {
+	if !vmGone(sandboxID) {
 		return errors.New("refusing stop snapshot transaction recovery while sandbox is running")
 	}
 	journal, candidate, err := loadRestoreJournal(jailDir)
@@ -1153,13 +1154,6 @@ func publishStagedSnapshot(jailDir, candidateDir string, refs SnapRefs) error {
 		}
 	}
 	return updateRestoreJournal(jailDir, &journal, "committed")
-}
-
-func snapshotSandboxRunning(sandboxID, jailDir string) bool {
-	vmsMu.Lock()
-	_, tracked := vms[sandboxID]
-	vmsMu.Unlock()
-	return tracked || findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0
 }
 
 func newSnapshotRestoreCandidate(jailDir, generation string) (string, error) {

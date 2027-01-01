@@ -119,15 +119,53 @@ describe('the sweep and format 2', () => {
     expect(w.store.has(tkey('packs', sha('p9')))).toBe(true);
     expect(has(w, 'recipes', sha('r9'))).toBe(false);
     expect(has(w, 'packs', sha('p8'))).toBe(true);
-    // The old dead pack in trash is deleted and leaves the catalog.
+    // The old dead pack in trash is deleted and leaves the catalog, and the
+    // stray pack quarantined leaves it too.
     expect(w.store.has(tkey('packs', sha('p7')))).toBe(false);
-    expect(seen.forgotten).toEqual([sha('p7')]);
+    expect(new Set(seen.forgotten)).toEqual(new Set([sha('p7'), sha('p9')]));
     // Recipes are read for the chunked volume's listed recipes only: b3 is
     // stored whole and costs no read.
     expect(new Set(seen.recipeReads)).toEqual(new Set([sha('b1'), sha('b2')]));
     expect(out.recipeReads).toBe(2);
     // The packs are billed to the volume that reaches them.
     expect(out.bill!.get('volA')).toBe(2 * 300 + 2 * 8000 + 1000 + 1000);
+  });
+
+  // The catalog drops a pack's rows when the sweep quarantines it, not a
+  // trash window and a run later when the trash is emptied: no retained
+  // recipe names it, and a writer the catalog sends to it copies the whole
+  // pack back from the trash (on prod 2026-11-05, 1.9% of the catalog's rows
+  // named a pack in the trash). A pack a writer claims while it is listed is
+  // not quarantined and keeps its rows; a dry run forgets nothing.
+  test('a pack leaves the catalog when it is quarantined; one a writer claimed meanwhile keeps its rows', async () => {
+    const w = world();
+    // p6 is old and named by nothing, as p9 is, but a writer claims it (its
+    // LastModified moves) between the listing and the quarantine's re-stat.
+    const p6 = sha('p6');
+    w.store.set(okey('packs', p6), { size: 8000, mtimeMs: NOW - 100 * H });
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    const io = fakeIO(w, seen);
+    const before = [...w.store.keys()].sort();
+    await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4, dryRun: true });
+    expect(seen.forgotten).toEqual([]);
+    expect([...w.store.keys()].sort()).toEqual(before);
+
+    const copy = io.copy.bind(io);
+    io.copy = async (src, dst) => {
+      await copy(src, dst);
+      if (src === okey('packs', p6)) w.store.set(src, { size: 8000, mtimeMs: NOW });
+    };
+    await io.saveProgress(null as unknown as SweepProgress);
+    const out = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4 });
+    expect(out.complete).toBe(true);
+    expect(out.skippedRelive).toBe(1);
+    expect(has(w, 'packs', p6)).toBe(true);
+    expect(w.store.has(tkey('packs', p6))).toBe(false);
+    expect(has(w, 'packs', sha('p9'))).toBe(false);
+    expect(w.store.has(tkey('packs', sha('p9')))).toBe(true);
+    // p9 in the trash, p7 out of it: both forgotten in this run. p6
+    // (claimed), p8 (young) and p1, p2 (named) keep their rows.
+    expect(new Set(seen.forgotten)).toEqual(new Set([sha('p7'), sha('p9')]));
   });
 
   test('a recipe stored again with other packs is followed, though the volume\'s reach is recorded', async () => {
@@ -322,62 +360,10 @@ describe('the dedup figure\'s chunk count', () => {
   }, 60_000);
 });
 
-// Format 3: a locator (locs/<segsha>) lives exactly while its map segment is reached.
-describe('the sweep and format 3 locators', () => {
+describe('sweep bills', () => {
   const seen = () => ({ recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] });
   const opts = { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 };
-  const segA = sha('segA'), segB = sha('segB');
-  const orphan = sha('segZ'); // a segment no root reaches
-
-  test('a reached segment keeps its locator, and the locator is billed beside the segment', async () => {
-    const base = world();
-    const baseOut = await sweepSharded(fakeIO(base, seen()), opts);
-    const w = world();
-    w.store.set(okey('locs', segA), { size: 700, mtimeMs: NOW - 100 * H });
-    const out = await sweepSharded(fakeIO(w, seen()), opts);
-    expect(out.complete).toBe(true);
-    expect(has(w, 'locs', segA)).toBe(true);
-    expect(has(w, 'maps', segA)).toBe(true);
-    // volA bills blocks + maps + locs + recipes + packs; the locator adds to the map's size, not replaces it.
-    expect(out.bill!.get('volA')).toBe(baseOut.bill!.get('volA')! + 700);
-    expect(out.bill!.get('volA')).toBe(1000 + 1000 + 700 + 2 * 300 + 2 * 8000) // b3 + map + locator + recipes + packs;
-    expect(out.bill!.get('volB')).toBe(baseOut.bill!.get('volB')!);
-  });
-
-  test('an unreached old locator is quarantined and deleted a window later; a young one is kept', async () => {
-    const w = world();
-    w.store.set(okey('locs', orphan), { size: 700, mtimeMs: NOW - 100 * H });
-    const young = sha('segY');
-    w.store.set(okey('locs', young), { size: 700, mtimeMs: NOW - H });
-    const io = fakeIO(w, seen());
-    await sweepSharded(io, opts);
-    expect(has(w, 'locs', orphan)).toBe(false);
-    expect(w.store.has(tkey('locs', orphan))).toBe(true);
-    expect(has(w, 'locs', young)).toBe(true);
-    await io.saveProgress(null as unknown as SweepProgress);
-    await sweepSharded(io, { ...opts, now: NOW + TRASH_MS + H });
-    expect(w.store.has(tkey('locs', orphan))).toBe(false);
-    expect(has(w, 'locs', orphan)).toBe(false);
-  });
-
-  test('a locator in trash whose segment is live again is restored', async () => {
-    const w = world();
-    w.store.set(tkey('locs', segA), { size: 700, mtimeMs: NOW - 100 * H });
-    const out = await sweepSharded(fakeIO(w, seen()), opts);
-    expect(out.complete).toBe(true);
-    expect(has(w, 'locs', segA)).toBe(true);
-    expect(w.store.has(tkey('locs', segA))).toBe(false);
-  });
-
-  test('an org with no format 2 or 3 volume never lists locators', async () => {
-    const w = world(false);
-    w.vols[0]!.chunked = false;
-    w.store.set(okey('locs', orphan), { size: 700, mtimeMs: NOW - 100 * H });
-    w.store.set(tkey('locs', sha('segT')), { size: 700, mtimeMs: NOW - 100 * H });
-    await sweepSharded(fakeIO(w, seen()), opts);
-    expect(has(w, 'locs', orphan)).toBe(true);
-    expect(w.store.has(tkey('locs', sha('segT')))).toBe(true);
-  });
+  const segA = sha('segA');
 
   test('format 1 billing is exactly blocks + maps', async () => {
     const w = world(false);

@@ -75,9 +75,15 @@ if [ -z "$HMAC" ] || [ "$HMAC" = "$PUBLISHED_DEV_SECRET" ]; then
   exit 4
 fi
 HMAC=""
+# The listen port: EDGE_PORT from the environment, else the one the installer
+# wrote (PT_EDGE_PORT on the control plane, not 80 when :80 is taken on this
+# machine), else 80. A value that is not a port is 80.
+EPORT=${EDGE_PORT:-}
+[ -n "$EPORT" ] || { [ -f "$EDGE_ENV" ] && EPORT=$(sed -n 's/^EDGE_PORT=//p' "$EDGE_ENV" | tail -1); } || true
+case "$EPORT" in ''|*[!0-9]*) EPORT=80 ;; *) [ "$EPORT" -ge 1 ] && [ "$EPORT" -le 65535 ] || EPORT=80 ;; esac
 TMP="$EDGE_ENV.new"
 { [ -f "$EDGE_ENV" ] && grep -vE '^(CONTROL_PLANE_URL|ADMIN_TOKEN|EDGE_PORT|HOST_ID|EDGE_HOST_ID|PT_PRODUCTION)=' "$EDGE_ENV" || true
-  echo "EDGE_PORT=${EDGE_PORT:-80}"
+  echo "EDGE_PORT=$EPORT"
   echo "CONTROL_PLANE_URL=$CP"
   echo "ADMIN_TOKEN=$TOK"
   # Every edge this script renders serves a real lane (Dev, Staging, Prod, the

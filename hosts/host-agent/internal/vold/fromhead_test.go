@@ -158,7 +158,7 @@ func TestSyncedBlocksAreNotUploadedAgain(t *testing.T) {
 	head := a.ls.Load().base
 
 	// Storage loses one of head's blocks (a sweep, a lifecycle rule).
-	lost := head.Blocks[5]
+	lost := head.At(5)
 	fake.mu.Lock()
 	for k := range fake.objs {
 		if strings.HasSuffix(k, lost.String()) {
@@ -171,7 +171,7 @@ func TestSyncedBlocksAreNotUploadedAgain(t *testing.T) {
 	// same place, and its guest writes one block of its own.
 	b, _, _ := newFastMount(t, size, true)
 	b.d.cfg.Store = hostStore(t, srv)
-	b.FromHead(head.Blocks[1 : nBlocks+1])
+	b.FromHead(head.Range(1, nBlocks+1))
 	b.Adopt([]AdoptEntry{{Path: "big.bin", Vid: "v1", Size: int64(len(file)), MtimeMs: 1}})
 	if err := b.writeAt(ctx, file, BlockSize); err != nil {
 		t.Fatal(err)

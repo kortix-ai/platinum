@@ -3,10 +3,15 @@
 
 CLI: pr_benchmark_github.py event [--output-dir DIRECTORY]. The event and token
 come from GITHUB_EVENT_PATH and GITHUB_TOKEN; no PR-controlled code is executed.
+
+CLI: pr_benchmark_github.py pending. GitHub API only (no benchmark host access):
+writes work=true|false to GITHUB_OUTPUT, so the scheduled refresh starts a
+runner only when some labelled PR still has feedback outstanding.
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import math
@@ -21,12 +26,16 @@ import urllib.request
 import benchmark_catalog
 from loadlab_engine import instrument_fingerprint
 from loadlab_identity import names_source
-from pr_benchmark_worker import block_report
+from pr_benchmark_worker import MAX_WAIT_S, block_report
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 MODES = ("test-live", "benchmark")
 CONTEXTS = {"test-live": "Benchmaxxer / live", "benchmark": "Benchmaxxer / benchmark"}
+# A running job already publishes "failure" once a failure is known, and the
+# submit path publishes "error" when the host was unreachable. Either can still
+# change (final report, resubmission) until the worker's own deadline passes.
+SETTLE_S = MAX_WAIT_S + 3600
 MAX_REPLY = 2 * 1024 * 1024
 
 
@@ -618,13 +627,7 @@ class Controller:
         # A global Actions concurrency group retains only one pending run.
         # Reconcile durable label intent so replacing an event cannot lose it.
         seen = {(row.get("pr_number"), row.get("candidate_sha")) for row in jobs if isinstance(row, dict)}
-        labelled = set()
-        for mode in MODES:
-            for issue in self.github.pages("/issues?state=all&labels=" + mode):
-                number = issue.get("number")
-                if isinstance(issue.get("pull_request"), dict) and type(number) is int:
-                    labelled.add(number)
-        for number in sorted(labelled):
+        for number in labelled_pulls(self.github):
             expected = admission(self.github.pull(number), self.repository)
             if expected is not None and (number, expected["candidate_sha"]) not in seen:
                 self.submit(number)
@@ -677,11 +680,62 @@ class Controller:
             raise ControllerError("github_event_not_supported")
 
 
+def labelled_pulls(github):
+    numbers = set()
+    for mode in MODES:
+        for issue in github.pages("/issues?state=all&labels=" + mode):
+            number = issue.get("number")
+            if isinstance(issue.get("pull_request"), dict) and type(number) is int:
+                numbers.add(number)
+    return sorted(numbers)
+
+
+def refresh_due(github, repository, now):
+    """Why a scheduled refresh has work, or None when every admitted PR is settled.
+
+    Settled means the PR's current candidate carries a terminal status for every
+    context its mode requires: success, or failure/error older than SETTLE_S.
+    Missing or pending covers a replaced (lost) label event, a merge commit not
+    yet submitted, and a job still queued or running on the benchmark host.
+    """
+    for number in labelled_pulls(github):
+        expected = admission(github.pull(number), repository)
+        if expected is None:
+            continue
+        sha = expected["candidate_sha"]
+        statuses = obj(github.request("GET", f"/commits/{sha}/status?per_page=100")).get("statuses")
+        if not isinstance(statuses, list):
+            raise ControllerError("github_response_invalid")
+        latest = {}
+        for row in statuses:
+            row = obj(row)
+            latest.setdefault(row.get("context"), row)
+        for mode in MODES:
+            if mode == "benchmark" and expected["mode"] != "benchmark":
+                continue
+            row = latest.get(CONTEXTS[mode])
+            state = None if row is None else row.get("state")
+            if state in ("failure", "error"):
+                try:
+                    updated = datetime.fromisoformat(str(row.get("updated_at")).replace("Z", "+00:00"))
+                    age = (now - updated).total_seconds()
+                except (TypeError, ValueError):
+                    age = 0
+                if age >= SETTLE_S:
+                    continue
+            elif state == "success":
+                continue
+            return f"PR #{number} {mode} is {state or 'missing'} on {sha[:12]}"
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("event",))
+    parser.add_argument("command", choices=("event", "pending"))
     parser.add_argument("--output-dir", default=os.environ.get("PR_BENCH_ARTIFACT_DIR", "pr-benchmark-artifacts"))
     args = parser.parse_args(argv)
+    if args.command == "pending":
+        return pending_main()
     exports, error = [], None
     try:
         repository = os.environ.get("GITHUB_REPOSITORY", "")
@@ -714,6 +768,27 @@ def main(argv=None):
         print("::error::" + error)
         return 1
     print(f"Benchmark controller exported {len(exports)} source-bound result(s).")
+    return 0
+
+
+def pending_main():
+    # Read-only: a failure here fails the gate, and the workflow then runs the
+    # full refresh anyway (fail open), so an API hiccup cannot drop feedback.
+    try:
+        repository = os.environ.get("GITHUB_REPOSITORY", "")
+        if not REPOSITORY.fullmatch(repository):
+            raise ControllerError("github_run_identity_missing")
+        github = GitHub(repository, os.environ.get("GITHUB_TOKEN", ""),
+                        os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+        reason = refresh_due(github, repository, datetime.now(timezone.utc))
+    except ControllerError as failure:
+        print("::error::" + str(failure))
+        return 1
+    print(("Refresh needed: " + reason) if reason else "Every labelled PR is settled; no refresh.")
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a") as stream:
+            stream.write(f"work={'true' if reason else 'false'}\n")
     return 0
 
 

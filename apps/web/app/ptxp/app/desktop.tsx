@@ -14,6 +14,7 @@ import {
 } from '@/lib/volumes';
 import { type Entry, errText, listDir, volApi, fmtWhen, INSTALL_CMD } from './lib';
 import { Markdown } from './markdown';
+import { Button } from '@/components/ui/button';
 import { Confirm, CopyCmd, Dots, ErrorLine, Glyph, Label, Sheet, cx } from './ui';
 
 const DESKTOP = '/Desktop';
@@ -143,7 +144,7 @@ export function DesktopSection({ vol }: { vol: string }) {
         upload(Array.from(e.target.files || []).map((f) => ({ file: f, rel: f.name }))); e.target.value = '';
       }} />
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--x-line)] px-3 py-2">
-        <button className="icon-btn" title="Up" disabled={cwd === '/'} onClick={() => setCwd(normalizeVolPath(cwd + '/..'))}>{Glyph.up(14)}</button>
+        <Button variant="ghost" size="sm" icon aria-label="Up" title="Up" disabled={cwd === '/'} onClick={() => setCwd(normalizeVolPath(cwd + '/..'))}>{Glyph.up(14)}</Button>
         <nav className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto text-[12px]" aria-label="folder path" style={{ scrollbarWidth: 'none' }}>
           {crumbs.map((c, i) => (
             <React.Fragment key={c.path}>
@@ -154,12 +155,12 @@ export function DesktopSection({ vol }: { vol: string }) {
           ))}
         </nav>
         <div className="flex items-center gap-1">
-          <button className={cx('icon-btn w-auto gap-1 whitespace-nowrap px-2 text-[11px]', dots && '!text-[var(--x-fg)]')} title={dots ? 'Hide dotfiles' : 'Show dotfiles'} onClick={() => setDots((d) => !d)}>
+          <Button variant="ghost" size="sm" className={cx(dots && '!text-[var(--x-fg)]')} title={dots ? 'Hide dotfiles' : 'Show dotfiles'} onClick={() => setDots((d) => !d)}>
             {Glyph.eye(14)}<span className="hidden sm:inline">.files{!dots && hiddenCount ? ` (${hiddenCount})` : ''}</span>
-          </button>
-          <button className="icon-btn" title="New folder" disabled={busy} onClick={() => setMkdir(true)}>{Glyph.plus(14)}</button>
-          <button className="icon-btn" title="Upload files" disabled={busy} onClick={() => fileInput.current?.click()}>{Glyph.upload(14)}</button>
-          <button className="icon-btn" title="Refresh" disabled={busy} onClick={() => load(cwd)}>{Glyph.refresh(14)}</button>
+          </Button>
+          <Button variant="ghost" size="sm" icon aria-label="New folder" title="New folder" disabled={busy} onClick={() => setMkdir(true)}>{Glyph.plus(14)}</Button>
+          <Button variant="ghost" size="sm" icon aria-label="Upload files" title="Upload files" disabled={busy} onClick={() => fileInput.current?.click()}>{Glyph.upload(14)}</Button>
+          <Button variant="ghost" size="sm" icon aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => load(cwd)}>{Glyph.refresh(14)}</Button>
         </div>
       </div>
 
@@ -246,9 +247,9 @@ function Preview({ vol, entry, onClose }: { vol: string; entry: Entry; onClose: 
   return (
     <Sheet wide title={name} subtitle={`${entry.path} · ${fmtVolBytes(entry.size)}${entry.mtime ? ' · ' + fmtWhen(entry.mtime) : ''}`} onClose={onClose}
       footer={<>
-        {md && st?.text != null && <button className="btn-ghost mr-auto text-[12px]" onClick={() => setRaw((r) => !r)}>{raw ? 'Rendered' : 'Source'}</button>}
+        {md && st?.text != null && <Button variant="ghost" size="sm" className="mr-auto" onClick={() => setRaw((r) => !r)}>{raw ? 'Rendered' : 'Source'}</Button>}
         <a className="btn-secondary gap-1.5 text-[12px]" href={volFileUrl(vol, entry.path)} download={name}>{Glyph.download(14)} Download</a>
-        <button className="btn-primary" onClick={onClose}>Close</button>
+        <Button variant="primary" onClick={onClose}>Close</Button>
       </>}>
       {st === null ? <div className="flex h-60 items-center justify-center"><Dots /></div>
         : st.err ? <ErrorLine>{st.err}</ErrorLine>

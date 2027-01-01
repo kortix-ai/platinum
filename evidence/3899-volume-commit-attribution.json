@@ -1,0 +1,128 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-commit-attribution",
+  "pr": 3899,
+  "commit": "dcd1ee05f7e1c7d53f22229a05a7911d4eb97415",
+  "claim": "Every API write to a block volume can name on_behalf_of {kind, id, label} and a message, and history returns both: 0 -> 7 of 7 named writes, and 0 -> 1 of 1 write that waited for a merge.",
+  "metrics": [
+    {
+      "name": "named writes whose commit returns the sent pair (PUT, upload, restore, copy, move, removal, folder)",
+      "unit": "writes",
+      "before": 0,
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "scratch probe, not in the repo (setup of commitAttribution.int.test.ts: stand-in gateway, Postgres 16): each of the 7 writes sent with on_behalf_of and message through its route, then its commit read with GET /commits/:id and GET /commits. before = merge base c615c7dd5e8c: the 7 writes answered 2xx and 0 commits carried the fields; after = dcd1ee05f7e1: 7 of 7. cd apps/api && bun test src/vol/commitAttribution.int.test.ts asserts the same 7 writes"
+    },
+    {
+      "name": "a named write that lost the race to head: head history shows its on_behalf_of and message",
+      "unit": "writes",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "same scratch probe: a PUT moves the head, submitCommit on the old base with a pair answers queued, then dispatchMerge, completeMerge and GET /commits?limit=1. before = merge base c615c7dd5e8c: the merge commit had no fields; after = dcd1ee05f7e1: the merge commit carries the pair. The committed test 'a write that lost the race to head' asserts it"
+    },
+    {
+      "name": "time to refuse a 96 Mi-unit message (median of 5)",
+      "unit": "ms",
+      "before": 104.039,
+      "after": 0.002,
+      "n": 5,
+      "where": "local",
+      "source": "scratch probe, not in the repo: attributionFromBody({message: 'x'.repeat(96 * 1024 * 1024)}) timed 5 times in one bun 1.4.3 process, the first of 3 processes on each commit; before = 1b20259f121b, the branch commit before the length check: [102.568, 104.647, 104.039, 5672.69, 62.822] ms, rss 3233 MB; after = dcd1ee05f7e1: [0.156, 0.005, 0.002, 0.001, 0.001] ms, rss 166 MB"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/commitAttribution.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/commitAttribution.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH for the stand-in TLS gateway): 17 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with only this commit's 2 test files copied in: merge base c615c7dd5e8c: 0 pass, 17 fail; 1b20259f121b: 6 pass, 11 fail; 23032debed99b: 13 pass, 4 fail (1 of 2 commit calls the stand-in held answered with its own pair; the folder answer carried the pair in 2 tests; the malformed-values test got 200, not 400); 6dad1de3fd3a: 16 pass, 1 fail (the OpenAPI registry declared no answer for a new folder)"
+    },
+    {
+      "id": "apps/api/src/vol/commitAttribution.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/commitAttribution.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with only this commit's 2 test files copied in: merge base c615c7dd5e8c: it does not load (vol/validate.ts exports no attributionFromBody); 1b20259f121b: 5 pass, 2 fail (refusing two 96 Mi-unit values took 133.0 ms, the same-run split of one 4 Mi string 4.1 ms; a kind with no visible character was accepted); 23032debed99b: 6 pass, 1 fail (a message of 3 spaces was accepted)"
+    },
+    {
+      "id": "verify/giga/checks_volume_attribution.py::volume.attribution.write_upload_restore",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic, isolated load lane. On head 25fe7548ebe0, the commit before this file's change: status failure, set 2026-12-03 00:48Z: 'write_upload_restore PASS (refusals_bad 0)', and 2 heavy/destructive checks failing that pass on the reference (proxy, concurrent_files_tree_hash). This file's head: not run when the file was committed",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
+      "result": "pass",
+      "detail": "OpenAPI codegen run 47161408292 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: codegen success (emit-openapi --check, generator tests, sdk-ts and sdk-py drift). The merge regenerates OpenAPI, sdk-ts and sdk-py with no change",
+      "source": "gh run view 47161408292 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+    },
+    {
+      "kind": "ci",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
+      "result": "pass",
+      "detail": "DB Migrations run 47161409618 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: shadow-db, immutability, lint and drift, 4 of 4 success. That run applied the migration as 0219; the merge renames it 0220 with the same SQL",
+      "source": "gh run view 47161409618 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+    },
+    {
+      "kind": "ci",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
+      "result": "pass",
+      "detail": "Quality run 47161408467 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: 7 success (api-typecheck, api-coverage and route-coverage among them), 2 skipped (nft-syntax, go-quality)",
+      "source": "gh run view 47161408467 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+    },
+    {
+      "kind": "ci",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
+      "result": "pass",
+      "detail": "SDK CI run 47161409257 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: build and parity, 2 of 2 success",
+      "source": "gh run view 47161409257 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
+      "why": "head 25fe7548ebe0: failure; the new check passed, 2 heavy checks failed that pass on the reference (proxy, concurrent_files_tree_hash). Head bedef32ea821: pending, queued on the load lane 2026-12-03 17:23Z to 21:49Z. This file's head: not run. The Tests gate refuses the merge until success"
+    },
+    {
+      "what": "a Tests run whose gate job passed",
+      "why": "Tests run 47161408746 on head bedef32ea821 and run 46938048874 on head 25fe7548ebe0: each 14 jobs success, 3 skipped (go, go-volimg, go-volfs-trixie), gate failure on the dynamic test (queued; then failure). This file's head: not run when committed"
+    },
+    {
+      "what": "live-dev eval on Platinum Development",
+      "why": "not run: no deployed environment was called for this evidence. The PR body lists the calls to run on Platinum Development after the merge deploys migration 0220"
+    },
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from a developer machine; the release's own giga run on the load lane runs the new check at promotion"
+    },
+    {
+      "what": "merge commits kept by retention",
+      "why": "vol/gc.ts thins kind merge after 1 h (NEVER_THINNED is api, restore, fork); a merge commit carrying a pair can expire within the 7-day window while its side commit stays. gc.ts is outside this PR; docs/volumes.md states the rule"
+    },
+    {
+      "what": "the 503 answer of an upload commit whose commit row cannot be read",
+      "why": "no committed test reaches it: the row is read right after it is written. A scratch run that made commitById answer null for that 1 id saw 503 unavailable with no pair, the commit on the head with the sent pair, and a repeated call answer 200 with the recorded pair"
+    },
+    {
+      "what": "outcome noop from the real gateway",
+      "why": "the int test reaches noop through its stand-in gateway, which answers the base's image and index. A scratch run of the gateway's Go code on a real ext4 image (pt-volfs, libext2fs 1.47.2, linux/arm64) saw 0 of 12 file calls return their base's image, equal bytes and a folder that exists among them"
+    }
+  ],
+  "rollback": "git revert of this PR. Migration 0220 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
+  "links": [
+    "docs/volumes.md",
+    "verify/giga/checks_volume_attribution.py",
+    "apps/api/drizzle/migrations/0220_volume_commit_attribution.sql",
+    "apps/api/src/vol/commitAttribution.int.test.ts"
+  ]
+}

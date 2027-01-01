@@ -9,11 +9,11 @@
 // Paths are relative to the volume root (no leading slash; the root itself is
 // implicit and never an entry) and compared bytewise.
 
-export type EntryType = 'file' | 'dir' | 'symlink' | 'other';
-export type Entry = { type: EntryType; vid: string; meta?: unknown };
+type EntryType = 'file' | 'dir' | 'symlink' | 'other';
+type Entry = { type: EntryType; vid: string; meta?: unknown };
 export type Tree = Map<string, Entry>;
-export type Report = { path: string; reason: string };
-export type MergeOutcome = { head: Tree; overwritten: Report[]; skipped: Report[]; overwrittenCount: number };
+type Report = { path: string; reason: string };
+type MergeOutcome = { head: Tree; overwritten: Report[]; skipped: Report[]; overwrittenCount: number };
 
 export const OVERWRITTEN_CAP = 1000;
 

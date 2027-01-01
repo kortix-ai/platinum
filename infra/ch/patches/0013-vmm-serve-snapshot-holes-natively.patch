@@ -1,0 +1,349 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: serve a restored guest's snapshot holes natively when the host asks
+
+An on-demand restore registers all of guest RAM with the userfaultfd, so the
+first touch of a snapshot hole (a page the guest never touched before the
+snapshot: zero) is a fault the single uffd-handler thread answers by reading
+4 KiB of zeros from the hole and copying them in. A restored guest takes its
+fresh memory from those holes. Prod us-node1 (EPYC 7452, 2026-12-15, bpftrace
+on handle_userfault and kvm_page_fault): each browser restore took 4.1-4.6k
+hole faults while Chromium started, in the same ~10 2 MiB blocks every time,
+each also one of the restore's 76k 4 KiB nested page faults. On the OVH host
+(Ryzen 9 9950X3D) 5.2-5.8k of its 5.9-6.5k faults per restore were holes.
+
+When the host creates "uffd-holes-native" beside memory-ranges (or an operator
+beside the image's own memory-ranges), register only the 2 MiB blocks of the
+region that hold data (SEEK_DATA/SEEK_HOLE on memory-ranges, rounded outward
+to whole blocks), so a block that is a hole from end to end is an ordinary
+shmem fault: no handler round trip, and with the region's MADV_HUGEPAGE one
+2 MiB folio where the host allows huge shmem pages, which KVM maps as one
+nested page. Whole blocks, because a shmem fault may allocate a huge folio
+over the whole aligned block whatever VMA the rest of it is in: a hole beside
+data in one block would put zeros where the restore has not installed the
+data yet. The holes inside a data block stay registered and go through the
+handler, as before. The data is installed exactly as before (wake-up list,
+sweep, faults); the wake-up list's pages outside the registered blocks leave
+it (UFFDIO_COPY there would fail and stop the replay), and
+unregister-before-close covers the spans that were registered. A region not
+aligned to a block, an lseek failure on memory-ranges, more than 4096 spans,
+or a span the kernel refuses registers the whole region, as before. Without
+the file nothing changes. The 2 MiB block is the PMD size of x86-64 (and of
+4K-page arm64), which every Platinum host is; a host with a larger PMD would
+need HOLES_NATIVE_BLOCK read from transparent_hugepage/hpage_pmd_size.
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -259,6 +259,82 @@
+     std::fs::write(path, encode_hot_pages(pages))
+ }
+ 
++/// The host asks for snapshot holes to be served by the kernel instead of the
++/// fault handler by creating this file, empty, beside memory-ranges before the
++/// restore (or an operator beside the image's own memory-ranges, for every
++/// restore of that image on that host).
++///
++/// A hole in memory-ranges is a page the guest never touched before the
++/// snapshot: zero. With the whole region registered, every first touch of one
++/// while the restore runs is a userfault that the single handler thread answers
++/// with a page of zeros it read from the hole. A restored guest allocates its
++/// fresh memory from them: Prod us-node1 (EPYC 7452, 2026-12-15, bpftrace on
++/// handle_userfault) took 4,115-4,576 such faults per browser restore while
++/// Chromium started, in the same ~10 2 MiB blocks every time, each also a
++/// 4 KiB nested page fault (76k of those per restore). Registered with data
++/// extents only, a hole is an ordinary shmem fault: no round trip through the
++/// handler, and with the region's MADV_HUGEPAGE a whole 2 MiB block at once
++/// when the host allows huge shmem pages, which KVM maps as one nested page.
++const HOLES_NATIVE_FILENAME: &str = "uffd-holes-native";
++/// More data spans than this in one region and the region is registered whole,
++/// as before: each registered span is a VMA of its own.
++const HOLES_NATIVE_MAX_SPANS: usize = 4096;
++/// Spans are whole blocks of this size (or of the region's page size, if
++/// larger). A shmem fault in an unregistered VMA may allocate a huge folio over
++/// the whole aligned 2 MiB block of the file, whatever VMA the rest of that
++/// block is in: it checks only that no page of the block is in the page cache
++/// yet. A hole beside data in one block would then put zeros in the page cache
++/// at data offsets the restore has not installed yet, which the guest would
++/// read and the later UFFDIO_COPY would find taken (EEXIST). So an unregistered
++/// VMA only ever holds blocks that are holes from end to end; the holes inside
++/// a data block stay registered and go through the handler, as before.
++const HOLES_NATIVE_BLOCK: u64 = 2 << 20;
++
++fn holes_native_requested(file_path: &Path) -> bool {
++    file_path.with_file_name(HOLES_NATIVE_FILENAME).exists()
++        || std::fs::canonicalize(file_path)
++            .map(|p| p.with_file_name(HOLES_NATIVE_FILENAME).exists())
++            .unwrap_or(false)
++}
++
++/// The data spans of `[file_offset, file_offset + length)` of the snapshot
++/// file, as (offset from file_offset, length), aligned outward to `align`
++/// (HOLES_NATIVE_BLOCK or a larger page) relative to the region's start and
++/// merged. None when lseek(SEEK_DATA/SEEK_HOLE) on the file fails there, makes
++/// no progress, or finds more than HOLES_NATIVE_MAX_SPANS spans: the caller
++/// registers the whole region.
++fn data_spans(fd: BorrowedFd<'_>, file_offset: u64, length: u64, align: u64) -> Option<Vec<(u64, u64)>> {
++    let end = file_offset + length;
++    let mut spans: Vec<(u64, u64)> = Vec::new();
++    let mut cursor = file_offset;
++    while cursor < end {
++        let Some((off, len)) = next_data_extent(fd, cursor, end).ok()? else {
++            break;
++        };
++        if len == 0 {
++            // No progress: never guess, register the whole region.
++            return None;
++        }
++        let start = (off - file_offset) / align * align;
++        let stop = ((off + len - file_offset).div_ceil(align) * align).min(length);
++        match spans.last_mut() {
++            Some(last) if start <= last.0 + last.1 => last.1 = last.1.max(stop - last.0),
++            _ => spans.push((start, stop - start)),
++        }
++        if spans.len() > HOLES_NATIVE_MAX_SPANS {
++            return None;
++        }
++        cursor = off + len;
++    }
++    Some(spans)
++}
++
++/// Whether guest-physical `gpa` is in one of `spans` ((gpa, length), sorted).
++fn in_gpa_spans(spans: &[(u64, u64)], gpa: u64) -> bool {
++    let i = spans.partition_point(|&(start, _)| start <= gpa);
++    i > 0 && gpa < spans[i - 1].0 + spans[i - 1].1
++}
++
+ /// The host asks for this session's faults by creating this file, empty,
+ /// beside memory-ranges before the restore. A template's image comes from a
+ /// cold-booted builder that was never restored, so it has no memory-hot and
+@@ -1163,15 +1239,19 @@
+         }
+ 
+         let snapshot_file = File::open(file_path).map_err(Error::SnapshotOpen)?;
+-        let prev_hot = read_hot_pages(&file_path.with_file_name(HOT_FILENAME));
++        let mut prev_hot = read_hot_pages(&file_path.with_file_name(HOT_FILENAME));
+         let hot_record = open_hot_record(&file_path.with_file_name(HOT_RECORD_FILENAME));
+-        let hot_out = Arc::clone(&self.uffd_hot_pages);
+-        *hot_out.lock().unwrap() = prev_hot.clone();
++        let holes_native = holes_native_requested(file_path);
+ 
+         let uffd_fd = uffd::create(required_uffd_features).map_err(UffdError::Create)?;
+ 
+         let mut handler_ranges: Vec<UffdRange> = Vec::new();
+         let mut file_offset: u64 = 0;
++        // What is registered with the userfaultfd, by host address, and its
++        // guest-physical spans.
++        let mut registered: Vec<(u64, u64)> = Vec::new();
++        let mut gpa_spans: Vec<(u64, u64)> = Vec::new();
++        let mut whole_regions = 0usize;
+ 
+         for range in saved_regions.regions() {
+             let host_addr = guest_memory
+@@ -1179,30 +1259,86 @@
+                 .map_err(|_| UffdError::GpaTranslation { gpa: range.gpa })?
+                 as u64;
+ 
+-            let ioctls = uffd::register(uffd_fd.as_fd(), host_addr, range.length).map_err(|e| {
+-                UffdError::Register {
+-                    addr: host_addr,
+-                    len: range.length,
+-                    source: e,
+-                }
+-            })?;
+-
+-            if ioctls & crate::userfaultfd::UFFD_API_RANGE_IOCTLS_BASIC
+-                != crate::userfaultfd::UFFD_API_RANGE_IOCTLS_BASIC
+-            {
+-                return Err(UffdError::MissingIoctlSupport {
+-                    addr: host_addr,
+-                    len: range.length,
+-                }
+-                .into());
+-            }
+-
+             let range_page_size = self
+                 .memory_zones
+                 .values()
+                 .find_map(|zone| zone.backing_page_size_for_gpa(range.gpa))
+                 .unwrap_or(base_page_size);
+ 
++            // With holes native, only the region's data blocks (HOLES_NATIVE_BLOCK).
++            // A region not aligned to a block, a file lseek cannot read, too many
++            // spans, or a span the kernel refuses: the whole region, as before.
++            let align = range_page_size.max(HOLES_NATIVE_BLOCK);
++            // Huge folios are aligned in the backing file: the range's offset
++            // there must be a whole number of blocks too, as its address is.
++            let backing_offset = guest_memory.find_region(GuestAddress(range.gpa)).map(|r| {
++                r.file_offset().map_or(0, |f| f.start()) + (range.gpa - r.start_addr().raw_value())
++            });
++            let aligned = host_addr % align == 0
++                && range.gpa % align == 0
++                && backing_offset.is_some_and(|o| o % align == 0);
++            let wanted = (holes_native && aligned)
++                .then(|| data_spans(snapshot_file.as_fd(), file_offset, range.length, align))
++                .flatten();
++            let mut spans: Option<Vec<(u64, u64)>> = None;
++            if let Some(list) = wanted {
++                let mut done: Vec<(u64, u64)> = Vec::new();
++                let mut refused = false;
++                for &(off, len) in &list {
++                    match uffd::register(uffd_fd.as_fd(), host_addr + off, len) {
++                        Ok(ioctls)
++                            if ioctls & crate::userfaultfd::UFFD_API_RANGE_IOCTLS_BASIC
++                                == crate::userfaultfd::UFFD_API_RANGE_IOCTLS_BASIC =>
++                        {
++                            done.push((host_addr + off, len));
++                        }
++                        other => {
++                            warn!(
++                                "UFFD restore: data span {:#x}+{len:#x} not registered ({other:?}); registering the region whole",
++                                host_addr + off
++                            );
++                            if other.is_ok() {
++                                done.push((host_addr + off, len));
++                            }
++                            refused = true;
++                            break;
++                        }
++                    }
++                }
++                if refused {
++                    Self::unregister_uffd_ranges(uffd_fd.as_fd(), &done);
++                } else {
++                    spans = Some(list);
++                }
++            }
++            let spans = match spans {
++                Some(list) => list,
++                None => {
++                    whole_regions += 1;
++                    let ioctls = uffd::register(uffd_fd.as_fd(), host_addr, range.length).map_err(|e| {
++                        UffdError::Register {
++                            addr: host_addr,
++                            len: range.length,
++                            source: e,
++                        }
++                    })?;
++                    if ioctls & crate::userfaultfd::UFFD_API_RANGE_IOCTLS_BASIC
++                        != crate::userfaultfd::UFFD_API_RANGE_IOCTLS_BASIC
++                    {
++                        return Err(UffdError::MissingIoctlSupport {
++                            addr: host_addr,
++                            len: range.length,
++                        }
++                        .into());
++                    }
++                    vec![(0, range.length)]
++                }
++            };
++            for (off, len) in spans {
++                registered.push((host_addr + off, len));
++                gpa_spans.push((range.gpa + off, len));
++            }
++
+             handler_ranges.push(UffdRange {
+                 host_addr,
+                 length: range.length,
+@@ -1214,6 +1350,26 @@
+             file_offset += range.length;
+         }
+ 
++        if holes_native {
++            // A page of the list in a hole is not registered: UFFDIO_COPY there
++            // fails, and a replay stops at its first failure. The kernel serves
++            // those pages now, so they leave the list.
++            gpa_spans.sort_unstable();
++            let listed = prev_hot.len();
++            prev_hot.retain(|&gpa| in_gpa_spans(&gpa_spans, gpa));
++            info!(
++                "UFFD restore: holes served by the kernel: registered {} data span(s), {} of {} bytes ({} region(s) whole); {} of {} wake-up pages kept",
++                registered.len(),
++                registered.iter().map(|r| r.1).sum::<u64>(),
++                file_offset,
++                whole_regions,
++                prev_hot.len(),
++                listed
++            );
++        }
++        let hot_out = Arc::clone(&self.uffd_hot_pages);
++        *hot_out.lock().unwrap() = prev_hot.clone();
++
+         info!(
+             "UFFD restore: registered {} region(s), {} total bytes, spawning handler",
+             handler_ranges.len(),
+@@ -1236,10 +1392,6 @@
+                     .try_clone()
+                     .map_err(|e| warn!("UFFD handler: dup for unregister failed: {e}"))
+                     .ok();
+-                let registered: Vec<(u64, u64)> = handler_ranges
+-                    .iter()
+-                    .map(|r| (r.host_addr, r.length))
+-                    .collect();
+                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                     let max_page_size = handler_ranges
+                         .iter()
+@@ -4074,6 +4226,63 @@
+         std::fs::remove_dir_all(&dir).unwrap();
+     }
+ 
++    #[test]
++    fn data_spans_register_the_data_and_leave_the_holes() {
++        use super::{HOLES_NATIVE_BLOCK, data_spans, in_gpa_spans};
++        use std::os::fd::AsFd;
++        use std::os::unix::fs::FileExt;
++        let path = std::env::temp_dir().join(format!("pt-holes-{}", std::process::id()));
++        let f = std::fs::File::create(&path).unwrap();
++        let mib = 1u64 << 20;
++        f.set_len(64 * mib).unwrap();
++        // Data at [1 MiB, 1 MiB + 8 KiB), a byte at 3 MiB + 100, [10 MiB, 11 MiB)
++        // (it ends mid-block) and [40 MiB, 40 MiB + 4 KiB).
++        f.write_all_at(&[1u8; 8192], mib).unwrap();
++        f.write_all_at(&[2u8; 1], 3 * mib + 100).unwrap();
++        f.write_all_at(&vec![3u8; mib as usize], 10 * mib).unwrap();
++        f.write_all_at(&[4u8; 4096], 40 * mib).unwrap();
++        let spans = data_spans(f.as_fd(), 0, 64 * mib, HOLES_NATIVE_BLOCK).unwrap();
++        // Whole 2 MiB blocks: every block holding any data is registered whole
++        // (the holes beside the data in it too), every other block is not, and
++        // touching blocks merge into one span.
++        assert_eq!(spans, vec![(0, 4 * mib), (10 * mib, 2 * mib), (40 * mib, 2 * mib)]);
++        for (off, len) in &spans {
++            assert_eq!(off % HOLES_NATIVE_BLOCK, 0);
++            assert_eq!(len % HOLES_NATIVE_BLOCK, 0);
++        }
++        // A window into the file: offsets relative to it, cut at its end.
++        assert_eq!(data_spans(f.as_fd(), 10 * mib, mib, HOLES_NATIVE_BLOCK).unwrap(), vec![(0, mib)]);
++        assert_eq!(data_spans(f.as_fd(), 20 * mib, 4 * mib, HOLES_NATIVE_BLOCK).unwrap(), vec![]);
++        // The lookup the hot list's filter uses.
++        let g: Vec<(u64, u64)> = spans.iter().map(|&(s, l)| (s + (1 << 32), l)).collect();
++        assert!(in_gpa_spans(&g, (1 << 32) + mib));
++        assert!(in_gpa_spans(&g, (1 << 32) + 11 * mib + 4096), "a hole inside a data block stays registered");
++        assert!(!in_gpa_spans(&g, (1 << 32) + 30 * mib));
++        assert!(!in_gpa_spans(&g, mib));
++        assert!(!in_gpa_spans(&[], mib));
++        std::fs::remove_file(&path).unwrap();
++    }
++
++    #[test]
++    fn holes_native_is_asked_for_by_a_file_beside_memory_ranges() {
++        use super::{HOLES_NATIVE_FILENAME, holes_native_requested};
++        let dir = std::env::temp_dir().join(format!("pt-holes-ask-{}", std::process::id()));
++        let image = dir.join("image");
++        let clone = dir.join("clone");
++        std::fs::create_dir_all(&image).unwrap();
++        std::fs::create_dir_all(&clone).unwrap();
++        std::fs::write(image.join("memory-ranges"), b"x").unwrap();
++        std::os::unix::fs::symlink(image.join("memory-ranges"), clone.join("memory-ranges")).unwrap();
++        let ranges = clone.join("memory-ranges");
++        assert!(!holes_native_requested(&ranges), "off unless asked");
++        std::fs::write(clone.join(HOLES_NATIVE_FILENAME), b"").unwrap();
++        assert!(holes_native_requested(&ranges), "the host's file beside the clone's memory-ranges");
++        std::fs::remove_file(clone.join(HOLES_NATIVE_FILENAME)).unwrap();
++        std::fs::write(image.join(HOLES_NATIVE_FILENAME), b"").unwrap();
++        assert!(holes_native_requested(&ranges), "an operator's file beside the image's memory-ranges");
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
+     fn uffd_range(file_offset: u64, length: u64, page_size: u64) -> UffdRange {
+         UffdRange {
+             host_addr: 0,

@@ -1,0 +1,120 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "image-creates-follow-placement",
+  "pr": 4600,
+  "commit": "bd623f215fc6fd8ede626161cf53dcd0ae1559a6",
+  "claim": "With flags.image_creates_follow_placement on, a us-east org's region-less image creates land in us-east, not eu-west: first exec 119.9 to 17.8 ms p50, create plus first exec 539.3 to 476.4 ms p50.",
+  "metrics": [
+    {
+      "name": "Image create plus first exec from a us-east client through api.platinum.dev (eu-west vs the flag's us-east)",
+      "unit": "ms (p50)",
+      "before": 539.3,
+      "after": 476.4,
+      "n": 5,
+      "where": "prod",
+      "window": "2026-12-15 13:40Z to 13:45Z, the two arms interleaved per round",
+      "source": "Operator bench workspace: imgplace_probe.py run inside the eval org's us-east runner sandbox under flock us-runner.lock, keep-alive HTTPS, one sandbox alive at a time, each deleted. before = POST /v1/sandboxes {image} to https://api.platinum.dev; after = the same body with region us-east to the same host (the forward the flag makes). Rows before 539.3 525.6 542.7 584.3 530.9; after 488.0 486.5 421.7 407.6 476.4"
+    },
+    {
+      "name": "First exec on the new image sandbox from a us-east client (at the create answer's api_url)",
+      "unit": "ms (p50)",
+      "before": 119.9,
+      "after": 17.8,
+      "n": 5,
+      "where": "prod",
+      "window": "2026-12-15 13:40Z to 13:45Z",
+      "source": "The same runs as above: exec_ms per row, before 141.6 115.2 114.0 119.9 121.3 (eu-west, via api.platinum.dev); after 11.9 21.4 21.3 17.8 13.6 (us-east.api.platinum.dev)"
+    },
+    {
+      "name": "Image create through api.platinum.dev (wait running), the forward's cost",
+      "unit": "ms (p50)",
+      "before": 410.4,
+      "after": 462.8,
+      "n": 5,
+      "where": "prod",
+      "window": "2026-12-15 13:40Z to 13:45Z",
+      "source": "The same runs as above: create_ms per row, before 397.7 410.4 428.7 464.4 409.6; after 476.1 465.1 400.4 389.8 462.8"
+    },
+    {
+      "name": "Image-create placement tests on the real create route and Postgres (fake us-east API)",
+      "unit": "tests passing",
+      "before": 4,
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=<throwaway postgres:16, both migration lanes> bun test ./src/api/sandboxes.image-placement.int.test.ts (bun 1.4.2); before = the route's imageCreateRegionFor call replaced by null"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.image-placement.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated postgres:16> bun test ./src/api/sandboxes.image-placement.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the route's imageCreateRegionFor call replaced by null: 4 pass, 2 fail. The image create was made here (Expected: 201, Received: 502, no build host in the fixture) and the flag-on create was not forwarded. Mutations: without boundHere 5 pass 1 fail (an Idempotency-Key and a sandbox-scoped key's create were sent to us-east); without the in-process and hop exclusions 5 pass 1 fail."
+    },
+    {
+      "id": "apps/api/src/imageCreateRegion.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/imageCreateRegion.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/defaultRegion.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/vol/defaultRegion.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_image_placement.py::sandbox.placement.image_create_follows_org",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_image_placement (the check against a fake two-region API; the live run needs a two-region API with the flag on for the eval org)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the fake API answering as gh/main does (an image create lands in the default host's region), the check fails: an image create naming no region landed in 'eu-west', not 'us-east'."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "bd623f215fc6fd8ede626161cf53dcd0ae1559a6",
+      "result": "pass",
+      "source": "cd apps/api && bun x tsc --noEmit ; scripts/test-files.sh over the 57 unit files that import the sandboxes route ; the related unit and int files (config, regionalCreate, createRegion, crossRegion*, volumes.placement, inline*, defaultRegion) one process each on postgres:16 ; verify/giga per-module unittest runner",
+      "detail": "tsc exit 0; 51 of 57 route unit files ok, the 6 sandboxFiles.* files fail on this box with and without the change (identical counts); 41 related files 0 fail; giga 175 modules, 174 ok, test_browsers_recover_ladder refused a local connection under parallel load and passed alone."
+    },
+    {
+      "kind": "live-prod",
+      "commit": "bd623f215fc6fd8ede626161cf53dcd0ae1559a6",
+      "result": "pass",
+      "source": "imgplace_probe.py on the eval org's us-east runner (metrics above); read-only otherwise: no setting changed on Production",
+      "detail": "Placement equivalence, not this code on Production: the flag's forward is regionalCreate's, the same path a create naming region us-east takes through api.platinum.dev. 15 sandboxes, one at a time, all 201 and verified Ubuntu 24.04, all deleted (200). The eval org already holds a ready us-east inline ubuntu:24.04 template, so no build was needed."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the lane and on Development with a second region",
+      "why": "Both are single-region, so the giga check skips there by design and an image create lands in the only region with the flag on or off. It runs where an API lists a second region served by another host and the flag is on for the eval org; that is Production only, and the flag is off by default."
+    },
+    {
+      "what": "this code on Production with the flag on",
+      "why": "Turning the setting on for an org on Production is an operator action this PR does not take; the measured after arm is the identical forward made by naming the region."
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "Development agents do not dispatch it; CI's api-unit and api-int shards run the full suites."
+    },
+    {
+      "what": "the first image create in a region that has no inline template for the org",
+      "why": "It builds there once (Dev 2026-12-04: 66 s p50 for an uncached build; the create answers 503 image_build_pending, retryable). The eval org already had a us-east build, so the Prod runs did not exercise it; on Dev the first ubuntu:24.04 create of the bench org took 25.7 s, later ones 1.22 to 1.25 s."
+    }
+  ],
+  "rollback": "Leave flags.image_creates_follow_placement off (the default) or set limits.org_overrides[org].imageCreatesFollowPlacement false: image creates are made by the serving control plane again. Sandboxes already made elsewhere stay where they are. Or revert the PR; there is no migration.",
+  "links": [
+    "apps/api/src/imageCreateRegion.ts",
+    "apps/api/src/vol/defaultRegion.ts",
+    "verify/giga/checks_image_placement.py"
+  ]
+}

@@ -14,8 +14,8 @@ import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
-import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, resetConfig, setConfig } from '../config';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { K, resetConfig } from '../config';
 import { newCommitId, newMountId, newVolumeId } from '../vol/paths';
 import { sandboxesRoute } from './sandboxes';
 

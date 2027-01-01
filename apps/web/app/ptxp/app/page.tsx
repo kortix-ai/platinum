@@ -19,6 +19,7 @@ import { SetupSection } from './setup';
 import { Band, PtxpLogo } from './mark';
 import { AgentLinkButton } from './agent-link';
 import { Dots, ErrorLine, cx } from './ui';
+import { Button } from '@/components/ui/button';
 
 type Section = 'boxes' | 'desktop' | 'terminal' | 'metrics' | 'setup';
 // Metrics is v1.1 (docs/internal/ptxp.md "v1 scope": R11 is the web without
@@ -171,9 +172,9 @@ export default function PtxpApp() {
                 style={section === k ? { boxShadow: 'inset 0 -1px 0 var(--x-accent)' } : undefined}>{label}</button>
             ))}
           </nav>
-          <button onClick={toggleTheme} className="icon-btn ml-auto shrink-0 md:ml-1" aria-label={theme === 'light' ? 'Dark theme' : 'Light theme'} title={theme === 'light' ? 'Dark theme' : 'Light theme'}>
+          <Button onClick={toggleTheme} variant="ghost" size="sm" icon className="ml-auto shrink-0 md:ml-1" aria-label={theme === 'light' ? 'Dark theme' : 'Light theme'} title={theme === 'light' ? 'Dark theme' : 'Light theme'}>
             <span aria-hidden className="text-[13px] leading-none">{theme === 'light' ? '◐' : '◑'}</span>
-          </button>
+          </Button>
           <AgentLinkButton className="hidden shrink-0 sm:inline-flex" />
           <a href="/ptxp/docs" className="shrink-0 text-[11px] text-[var(--x-mut)] hover:text-[var(--x-fg)]" title="PTXP docs (private beta)">Docs</a>
           <a href="/dashboard" className="shrink-0 text-[11px] text-[var(--x-mut)] hover:text-[var(--x-fg)]" title={me?.user?.email || 'Dashboard'}>Dashboard ↗</a>
@@ -248,7 +249,7 @@ function Gate({ state, onRetry }: { state: 'probing' | 'out' | 'offline'; onRetr
         {state === 'offline' ? (
           <div className="border border-[var(--x-line)] bg-[var(--x-panel)] px-6 py-5">
             <div className="text-[13px]">Can&apos;t reach Platinum. Check your connection.</div>
-            <button className="btn-secondary mt-4 h-8 px-3 text-[12px]" onClick={onRetry}>Retry</button>
+            <Button variant="secondary" className="mt-4" onClick={onRetry}>Retry</Button>
           </div>
         ) : (
           <Dots label={state === 'out' ? 'signing you in' : undefined} />

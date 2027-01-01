@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-cli-folder",
+  "pr": 4690,
+  "commit": "f96d2207f2a08f44064e95dab9c64b60a220003a",
+  "claim": "pt app deploy . makes an app of the folder you are in and updates it after that: 2 of 2 versions served, and its .env file is never sent.",
+  "metrics": [
+    {
+      "name": "versions of a folder served after pt app deploy",
+      "unit": "versions",
+      "before": 0,
+      "after": 2,
+      "where": "local",
+      "source": "apps_folder_versions_served of apps.cli_folder; the parent's CLI refuses a folder, so none",
+      "n": 2
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.cli_folder",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_folder",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent's CLI: pt app deploy with a folder exited 1, id must be 1-128 characters"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f96d2207f2a08f44064e95dab9c64b60a220003a",
+      "result": "pass",
+      "detail": "apps.cli_folder passed against a local stack of this repository with a real host agent in a KVM VM. By hand: a first deploy of a Node project in 14.4 s, the next in 12.3 s.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "Windows",
+      "why": "it runs the system tar; run on Linux only"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit; the CLI is not released until a version is published."
+}

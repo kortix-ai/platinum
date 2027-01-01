@@ -159,7 +159,13 @@ func TestLongCommitAlertsWhileItRuns(t *testing.T) {
 	unflushedReportAfter, unflushedAlertAfter = 0, 150*time.Millisecond
 	t.Cleanup(func() { unflushedReportAfter, unflushedAlertAfter = prevReport, prevAlert })
 	st := &slowStore{delay: 50 * time.Millisecond}
-	m, _ := deadlineMount(t, 16, st, 100*time.Millisecond, 10*time.Second)
+	// The stall deadline is also watchTry's tick, which is when the alert is
+	// checked: 300 ms ticks at 300 and 600 ms, inside the ~800 ms commit (16 puts)
+	// and past the 150 ms threshold, while a 50 ms put has 6x headroom before it
+	// counts as a stall. At 100 ms (2x) a put a loaded CI runner held over 100 ms
+	// cancelled the commit as stalled (deploy-hosts 43985199330, 2026-11-17:
+	// "commit stalled: no progress in upload for 100ms").
+	m, _ := deadlineMount(t, 16, st, 300*time.Millisecond, 10*time.Second)
 	var alerts atomic.Int64
 	m.d.cfg.Alert = func(err error, tags map[string]string) {
 		if tags["where"] == "vold.mount_unflushed" && st.puts.Load() < 16 {

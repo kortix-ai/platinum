@@ -27,7 +27,8 @@ bash infra/ci/deploy-controller.sh <root-ssh-target>
 readable only by the `platinum` service user. Mirror each configured GitHub
 Environment's variables and matching credentials into `<Environment>.vars.env`
 and `<Environment>.secrets.env`; PR checks receive no lane secrets. Never place
-Production credentials in the Development file. `CI_BRANCHES` controls enabled
+Production credentials in the Development file. Each lane's file also needs
+`VERCEL_TOKEN` for `deploy-web.yml`. `CI_BRANCHES` controls enabled
 release lanes. Set `MAX_CONCURRENT` to at least 2 for promotions: one run waits
 while its exact downstream deployment executes. A shared 8-GiB guest accommodates
 the Go race suite; the reusable template's floor is 4 GiB. Standalone promotions
@@ -71,7 +72,7 @@ most 2 CPUs / 4 GiB (`runSize`): it only drives the Platinum API.
 
 The controller polls the repository's tags. A new or moved tag runs only the
 workflows whose `on.push` names tags (`release-sdks.yml`: `platinum-cli-v*`,
-`platinum-sdk-v*`, `platinum-mcp-v*`, `platinum-sdk-py-v*`), on the tagged
+`platinum-sdk-v*`, `platinum-mcp-v*`, `platinum-mastra-v*`, `platinum-sdk-py-v*`), on the tagged
 commit, with the `Release` environment: `Release.vars.env` and
 `Release.secrets.env`. Put `NPM_TOKEN` (an npm granular token that can publish
 `@platinum-dev/*`) there and nowhere else, so no branch, PR or deploy run ever
@@ -297,8 +298,9 @@ controller-loss fallback.
 
 ## A job its `if` leaves out
 
-Some jobs never run on some events: `api-coverage` (quality.yml) runs nightly, on
-ready pull requests and on demand, never on a push. The controller still posts
+Some jobs never run on some events: `api-coverage` (quality.yml) runs nightly and
+on demand, never on a push or a pull request (a pull request's coverage comment
+comes from tests.yml's `gate`). The controller still posts
 the job's context, and a run that passed with no error but has no result for it
 reports `success`, "skipped: not run for this event" (`contextStatus` in
 `run.ts`). A context with no result because its run broke stays `error`, "Did not

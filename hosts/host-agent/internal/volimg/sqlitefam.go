@@ -141,11 +141,13 @@ func SQLiteSame(a, b SQLiteFiles) (bool, error) {
 		return false, nil
 	}
 	pa, pb := make([]byte, va.pageSize), make([]byte, vb.pageSize)
-	for pg := uint32(1); int64(pg) <= va.nPages; pg++ {
-		if err := va.page(pg, pa); err != nil {
+	// An int64 counter: a uint32 one compared with an nPages of 0xFFFFFFFF
+	// wraps to 0 and never ends (sqliteView bounds nPages as well).
+	for pg := int64(1); pg <= va.nPages; pg++ {
+		if err := va.page(uint32(pg), pa); err != nil {
 			return false, err
 		}
-		if err := vb.page(pg, pb); err != nil {
+		if err := vb.page(uint32(pg), pb); err != nil {
 			return false, err
 		}
 		if !bytes.Equal(pa, pb) {
@@ -186,8 +188,8 @@ func SQLiteCommitted(f SQLiteFiles) (*SQLiteImage, error) {
 // read-only mount) opens only such a database. Its pages are the same.
 func (c *SQLiteImage) Write(w io.Writer, rollbackMode bool) error {
 	p := make([]byte, c.v.pageSize)
-	for pg := uint32(1); int64(pg) <= c.v.nPages; pg++ {
-		if err := c.v.page(pg, p); err != nil {
+	for pg := int64(1); pg <= c.v.nPages; pg++ { // int64: see SQLiteSame
+		if err := c.v.page(uint32(pg), p); err != nil {
 			return err
 		}
 		if pg == 1 && rollbackMode && len(p) >= 20 && p[18] == 2 && p[19] == 2 {
@@ -288,7 +290,36 @@ func sqliteView(f SQLiteFiles) (*sqlView, error) {
 	if v.pageSize == 0 {
 		return nil, ErrNotSQLite
 	}
+	// The page count is the guest's: a WAL commit frame's "database size"
+	// field, or a hot journal's original page count, both a uint32 the
+	// guest writes. 0xFFFFFFFF made SQLiteSame and SQLiteImage.Write walk
+	// four billion pages, and wrap their uint32 counter and walk forever,
+	// while the merge held the volume lock; a merely large one made Write
+	// stage a terabyte of zeros. A real database's pages are all in its
+	// files: every page up to the count is in the database file, a WAL
+	// frame or a journal record, each of which is at least a page long,
+	// except the lock-byte page at 1 GiB, which SQLite never writes. A
+	// count past that is files this does not model, handled per file.
+	if v.nPages > maxSQLitePages || v.nPages > pagesInFiles(f, v.pageSize) {
+		return nil, ErrNotSQLite
+	}
 	return v, nil
+}
+
+// maxSQLitePages is SQLite's own largest page count (SQLITE_MAX_PAGE_COUNT
+// since 3.45; smaller before). It keeps every page number a uint32.
+const maxSQLitePages = 0xfffffffe
+
+// pagesInFiles is the most pages f's files can hold between them: each
+// member's size in pages, plus the lock-byte page.
+func pagesInFiles(f SQLiteFiles, pageSize int) int64 {
+	n := int64(1)
+	for _, m := range [...]SQLiteFile{f.DB, f.WAL, f.Journal} {
+		if m != nil {
+			n += m.Size() / int64(pageSize)
+		}
+	}
+	return n
 }
 
 // applyWAL overlays the WAL's committed frames: those whose salts match the

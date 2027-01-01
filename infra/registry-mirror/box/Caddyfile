@@ -1,0 +1,16 @@
+# TLS from Caddy's internal CA. Every runner template must trust it: the
+# control plane's PT_CACHE_CA (apps/api/src/runners/images/options.ts), read with
+#   docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt
+{
+	admin off
+}
+
+{$PT_MIRROR_HOST} {
+	bind {$PT_MIRROR_BIND}
+	tls internal
+	# Pull-only: the mirror never accepts pushes (the registry in proxy mode
+	# refuses them too; this answers before it is asked).
+	@write method PUT POST PATCH DELETE
+	respond @write 405
+	reverse_proxy 127.0.0.1:5000
+}

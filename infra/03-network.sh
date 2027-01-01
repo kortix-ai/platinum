@@ -79,13 +79,14 @@ log "5/5 always-on metadata/link-local guard chain"
 # it is evaluated before the priority-0 forward chain regardless of the order
 # per-sandbox jumps were inserted in, and every rule matches on DESTINATION
 # only, which a guest cannot spoof.
-GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
-# drop discards; reject answers at once (ICMP port unreachable) so a guest SDK
-# probing metadata fails fast; anything else only counts.
+GUARD_MODE="${PT_EGRESS_GUARD_MODE:-reject}"
+# reject (the default, and the answer to anything unrecognised) blocks and
+# answers at once (ICMP port unreachable) so a guest SDK probing metadata fails
+# fast; drop discards; counter only counts (an explicit opt-out).
 case "$GUARD_MODE" in
-  drop)   GUARD_V4=drop; GUARD_V6=drop ;;
-  reject) GUARD_V4="reject with icmp port-unreachable"; GUARD_V6="reject with icmpv6 port-unreachable" ;;
-  *)      GUARD_V4=; GUARD_V6= ;;
+  counter) GUARD_V4=; GUARD_V6= ;;
+  drop)    GUARD_V4=drop; GUARD_V6=drop ;;
+  *)       GUARD_MODE=reject; GUARD_V4="reject with icmp port-unreachable"; GUARD_V6="reject with icmpv6 port-unreachable" ;;
 esac
 nft add table inet platinum_filter 2>/dev/null || true
 nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
@@ -130,7 +131,16 @@ set -e
 BRIDGE=$BRIDGE
 SUBNET=$SUBNET
 HOST_IP=$HOST_IP
+# The IPv4 default route can come later than network-online.target: a NIC with a static IPv6 address next to
+# DHCPv4 (OVH, 2026-12-07) counts as online before DHCP answers. Without the route there is no uplink, and the
+# NAT rule below became \`oifname "" masquerade\`, a syntax error: the unit failed at every boot and the host
+# had no bridge or NAT. Wait for it, 60 s at most, and refuse loudly rather than write an empty uplink.
+i=0
+while ! ip -4 route show default | grep -q .; do
+  i=\$((i + 1)); [ "\$i" -ge "\${PT_NET_ROUTE_WAIT_S:-60}" ] && break; sleep 1
+done
 EXT_IF=\$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if(\$i=="dev") print \$(i+1)}')
+[ -n "\$EXT_IF" ] || { echo "aec-network-up: no IPv4 uplink (no default route after \${PT_NET_ROUTE_WAIT_S:-60} s); bridge and NAT not set up" >&2; exit 1; }
 ip link show "\$BRIDGE" >/dev/null 2>&1 || { ip link add name "\$BRIDGE" type bridge; ip link set "\$BRIDGE" up; }
 ip addr show dev "\$BRIDGE" | grep -q "\$HOST_IP/16" || ip addr add "\$HOST_IP/16" dev "\$BRIDGE"
 ip link set "\$BRIDGE" up
@@ -142,11 +152,11 @@ nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priorit
 nft add rule  inet platinum_nat postrouting ip saddr "\$SUBNET" oifname "\$EXT_IF" masquerade
 # Always-on metadata/link-local guard. The host-agent is AUTHORITATIVE for this
 # chain at runtime; this only covers the post-reboot window before it starts.
-GUARD_MODE=\${PT_EGRESS_GUARD_MODE:-counter}
+GUARD_MODE=\${PT_EGRESS_GUARD_MODE:-reject}
 case "\$GUARD_MODE" in
-  drop)   GUARD_V4=drop; GUARD_V6=drop ;;
-  reject) GUARD_V4="reject with icmp port-unreachable"; GUARD_V6="reject with icmpv6 port-unreachable" ;;
-  *)      GUARD_V4=; GUARD_V6= ;;
+  counter) GUARD_V4=; GUARD_V6= ;;
+  drop)    GUARD_V4=drop; GUARD_V6=drop ;;
+  *)       GUARD_V4="reject with icmp port-unreachable"; GUARD_V6="reject with icmpv6 port-unreachable" ;;
 esac
 nft add table inet platinum_filter 2>/dev/null || true
 nft list chain inet platinum_filter guard >/dev/null 2>&1 || \\

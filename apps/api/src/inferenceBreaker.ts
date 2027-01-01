@@ -18,7 +18,7 @@
 // closes a breaker: requests already in flight when it opened that succeed
 // afterwards say nothing about the next minute. A failure is a
 // network error, a header timeout, a first-frame error, an unreadable body or a
-// failover status (429, 5xx, 401/402/403/404/408/409/425). A request error
+// failover status (429, 5xx, 401/402/403/404/408/409/424/425). A request error
 // (400/413/422) is the caller's, so it counts as a healthy answer.
 //
 // The breaker only reorders work: when every step of a chain is open, the
@@ -26,7 +26,7 @@
 // State lives in this control-plane process: each node learns on its own
 // traffic, which is enough to stop the bleeding within a few requests.
 
-export type BreakerState = 'closed' | 'open' | 'half_open';
+type BreakerState = 'closed' | 'open' | 'half_open';
 
 const OPEN_CONSECUTIVE = 5;
 const WINDOW_MS = 30_000;

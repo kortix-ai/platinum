@@ -69,6 +69,7 @@ pub async fn latest_with_source(auth: &ptxp_api::Secret) -> anyhow::Result<(Stri
 
 async fn latest_platinum(auth: &ptxp_api::Secret) -> anyhow::Result<String> {
     let base = crate::setup::releases();
+    anyhow::ensure!(ptxp_api::util::bearer_url_ok(&base), "{base} is plain http: the release base must be https (your Platinum key rides on it)");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))

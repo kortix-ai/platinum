@@ -135,7 +135,7 @@ func TestTapCreatingPathsApplyThePolicyBeforeTheGuestCanReachTheNetwork(t *testi
 		{"main.go", "func startVMAt(", "startCH("},
 		{"pause.go", "func loadAndResumeLocked(", "startCH("},
 		{"snapshot.go", "func restoreVM(", "startCH("},
-		{"snapshot.go", "func restoreClone(", "attachTAPBridge("},
+		{"snapshot.go", "func restoreCloneFrom(", "attachTAPBridge("},
 	} {
 		fn := funcBody(t, srcOf(t, tc.file), tc.decl)
 		// The parameter, not a lookup: nothing else can be raced out from under

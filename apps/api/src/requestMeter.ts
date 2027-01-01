@@ -14,7 +14,7 @@ import { probeLedgerGuards } from './billingLedgerGuards';
 import { captureMessage } from './observability';
 import { RequestBuffer, type RequestBatch, type RequestJournalEntry, type RequestReservation } from './requestBuffer';
 import { captureMode, recordUsageOutbox } from './openmeter/capture';
-export type { RequestBatch, RequestReservation } from './requestBuffer';
+export type { RequestBatch } from './requestBuffer';
 
 export const requestSettlementDb = new RequestSettlementDatabase(url);
 // Its own max-one connection: a journal write queued behind a slow settlement
@@ -119,14 +119,14 @@ export function resetRequestMeterSaturationWatch() {
 // ordinary settlement transaction. Racing a writer that is not dead after all is
 // safe: the receipt is cumulative, so whichever side settles second settles only
 // what the first did not (see the claim in settleRequestBucket).
-export const REQUEST_JOURNAL_MS = 2_000;
-export const REQUEST_JOURNAL_REFRESH_MS = 30_000;
-export const REQUEST_JOURNAL_RECOVER_AFTER_MS = 120_000;
+const REQUEST_JOURNAL_MS = 2_000;
+const REQUEST_JOURNAL_REFRESH_MS = 30_000;
+const REQUEST_JOURNAL_RECOVER_AFTER_MS = 120_000;
 const REQUEST_JOURNAL_RECOVER_EVERY_MS = 60_000;
 /** One recovery pass stops taking new rows after this; the rest wait a pass. */
-export const REQUEST_JOURNAL_RECOVER_BUDGET_MS = 20_000;
+const REQUEST_JOURNAL_RECOVER_BUDGET_MS = 20_000;
 
-export async function writeRequestJournal(rows: readonly RequestJournalEntry[]): Promise<void> {
+async function writeRequestJournal(rows: readonly RequestJournalEntry[]): Promise<void> {
   if (!rows.length) return;
   const json = JSON.stringify([...rows].sort((a, b) => a.id < b.id ? -1 : 1).map(r => ({
     id: r.id, org_id: r.org_id, sandbox_id: r.sandbox_id, user_id: r.user_id, ts: r.ts, unit: r.unit,

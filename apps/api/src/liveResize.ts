@@ -41,7 +41,7 @@ export const LIVE_RESIZE_UNSUPPORTED = 'resize_live unsupported: ';
 /** host-agent live_resize.go liveResizeBusy, byte for byte. */
 export const LIVE_RESIZE_BUSY = 'resize_live busy: ';
 /** The register-metadata key a host advertises the op with (host-agent main.go). */
-export const LIVE_RESIZE_CAP_KEY = 'liveResizeV';
+const LIVE_RESIZE_CAP_KEY = 'liveResizeV';
 /**
  * How long /resize holds the request open. A grow lands in about a second
  * (measured 1.6-2.7 s end to end on a dev host); a vCPU shrink waits on the
@@ -50,7 +50,7 @@ export const LIVE_RESIZE_CAP_KEY = 'liveResizeV';
  * outlasts this answers 202 `live_resize_pending` and settles from
  * /commands/complete. Well under Caddy's 90 s response_header_timeout.
  */
-export const LIVE_RESIZE_WAIT_MS = 40_000;
+const LIVE_RESIZE_WAIT_MS = 40_000;
 /**
  * A claim older than this whose command never reported is abandoned. Above
  * the op's visibility timeout (hostCommandPolicy.ts, 300 s), so a slow shrink
@@ -64,7 +64,7 @@ export type LiveSbx = {
 };
 type Shape = { cpu: number; ramMb: number };
 
-export type LiveResizeOk = {
+type LiveResizeOk = {
   ok: true;
   cpu: number; ramMb: number;
   requestedCpu: number; requestedRamMb: number;
@@ -74,7 +74,7 @@ export type LiveResizeOk = {
   /** A memory shrink stopped here because the guest uses this much (host liveShrinkTarget). */
   inUseMb?: number;
 };
-export type LiveResizeOutcome =
+type LiveResizeOutcome =
   | LiveResizeOk
   | { ok: false; code: 'live_resize_unsupported'; reason: string }
   | { ok: false; code: 'capacity' | 'operation_in_progress' | 'live_resize_pending' | 'live_resize_failed'; message: string };
@@ -85,7 +85,7 @@ export function hostSupportsLiveResize(hostMetadata: unknown): boolean {
 }
 
 /** The register-metadata key with the host's PT_LIVE_RESIZE mode (host-agent main.go). */
-export const LIVE_RESIZE_BOOT_KEY = 'liveResizeBoot';
+const LIVE_RESIZE_BOOT_KEY = 'liveResizeBoot';
 
 /**
  * Whether live resize is switched on for a box on this host: the agent
@@ -288,9 +288,9 @@ export async function settleLiveResize(
 }
 
 /** How old a host's report of a VM's range may be and still be shown (heartbeat: 30 s). */
-export const LIVE_RANGE_FRESH_MS = 10 * 60_000;
+const LIVE_RANGE_FRESH_MS = 10 * 60_000;
 
-export type LiveResizeView = {
+type LiveResizeView = {
   /** Live, without a restart: vCPUs min_cpu..max_cpu, RAM min_ram_mb..max_ram_mb. */
   min_cpu: number; max_cpu: number; min_ram_mb: number; max_ram_mb: number;
   /** The VM booted with room to change (false: any change of cpu/ram restarts it). */
@@ -301,7 +301,7 @@ export type LiveResizeView = {
 };
 
 /** What /resize accepts for a sandbox: template minimums, schema and org caps. */
-export type ResizeLimits = { minCpu?: number; minRamMb?: number; maxCpu?: number; maxRamMb?: number };
+type ResizeLimits = { minCpu?: number; minRamMb?: number; maxCpu?: number; maxRamMb?: number };
 
 /**
  * What a running box can be resized to live, from its host's report

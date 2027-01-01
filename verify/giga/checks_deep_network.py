@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 
 import gutil as g
 from core import Fail, Skip, check, clock
@@ -75,6 +76,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 if i < n - 1: time.sleep(gap)
             self.wfile.write(b"0\r\n\r\n"); self.wfile.flush(); return
         if p == "/ws": return self._ws()
+        if p == "/ws-proto": return self._ws(pick_last=True)
+        if p == "/ws-stream": return self._ws_stream(int(a.get("n", "256")), int(a.get("size", "65536")))
         if p == "/continuity/ws": return self._ws(identity=True)
         return self._send(404, b"no such path")
     def do_POST(self):
@@ -98,13 +101,37 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not b: break
                 h.update(b); n += len(b); left -= len(b)
         self._send(200, json.dumps({"n": n, "sha256": h.hexdigest()}).encode(), "application/json")
-    def _ws(self, identity=False):
+    def _ws_accept(self, pick_last=False):
         key = self.headers.get("Sec-WebSocket-Key", "")
         if "websocket" not in (self.headers.get("Upgrade") or "").lower() or not key:
-            return self._send(400, b"not a websocket upgrade")
+            self._send(400, b"not a websocket upgrade")
+            return False
         acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.send_response(101); self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", acc); self.end_headers(); self.wfile.flush()
+        self.send_header("Sec-WebSocket-Accept", acc)
+        offered = [x.strip() for x in (self.headers.get("Sec-WebSocket-Protocol") or "").split(",") if x.strip()]
+        if pick_last and offered:
+            # A server that speaks only the client's LAST choice (graphql-ws, not graphql-transport-ws).
+            self.send_header("Sec-WebSocket-Protocol", offered[-1])
+        self.end_headers(); self.wfile.flush()
+        return True
+    def _ws_stream(self, n, size):
+        # n binary messages of `size` bytes, as fast as the socket takes them: the first 4 bytes are the
+        # index, the rest PATTERN rotated by it, so a missing, repeated or corrupted message is visible. Then "done".
+        if not self._ws_accept(): return
+        w = self.wfile
+        for i in range(n):
+            body = struct.pack(">I", i) + (PATTERN[i % 256:] + PATTERN)[:size - 4]
+            hdr = bytes([0x82]) + (bytes([126]) + struct.pack(">H", size) if size < 65536 else bytes([127]) + struct.pack(">Q", size))
+            w.write(hdr + body)
+        w.write(b"\x81\x04done"); w.flush()
+        try:
+            while self.rfile.read(1): pass
+        except OSError:
+            pass
+        self.close_connection = True
+    def _ws(self, identity=False, pick_last=False):
+        if not self._ws_accept(pick_last): return
         r, w = self.rfile, self.wfile
         while True:
             hd = r.read(2)
@@ -688,8 +715,14 @@ def preview_token_paths(ctx):
         c, body = _refused(url, hdr)
         if not (400 <= c < 500):
             bad.append(f"{what} -> {c} {body[:60]!r} (wanted 4xx)")
+    # The 3 s token is minted on a port the edge already routes: a long-lived token on 8083 answers 200 first.
+    # Minted on a port the edge had never seen, it could expire before the route arrived, and the check waited
+    # 20 s on a dead token (#3264's lane roll, 2026-11-13: "ttl 3s token while fresh: edge never answered 200
+    # in 20s", last 404). The short token itself must then answer within its own life.
+    routed = _expose(ctx, sid, 8083)
+    _wait_edge(g.url_with_path(routed["url"], "hello"), what="8083 routed at the edge")
     short = _expose(ctx, sid, 8083, ttl_seconds=3)
-    _wait_edge(g.url_with_path(short["url"], "hello"), timeout=20, what="ttl 3s token while fresh")
+    _wait_edge(g.url_with_path(short["url"], "hello"), timeout=3, what="ttl 3s token while fresh")
     try:
         g.until(lambda: 400 <= _edge(g.url_with_path(short["url"], "hello"))[0] < 500, 20, 1, "ttl_seconds=3 token expiring")
     except Fail as e:
@@ -974,6 +1007,66 @@ def edge_websocket(ctx):
         w3.close()
 
 
+@check("network.edge_websocket_flow", "network")
+def edge_websocket_flow(ctx):
+    """A preview WebSocket through the CP and the host edge (#3556): the client is told the subprotocol
+    the guest chose, not the first it offered; and a client that stops reading loses nothing: 1,024
+    messages of 64 KiB (64 MiB) written as fast as the guest can, held back while the client sleeps,
+    all arrive in order and intact once it reads again."""
+    sid, _ = _new(ctx)
+    _serve(ctx, sid, 8142, "ws")
+    pub = _expose(ctx, sid, 8142, public=True)
+    _need_edge(pub["url"])
+    _wait_edge(g.url_with_path(pub["url"], "hello"), what="public preview")
+    # 1. Subprotocol. Before #3556 both the CP and the edge upgraded their client before dialling on,
+    #    so Bun answered with the first protocol offered, whatever the guest picked.
+    ws = _WS(g.url_with_path(pub["url"], "ws-proto"), headers={"Sec-WebSocket-Protocol": "graphql-transport-ws, graphql-ws"})
+    try:
+        if ws.status != 101 or not ws.accept_ok():
+            raise Fail(f"WebSocket upgrade -> {ws.status}, accept {'ok' if ws.accept_ok() else 'wrong'}")
+        got = ws.headers.get("sec-websocket-protocol")
+        ctx.metric("ws_subprotocol", got)
+        if got != "graphql-ws":
+            raise Fail(f"the guest chose graphql-ws but the client was told {got!r}")
+        ws.send(b"after-protocol")
+        op, data = ws.recv()
+        if op != 1 or data != b"after-protocol":
+            raise Fail(f"echo after the protocol was chosen: op {op} {data[:40]!r}")
+    finally:
+        ws.close()
+    # 2. A client that stops reading. Before #3556 the CP and the edge could not slow the guest down:
+    #    Bun.serve held ~16 MiB for a client that was not reading and then dropped every further message.
+    n, size = 1024, 64 * 1024
+    ws = _WS(g.url_with_path(pub["url"], f"ws-stream?n={n}&size={size}"), timeout=60)
+    try:
+        if ws.status != 101:
+            raise Fail(f"stream upgrade -> {ws.status}")
+        time.sleep(8)                                   # read nothing while the guest writes as fast as it can
+        t0 = clock()
+        ws.s.settimeout(30)
+        for i in range(n):
+            try:
+                op, data = ws.recv()
+            except OSError as e:
+                raise Fail(f"messages stopped after {i} of {n} ({e}): dropped while the client was not reading")
+            if op != 2 or len(data) != size or struct.unpack(">I", data[:4])[0] != i:
+                seen = struct.unpack(">I", data[:4])[0] if op == 2 and len(data) >= 4 else None
+                raise Fail(f"message {i}: op {op}, {len(data)} bytes, index {seen}: {'a message was dropped' if seen and seen > i else 'out of order or corrupt'}")
+            if data[4:] != (PATTERN[i % 256:] + PATTERN)[:size - 4]:
+                raise Fail(f"message {i} arrived corrupted")
+        try:
+            op, data = ws.recv()
+        except OSError as e:
+            raise Fail(f"no final 'done' after {n} messages ({e})")
+        if op != 1 or data != b"done":
+            raise Fail(f"after {n} messages: op {op} {data[:20]!r}, wanted the final text 'done'")
+        ms = (clock() - t0) * 1000
+        ctx.time("ws_64mib_after_pause", ms)
+        ctx.metric("ws_stream_messages", n)
+    finally:
+        ws.close()
+
+
 # ======================================================================= tcp
 
 @check("network.tcp_expose_echo", "network")
@@ -1150,6 +1243,79 @@ def expose_wake(ctx):
         raise Fail(f"exposures after stop/wake: {(row or {}).get('exposedPorts')}")
 
 
+def _last_start(ctx, sid):
+    """(the start's command, when the control plane recorded it running, what it restored): metadata.last_start."""
+    code, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+    last = ((row or {}).get("metadata") or {}).get("last_start") or {}
+    if code != 200 or not last.get("at"):
+        raise Skip(f"GET of a woken sandbox -> {code} without metadata.last_start: its host agent does not report starts")
+    return last.get("command_id"), datetime.fromisoformat(last["at"].replace("Z", "+00:00")).timestamp(), last.get("restore")
+
+
+@check("network.visit_wake_noticed", "network", kind="correctness", cost="heavy")
+def visit_wake_noticed(ctx):
+    """A stopped sandbox answers the very first visit to its public port, each time, and 10 visits
+    at once are all answered. Reports how long after the sandbox ran the visitor had the answer
+    (visit_wake_notice_ms): from the time the control plane recorded, less what the answer to a
+    /start?wait_for_state=running takes, which is the network and the difference of the two clocks.
+    GIGA_VISIT_WAKES sets how many visits are timed (5)."""
+    code, body, _ = _create_raw(ctx, expose=[{"port": 8160, "public": True}])
+    if code not in (200, 201, 202) or not isinstance(body, dict) or not body.get("id"):
+        raise Fail(f"create with expose -> {code}: {str(body)[:200]}")
+    sid = body["id"]
+    ctx.wait_state(sid, {"running"}, timeout=180)
+    url = g.url_with_path(body["exposed"][0]["url"], "hello")
+    _need_edge(url)
+    _serve(ctx, sid, 8160, "woken")
+    _wait_edge(url, what="public port exposed at create")
+
+    def after_running(wake):
+        """Stop, wake, and the ms from running to `wake`'s answer on this clock; None when only the disk came back."""
+        g.stop(ctx, sid)
+        time.sleep(2)  # the routes that still say running
+        before = ((ctx.req("GET", f"/v1/sandboxes/{sid}")[1] or {}).get("metadata") or {}).get("last_start") or {}
+        wake()
+        answered = time.time()
+        command, at, restore = _last_start(ctx, sid)
+        if command == before.get("command_id"):
+            raise Fail(f"the wake recorded no start of its own: still {command}")
+        if restore == "disk_only":  # its server is gone with its memory: nothing to visit
+            ctx.note("a wake restored only the disk; not timed")
+            _serve(ctx, sid, 8160, "woken")
+            return None
+        return (answered - at) * 1000
+
+    def start():
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=180)
+        if code != 200 or (b or {}).get("state") != "running":
+            raise Fail(f"start?wait_for_state=running -> {code}: {str(b)[:160]}")
+
+    def visit():
+        c, _, b = _edge(url, timeout=90)
+        # A cold boot has no server to answer; after_running tells the two apart.
+        if (c, b) != (200, b"woken") and _last_start(ctx, sid)[2] != "disk_only":
+            raise Fail(f"the first visit to a stopped sandbox -> {c} {b[:80]!r}, state {g.state_of(ctx, sid)!r}")
+
+    def crowd():
+        with cf.ThreadPoolExecutor(10) as pool:
+            for done in [pool.submit(visit) for _ in range(10)]:
+                done.result()
+
+    # The least of them: one that was answered late is no measure. Below 0 when this clock is behind.
+    starts = [ms for ms in (after_running(start) for _ in range(3)) if ms is not None]
+    if not starts:
+        raise Skip("every start restored only the disk: this host saves no memory")
+    baseline = min(starts)
+    visits = [ms - baseline for ms in (after_running(visit) for _ in range(int(os.environ.get("GIGA_VISIT_WAKES", "5")))) if ms is not None]
+    after_running(crowd)
+    for ms in visits:
+        ctx.time("visit_wake_notice", ms)
+    ctx.metric("visit_wake_notice_ms", [round(ms) for ms in visits])
+    ctx.metric("visit_wake_baseline_ms", round(baseline))
+    if visits:
+        ctx.metric("visit_wake_notice_mean_ms", round(sum(visits) / len(visits)))
+
+
 # ======================================================================= egress policy
 
 V4_A, V4_B = "1.1.1.1", "8.8.8.8"
@@ -1203,7 +1369,8 @@ def policy_replace(ctx):
 def policy_hostnames(ctx):
     """allow_out hostnames + deny 0.0.0.0/0: the named host is reachable on 443 (SNI) and 80 (Host),
     *.github.com matches api.github.com but not github.com, everything else is blocked; a blocked
-    HTTP request is 403 with X-Platinum-Egress: blocked; DNS keeps working."""
+    HTTP request is 403 with X-Platinum-Egress: blocked; DNS resolves the allowed names and refuses
+    every other one (the host resolver, docs/networking.md "DNS under a default-deny policy")."""
     sid, _ = _new(ctx)
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/network",
                          {"allow_out": ["example.com", "*.github.com"], "deny_out": ["0.0.0.0/0"]})
@@ -1212,19 +1379,30 @@ def policy_hostnames(ctx):
     items = [["tls", "example.com", 443], ["tls", "api.github.com", 443], ["tls", "github.com", 443],
              ["tls", "www.cloudflare.com", 443], ["tls", V4_A, 443]]
     _until_reach(ctx, sid, items, [True, True, False, False, False], 25, "hostname allow-list")
-    r = _probe(ctx, sid, [["http", "http://example.com/"], ["http", "http://example.org/"], ["dns", "example.org"]])
+    # The blocked request goes to an address: example.org does not resolve under this policy.
+    r = _probe(ctx, sid, [["http", "http://example.com/"], ["http", f"http://{V4_A}/"], ["dns", "example.org"], ["dns", "example.com"]])
     if r[0].get("status") != 200:
         raise Fail(f"allowed host on port 80 -> {r[0]}")
     if r[1].get("status") != 403 or (r[1].get("egress") or "").lower() != "blocked":
         raise Fail(f"blocked HTTP request -> status {r[1].get('status')} X-Platinum-Egress={r[1].get('egress')!r} (docs: 403 + blocked)")
-    if not r[2].get("addrs"):
-        raise Fail(f"DNS under a hostname allow-list: {r[2]}")
+    if r[2].get("addrs") or not r[3].get("addrs"):
+        raise Fail(f"DNS under a hostname allow-list: example.org (not listed) {r[2]}, example.com (listed) {r[3]}")
     # Docs: Platinum resolves an allowed name itself, so a guest that dials another address while
     # claiming the name still lands on the named host (or nowhere), never on the address it dialed.
     spoof, real = _probe(ctx, sid, [["https_at", V4_A, "example.com"], ["https_at", V4_A, "one.one.one.one"]])
+    # example.com sits behind a CDN that can refuse one request: gate 2026-11-07 18:47:24 got a
+    # 403 text/html, then 4 reruns got the page, while 1.1.1.1 itself answers this request with
+    # 403 text/plain "error code: 1034". The page never comes from the dialed address, so a real
+    # bypass fails all three tries.
+    landed = lambda r: r.get("r") != "ok" or "Example Domain" in r.get("body", "") or not r.get("body", "").startswith("HTTP/")
+    for _ in range(2):
+        if landed(spoof):
+            break
+        time.sleep(3)
+        spoof = _probe(ctx, sid, [["https_at", V4_A, "example.com"]])[0]
     ctx.note(f"SNI example.com dialed at {V4_A}: {spoof.get('r')} {spoof.get('body', spoof.get('e', ''))[:60]!r}")
-    if spoof.get("r") == "ok" and "Example Domain" not in spoof.get("body", "") and spoof.get("body", "").startswith("HTTP/"):
-        raise Fail(f"claiming example.com while dialing {V4_A} reached something else: {spoof['body'][:120]!r}")
+    if not landed(spoof):
+        raise Fail(f"claiming example.com while dialing {V4_A} reached something else: {spoof['body'][:400]!r}")
     if real.get("r") == "ok" and real.get("body", "").startswith("HTTP/"):
         raise Fail(f"{V4_A} with its own name answered under an allow-list that excludes it: {real['body'][:80]!r}")
 

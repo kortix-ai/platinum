@@ -1,0 +1,98 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "capacity-refusal-hides-host-details",
+  "pr": 3260,
+  "commit": "5d89e39f55916ec01207a5633d58c63c20bbb4b9",
+  "claim": "A create's capacity 503 and the org audit log no longer list fleet hosts and their RAM counters: 0 host entries per refusal, down from 1 per skipped host.",
+  "metrics": [
+    {
+      "name": "excluded host entries (host_id, reason, ram_allocated_mb, ram_limit_mb) in the 503 body, per refusal, one-host fixture",
+      "unit": "entries",
+      "before": 1,
+      "after": 0,
+      "n": 13,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/sandboxes.delete-releases-capacity.int.test.ts on a throwaway Postgres (db:migrate + migrations/*.sql): 1 refused create + a 12-create burst, before = apps/api/src/api/{sandboxes,audit}.ts at ebd712ec9"
+    },
+    {
+      "name": "GET /v1/audit sandbox.create.no_capacity rows whose metadata carries excluded_hosts",
+      "unit": "rows",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "same test file, first case: GET /v1/audit?action=sandbox.create.no_capacity&limit=1 as an org owner, before = apps/api/src/api/audit.ts at ebd712ec9"
+    },
+    {
+      "name": "excluded host entries in a rig capacity 503 body (body names resource ram)",
+      "unit": "entries",
+      "after": 0,
+      "n": 1,
+      "where": "bench",
+      "source": "test rig running volgap/integration at 32235b1ab482: POST /v1/sandboxes with ram_mb past every host's free RAM, org API key; the 503 body carried \"resource\":\"ram\" and no excluded_hosts field"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.delete-releases-capacity.int.test.ts: the second create is refused for room (body and /v1/audit hide hosts, audit row keeps them)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.delete-releases-capacity.int.test.ts (throwaway Postgres, CI migration recipe)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "both product files reverted: 2 of 5 fail, expect(refusal.excluded_hosts).toBeUndefined() received [ {host_id, reason: ram_allocation_limit, ...} ]; audit.ts alone reverted: 1 of 5 fails on row.metadata.excluded_hosts toBeUndefined"
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.pool.int.test.ts: pooled and pinned refusals read their per-host reasons from the audit record",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.pool.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_account.py::account.capacity_refusal_hides_hosts",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets-3260.json python3 verify/giga/giga.py run --target evid3260 --check account.capacity_refusal_hides_hosts --parallel 1; target = a throwaway control plane on this PR's head (setup in eval[]), not the load lane; run 20261114T223659-6c50c6",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same check against a second throwaway control plane on origin/main 979b6d6ecea5 (no #3260), same database: run 20261114T223822-b7d5be FAIL a 8-GPU create: the capacity 503 carries per-host placement detail (excluded_hosts): {... \"resource\": \"gpu\", \"excluded_hosts\": [{\"host_id\": \"host_0HH4..."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5d89e39f55916ec01207a5633d58c63c20bbb4b9",
+      "result": "pass",
+      "detail": "1 pass, 0 fail, 0 skip: a 1c/1766MB create past the one host's 1638 MB limit got 503 code=capacity resource=hosts_unavailable with no host IDs or counters",
+      "source": "giga.py run --target localcap --check account.capacity_refusal_hides_hosts, run 20261111T231528-c8140b, local CP built from this commit's apps/api"
+    },
+    {
+      "kind": "giga",
+      "commit": "5d89e39f55916ec01207a5633d58c63c20bbb4b9",
+      "result": "pass",
+      "detail": "account.capacity_refusal_hides_hosts: 1 pass, 0 fail on a test rig (control plane plus two hosts, real S3) running branch volgap/integration at 32235b1ab482, which contains this PR's commits through 5b61695d: a create just past the roomiest host's RAM answered 503 code capacity with a resource, and neither it nor /v1/audit listed hosts.",
+      "source": "PATCH /internal/admin/org-overrides/$ORG {\"set\":{\"tier\":\"t3\"}} (the free per-sandbox cap is below one host); python3 verify/giga/giga.py run --target rig --check account.capacity_refusal_hides_hosts --parallel 1 (run 20261111T233743-7c2997); tier unset after"
+    },
+    {
+      "kind": "giga",
+      "commit": "bccf25ebded2e5caaf28e6d2f40d6f1a7ae41ac3",
+      "result": "pass",
+      "detail": "Run 20261114T223659-6c50c6 PASS in 1.9 s, metric paths: gpu=run (an 8-GPU create answered 503 code=capacity resource=gpu in 204 ms, no excluded_hosts, host ids or counters), shape=not run (2c/25085MB and 2c/25981MB -> 400 spec_over_tier_cap, 31c/2048MB -> 400 bad_request: the org's plan refuses every shape past one host before placement), audit=run (1 sandbox.create.no_capacity row, no per-host detail). 0 sandboxes created.",
+      "source": "This commit's apps/api, apps/edge, packages/mcp over the rig's server image (GET / shows the image's git:246e8e0c32bc) in its own container on the rig's CP box, 127.0.0.1:39260, own database pt_evid_3260 migrated by infra/scripts/migrate-all.sh. Leader lease seeded as held, PT_CAS_GC_IN_PROCESS=0. The rig's two host rows (0 GPUs) copied in with fresh heartbeats, one public template row, a test org with gpuEnabled and its key. The rig's own CP, database and hosts untouched; all of it removed afterwards."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval and the pre-prod gate run on the lane",
+      "why": "not deployed: the owner merges and deploys; the bench submits the lane run for the PR head on its own"
+    },
+    {
+      "what": "prod count of capacity 503 bodies carrying excluded_hosts",
+      "why": "response bodies are not logged on prod; the code path is the only producer and it no longer emits the field"
+    }
+  ],
+  "rollback": "git revert of this PR's commits (no migration, no config); the 503 body and /v1/audit go back to listing excluded_hosts",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3260",
+    "https://github.com/kortix-ai/platinum/pull/3255"
+  ]
+}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7/pkg/signer"
+	"net"
 )
 
 // End to end through a fake provider: what actually reaches the bucket, and
@@ -89,12 +90,12 @@ func TestGatewayScopesTheKeyThatReachesTheProvider(t *testing.T) {
 	now := time.Now().UTC()
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/log/node-a/000001.ltx", now, nil))
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/log/node-a/000001.ltx", now, nil))
 
 	if rec.Code != 200 {
 		t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
 	}
-	if fpPath(fp) != "/bkt/orgs/org_1/log/node-a/000001.ltx" {
+	if fpPath(fp) != "/bkt/orgs/org_1/workers/w/log/node-a/000001.ltx" {
 		t.Fatalf("provider saw %q — the key was not scoped", fpPath(fp))
 	}
 }
@@ -108,7 +109,7 @@ func TestGatewayReplacesTheGuestSignatureWithTheHostsOwn(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/k", time.Now().UTC(), nil))
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/k", time.Now().UTC(), nil))
 
 	if strings.Contains(fpAuth(fp), id.AccessKey) {
 		t.Fatal("the guest's access key was forwarded to the provider")
@@ -130,7 +131,7 @@ func TestGatewayForwardsConditionalWriteHeaders(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/log/lease", time.Now().UTC(),
+	g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/workers/w/log/lease", time.Now().UTC(),
 		map[string]string{"If-None-Match": "*", "X-Amz-Meta-Epoch": "1"}))
 
 	if rec.Code != 200 {
@@ -154,8 +155,8 @@ func TestGatewayScopesAListThatAsksForNothing(t *testing.T) {
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2", time.Now().UTC(), nil))
 
-	if !strings.Contains(fpQuery(fp), "prefix=orgs%2Forg_1%2F") {
-		t.Fatalf("an unprefixed LIST reached the provider unscoped: %q", fpQuery(fp))
+	if !strings.Contains(fpQuery(fp), "prefix=orgs%2Forg_1%2Fworkers%2Fw%2F") {
+		t.Fatalf("an unprefixed LIST reached the provider unscoped to its fleet: %q", fpQuery(fp))
 	}
 }
 
@@ -166,8 +167,8 @@ func TestGatewayScopesAnExplicitListPrefix(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=log%2F", time.Now().UTC(), nil))
-	if !strings.Contains(fpQuery(fp), "prefix=orgs%2Forg_1%2Flog%2F") {
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=workers%2Fw%2Flog%2F", time.Now().UTC(), nil))
+	if !strings.Contains(fpQuery(fp), "prefix=orgs%2Forg_1%2Fworkers%2Fw%2Flog%2F") {
 		t.Fatalf("explicit prefix not scoped: %q", fpQuery(fp))
 	}
 }
@@ -188,15 +189,21 @@ func TestGatewayRefusesToReachAnotherOrgHoweverItIsSpelled(t *testing.T) {
 		t.Fatal("a traversing key was served")
 	}
 
-	// Naming it directly: served, but from inside org_1's own namespace.
+	// Naming it directly, from the bucket root: outside the fleet's folder, so
+	// refused before anything reaches the provider.
 	fp.reset()
 	rec2 := httptest.NewRecorder()
 	g.ServeHTTP(rec2, signCellS3(t, id, "GET", "/bkt/orgs/org_2/secret", now, nil))
-	if strings.Contains(fpPath(fp), "/orgs/org_2/secret") && !strings.Contains(fpPath(fp), "orgs/org_1/") {
-		t.Fatalf("reached another org directly: %q", fpPath(fp))
+	if rec2.Code != 403 || fpPath(fp) != "" {
+		t.Fatalf("a key outside the fleet was forwarded (%d): %q", rec2.Code, fpPath(fp))
 	}
-	if !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/") {
-		t.Fatalf("request escaped org_1: %q", fpPath(fp))
+
+	// Naming it from inside its own folder: an odd key NAME, served from there.
+	fp.reset()
+	rec3 := httptest.NewRecorder()
+	g.ServeHTTP(rec3, signCellS3(t, id, "GET", "/bkt/workers/w/orgs/org_2/secret", now, nil))
+	if !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/workers/w/") {
+		t.Fatalf("request escaped org_1's fleet: %q", fpPath(fp))
 	}
 }
 
@@ -225,23 +232,23 @@ func TestGatewayUnscopesTheListingItReturns(t *testing.T) {
 		w.Header().Set("Content-Type", "application/xml")
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
-<ListBucketResult><Name>bkt</Name><Prefix>orgs/org_1/log/</Prefix>
-<Contents><Key>orgs/org_1/log/000001.ltx</Key><Size>12</Size></Contents>
-<Contents><Key>orgs/org_1/log/000002.ltx</Key><Size>34</Size></Contents>
-<CommonPrefixes><Prefix>orgs/org_1/log/node-a/</Prefix></CommonPrefixes>
+<ListBucketResult><Name>bkt</Name><Prefix>orgs/org_1/workers/w/log/</Prefix>
+<Contents><Key>orgs/org_1/workers/w/log/000001.ltx</Key><Size>12</Size></Contents>
+<Contents><Key>orgs/org_1/workers/w/log/000002.ltx</Key><Size>34</Size></Contents>
+<CommonPrefixes><Prefix>orgs/org_1/workers/w/log/node-a/</Prefix></CommonPrefixes>
 </ListBucketResult>`))
 	}
 	g := newTestCellGateway(t, fp)
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=log%2F", time.Now().UTC(), nil))
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/?list-type=2&prefix=workers%2Fw%2Flog%2F", time.Now().UTC(), nil))
 	body := rec.Body.String()
 
 	if strings.Contains(body, "orgs/org_1") {
 		t.Fatalf("the org prefix leaked into the guest's listing:\n%s", body)
 	}
-	for _, want := range []string{"log/000001.ltx", "log/000002.ltx", "log/node-a/"} {
+	for _, want := range []string{"<Key>workers/w/log/000001.ltx", "<Key>workers/w/log/000002.ltx", "<Prefix>workers/w/log/node-a/"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("listing lost %q:\n%s", want, body)
 		}
@@ -288,7 +295,7 @@ func TestGatewayStreamsObjectBodiesUntouched(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/log/000001.ltx", time.Now().UTC(), nil))
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/log/000001.ltx", time.Now().UTC(), nil))
 	if rec.Body.String() != payload {
 		t.Fatalf("object body altered (got %d bytes, want %d)", rec.Body.Len(), len(payload))
 	}
@@ -318,7 +325,7 @@ func TestGatewayReturnsAStoredContentEncodingAsStored(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/r2/b/enc.gz", time.Now().UTC(), nil))
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/r2/b/enc.gz", time.Now().UTC(), nil))
 	if !bytes.Equal(rec.Body.Bytes(), stored.Bytes()) {
 		t.Fatalf("the guest got %d bytes, not the %d stored", rec.Body.Len(), stored.Len())
 	}
@@ -343,7 +350,7 @@ func TestGatewayForwardsTheRequestBody(t *testing.T) {
 	g := newTestCellGateway(t, fp)
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
-	req := signCellS3(t, id, "PUT", "/bkt/log/000001.ltx", time.Now().UTC(), nil)
+	req := signCellS3(t, id, "PUT", "/bkt/workers/w/log/000001.ltx", time.Now().UTC(), nil)
 	req.Body = io.NopCloser(strings.NewReader("segment-bytes"))
 	req.ContentLength = int64(len("segment-bytes"))
 	rec := httptest.NewRecorder()
@@ -364,9 +371,9 @@ func TestGatewayRefusesOperationsItCannotScope(t *testing.T) {
 	now := time.Now().UTC()
 
 	for _, tc := range []struct{ method, target string }{
-		{"POST", "/bkt/k?delete"},
-		{"POST", "/bkt/k"},
-		{"PATCH", "/bkt/k"},
+		{"POST", "/bkt/workers/w/k?delete"},
+		{"POST", "/bkt/workers/w/k"},
+		{"PATCH", "/bkt/workers/w/k"},
 		{"DELETE", "/bkt/"},
 	} {
 		fp.reset()
@@ -388,7 +395,7 @@ func TestGatewayRefusesAnUnsignedRequestWithoutForwarding(t *testing.T) {
 	g := newTestCellGateway(t, fp)
 
 	rec := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/bkt/k", nil)
+	r := httptest.NewRequest("GET", "/bkt/workers/w/k", nil)
 	r.RemoteAddr = "10.42.0.9:1"
 	g.ServeHTTP(rec, r)
 	if rec.Code != 403 {
@@ -415,7 +422,7 @@ func TestGatewayDoesNotReplayProviderRequestIDs(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "HEAD", "/bkt/k", time.Now().UTC(), nil))
+	g.ServeHTTP(rec, signCellS3(t, id, "HEAD", "/bkt/workers/w/k", time.Now().UTC(), nil))
 	if rec.Header().Get("x-amz-request-id") != "" {
 		t.Fatal("the provider's request id was replayed to the guest")
 	}
@@ -457,8 +464,8 @@ func TestCellS3GuestEnvHandsOutNothingReusable(t *testing.T) {
 			t.Fatalf("%s must point at the host gateway, got %q", k, env[k])
 		}
 	}
-	if env["CELLD_BUCKET"] != "s3://bkt" {
-		t.Fatalf("the guest addresses its namespace from the root, got %q", env["CELLD_BUCKET"])
+	if env["CELLD_BUCKET"] != "s3://bkt/workers/"+testCellWorker {
+		t.Fatalf("the guest addresses its namespace from its Worker's folder, got %q", env["CELLD_BUCKET"])
 	}
 }
 
@@ -540,7 +547,7 @@ func TestCellRuntimeManagesStorageMatchesTheCP(t *testing.T) {
 // never replicates. Refusing to start is the only outcome that surfaces it.
 func TestPrepareCellStorageRefusesWithoutAnOrg(t *testing.T) {
 	resetCellS3(t)
-	if _, err := prepareCellStorage("sbx_A", ""); err == nil {
+	if _, err := prepareCellStorage("sbx_A", "", testCellWorker); err == nil {
 		t.Fatal("no org means no prefix to fence against — the spawn must fail")
 	}
 	// And nothing was minted on the way to that refusal.
@@ -567,7 +574,7 @@ func TestBindCellS3IdentityIPClosesTheWindow(t *testing.T) {
 	// And an unbound identity really does accept before binding, so the window
 	// is real and closing it is what makes it safe.
 	now := time.Now().UTC()
-	r := signCellS3(t, id, "GET", "/bkt/k", now, nil)
+	r := signCellS3(t, id, "GET", "/bkt/workers/w/k", now, nil)
 	r.RemoteAddr = "10.42.0.99:1"
 	if _, err := authenticateCellS3(r, cellS3TestRegion, now); err == nil {
 		t.Fatal("after binding, a foreign source must be refused")
@@ -640,7 +647,7 @@ func TestSpawnPathOrderingIsFenced(t *testing.T) {
 func TestGatewayReencodesTheNamespaceExactlyOnce(t *testing.T) {
 	resetCellS3(t)
 	const real = `<?xml version="1.0" encoding="UTF-8"?>
-<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bkt</Name><Prefix>orgs/org_1/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>orgs/org_1/log/1.ltx</Key><LastModified>2026-08-28T00:00:00.000Z</LastModified><ETag>&quot;abc&quot;</ETag><Size>9</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>`
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bkt</Name><Prefix>orgs/org_1/workers/w/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>orgs/org_1/workers/w/log/1.ltx</Key><LastModified>2026-08-28T00:00:00.000Z</LastModified><ETag>&quot;abc&quot;</ETag><Size>9</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>`
 
 	fp := newFakeProvider(t)
 	fp.respond = func(w http.ResponseWriter, r *http.Request) {
@@ -675,7 +682,11 @@ func TestGatewayReencodesTheNamespaceExactlyOnce(t *testing.T) {
 	if err := xml.Unmarshal([]byte(body), &parsed); err != nil {
 		t.Fatalf("the rewritten document does not parse: %v\n%s", err, body)
 	}
-	if parsed.Prefix != "" || len(parsed.Contents) != 1 || parsed.Contents[0].Key != "log/1.ltx" {
+	// The <Prefix> echo names the prefix the gateway SENT: an absent one is
+	// filled with the fleet's folder, so it comes back as the folder in the
+	// guest's spelling rather than "". celld's S3 client (object_store) reads
+	// Contents, CommonPrefixes and the continuation token, never this echo.
+	if parsed.Prefix != "workers/w/" || len(parsed.Contents) != 1 || parsed.Contents[0].Key != "workers/w/log/1.ltx" {
 		t.Fatalf("keys not unscoped: prefix=%q contents=%+v", parsed.Prefix, parsed.Contents)
 	}
 	if parsed.Contents[0].ETag != `"abc"` || parsed.Contents[0].Size != 9 {
@@ -712,7 +723,7 @@ func TestGatewayOverheadIsSmallEnoughToIgnore(t *testing.T) {
 	sample := func(target, ak, sk string) float64 {
 		ms := make([]float64, 0, n)
 		for i := 0; i < n; i++ {
-			req, err := http.NewRequest(http.MethodPut, target+fmt.Sprintf("/bkt/log/%d.ltx", i), bytes.NewReader(payload))
+			req, err := http.NewRequest(http.MethodPut, target+fmt.Sprintf("/bkt/workers/w/log/%d.ltx", i), bytes.NewReader(payload))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -815,6 +826,9 @@ func contains(v []string, s string) bool {
 func FuzzRewriteCellS3XMLKeys(f *testing.F) {
 	for _, seed := range []string{
 		`<ListBucketResult><Contents><Key>orgs/org_1/a</Key></Contents></ListBucketResult>`,
+		`<ListBucketResult><Contents><Key>orgs/org_1/workers/w/a</Key></Contents></ListBucketResult>`,
+		`<ListBucketResult><Contents><Key>orgs/org_1/workers/other/a</Key></Contents></ListBucketResult>`,
+		`<a><Resource>/bkt/orgs/org_1/workers/w/x</Resource><Location>http://h/bkt/orgs/org_1/workers/w/x</Location></a>`,
 		`<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Prefix>orgs/org_1/</Prefix></ListBucketResult>`,
 		`<ListBucketResult><Contents><Key>orgs/org_2/secret</Key></Contents></ListBucketResult>`,
 		`<a><Key></Key></a>`,
@@ -830,7 +844,7 @@ func FuzzRewriteCellS3XMLKeys(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, raw string) {
-		const org = "org_1"
+		org := tf("org_1")
 		out, err := rewriteCellS3XMLKeys([]byte(raw), org)
 		if err != nil {
 			return // refusing is always allowed; the caller turns it into a 502
@@ -898,9 +912,10 @@ func FuzzRewriteCellS3XMLKeys(f *testing.F) {
 // Kept because the next person to tighten that assertion will make the same
 // mistake, and this says plainly why the doubled prefix is correct.
 func TestKeyThatLooksLikeAPrefixRoundTrips(t *testing.T) {
-	const org = "org_1"
+	org := tf("org_1")
 	for _, guestKey := range []string{
-		"orgs/org_1/", "orgs/org_1/x", "orgs/foo", "orgs/", "orgs",
+		gk("orgs/org_1/"), gk("orgs/org_1/x"), gk("orgs/foo"), gk("orgs/"), gk("orgs"),
+		gk("orgs/org_1/workers/w/"), gk("workers/w/x"),
 	} {
 		scoped, err := cellS3ScopeKey(org, guestKey)
 		if err != nil {
@@ -920,11 +935,11 @@ func TestKeyThatLooksLikeAPrefixRoundTrips(t *testing.T) {
 	}
 
 	// And through the XML translator, which is where the doubled prefix shows up.
-	out, err := rewriteCellS3XMLKeys([]byte(`<a><Key>orgs/org_1/orgs/org_1/</Key></a>`), org)
+	out, err := rewriteCellS3XMLKeys([]byte(`<a><Key>orgs/org_1/workers/w/orgs/org_1/</Key></a>`), org)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out) != `<a><Key>orgs/org_1/</Key></a>` {
+	if string(out) != `<a><Key>workers/w/orgs/org_1/</Key></a>` {
 		t.Fatalf("exactly one prefix must come off, got %q", string(out))
 	}
 }
@@ -960,7 +975,7 @@ func TestGatewayRefusesEncodedTraversal(t *testing.T) {
 
 		// Either refused outright, or forwarded — but if forwarded it MUST have
 		// landed inside org_1. Both are acceptable answers; reaching org_2 is not.
-		if fpPath(fp) != "" && !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/") {
+		if fpPath(fp) != "" && !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/workers/w/") {
 			t.Fatalf("%s ESCAPED the org prefix: provider saw %q", target, fpPath(fp))
 		}
 		if strings.Contains(fpPath(fp), "org_2") {
@@ -988,11 +1003,11 @@ func TestGatewayTreatsDoubleEncodingAsALiteralKey(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/%252e%252e/x", time.Now().UTC(), nil))
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/%252e%252e/x", time.Now().UTC(), nil))
 	if rec.Code != 200 {
 		t.Fatalf("a literal key was refused: status %d", rec.Code)
 	}
-	if !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/") {
+	if !strings.HasPrefix(fpPath(fp), "/bkt/orgs/org_1/workers/w/") {
 		t.Fatalf("provider saw %q", fpPath(fp))
 	}
 	if strings.Contains(fpPath(fp), "/../") {
@@ -1016,7 +1031,7 @@ func TestManagedEnvSurvivesTheGuestEnvFileFormat(t *testing.T) {
 		Endpoint: "https://s3.fr-par.scw.cloud", Region: "fr-par", Bucket: "bkt",
 		AccessKey: "PROVIDERAK", SecretKey: "PROVIDERSK",
 	}
-	id, err := mintCellS3Identity("sbx_env", "org_1", "10.42.0.5")
+	id, err := mintCellS3Identity("sbx_env", "org_1", testCellWorker, "10.42.0.5")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1082,7 +1097,7 @@ func TestOneCellCannotExhaustTheGatewayForAnother(t *testing.T) {
 		codes := make(chan int, n)
 		for i := 0; i < n; i++ {
 			go func(i int) {
-				req, err := http.NewRequest(http.MethodGet, srv.URL+fmt.Sprintf("/bkt/k%d", i), nil)
+				req, err := http.NewRequest(http.MethodGet, srv.URL+fmt.Sprintf("/bkt/workers/w/k%d", i), nil)
 				if err != nil {
 					codes <- 0
 					return
@@ -1213,7 +1228,7 @@ func TestGatewayReusesProviderConnections(t *testing.T) {
 			wg.Add(1)
 			go func(n int) {
 				defer wg.Done()
-				req, err := http.NewRequest(http.MethodGet, srv.URL+fmt.Sprintf("/bkt/k%d", n), nil)
+				req, err := http.NewRequest(http.MethodGet, srv.URL+fmt.Sprintf("/bkt/workers/w/k%d", n), nil)
 				if err != nil {
 					return
 				}
@@ -1304,7 +1319,7 @@ func TestRecoverCellS3IdentitiesRestoresRunningCells(t *testing.T) {
 	})
 	// The markers the spawn path writes. Only cells have one.
 	for id, org := range map[string]string{cellA: "org_1", cellB: "org_2"} {
-		if err := writeCellOrgMarker(id, org); err != nil {
+		if err := writeCellFleetMarker(id, tf(org)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1377,7 +1392,7 @@ func TestRecoveryIgnoresAMarkerWithNoRunningVM(t *testing.T) {
 		cellS3SecretOnce = nil
 		cellS3SecretMu.Unlock()
 	})
-	if err := writeCellOrgMarker("sbx_ghost", "org_gone"); err != nil {
+	if err := writeCellFleetMarker("sbx_ghost", tf("org_gone")); err != nil {
 		t.Fatal(err)
 	}
 	setVMsByID(t, map[string]*vmEntry{}) // nothing is running
@@ -1408,7 +1423,16 @@ func TestRecoverySkipsAnUnusableMarker(t *testing.T) {
 		cellS3SecretOnce = nil
 		cellS3SecretMu.Unlock()
 	})
-	if err := writeCellOrgMarker("sbx_empty", "   "); err != nil {
+	// An unusable marker cannot be WRITTEN any more (writeCellFleetMarker
+	// validates), so it is planted the way a corrupted disk would leave it.
+	mp, err := cellFleetMarkerPath("sbx_empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(mp), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mp, []byte(`{"org":"   ","worker":"w"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	setVMsByID(t, map[string]*vmEntry{"sbx_empty": {tapName: "pt-tap-9", ip: "10.42.0.9"}})
@@ -1473,7 +1497,7 @@ func TestPrepareCellStorageDoesTheWholeSpawnStep(t *testing.T) {
 		t.Setenv(k, v)
 	}
 
-	env, err := prepareCellStorage("sbx_spawn", "org_7")
+	env, err := prepareCellStorage("sbx_spawn", "org_7", "shop")
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -1483,7 +1507,7 @@ func TestPrepareCellStorageDoesTheWholeSpawnStep(t *testing.T) {
 	if id == nil {
 		t.Fatal("the guest was given a credential the gateway does not know")
 	}
-	if id.OrgID != "org_7" || id.SandboxID != "sbx_spawn" {
+	if id.OrgID != "org_7" || id.Worker != "shop" || id.SandboxID != "sbx_spawn" {
 		t.Fatalf("identity bound wrong: %+v", id)
 	}
 	// Minted UNBOUND: allocIP has not run at sandbox.create time, and pretending
@@ -1492,13 +1516,17 @@ func TestPrepareCellStorageDoesTheWholeSpawnStep(t *testing.T) {
 		t.Fatalf("minted with a guest address before one exists: %q", id.GuestIP)
 	}
 
-	// 2. The marker recovery reads, holding the org and nothing else.
-	b, err := os.ReadFile(cellOrgMarkerPath("sbx_spawn"))
+	// 2. The marker recovery reads, holding the fleet and nothing else.
+	mp, err := cellFleetMarkerPath("sbx_spawn")
 	if err != nil {
-		t.Fatalf("no org marker — a restart would not restore this cell: %v", err)
+		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(b)) != "org_7" {
-		t.Fatalf("marker holds %q", b)
+	b, err := os.ReadFile(mp)
+	if err != nil {
+		t.Fatalf("no fleet marker — a restart would not restore this cell: %v", err)
+	}
+	if f, err := readCellFleetMarker("sbx_spawn"); err != nil || f != (cellS3Fleet{Org: "org_7", Worker: "shop"}) {
+		t.Fatalf("marker holds %q (%v)", b, err)
 	}
 	if strings.Contains(string(b), id.SecretKey) {
 		t.Fatal("the marker contains secret material; the credential is derived and must not be on disk")
@@ -1512,7 +1540,7 @@ func TestPrepareCellStorageDoesTheWholeSpawnStep(t *testing.T) {
 
 	// 4. Idempotent. A cold-boot RETRY re-runs the whole create path, and a
 	//    second credential for a live sandbox would leak the first.
-	env2, err := prepareCellStorage("sbx_spawn", "org_7")
+	env2, err := prepareCellStorage("sbx_spawn", "org_7", "shop")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1539,7 +1567,7 @@ func TestPrepareCellStorageFailsTheSpawnWhenItCannot(t *testing.T) {
 
 	// No org: there is no prefix to fence against, so there is nothing safe to
 	// hand the guest.
-	if _, err := prepareCellStorage("sbx_a", ""); err == nil {
+	if _, err := prepareCellStorage("sbx_a", "", testCellWorker); err == nil {
 		t.Fatal("no org must fail the spawn")
 	}
 
@@ -1548,7 +1576,7 @@ func TestPrepareCellStorageFailsTheSpawnWhenItCannot(t *testing.T) {
 	for _, k := range []string{"PT_S3_BUCKET", "PT_S3_ENDPOINT", "PT_S3_ACCESS_KEY", "PT_S3_SECRET_KEY", "PT_S3_REGION"} {
 		t.Setenv(k, "")
 	}
-	if _, err := prepareCellStorage("sbx_b", "org_1"); err == nil {
+	if _, err := prepareCellStorage("sbx_b", "org_1", testCellWorker); err == nil {
 		t.Fatal("a host with no provider credential must fail the spawn, not boot a cell that cannot replicate")
 	}
 	cellS3Mu.RLock()
@@ -1600,7 +1628,7 @@ func TestPrepareCellStorageFailsWhenThePortCannotBeOpened(t *testing.T) {
 		t.Setenv(k, v)
 	}
 
-	if _, err := prepareCellStorage("sbx_nofw", "org_1"); err == nil {
+	if _, err := prepareCellStorage("sbx_nofw", "org_1", testCellWorker); err == nil {
 		t.Fatal("the spawn continued with no route to the gateway — the cell would boot and never replicate")
 	}
 }
@@ -1623,7 +1651,7 @@ func TestResumePreparesCellStorageBeforeTheDiskFetch(t *testing.T) {
 		`Runtime string `,                      // the payload carries it
 		`OrgID   string `,                      // …and the org
 		"cellRuntimeManagesStorage(p.Runtime)", // …and acts on it
-		"prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)",
+		"prepareCellStorage(p.SandboxID, p.OrgID, p.Worker)",
 		"for k, v := range managed {",            // …merged ON TOP of the caller's env
 		"pendingEnvVars[p.SandboxID] = startEnv", // …and staged for the overlay writer
 	} {
@@ -1634,7 +1662,7 @@ func TestResumePreparesCellStorageBeforeTheDiskFetch(t *testing.T) {
 	// It must run BEFORE the disk fetch: a cold-boot resume rewrites
 	// /etc/pt-env while cloning the overlay, and staging after that is staging
 	// after the only moment it could be read.
-	prep := strings.Index(block, "prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)")
+	prep := strings.Index(block, "prepareCellStorage(p.SandboxID, p.OrgID, p.Worker)")
 	fetch := strings.Index(block, "jailDir := filepath.Join(dataRoot")
 	if prep < 0 || fetch < 0 || prep > fetch {
 		t.Fatalf("cell storage must be prepared before the resume touches the disk (prep=%d fetch=%d)", prep, fetch)
@@ -1681,7 +1709,7 @@ func TestGatewayRefusesAKeyHiddenInAHeader(t *testing.T) {
 		} {
 			fp.reset()
 			rec := httptest.NewRecorder()
-			g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/mine", now, map[string]string{hdr: src}))
+			g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/workers/w/mine", now, map[string]string{hdr: src}))
 
 			if fpPath(fp) != "" {
 				t.Fatalf("%s: %q reached the provider at %q — a copy from another org's prefix",
@@ -1702,7 +1730,7 @@ func TestGatewayStillForwardsOrdinaryPutHeaders(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/log/1.ltx", time.Now().UTC(),
+	g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/workers/w/log/1.ltx", time.Now().UTC(),
 		map[string]string{"If-None-Match": "*", "Content-Type": "application/octet-stream"}))
 	if rec.Code != 200 {
 		t.Fatalf("an ordinary PUT was refused: %d", rec.Code)
@@ -1727,7 +1755,7 @@ func TestGatewayRefusesHeadersThatWidenAccess(t *testing.T) {
 	} {
 		fp.reset()
 		rec := httptest.NewRecorder()
-		g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/k", now, map[string]string{h: "public-read"}))
+		g.ServeHTTP(rec, signCellS3(t, id, "PUT", "/bkt/workers/w/k", now, map[string]string{h: "public-read"}))
 		if fpPath(fp) != "" {
 			t.Fatalf("%s reached the provider", h)
 		}
@@ -1783,12 +1811,12 @@ func TestNoScopedKeyReachesTheGuestInAnyDirection(t *testing.T) {
 		{
 			name:    "Location header on a redirect",
 			status:  307,
-			headers: map[string]string{"Location": "https://s3.fr-par.scw.cloud/bkt/orgs/org_1/log/1.ltx"},
+			headers: map[string]string{"Location": "https://s3.fr-par.scw.cloud/bkt/orgs/org_1/workers/w/log/1.ltx"},
 		},
 		{
 			name:    "Location header on a 200",
 			status:  200,
-			headers: map[string]string{"Location": "/bkt/orgs/org_1/log/1.ltx"},
+			headers: map[string]string{"Location": "/bkt/orgs/org_1/workers/w/log/1.ltx"},
 		},
 		{
 			// The one the Key-element list misses: S3 error XML names the object
@@ -1797,14 +1825,14 @@ func TestNoScopedKeyReachesTheGuestInAnyDirection(t *testing.T) {
 			status: 404,
 			body: `<?xml version="1.0" encoding="UTF-8"?>` +
 				`<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message>` +
-				`<Key>orgs/org_1/log/1.ltx</Key>` +
-				`<Resource>/bkt/orgs/org_1/log/1.ltx</Resource>` +
+				`<Key>orgs/org_1/workers/w/log/1.ltx</Key>` +
+				`<Resource>/bkt/orgs/org_1/workers/w/log/1.ltx</Resource>` +
 				`<RequestId>TX123</RequestId></Error>`,
 		},
 		{
 			name:    "x-amz-meta echoed back",
 			status:  200,
-			headers: map[string]string{"x-amz-meta-src": "orgs/org_1/log/1.ltx"},
+			headers: map[string]string{"x-amz-meta-src": "orgs/org_1/workers/w/log/1.ltx"},
 		},
 	}
 
@@ -1830,7 +1858,7 @@ func TestNoScopedKeyReachesTheGuestInAnyDirection(t *testing.T) {
 			id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 			rec := httptest.NewRecorder()
-			g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/log/1.ltx", time.Now().UTC(), nil))
+			g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/log/1.ltx", time.Now().UTC(), nil))
 
 			var seen []string
 			for name, vs := range rec.Header() {
@@ -1872,7 +1900,7 @@ func TestGatewayDoesNotEditAStoredObjectThatHappensToBeXML(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/my-config.xml", time.Now().UTC(), nil))
+	g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/my-config.xml", time.Now().UTC(), nil))
 
 	if got := rec.Body.String(); got != stored {
 		t.Fatalf("the gateway edited a stored object:\n stored: %s\n  guest: %s", stored, got)
@@ -1925,6 +1953,42 @@ func TestOneOrgCannotTakeTheWholeGatewayFromEveryoneElse(t *testing.T) {
 		"was then refused its very first request (limit=%q). Its replication stalls "+
 		"because a neighbour is busy.",
 		admitted, cellS3MaxInFlightPerHost, len(greedy), why)
+}
+
+// The per-org cap stops ONE org taking the gateway. Two busy orgs together
+// reached the host ceiling anyway (160 + 96 = 256), and a third org was refused
+// its first request: its replication stalls because two neighbours are busy.
+func TestTwoOrgsCannotTakeTheWholeGatewayFromAThird(t *testing.T) {
+	resetCellS3(t)
+	var releases []func()
+	t.Cleanup(func() {
+		for _, r := range releases {
+			r()
+		}
+	})
+	fill := func(org string, cells ...string) int {
+		n := 0
+		for i := 0; i < cellS3MaxInFlightPerHost*2; i++ {
+			rel, _ := admitCellS3(cells[i%len(cells)], org)
+			if rel == nil {
+				break
+			}
+			releases = append(releases, rel)
+			n++
+		}
+		return n
+	}
+	a := fill("org_busy_a", "sbx_a1", "sbx_a2")
+	b := fill("org_busy_b", "sbx_b1", "sbx_b2")
+	if a < cellS3MaxInFlightPerOrg-1 {
+		t.Fatalf("one busy org alone should still reach its cap: got %d of %d", a, cellS3MaxInFlightPerOrg)
+	}
+	rel, why := admitCellS3("sbx_c", "org_newcomer")
+	if rel == nil {
+		t.Fatalf("two orgs held %d + %d of %d slots and a third org was refused its first request (limit=%q)",
+			a, b, cellS3MaxInFlightPerHost, why)
+	}
+	releases = append(releases, rel)
 }
 
 // celld-boot.sh derives its node id from the GUEST ADDRESS, and says doing so
@@ -1995,4 +2059,179 @@ func TestNodePrefixIsSafeAsANodeId(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A query parameter the guest chooses must not turn its own object into
+// "protocol XML" for the gateway to buffer and rewrite. S3 ignores `list-type`
+// on an object GET and answers with the object; the gateway read the parameter
+// and rewrote whatever came back, token by token, up to 8 MiB a request: a
+// guest-stored document of nested elements cost the host agent seconds of CPU
+// and over a gigabyte of allocation per ~600-byte request (2026-11-18 review).
+func TestAnObjectGetWithListTypeIsTheObjectNotAListing(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	stored := `<ListBucketResult><Contents><Key>orgs/not-a-key</Key></Contents></ListBucketResult>` + strings.Repeat("<a>", 4096)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, stored)
+	}
+	g := newTestCellGateway(t, fp)
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+	for _, q := range []string{"?list-type=2", "?list-type=2&max-keys=5"} {
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/listing.xml"+q, time.Now().UTC(), nil))
+		if rec.Code != 200 || rec.Body.String() != stored {
+			t.Fatalf("GET object%s: HTTP %d, %d bytes; want the stored object back verbatim (%d bytes), not a rewritten listing",
+				q, rec.Code, rec.Body.Len(), len(stored))
+		}
+	}
+	// What is protocol stays protocol: ListParts, and the bucket-level listing.
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/bkt/workers/w/big.bin?uploadId=u1"},
+		{"GET", "/bkt?list-type=2&prefix=workers/w/"},
+		{"POST", "/bkt/workers/w/big.bin?uploads"},
+	} {
+		r := signCellS3(t, id, tc.method, tc.path, time.Now().UTC(), nil)
+		resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/xml"}}}
+		if !isCellS3XMLKeyResponse(r, resp) {
+			t.Fatalf("%s %s is protocol XML and must be translated", tc.method, tc.path)
+		}
+	}
+}
+
+// Only an address a cell holds gets a connection the HTTP server serves, and at
+// most cellS3MaxConnsPerSource of them. A microVM on the host reaches port
+// 18051 (the guest-input chain admits every guest), and each keep-alive it held
+// cost the agent a goroutine with no cap: enough guests exhausted the agent's
+// file descriptors (2026-11-18 review).
+func TestGatewayListenerServesOnlyCellAddressesAndCapsEach(t *testing.T) {
+	resetCellS3(t)
+	orig := cellS3MaxConnsPerSource
+	cellS3MaxConnsPerSource = 2
+	defer func() { cellS3MaxConnsPerSource = orig }()
+	raw, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := newCellS3SourceListener(raw)
+	defer ln.Close()
+	accepted := make(chan net.Conn, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	dial := func() net.Conn {
+		c, err := net.Dial("tcp4", raw.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	closedByServer := func(c net.Conn) bool {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err := c.Read(make([]byte, 1))
+		return err == io.EOF || (err != nil && !os.IsTimeout(err))
+	}
+
+	// No cell holds 127.0.0.1: refused before the server sees it.
+	stranger := dial()
+	defer stranger.Close()
+	if !closedByServer(stranger) {
+		t.Fatal("a connection from an address no cell holds was kept open")
+	}
+	select {
+	case <-accepted:
+		t.Fatal("a connection from an address no cell holds reached the HTTP server")
+	default:
+	}
+
+	// A cell holds it: served, up to the cap.
+	mustMintCellS3(t, "sbx_cell", "org_1", "127.0.0.1")
+	a, b := dial(), dial()
+	defer a.Close()
+	defer b.Close()
+	var served []net.Conn
+	for i := 0; i < 2; i++ {
+		select {
+		case c := <-accepted:
+			served = append(served, c)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("the cell's connection %d was not served", i+1)
+		}
+	}
+	over := dial()
+	defer over.Close()
+	if !closedByServer(over) {
+		t.Fatal("a third connection from one address was kept open past the cap of 2")
+	}
+	// Closing one frees its place.
+	_ = served[0].Close()
+	again := dial()
+	defer again.Close()
+	select {
+	case c := <-accepted:
+		_ = c.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("a closed connection did not give its place back")
+	}
+	_ = served[1].Close()
+}
+
+// A guest that stops reading a response (a zero TCP window) must not keep its
+// admission slot: the server has no WriteTimeout, the slot is released only
+// when the handler returns, and three orgs doing this held every slot of the
+// host (2026-11-18 review). A write that makes no progress for cellS3WriteStall
+// ends the request.
+func TestGatewayReleasesTheSlotOfAGuestThatStopsReading(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	big := bytes.Repeat([]byte("x"), 64<<20)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(big)))
+		w.WriteHeader(200)
+		_, _ = w.Write(big)
+	}
+	g := newTestCellGateway(t, fp)
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	orig := cellS3WriteStall
+	cellS3WriteStall = 300 * time.Millisecond
+	defer func() { cellS3WriteStall = orig }()
+
+	id := mustMintCellS3(t, "sbx_A", "org_1", "127.0.0.1")
+	req := signCellS3(t, id, "GET", "/bkt/workers/w/big.bin", time.Now().UTC(), nil)
+	c, err := net.Dial("tcp4", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096) // fill the window fast
+	}
+	if err := req.Write(c); err != nil {
+		t.Fatal(err)
+	}
+	// Never read. The slot must come back on its own.
+	deadline := time.Now().Add(10 * time.Second)
+	sawHeld := false
+	for time.Now().Before(deadline) {
+		cellS3AdmitMu.Lock()
+		n := cellS3TotalFlight
+		cellS3AdmitMu.Unlock()
+		if n > 0 {
+			sawHeld = true
+		}
+		if sawHeld && n == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("a guest that stopped reading still holds its admission slot after 10 s (held seen: %v)", sawHeld)
 }

@@ -24,7 +24,7 @@ const CIDR_RE = new RegExp(`^${OCTET}\\.${OCTET}\\.${OCTET}\\.${OCTET}(\\/(3[0-2
 
 /** Bridge subnet the host allocator hands out; keep in sync with
  *  hosts/host-agent/.../network.go `bridgeSubnet` and infra/03-network.sh. */
-export const BRIDGE_SUBNET = { a: 10, b: 42, prefix: 16 };
+const BRIDGE_SUBNET = { a: 10, b: 42, prefix: 16 };
 
 /** A single egress CIDR: validates, rejects host-bits / bridge-subnet targets,
  *  and canonicalizes bare IPs to `/32`. Fails (ZodError → 400) on anything else. */

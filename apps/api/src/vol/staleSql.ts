@@ -18,7 +18,7 @@ const OWN_CHAIN_MAX = 64;
  * resume still runs until its report lands (prev_generation), counts. NULL
  * when there is none: the walk then starts from mounted_commit_id.
  */
-export const ownShownJoin = sql`LEFT JOIN LATERAL (
+const ownShownJoin = sql`LEFT JOIN LATERAL (
   WITH RECURSIVE chain(base_id, on_head, seq, mount_id, depth) AS (
     SELECT o.base_id, o.on_head, o.seq, o.mount_id, 0 FROM volume_commits o
      WHERE o.id = m.last_commit_id AND o.volume_id = m.volume_id AND o.mount_id = m.id

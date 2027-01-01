@@ -53,7 +53,8 @@ const { bodyBudgetStats } = await import('./bodyBudget');
 
 afterAll(() => edge.stop(true));
 
-const hostFor = (short: string) => `8080-${short}.eu-west.sbx-admit.example`;
+// Preview ids are ULID-shaped (sandboxProxy.isSandboxShortId): the short names below are padded to one.
+const hostFor = (short: string) => `8080-${short.padEnd(26, '0')}.eu-west.sbx-admit.example`;
 const get = (short: string) => proxySandboxRequest(new Request(`http://${hostFor(short)}/events`, { headers: { host: hostFor(short) } }));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

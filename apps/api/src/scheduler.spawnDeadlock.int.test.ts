@@ -48,7 +48,7 @@ let pg: ReturnType<typeof postgres> | null = null;
 // Nothing this test places can succeed: a secret_policy_v no real host carries
 // means tryAllocateOnAnyHost matches nothing, whatever rows the database holds.
 const UNPLACEABLE_POLICY_V = 9_000_001;
-const REQ = { cpu: 1, ramMb: 512, diskGb: 5, gpus: 0, minSecretPolicyV: UNPLACEABLE_POLICY_V };
+const REQ = { cpu: 1, ramMb: 512, diskGb: 5, gpus: 0, gpuType: null, minSecretPolicyV: UNPLACEABLE_POLICY_V };
 
 beforeAll(async () => { if (DB_READY) pg = intPg(); });
 afterAll(async () => { await pg?.end(); });

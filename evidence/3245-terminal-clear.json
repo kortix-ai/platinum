@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "terminal-clear",
+  "pr": 3245,
+  "commit": "a2c8d868d23b87918d3a7d57151ec6fe75e54491",
+  "claim": "Sandbox terminals gain a Clear control in 4 places: tabs corner button, Alt+K, the mobile key bar, and the dashboard terminal pane.",
+  "metrics": [
+    {
+      "name": "ways to clear a sandbox terminal from the web app",
+      "unit": "controls",
+      "before": 0,
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "git grep for clearTerm, KeyK, label=\"clear\" and Ico.eraser under apps/web: 0 files on origin/main, 4 on this commit (terminal-tab corner button, tabs/page.tsx Alt+K, mobile-keybar clear key, dashboard TerminalPane button)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "test/terminal-clear.test.ts::clearPane redraws the pane, then drops its history, in one exec",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/terminal-clear.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with clearPane reordered to clear-history before send-keys C-l the test fails with AssertionError: history dropped before the redraw"
+    },
+    {
+      "id": "test/terminal-clear.test.ts::clearPane strips shell metacharacters from the session name",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/terminal-clear.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_terminal.py::terminal.clear_drops_scrollback",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check terminal.clear_drops_scrollback",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ffc0311cc8fe22f4b8646ed9cca2af7f8c214ef3",
+      "result": "pass",
+      "detail": "dev run 20261129T062657-481014: 1 pass, built giga-tmux template in 30128 ms; 60 output lines and a half-typed command in a tmux pane, after the exact Clear command 0 output lines left in pane history and the half-typed command survives (clear exec 1112 ms). Rerun 20261129T062746-9962b4 reused the template: 1 pass.",
+      "source": "python3 verify/giga/giga.py run --target dev --check terminal.clear_drops_scrollback"
+    },
+    {
+      "kind": "ci",
+      "commit": "a2c8d868d23b87918d3a7d57151ec6fe75e54491",
+      "result": "pass",
+      "detail": "local: apps/web tsc --noEmit clean, eslint app components 0 errors, bun test test all pass; next dev on port 3097 served /tabs and /dashboard with HTTP 200",
+      "source": "local bun + next dev, macOS"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "clicking Clear on a live sandbox terminal at this commit",
+      "why": "the browser click itself was not driven; the giga check runs the exact command the button sends on a live sandbox"
+    }
+  ],
+  "rollback": "Revert the squash commit. The change is web-only, with no API, schema or host change.",
+  "links": [
+    "apps/web/components/tabs/terminal-tab.tsx",
+    "apps/web/components/tabs/lib.ts",
+    "apps/web/app/dashboard/page.tsx"
+  ]
+}

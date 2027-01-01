@@ -6,8 +6,10 @@
 // [COALESCE(billed_through, created_at), end) and moves billed_through to end in
 // the same transaction as the billing_events row and the outbox rows, so a
 // replay finds nothing left to bill. end = LEAST(now, sandbox.deleted_at): a
-// deleted sandbox's snapshots stop accruing with it. One settlement bills at
-// most the last hour before end (MAX_SNAPSHOT_SETTLE_MS).
+// deleted sandbox's snapshots stop accruing with it, except a durable one
+// (snapshotsDurable.ts), which outlives its sandbox and accrues until it is
+// deleted itself. One settlement bills at most the last hour before end
+// (MAX_SNAPSHOT_SETTLE_MS).
 //
 // The leader's billing loop sweeps every 10 minutes; DELETE of a snapshot
 // settles its tail in the same transaction that removes the row.
@@ -39,9 +41,9 @@ const GIB = 1024 * 1024 * 1024;
 // Longest interval one settlement bills. Time the cursor did not move through
 // (metering off, a stalled leader) is forgiven past this, the same idea as the
 // uptime sampler's MAX_SAMPLE_SECS, instead of back-billing all of it at once.
-export const MAX_SNAPSHOT_SETTLE_MS = 3600_000;
+const MAX_SNAPSHOT_SETTLE_MS = 3600_000;
 
-export type SnapshotSettleCtx = { enforced: (orgId: string) => boolean; accumulators: boolean; price: number };
+type SnapshotSettleCtx = { enforced: (orgId: string) => boolean; accumulators: boolean; price: number };
 
 /** The pricing context, or null when nothing may be metered right now. */
 export async function snapshotSettleCtx(orgIds: Iterable<string>): Promise<SnapshotSettleCtx | null> {
@@ -61,7 +63,7 @@ export async function settleSnapshotTx(tx: Tx, snapshotId: string, endMs: number
   const rows = await tx.execute(sql`
     SELECT s.id, s.sandbox_id, GREATEST(s.unique_bytes, 0)::bigint AS bytes,
            (EXTRACT(EPOCH FROM date_trunc('milliseconds', COALESCE(s.billed_through, s.created_at))) * 1000)::bigint AS from_ms,
-           (EXTRACT(EPOCH FROM sb.deleted_at) * 1000)::bigint AS deleted_ms,
+           (EXTRACT(EPOCH FROM CASE WHEN s.durable THEN NULL ELSE sb.deleted_at END) * 1000)::bigint AS deleted_ms,
            sb.org_id, sb.created_by
       FROM snapshots s JOIN sandboxes sb ON sb.id = s.sandbox_id
      WHERE s.id = ${snapshotId} AND s.kind = 'user'
@@ -93,7 +95,8 @@ export async function sampleSnapshotBilling(opts: { now?: Date; limit?: number }
     SELECT s.id, sb.org_id
       FROM snapshots s JOIN sandboxes sb ON sb.id = s.sandbox_id
      WHERE s.kind = 'user'
-       AND COALESCE(s.billed_through, s.created_at) < LEAST(${end}::timestamptz, COALESCE(sb.deleted_at, 'infinity'))
+       AND COALESCE(s.billed_through, s.created_at) < LEAST(${end}::timestamptz,
+             CASE WHEN s.durable THEN 'infinity'::timestamptz ELSE COALESCE(sb.deleted_at, 'infinity') END)
      ORDER BY COALESCE(s.billed_through, s.created_at)
      LIMIT ${limit}`) as unknown as Array<{ id: string; org_id: string }>;
   if (!due.length) return out;

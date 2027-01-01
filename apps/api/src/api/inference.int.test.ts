@@ -11,6 +11,8 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeCreditAccount, makeOrg } from '../test/factories';
 import { inferenceRoute } from './inference';
 import { inferenceMetrics } from './adminInference';
+import { rebuildInference, HOUR_MS } from '../adminRollups';
+import { db } from '../db/client';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let org = '';
@@ -188,6 +190,11 @@ dbTest('admin inference metrics aggregate the recorded requests', async () => {
   await pg!`INSERT INTO inference_requests (id, ts, org_id, model, stream, status, http_status, upstream, attempts, trail, total_ms, error_class)
             VALUES (${'ir_test_failed_' + org}, now(), ${org}, 'glm-5.3-flash', false, 'failed', 429, NULL, 2,
                     ${pg!.json([{ upstream: 'morph', outcome: 'status', status: 429, ms: 5 }, { upstream: 'zen', outcome: 'status', status: 429, ms: 4 }] as any)}, 9, 'rate_limited')`;
+  // The panel reads the hourly rollup (adminRollups.ts); the leader rebuilds it
+  // every 5 minutes. Rebuild the last day here, as the tick would.
+  const now = Date.now();
+  // `now + 1000`: ts is stored to the microsecond, Date.now() to the millisecond.
+  await rebuildInference(db, Math.floor(now / HOUR_MS) * HOUR_MS - 23 * HOUR_MS, now + 1000);
   const m = await inferenceMetrics(24);
   expect(m.totals.requests).toBeGreaterThanOrEqual(2);
   expect(m.totals.failed).toBeGreaterThanOrEqual(1);

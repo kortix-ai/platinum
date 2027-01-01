@@ -119,6 +119,72 @@ describe('what must reach the app untouched', () => {
   });
 });
 
+describe('the WebSocket upgrade carries what the HTTP path carries', () => {
+  // Until 2026-11-16 the WebSocket path forwarded four named headers. An app that
+  // authenticates its socket by header (HTTP Basic in front of ttyd, a Jupyter
+  // kernel's `Authorization: token`, an API key from a server-side client)
+  // refused every upgrade through a preview while its HTTP routes worked. Found
+  // on Dev with an echo server behind a real preview URL: Authorization, a custom
+  // header, Accept-Language and X-Request-Id arrived on a GET and not on the
+  // upgrade.
+  const appHeaders = {
+    authorization: 'Basic Z2lnYTpwcm9iZQ==',
+    'x-api-key': 'k1',
+    'accept-language': 'de-CH',
+    'x-request-id': 'rid-1',
+    'sec-websocket-protocol': 'chat',
+    origin: 'https://app.example',
+    'user-agent': 'probe/1',
+  };
+  const handshake = {
+    connection: 'Upgrade', upgrade: 'websocket', host: HOST,
+    'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13',
+    'sec-websocket-extensions': 'permessage-deflate; client_max_window_bits',
+  };
+
+  test('Authorization, an API key header and any custom header reach the app', () => {
+    const out = buildForwardHeadersWs(req({ ...appHeaders, ...handshake }), HOST, IP);
+    for (const [k, v] of Object.entries(appHeaders)) expect(out[k], `${k} dropped on the upgrade`).toBe(v);
+  });
+
+  test('every header the HTTP path forwards, the WebSocket path forwards (parity)', () => {
+    const incoming = req({ ...appHeaders, ...handshake, cookie: '__Secure-pt.session_token=X; theirs=1', 'x-pt-route': 'r', 'x-forwarded-proto': 'https' });
+    const http = buildForwardHeaders(incoming, HOST, TARGET, IP);
+    const ws = buildForwardHeadersWs(incoming, HOST, IP);
+    // The HTTP path rewrites Host, and rawHttpForward.ts drops the hop-by-hop set
+    // on the wire; the rest is the contract both paths share.
+    const notOnTheWire = new Set(['host', 'connection', 'upgrade', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions']);
+    for (const [k, v] of http) {
+      if (notOnTheWire.has(k)) continue;
+      expect(ws[k], `${k} reaches the app over HTTP but not over a WebSocket`).toBe(v);
+    }
+  });
+
+  test('the handshake this hop makes itself is not passed on', () => {
+    const out = buildForwardHeadersWs(req({ ...appHeaders, ...handshake, 'proxy-authorization': 'Basic x', te: 'trailers' }), HOST, IP);
+    for (const h of [...Object.keys(handshake), 'proxy-authorization', 'te']) expect(out[h], `${h} passed on`).toBeUndefined();
+  });
+
+  test("a real upstream socket receives them (Bun's WebSocket client sends custom headers)", async () => {
+    let seen: Headers | null = null;
+    const guest = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      fetch(r, srv) { seen = r.headers; return srv.upgrade(r) ? undefined : new Response('no', { status: 400 }); },
+      websocket: { message() {} },
+    });
+    try {
+      const fw = buildForwardHeadersWs(req({ ...appHeaders, ...handshake }), HOST, IP);
+      const ws = new WebSocket(`ws://127.0.0.1:${guest.port}/`, { headers: fw } as any);
+      await new Promise<void>((ok, bad) => { ws.onopen = () => ok(); ws.onerror = () => bad(new Error('upgrade refused')); });
+      ws.close();
+      for (const [k, v] of Object.entries(appHeaders)) expect(seen!.get(k), `${k} not received`).toBe(v);
+      expect(seen!.get('x-forwarded-for')).toBe(IP);
+    } finally {
+      guest.stop(true);
+    }
+  });
+});
+
 describe('platform-internal headers never reach the guest', () => {
   // The route hint is the one that matters: it is a signed credential carrying
   // an internal IP + org id + exposure map. A guest that could read its own copy
@@ -155,12 +221,10 @@ describe('platform-internal headers never reach the guest', () => {
     expect(out.get('x-forwarded-for')).toBe(IP);
   });
 
-  test('the WebSocket path never carries an internal header, even if asked to', () => {
-    const out = buildForwardHeadersWs(req({ ...internal, cookie: 'a=1' }), HOST, IP,
-      ['cookie', 'x-pt-route', 'x-pt-token']);
+  test('the WebSocket path strips the signed route hint and every other x-pt-* header', () => {
+    const out = buildForwardHeadersWs(req({ ...internal, cookie: 'a=1', 'x-pt-something-new': 'v' }), HOST, IP);
     expect(out['cookie']).toBe('a=1');
-    expect(out['x-pt-route']).toBeUndefined();
-    expect(out['x-pt-token']).toBeUndefined();
+    for (const h of [...Object.keys(internal), 'x-pt-something-new']) expect(out[h], `${h} leaked to the guest`).toBeUndefined();
   });
 
   test('isInternalEdgeHeader is case-insensitive', () => {
@@ -193,8 +257,8 @@ describe('the platform session never reaches the guest (C1)', () => {
     expect('cookie' in buildForwardHeadersWs(req({ cookie: '__Secure-pt.session_token=X' }), HOST, IP)).toBe(false);
   });
 
-  test('WebSocket: a caller-supplied carry list spelling Cookie differently is filtered too', () => {
-    expect(buildForwardHeadersWs(req({ cookie: '__Secure-pt.session_token=X; theirs=1' }), HOST, IP, ['Cookie'])['Cookie']).toBe('theirs=1');
+  test('WebSocket: a Cookie header spelled in capitals is filtered too', () => {
+    expect(buildForwardHeadersWs(req({ Cookie: '__Secure-pt.session_token=X; theirs=1' }), HOST, IP)['cookie']).toBe('theirs=1');
   });
 
   test('the incoming request still holds the session — only the guest copy is filtered', () => {

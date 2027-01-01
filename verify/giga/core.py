@@ -82,6 +82,88 @@ def note_born(ctx, method, path, code, b):
             except Exception:  # noqa: BLE001 — bookkeeping must never fail a request
                 pass
 
+
+# User snapshots a check took and has not deleted (Ctx.snapshots). run_check deletes them whatever
+# happened, before the check's sandboxes. Deleting the sandbox is not enough: in an org with durable
+# snapshots (snapshotsDurable.ts) a snapshot outlives its sandbox and still counts against the org's
+# cap (256), and no list shows a deleted sandbox. Dev's eval org filled it with snapshots of deleted
+# giga boxes (2026-12-06..23), and from then on every POST /snapshot answered 409 snapshot_limit.
+_SNAPSHOT_RE = re.compile(r"^/v1/sandboxes/([^/]+)/snapshot$")
+_SNAPSHOT_DELETE_RE = re.compile(r"^/v1/sandboxes/(?:([^/]+)/)?snapshots/(snap_[^/]+)$")
+_snapshots_lock = threading.Lock()
+# How long cleanup waits, in all, for captures that answered 202 (the host still writing them) to be
+# listed: a row, and its DELETE, only exist once the host reports the capture done.
+SNAPSHOT_SETTLE_S = 60
+
+
+def note_snapshot(ctx, method, path, code, b):
+    """Keep Ctx.snapshots current: a 2xx POST /v1/sandboxes/:id/snapshot adds what it took; a
+    DELETE that removed one or found it gone takes it off. On DELETE /v1/sandboxes/:id/snapshots/:s
+    only when :id is the sandbox it was taken of: a 404 for another sandbox (an error-contract
+    probe) says nothing about the snapshot. DELETE /v1/sandboxes/snapshots/:s names it alone."""
+    snaps = getattr(ctx, "snapshots", None)
+    if snaps is None:
+        return
+    route, code = path.split("?")[0].rstrip("/"), int(code or 0)
+    if method.upper() == "POST" and 200 <= code < 300 and isinstance(b, dict):
+        m = _SNAPSHOT_RE.match(route)
+        snap = str(b.get("id") or "")
+        if m and snap.startswith("snap_"):
+            with _snapshots_lock:
+                if all(s[1] != snap for s in snaps):
+                    snaps.append((m.group(1), snap, code == 202 or b.get("state") == "in_progress"))
+    elif method.upper() == "DELETE" and (200 <= code < 300 or code == 404):
+        m = _SNAPSHOT_DELETE_RE.match(route)
+        if m:
+            box, snap = m.group(1), m.group(2)
+            with _snapshots_lock:
+                snaps[:] = [s for s in snaps if not (s[1] == snap and (box is None or box == s[0]))]
+
+
+def delete_snapshots(ctx):
+    """Delete every user snapshot the check took and left (Ctx.snapshots), newest first; run_check
+    does this before it deletes the check's sandboxes. Returns the captures that answered 202 and
+    were not there yet (404), for settle_snapshots once the sandboxes are gone. Never raises; what
+    it could not delete is noted."""
+    pending = []
+    for sid, snap, in_progress in reversed(list(getattr(ctx, "snapshots", None) or ())):
+        try:
+            code = ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}", timeout=60)[0]
+            if code == 404 and in_progress:
+                pending.append((sid, snap))
+            elif code not in (200, 202, 204, 404):
+                ctx.note(f"cleanup: snapshot {snap} of {sid} not deleted (HTTP {code})")
+        except Exception:  # noqa: BLE001
+            ctx.note(f"cleanup failed for snapshot {snap} of {sid}")
+    return pending
+
+
+def settle_snapshots(ctx, pending, settle_s=None):
+    """Wait, settle_s in all, for each capture delete_snapshots found unfinished to be listed, and
+    delete it. Runs after the sandbox deletes, so a capture that never lands costs them nothing; the
+    list and the DELETE route both answer for a deleted sandbox. Never raises."""
+    settle_s = SNAPSHOT_SETTLE_S if settle_s is None else settle_s
+    end = time.monotonic() + settle_s
+    left = list(pending)
+    while left:
+        for sid, snap in list(left):
+            try:
+                code, rows, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/snapshots", timeout=30)
+                if code == 200 and snap in str(rows):
+                    code = ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}", timeout=60)[0]
+                    if code not in (200, 202, 204, 404):
+                        ctx.note(f"cleanup: snapshot {snap} of {sid} not deleted (HTTP {code})")
+                    left.remove((sid, snap))
+            except Exception:  # noqa: BLE001
+                ctx.note(f"cleanup failed for snapshot {snap} of {sid}")
+                left.remove((sid, snap))
+        if not left or time.monotonic() >= end:
+            break
+        time.sleep(min(2.0, max(0.0, end - time.monotonic())))
+    for sid, snap in left:
+        ctx.note(f"cleanup: snapshot {snap} of {sid} answered 202 and was not listed within {settle_s:.0f}s")
+
+
 # Time spent on retried 429 responses and their actual waits, per thread.
 # A 429 is the org's rate limit answering, not the platform being slow: on prod the
 # synthetic shares a busy workspace's write budget, and two 429s turned a 1.6 s create
@@ -129,6 +211,13 @@ class Skip(Exception):
     """This check does not apply to this target (feature off, no GPU, ...)."""
 
 
+# What a check can need from its target (Check.needs). Target.lacks() decides each one from the
+# target's own configuration, never from an answer the check got, so a refusal on a target that
+# has the capability is still a failure.
+NEEDS = ("fleet", "compat", "user_token")
+USER_TOKEN_SKIP = "needs a user-scoped owner token; this target's key is org-scoped"
+
+
 @dataclass
 class Check:
     id: str
@@ -138,16 +227,35 @@ class Check:
     cost: str              # light | heavy | destructive
     doc: str = ""
     serial: bool = False   # runs alone after the parallel pass (it loads the host), whatever its cost
+    needs: tuple = ()      # target capabilities (NEEDS); the check Skips on a target that lacks one
+    requires_meta: tuple = ()  # target meta keys; without every one set the check is not selected at all (giga.py select)
 
 
-def check(id, category, kind="correctness", cost="light", serial=False):
+def check(id, category, kind="correctness", cost="light", serial=False, needs=(), requires_meta=()):
+    """requires_meta: target meta keys that must all be set for the check to be selected (giga.py select). Unlike
+    needs, which Skips, a check without them is not part of the run: for a check that would otherwise fail every run
+    of a target until that target is set up for it (db.global_breaker_recovers before the lane's second global-database
+    address exists)."""
+    needs = tuple(needs)
+    requires_meta = tuple(requires_meta)
+    unknown = [n for n in needs if n not in NEEDS]
+    if unknown:
+        raise ValueError(f"check {id}: unknown needs {unknown} (known: {list(NEEDS)})")
+
     def deco(fn):
         if id in REGISTRY:
             raise ValueError(f"duplicate check id {id}")
         REGISTRY[id] = Check(id=id, fn=fn, category=category, kind=kind, cost=cost, doc=(fn.__doc__ or "").strip(),
-                             serial=serial)
+                             serial=serial, needs=needs, requires_meta=requires_meta)
         return fn
     return deco
+
+
+# Targets whose network gives a guest no route back to its own public preview (no hairpin), by name: the PR
+# lane's and the preprod gate's load lane (both run `--target lane` or `lane-ns`). Named here so the tree a
+# run checks out decides it (the worker's steps.sh and preprod-gate.sh copy in a live targets.json, which is
+# not the tree's); a boolean meta.preview_route in targets.json overrides it. Every other target has one.
+NO_PREVIEW_ROUTE = frozenset({"lane", "lane-ns"})
 
 
 @dataclass
@@ -160,7 +268,7 @@ class Target:
     template: str = "pt-base"                 # the template light checks create from
     shape: tuple = (1, 1024, 10)              # cpu, ram_mb, disk_gb for light checks
     budget_sandboxes: int = 40                # hard cap per check
-    meta: dict = field(default_factory=dict)  # free-form: region, notes, host ssh for host-side timings
+    meta: dict = field(default_factory=dict)  # free-form: region, notes, host ssh; capability flags compat/token_scope (lacks())
     run_budget: int | None = None             # hard cap per RUN (giga.py run --max-sandboxes); None = none
     run_created: int = 0
     version: str = ""                         # what GET / said at the start of the run (the run header's sha)
@@ -181,6 +289,34 @@ class Target:
         if pinned and pinned != self.version:
             return None
         return str(ent.get("reason") or "not applicable on this target") + (f" [while {pinned}]" if pinned else "")
+
+    def preview_route(self) -> bool:
+        """Whether a guest here reaches its own sandbox's public preview URL (meta.preview_route, else
+        NO_PREVIEW_ROUTE by name; true for any target that says nothing)."""
+        declared = self.meta.get("preview_route")
+        if isinstance(declared, bool):
+            return declared
+        return self.name not in NO_PREVIEW_ROUTE
+
+    def lacks(self, needs):
+        """Why this target cannot serve a check that needs these capabilities (Check.needs), or None.
+          fleet       hosts. budget_sandboxes 0 is how a target says it has none (staging is a control
+                      plane with no hosts): every create there already Skips in reserve(), and a
+                      volume (a volume-capable host) or a template (built and kept on hosts) needs the
+                      same hosts. On a target with a fleet, a 503 "no volume-capable host" still fails.
+          compat      the Daytona/E2B compat routes; meta.compat false says they are off here.
+          user_token  a user-scoped key of an org owner/admin (/v1/me names its userId). meta.token_scope
+                      "org" says the target's key is an org-scoped API key: no user, refused by the
+                      user-only and owner/admin routes. Without it a missing userId is a failure."""
+        for need in needs:
+            if need == "fleet" and (self.budget_sandboxes or 0) <= 0:
+                fleet = self.meta.get("fleet")
+                return f"needs a fleet; {self.name} has no hosts (budget_sandboxes 0" + (f"; {fleet}" if fleet else "") + ")"
+            if need == "compat" and self.meta.get("compat") is False:
+                return f"needs the compat layer; {self.name} declares it off (meta.compat false)"
+            if need == "user_token" and self.meta.get("token_scope") == "org":
+                return USER_TOKEN_SKIP
+        return None
 
     def reserve(self, n=1):
         """Count n sandboxes against the run's budget, or refuse (Skip) without creating anything."""
@@ -272,6 +408,7 @@ class Ctx:
         self.calls: list = []        # (METHOD, path, status): what the check exercised, for coverage
         self.notes: list = []
         self.sandboxes: list = []
+        self.snapshots: list = []    # (sandbox id, snapshot id, answered 202) taken and not deleted yet (note_snapshot)
         self.created = 0
         self.rate_limited = [0, 0.0]  # 429 answers retried, ms spent on them (back-off + the 429 itself)
         self.reserved = 0            # counted against the run budget by reserve()
@@ -301,6 +438,7 @@ class Ctx:
         else:
             code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429, _observe=_observe, **extra)
         self.calls.append((method.upper(), path.split('?')[0], code))
+        note_snapshot(self, method, path, code, b)
         if not _defer_born:
             note_born(self, method, path, code, b)
         return code, b, ms
@@ -357,8 +495,8 @@ class Ctx:
         return code, {"error": "retries exhausted"}, ms
 
     # ---- sandboxes: always cleaned up, always within budget ----
-    def create(self, template=None, shape=None, metadata=None, wait=True, **extra):
-        self.reserve()
+    def create_body(self, template=None, shape=None, metadata=None, wait=True, **extra):
+        """The body create() posts, for a check that sends the create itself."""
         cpu, ram, disk = shape or self.t.shape
         lo = self.t.meta.get("min_shape")  # the target template's own minimum (kortix-twin: 4 vCPU)
         if lo and (template or self.t.template) == self.t.template:
@@ -367,9 +505,14 @@ class Ctx:
                 "metadata": {"giga_run": self.run_id, **(metadata or {})}, **extra}
         if wait:
             body["wait"] = True
+        return body
+
+    def create(self, template=None, shape=None, metadata=None, wait=True, **extra):
+        self.reserve()
+        body = self.create_body(template, shape, metadata, wait, **extra)
         code, b, ms = self.req("POST", "/v1/sandboxes", body, timeout=180)
         if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
-            raise Fail(f"create {template or self.t.template} {cpu}c/{ram}MB -> HTTP {code}: {str(b)[:200]}")
+            raise Fail(f"create {body['template']} {body['cpu']}c/{body['ram_mb']}MB -> HTTP {code}: {str(b)[:200]}")
         self.adopt(b["id"])
         if wait and (code == 202 or b.get("wait_timed_out")):
             # The create's wait ran out before the box ran (#1650: 202 + wait_timed_out). A
@@ -480,6 +623,9 @@ def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=No
     try:
         if na:  # recorded like a Skip, so reports never count it as a failure or a pass
             raise Skip(f"n/a on {target.name}: {na}")
+        lacking = target.lacks(chk.needs) if getattr(chk, "needs", ()) else None
+        if lacking:
+            raise Skip(lacking)
         chk.fn(ctx)
     except Skip as e:
         status, detail = "skip", str(e)
@@ -490,11 +636,13 @@ def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=No
         status, detail = "error", f"{type(e).__name__}: {e} | {traceback.format_exc(limit=3)[-400:]}"
     finally:
         with ctx.cleanup_phase():
+            unsettled = delete_snapshots(ctx)  # first: a durable snapshot outlives its sandbox (note_snapshot)
             for sid in ctx.sandboxes:
                 try:
                     ctx.delete(sid)
                 except Exception:  # noqa: BLE001
                     ctx.note(f"cleanup failed for {sid}")
+            settle_snapshots(ctx, unsettled)  # last: never at the cost of the sandbox deletes
         if ctx.created > ctx.reserved:  # forks/clones a check counted by hand (ctx.created += 1)
             with target._lock:
                 target.run_created += ctx.created - ctx.reserved

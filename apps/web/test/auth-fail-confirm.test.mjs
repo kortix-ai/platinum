@@ -57,6 +57,9 @@ test('concurrent 401s share one probe', async () => {
 
 test('the dashboard routes 401s and password changes through them', () => {
   expect(source).toContain('const onAuthFail = useCallback(() => { sessionGone().then((gone) => { if (gone) setSessionAuthed(false); }); }, []);');
-  const change = source.slice(source.indexOf('const changePassword = async'), source.indexOf('const changePassword = async') + 1200);
-  expect(change).toContain("trackCredentialChange(fetch(API + '/api/auth/change-password'");
+  // The page hands trackCredentialChange to the Account tab, which wraps its change-password request in it.
+  expect(source).toContain("body = h(AccountTab, { api, me, onLogout: logout, onRefreshMe: refreshMe, theme: resolvedTheme, onSetTheme: setTheme, fileToAvatarDataUrl, trackCredentialChange })");
+  const account = readFileSync(new URL('../app/dashboard/AccountTab.tsx', import.meta.url), 'utf8');
+  const change = account.slice(account.indexOf('function PasswordRow'), account.indexOf('function PasswordRow') + 1600);
+  expect(change).toContain("trackCredentialChange(fetch('/api/auth/change-password'");
 });

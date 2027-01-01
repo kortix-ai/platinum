@@ -5,9 +5,12 @@ import { ulid } from 'ulid';
 
 export const VOLUME_ID_RE = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
 export const COMMIT_ID_RE = /^vc_[0-9A-HJKMNP-TV-Z]{26}$/;
-export const MOUNT_ID_RE = /^vm_[0-9A-HJKMNP-TV-Z]{26}$/;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+/** Whether `v`, as a route names a volume (an id, or a name in any case), names `vol`: vol/service.ts liveVolumeWhere's rule. */
+export const namesVolume = (vol: { id: string; name: string | null }, v: string): boolean =>
+  VOLUME_ID_RE.test(v) ? vol.id === v : vol.name !== null && vol.name.toLowerCase() === v.toLowerCase();
 
 export const newVolumeId = () => `vol_${ulid()}`;
 export const newCommitId = () => `vc_${ulid()}`;

@@ -4,7 +4,7 @@ import { test, expect } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fleetModulesBundle, guestKernelVersion } from './guestKernelVersion';
+import { fleetModulesBundle, guestKernelVersion, resolveFleetGuestKernel } from './guestKernelVersion';
 
 const elf = (kver: string) =>
   Buffer.concat([Buffer.from('\x7fELF', 'latin1'), Buffer.alloc(5000), Buffer.from(`Linux version ${kver} (buildd@lcy02) #1 SMP\0`, 'latin1')]);
@@ -53,4 +53,65 @@ test('fleetModulesBundle without a readable vmlinux ships nothing', () => {
     writeFileSync(join(d, 'vmlinux'), Buffer.alloc(4096));
     expect(fleetModulesBundle(d)).toBeNull();
   } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// resolveFleetGuestKernel: the kernel a host installed without a bundled vmlinux stages.
+const rows = (...r: Array<[unknown, number]>) => r.map(([guest_kernel, n]) => ({ guest_kernel, n }));
+const resolve = (hosts: unknown, templates: unknown = [], unreported: unknown = '') =>
+  resolveFleetGuestKernel({
+    hosts: async () => { if (hosts instanceof Error) throw hosts; return hosts; },
+    templates: async () => { if (templates instanceof Error) throw templates; return templates; },
+    unreported: () => { if (unreported instanceof Error) throw unreported; return unreported; },
+  });
+
+test('with no template to go by, the fleet guest kernel is the one most ready hosts run', async () => {
+  expect(await resolve(rows(['6.8.0-88-generic', 7], ['6.8.0-151-generic', 1], [null, 2])))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 10 });
+});
+
+test('the templates decide over the hosts: reinstalling a host that staged the wrong kernel', async () => {
+  // Prod 2026-12-09: 6.8.0-151 staged on a 6.8.0-88 fleet. In a small region its own row ties or wins
+  // (and "6.8.0-151" sorts before "6.8.0-88"), but every template it must run was built on 6.8.0-88.
+  expect(await resolve(rows(['6.8.0-151-generic', 1]), rows(['6.8.0-88-generic', 40])))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 1 });
+  expect(await resolve(rows(['6.8.0-151-generic', 1], ['6.8.0-88-generic', 1]), rows(['6.8.0-88-generic', 40], ['6.8.0-151-generic', 2])))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 2 });
+});
+
+test('an unstamped template or an unreporting host counts as placement.unreported_guest_kernel, as the gate does', async () => {
+  // Four silent hosts the gate treats as 6.8.0-88 outvote one 6.8.0-100 (prod 2026-10-15).
+  expect(await resolve(rows([null, 4], ['6.8.0-100-generic', 1]), [], '6.8.0-88-generic'))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 5 });
+  expect(await resolve(rows(['6.8.0-100-generic', 1]), rows([null, 30], ['6.8.0-100-generic', 2]), '6.8.0-88-generic'))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 1 });
+});
+
+test('a tie goes to the version that sorts first, so every install gets one answer', async () => {
+  expect((await resolve(rows(['6.8.0-90-generic', 2], ['6.8.0-88-generic', 2]))).kver).toBe('6.8.0-88-generic');
+  expect((await resolve(rows(['6.8.0-88-generic', 2], ['6.8.0-90-generic', 2]))).kver).toBe('6.8.0-88-generic');
+});
+
+test('a new region\'s first host follows the templates; with neither, the setting; with nothing at all, none', async () => {
+  expect(await resolve([], rows(['6.8.0-88-generic', 40], ['6.8.0-100-generic', 3])))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 0 });
+  expect(await resolve(rows([null, 2]), rows([null, 5]), '6.8.0-88-generic'))
+    .toEqual({ kver: '6.8.0-88-generic', knownHosts: 2 });
+  expect(await resolve(rows([null, 3]), [], '')).toEqual({ kver: null, knownHosts: 3 });
+  expect(await resolve([], [], '')).toEqual({ kver: null, knownHosts: 0 });
+});
+
+test('a failed read is -1, never a guess', async () => {
+  expect(await resolve(new Error('db down'))).toEqual({ kver: null, knownHosts: -1 });
+  expect(await resolve({ rows: [] })).toEqual({ kver: null, knownHosts: -1 });
+  expect(await resolve([], new Error('global db down'))).toEqual({ kver: null, knownHosts: -1 });
+  expect(await resolve(rows(['6.8.0-88-generic', 1]), new Error('global db down'))).toEqual({ kver: null, knownHosts: -1 });
+  // The setting is read defensively: a throw is "unset".
+  expect(await resolve(rows(['6.8.0-88-generic', 1]), [], new Error('config'))).toEqual({ kver: '6.8.0-88-generic', knownHosts: 1 });
+});
+
+test('anything that is not a plain kernel version is never written into the installer', async () => {
+  for (const bad of ["6.8.0-88'; rm -rf /", '$(id)', 'version 1', '6.8.0 88', '`x`', '6.8.0-88\nexit 0']) {
+    expect((await resolve(rows([bad, 5]), rows([bad, 5]), bad)).kver).toBeNull();
+  }
+  expect((await resolve(rows([' 6.8.0-88-generic ', 1]))).kver).toBe('6.8.0-88-generic');
 });

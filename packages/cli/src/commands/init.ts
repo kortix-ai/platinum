@@ -4,6 +4,7 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { getToken } from '../auth';
+import { refuseOtherKey } from '../context';
 import { performLogin } from './login';
 import { paint } from '../output';
 
@@ -29,6 +30,7 @@ export const initCommand = defineCommand({
     'no-browser': { type: 'boolean', description: 'Skip the browser; paste a key created in the dashboard' },
   },
   run: handler(async (ctx, args) => {
+    if (!args.token) refuseOtherKey(args.profile);
     // Already authenticated with a working key? Don't drag the user through login again.
     const me = getToken(ctx.profile) && !args.token
       ? await ctx.client.get('/v1/auth/me').catch(() => null)

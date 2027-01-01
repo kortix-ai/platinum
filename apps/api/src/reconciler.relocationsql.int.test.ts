@@ -16,7 +16,7 @@
 // The assertion is deliberately weak — that they run. Strong assertions about
 // what they DO belong with the behaviour tests next door; what nothing covered
 // was whether the statements are valid against the real schema at all.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeOrg, makeSandbox, cleanupOrg } from './test/factories';

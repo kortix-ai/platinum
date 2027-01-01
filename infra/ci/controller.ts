@@ -46,7 +46,9 @@ const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(
 const REPO = need('GH_REPO');
 const gh = new GitHub(REPO, need('GH_TOKEN'));
 const CLONE_TOKEN = process.env.CLONE_TOKEN ?? need('GH_TOKEN');
-const pt = new Platinum();
+// The runner owns its retries (the sandbox journal, the fan-out's create
+// backoff), so the client makes single attempts.
+const pt = new Platinum({ retries: 0 });
 const CONFIG_DIR = process.env.CI_CONFIG_DIR;
 const DATA_DIR = process.env.CI_DATA_DIR ?? '.ci-data';
 const PUBLIC_URL = process.env.CI_PUBLIC_URL?.replace(/\/+$/, '');

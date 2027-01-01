@@ -387,3 +387,40 @@ func TestNilManagerFailsOpenWithoutPanicking(t *testing.T) {
 	}
 	manager.Close()
 }
+
+// Ready is what vold asks before a fast ack: false with no ring (a region
+// without an L2), true once a ring is granted, false again when the ring is
+// cleared, and false after Close.
+func TestManagerReadyFollowsTheSelectedRing(t *testing.T) {
+	var nilManager *Manager
+	if nilManager.Ready() {
+		t.Fatal("a nil manager is ready")
+	}
+	manager := NewManager(nil)
+	if manager.Ready() {
+		t.Fatal("a manager without a ring is ready")
+	}
+	if _, err := manager.PutPinned(context.Background(), testSHA, []byte("x"), time.Now().Add(time.Minute)); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("not ready, yet a pinned write got err=%v, want ErrDisabled", err)
+	}
+	var calls atomic.Int64
+	server := cacheMarkerServer("dynamic", &calls)
+	defer server.Close()
+	if err := manager.Update(DynamicConfig{
+		Endpoints: []Endpoint{{URL: server.URL}}, Grant: "signed-grant",
+		GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host_123",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.Ready() {
+		t.Fatal("a manager with a granted ring is not ready")
+	}
+	manager.ClearDynamic()
+	if manager.Ready() {
+		t.Fatal("ready after its only ring was cleared")
+	}
+	manager.Close()
+	if manager.Ready() {
+		t.Fatal("ready after Close")
+	}
+}

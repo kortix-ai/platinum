@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -215,9 +216,16 @@ func startVsockRPCProxy(addr string) {
 			body = append(frame, tail...)
 		}
 
+		// The reply cap this call asked for (an org allowed exec output past
+		// 16 MiB, vsockrpc_largereply.go).
+		maxReply, namedCap := requestedReplyCap(r.Header)
+
 		gate := guestGateFor(sandboxID)
 		gate.enter()
 		defer gate.leave()
+		// A guest restored seconds ago with exec priority: its scope outranks the
+		// host's background work while this RPC runs (exec_priority.go).
+		defer holdExecPriority(sandboxID)()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
@@ -259,25 +267,12 @@ func startVsockRPCProxy(addr string) {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return
 		}
-		hdr := make([]byte, 4)
-		if _, err := io.ReadFull(conn, hdr); err != nil {
-			http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway)
-			return
+		if err := relayFramedReply(w, conn, sandboxID, maxReply, namedCap, largeStreams); err != nil {
+			// A large frame cut after its 200: abort the connection, so the
+			// control plane reads a short body, never a reply that looks whole.
+			log.Printf("[vsock-rpc] %s: %v", sandboxID, err)
+			panic(http.ErrAbortHandler)
 		}
-		n := binary.BigEndian.Uint32(hdr)
-		if n > 16*1024*1024 {
-			http.Error(w, fmt.Sprintf("oversized framed reply %d", n), http.StatusBadGateway)
-			return
-		}
-		reply := make([]byte, 4+int(n))
-		copy(reply, hdr)
-		if _, err := io.ReadFull(conn, reply[4:]); err != nil {
-			http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("X-Pt-Sandbox", sandboxID)
-		_, _ = w.Write(reply)
 	})
 
 	// Stream path — for read_file. The agent's reply is one framed-JSON ack
@@ -320,6 +315,16 @@ func startVsockRPCProxy(addr string) {
 		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
+			return
+		}
+		// The control plane asked for a gzip-encoded payload (vsockrpc_gzip.go).
+		if wantsPayloadGzip(r.Header) {
+			if err := relayReadFileGzip(w, conn, sandboxID, maxReadFileBytes); err != nil {
+				// Cut, never ended cleanly: the control plane and the client must
+				// read a short body, not a complete-looking gzip member.
+				log.Printf("[vsock-rpc-stream] %s: %v", sandboxID, err)
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
@@ -407,45 +412,12 @@ func startVsockRPCProxy(addr string) {
 		// brw.Reader come from the CLIENT, not the vsock. So nothing extra
 		// to drain here. Move on to bidi copy.
 
-		// Bidi pipe. One direction in a goroutine, the other inline. When
-		// Bidi pump with HALF-close semantics: when one side stops sending,
-		// half-close that direction so the other end can flush trailing
-		// output (e.g. shell prompt + last few PTY bytes after the user
-		// closes their terminal tab). Full close on either side dropped
-		// in-flight output. Both sides are *net.UnixConn / *net.TCPConn
-		// (or hijacked TLS conn) and CloseWrite is supported by both.
-		halfCloseWrite := func(c net.Conn) {
-			if cw, ok := c.(interface{ CloseWrite() error }); ok {
-				_ = cw.CloseWrite()
-			} else {
-				_ = c.Close()
-			}
-		}
-		done := make(chan struct{}, 2)
-		go func() {
-			_, _ = io.Copy(vsockConn, brw.Reader)
-			halfCloseWrite(vsockConn)
-			done <- struct{}{}
-		}()
-		go func() {
-			_, _ = io.Copy(clientConn, vsockConn)
-			halfCloseWrite(clientConn)
-			done <- struct{}{}
-		}()
-		// Wait for BOTH directions to terminate before returning. Otherwise
-		// the deferred vsockConn.Close()/clientConn.Close() at the
-		// HandlerFunc tail kicks the survivor mid-stream.
-		<-done
-		<-done
+		relayPTY(clientConn, brw.Reader, vsockConn)
 	})
 
 	// Volume gateway (vol_gateway.go): file access to volumes with no
 	// sandbox, same bearer, plus a per-request signed grant.
 	mux.HandleFunc("/v1/vol-gw/", volGatewayHTTP(expectedHeader))
-
-	// The node replicas' sequencer stream (vol_seq.go): the control plane's
-	// long poll for their ops, and its push of the ordered stream.
-	mux.HandleFunc("/v1/vol-seq/", volSeqHTTP(expectedHeader))
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -465,6 +437,60 @@ func startVsockRPCProxy(addr string) {
 	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
 	}
+}
+
+// ptyRelayDrain is how long the direction still open may run once the other
+// has finished. The invm-agent ends its side of a PTY the moment either
+// direction does, so trailing output (the last prompt after the user closes the
+// tab) arrives in milliseconds. A guest that ignores the EOF and never closes,
+// or a client that never closes after the guest did, used to hold the handler,
+// two descriptors and two goroutines until the VM stopped, one set per terminal
+// opened. Atomic (nanoseconds) only so a test can change it while an earlier
+// relay goroutine is still winding down; production never writes it.
+var ptyRelayDrainNs atomic.Int64
+
+func init() { ptyRelayDrainNs.Store(int64(10 * time.Second)) }
+
+func ptyRelayDrain() time.Duration { return time.Duration(ptyRelayDrainNs.Load()) }
+
+// relayPTY pumps raw bytes between the hijacked client and the guest's PTY with
+// HALF-close semantics: when one side stops sending, that direction is
+// half-closed so the other end can flush trailing output (e.g. shell prompt +
+// last few PTY bytes after the user closes their terminal tab). Full close on
+// either side dropped in-flight output. Both sides are *net.UnixConn /
+// *net.TCPConn (or hijacked TLS conn) and CloseWrite is supported by both.
+//
+// It returns once both directions have ended, and the survivor gets
+// ptyRelayDrain to do so: then both conns are past their deadline, its copy
+// fails, and the caller closes both.
+func relayPTY(clientConn net.Conn, fromClient io.Reader, vsockConn net.Conn) {
+	halfCloseWrite := func(c net.Conn) {
+		if cw, ok := c.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = c.Close()
+		}
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(vsockConn, fromClient)
+		halfCloseWrite(vsockConn)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(clientConn, vsockConn)
+		halfCloseWrite(clientConn)
+		done <- struct{}{}
+	}()
+	// Wait for BOTH directions to terminate before returning. Otherwise the
+	// deferred vsockConn.Close()/clientConn.Close() at the HandlerFunc tail
+	// kicks the survivor mid-stream. The survivor's reads and writes, on both
+	// conns, are bounded from the moment the first one ends.
+	<-done
+	drain := time.Now().Add(ptyRelayDrain())
+	_ = vsockConn.SetDeadline(drain)
+	_ = clientConn.SetDeadline(drain)
+	<-done
 }
 
 type writeFileUploadHeader struct {

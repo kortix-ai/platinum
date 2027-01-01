@@ -135,7 +135,7 @@ describe('landing: apps/web/app/_landing/economics.tsx', () => {
 
   test('the visible rates line and footnote, egress included', () => {
     expectQuoted(at, src, re(String.raw`\$#</span> / vCPU·hr`), CODE.cpuHour);
-    expectQuoted(at, src, re(String.raw`\$#</span> / GB RAM·hr`), CODE.ramHour);
+    expectQuoted(at, src, re(String.raw`\$#</span> / GiB RAM·hr`), CODE.ramHour);
     expectQuoted(at, src, re(String.raw`\$#</span> / GB disk·mo`), perMonth(CODE.diskHour));
     expectQuoted(at, src, re(String.raw`\$#</span> / GiB egress`), CODE.egressGib);
     // Egress is left out of the comparison totals; the footnote must still say it is billed, and at what.
@@ -151,7 +151,7 @@ describe('landing: apps/web/app/_landing/faq.tsx (also the FAQPage JSON-LD)', ()
 
   test('compute, disk and egress rates', () => {
     expectQuoted(at, src, re(String.raw`\$# per vCPU-hour`), CODE.cpuHour);
-    expectQuoted(at, src, re(String.raw`\$# per GB of RAM-hour`), CODE.ramHour);
+    expectQuoted(at, src, re(String.raw`\$# per GiB of RAM-hour`), CODE.ramHour);
     expectQuoted(at, src, re(String.raw`\$# per GB-month`), perMonth(CODE.diskHour));
     expectQuoted(at, src, re(String.raw`Egress to the internet is \$# per GiB`), CODE.egressGib);
   });
@@ -165,7 +165,7 @@ describe('apps/web/app/page.tsx SoftwareApplication offer (JSON-LD)', () => {
   test('price and rates', () => {
     expectQuoted(at, src, re(String.raw`price: '#'`), CODE.cpuHour);
     expectQuoted(at, src, re(String.raw`\$# per vCPU-hour`), CODE.cpuHour);
-    expectQuoted(at, src, re(String.raw`\$# per GB RAM-hour`), CODE.ramHour);
+    expectQuoted(at, src, re(String.raw`\$# per GiB RAM-hour`), CODE.ramHour);
     expectQuoted(at, src, re(String.raw`Egress \$# per GiB`), CODE.egressGib);
   });
 });
@@ -176,7 +176,7 @@ describe('apps/web/app/ptxp/_public/content.ts', () => {
 
   test('compute rates and the worked example', () => {
     expectQuoted(at, src, re(String.raw`\$# per vCPU-hour`), CODE.cpuHour);
-    expectQuoted(at, src, re(String.raw`\$# per GB of RAM-hour`), CODE.ramHour);
+    expectQuoted(at, src, re(String.raw`\$# per GiB of RAM-hour`), CODE.ramHour);
     for (const [cpu, ram, total] of quotes(at, src, re(String.raw`# vCPU / # GB box is \$# per running hour`))) {
       const truth = Math.round((num(cpu) * CODE.cpuHour + num(ram) * CODE.ramHour) * 1e4) / 1e4;
       expect({ at, example: `${cpu} vCPU / ${ram} GB`, published: num(total) })
@@ -214,7 +214,7 @@ describe('docs/billing.md', () => {
       'Residential proxy': { price: CODE.residentialGib, unit: 'GiB' },
       'Template builds': { price: CODE.buildMinute, unit: 'build-minute' },
       // Priced per model in inferenceModels.ts; inference.md is its home.
-      'Inference': 'per model',
+      'AI Gateway': 'per model',
     };
     // A new row must be pinned here before it can ship.
     expect(body.map(([label]) => label).sort()).toEqual(Object.keys(want).sort());
@@ -247,7 +247,7 @@ describe('docs/billing.md', () => {
     expectQuoted(at, text, re(String.raw`\| Target \| At least \$# above the threshold \|`), cfgNumber(K.TOPUP_MIN_GAP_USD));
     const [[lo, hi]] = quotes(at, text, re(String.raw`\| One charge \| \$# to \$# \|`));
     expect({ lo: num(lo), hi: num(hi) }).toEqual({ lo: cfgNumber(K.TOPUP_MIN_USD), hi: cfgNumber(K.TOPUP_MAX_USD) });
-    const [[attempts, cap]] = quotes(at, text, re(String.raw`\| Any 24 hours \| At most # attempts and \$# charged \|`));
+    const [[attempts, cap]] = quotes(at, text, re(String.raw`\| Charges started in the last 24 hours \| At most # attempts and \$#, checked before a new one starts\. `));
     expect({ attempts: num(attempts), cap: num(cap) })
       .toEqual({ attempts: cfgNumber(K.TOPUP_MAX_ATTEMPTS), cap: cfgNumber(K.TOPUP_DAILY_CAP_USD) });
     expectQuoted(at, text, re(String.raw`\| Between attempts \| At least # minutes \|`), cfgNumber(K.TOPUP_COOLDOWN_MIN));

@@ -40,6 +40,9 @@ pub struct Pass {
     /// Finished worktrees removed (their branches stay).
     #[serde(default)]
     pub worktrees: u64,
+    /// Idle worktrees whose rebuildable folders (dependencies, build output) went.
+    #[serde(default)]
+    pub trimmed: u64,
     /// Package-manager caches and stores pruned or removed.
     #[serde(default)]
     pub caches: u64,
@@ -49,7 +52,7 @@ pub struct Pass {
     /// What it freed, about (files linked from elsewhere stay).
     #[serde(default)]
     pub bytes: u64,
-    /// `/`'s use before and after, in percent.
+    /// The disk's use before and after, in percent (/work's on a box that has one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_pct_before: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +77,9 @@ impl Pass {
         let n = |k: u64, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
         if self.worktrees > 0 {
             what.push(n(self.worktrees, "finished worktree", "finished worktrees"));
+        }
+        if self.trimmed > 0 {
+            what.push(format!("build output of {}", n(self.trimmed, "idle worktree", "idle worktrees")));
         }
         if self.caches > 0 {
             what.push(n(self.caches, "package cache", "package caches"));
@@ -125,7 +131,7 @@ mod tests {
     use super::*;
 
     fn pass() -> Pass {
-        Pass { at: 1_000, why: "disk".into(), worktrees: 12, caches: 0, docker: false, bytes: 9_600_000_000, used_pct_before: Some(84), used_pct_after: Some(61) }
+        Pass { at: 1_000, why: "disk".into(), worktrees: 12, trimmed: 0, caches: 0, docker: false, bytes: 9_600_000_000, used_pct_before: Some(84), used_pct_after: Some(61) }
     }
 
     #[test]
@@ -135,6 +141,11 @@ mod tests {
         assert_eq!(p.line(1_030), "cleaned 1 finished worktree, 2 package caches and Docker cache, 9.6 GB, just now");
         let p = Pass { worktrees: 0, caches: 1, bytes: 0, ..pass() };
         assert_eq!(p.line(1_000 + 3 * 86_400), "cleaned 1 package cache, 3 days ago");
+        let p = Pass { worktrees: 3, trimmed: 5, caches: 1, ..pass() };
+        assert_eq!(p.line(1_000), "cleaned 3 finished worktrees, build output of 5 idle worktrees and 1 package cache, 9.6 GB, just now");
+        // A record an older box wrote (no `trimmed`) still reads.
+        let old: Pass = serde_json::from_str(r#"{"at":1,"why":"disk","worktrees":2,"bytes":5}"#).unwrap();
+        assert_eq!(old.trimmed, 0);
         assert_eq!(Record::default().line(5), None, "nothing removed yet: nothing to say");
     }
 

@@ -61,7 +61,7 @@ export type CasTierTotals = z.infer<typeof CasTierTotalsBody>;
 
 /** Wire field → column, in one place so the cursor, the hourly upsert and the
  * admin read cannot disagree on a name. */
-export const CAS_TIER_COLUMNS = {
+const CAS_TIER_COLUMNS = {
   materializes: 'materializes',
   l1: 'l1',
   l2: 'l2',

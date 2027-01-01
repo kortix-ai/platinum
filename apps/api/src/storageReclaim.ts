@@ -42,7 +42,7 @@ import { anyLeakReaperOn, storageLeakReapPass } from './storageLeakReap';
 // the row carries complete, current refs that resolve in S3, so RESTORABLE
 // (destruction.ts) stays true through the refs arm and no other sweep ever
 // sees the row as destroyable. A row without refs keeps its backup.
-export type BackupReapCandidate = {
+type BackupReapCandidate = {
   id: string; backupS3Key: string; backupBucket: string | null; sizeBytes: number;
   refs: ReapCandidate['refs'];
 };
@@ -187,9 +187,9 @@ export async function reapArchivedBackups(opts: { dryRun: boolean; limit?: numbe
 // peak) is cleared every hour and a backlog is worked down without one pass
 // holding S3 for hours. Each reaper's own flag still gates it; OFF costs one
 // config read an hour.
-export const RECLAIM_INTERVAL_MS = 60 * 60 * 1000;
+const RECLAIM_INTERVAL_MS = 60 * 60 * 1000;
 export const RECLAIM_BATCH = 500;
-export const RECLAIM_PASS_BUDGET_MS = 20 * 60 * 1000;
+const RECLAIM_PASS_BUDGET_MS = 20 * 60 * 1000;
 
 let reclaimStarted = false;
 let reclaimRunning = false;

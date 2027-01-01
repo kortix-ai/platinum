@@ -28,7 +28,10 @@ import { test, expect, describe, beforeAll } from 'bun:test';
 // @ts-expect-error — no .d.ts for this internal path; the runtime export is
 // what we are asserting against.
 import { matchesOriginPattern } from '../../node_modules/better-auth/dist/auth/trusted-origins.mjs';
-import { auth, TRUSTED_ORIGINS } from './index';
+
+// What the hosted lanes set in apps/api/.env.{dev,staging,prod}.
+process.env.PT_AUTH_TRUSTED_ORIGINS = 'https://platinum.dev,https://api.platinum.dev,https://*.platinum.dev';
+const { auth, TRUSTED_ORIGINS } = await import('./index');
 
 // The trustedOrigins the server was configured with, evaluated for a POST from
 // a page on `url` — exactly the list better-auth's validateOrigin matches the
@@ -127,6 +130,8 @@ const SANDBOX_ORIGINS = ['sbx', 'sbx-dev', 'sbx-staging'].flatMap((d) => [
 ]).concat([
   'https://8080-01m5jmk94grqppdyjtvs7r78b2.e2b.platinum.dev',
   'https://8080-01M5JMK94GRQPPDYJTVS7R78B2.EU-WEST.SBX.PLATINUM.DEV',
+  'https://myapp.apps.platinum.dev',
+  'https://myapp.apps-dev.platinum.dev',
 ]);
 
 describe('M4: a sandbox preview is never a trusted origin', () => {
@@ -148,6 +153,9 @@ describe('M4: a sandbox preview is never a trusted origin', () => {
     expect(ok('https://dashboard.example.com')).toBe(true);
     expect(ok('https://8080-abc.eu-west.sbx.example.com')).toBe(false);
     expect(ok('https://myapp.apps.sbx.example.com')).toBe(false);
+    // Apps on a domain of their own, beside the previews'.
+    const apps = trustedOriginsFor(new Request('https://api.example.com/', { headers: { origin: 'https://myapp.apps.example.com' } }), ['https://*.example.com'], { ...env, PT_APPS_DOMAIN: 'apps.example.com' });
+    expect(apps).toEqual([]);
     expect(ok('https://3000-abc.e2b.example.com')).toBe(false);
   });
 

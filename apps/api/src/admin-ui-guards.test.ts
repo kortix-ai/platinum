@@ -56,13 +56,20 @@ test('profitability labels the window the server SERVED, not the one requested',
 });
 
 test('profitability offers no window the server will clamp', () => {
-  // The server caps at 24*7 = 168h. Any larger option is a silent lie.
-  const seg = webNext.match(/seg\(\[(\[\d+, '[^']*'\](?:,\s*)?)+\], hours, setHours\)/);
+  // Any option past the server's cap is a silent lie. The cap is read from the
+  // handler itself (30 days since the hourly rollup, adminRollups.ts; 7 before).
+  const admin = readFileSync(join(import.meta.dir, 'api', 'admin.ts'), 'utf8');
+  const handler = admin.slice(admin.indexOf(".get('/profitability.json'"));
+  const m = handler.match(/Math\.min\(24 \* (\d+), parseInt\(c\.req\.query\('hours'\)/);
+  expect(m, 'profitability window cap not found in the handler').toBeTruthy();
+  const cap = 24 * Number(m![1]);
+  const view = webNext.slice(webNext.indexOf('const ProfitabilityView'));
+  const seg = view.match(/seg\(\[(\[\d+, '[^']*'\](?:,\s*)?)+\], hours, setHours\)/);
   expect(seg, 'profitability window selector not found').toBeTruthy();
   const offered = [...(seg?.[0] ?? '').matchAll(/\[(\d+),/g)].map((m) => Number(m[1]));
   expect(offered.length, 'expected at least two window options').toBeGreaterThan(1);
   for (const h of offered) {
-    expect(h, `window option ${h}h exceeds the server cap of 168h and would be clamped`).toBeLessThanOrEqual(168);
+    expect(h, `window option ${h}h exceeds the server cap of ${cap}h and would be clamped`).toBeLessThanOrEqual(cap);
   }
 });
 
@@ -145,4 +152,21 @@ test('admin surfaces measured host memory against the LIVE refuse threshold', ()
     'the host-specific regional threshold must take precedence over the cluster fallback').toBe(true);
   expect(/realMem >= memGate/.test(webNext),
     'the "refused" state must compare against the resolved live regional threshold').toBe(true);
+});
+
+// The templates tab (2026-11-09): it polled topology.json every 3 s, 260 kB
+// gzipped each time, and answered each template's per-host presence by scanning
+// every host's presence list three times per render (~40M comparisons with 1,413
+// templates × 7 hosts × up to 1,286 entries).
+test('the templates tab polls topology.json no faster than its 30 s server cache', () => {
+  const m = webNext.match(/useFetch\('\/internal\/admin\/topology\.json', token, (\d+)\)/);
+  expect(m, 'TopologyView must fetch topology.json through useFetch').not.toBeNull();
+  expect(Number(m![1])).toBeGreaterThanOrEqual(30000);
+});
+
+test('template presence comes from a per-response index, not a scan per template and host', () => {
+  const fn = webNext.slice(webNext.indexOf('const templatePresenceByHost'), webNext.indexOf('const ageStr2'));
+  expect(fn).toContain('presenceIndex(hosts)');
+  expect(fn).not.toContain('.some(');
+  expect(webNext).toContain('const _presenceIndexes = new WeakMap();');
 });

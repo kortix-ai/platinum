@@ -1,4 +1,4 @@
-import { test, expect, beforeEach } from 'bun:test';
+import { test, expect, beforeEach, setSystemTime } from 'bun:test';
 import { cachedAnalytics, _resetAnalyticsCache, analyticsCacheSize, MAX_KEYS } from './analyticsCache';
 
 beforeEach(() => _resetAnalyticsCache());
@@ -102,24 +102,33 @@ test('a ttl of 0 disables caching without breaking single-flight', async () => {
 // request, and the admin panel stalled the request pool. Within staleMs a
 // caller never waits on a recomputation it does not need to see this instant.
 test('past the TTL but within staleMs: the last value answers at once and one refresh runs behind it', async () => {
-  let calls = 0;
-  let release: () => void = () => {};
-  const fn = async () => {
-    calls++;
-    if (calls > 1) await new Promise<void>((r) => { release = r; });
-    return calls;
-  };
-  expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);
-  await sleep(35);
-  const t0 = performance.now();
-  expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);   // stale, not blocked
-  expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);   // still one refresh
-  expect(performance.now() - t0).toBeLessThan(15);
-  expect(calls).toBe(2);
-  release();
-  await sleep(5);
-  expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(2);  // the refresh landed
-  expect(calls).toBe(2);
+  // The clock is pinned: Date.now() moves only when the test moves it. On wall time this test raced its own
+  // 20 ms TTL: on a loaded CI runner the sleep after the refresh outlasted it, the fresh value went stale again
+  // and a second refresh ran (api-unit, 2026-11-15: "Expected: 2, Received: 3"), and the 15 ms bound on the
+  // stale reads could trip the same way.
+  const t = Date.now();
+  setSystemTime(new Date(t));
+  try {
+    let calls = 0;
+    let release: () => void = () => {};
+    const fn = async () => {
+      calls++;
+      if (calls > 1) await new Promise<void>((r) => { release = r; });
+      return calls;
+    };
+    expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);
+    setSystemTime(new Date(t + 35));   // past the TTL, well within staleMs
+    // Both answer while the refresh is still parked on release(): a caller that waited on it would hang here.
+    expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);   // stale, not blocked
+    expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(1);   // still one refresh
+    expect(calls).toBe(2);
+    release();
+    await sleep(5);   // real timers: lets the parked refresh finish; the pinned clock does not move
+    expect(await cachedAnalytics('k', 20, fn, { staleMs: 10_000 })).toBe(2);  // the refresh landed
+    expect(calls).toBe(2);
+  } finally {
+    setSystemTime();   // the real clock again
+  }
 });
 
 test('a background refresh that fails keeps the stale value and never throws to the caller', async () => {

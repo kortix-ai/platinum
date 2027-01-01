@@ -254,7 +254,12 @@ type Store struct {
 	// pinEntries is the number of holder entries across pins, bounded by
 	// pinEntryLimit: the table of objects is bounded, and each holds up to
 	// maxPinHolders entries, which alone would not bound the memory.
-	pinEntries       int
+	pinEntries int
+	// pinExpiry files every holder entry under the second its pin runs out
+	// (pinSec), and pinExpiryAt orders those seconds, so a full table
+	// reclaims the pins that ran out without walking the ones still held.
+	pinExpiry        map[int64]map[pinRef]struct{}
+	pinExpiryAt      pinSecHeap
 	used             int64
 	reserved         int64
 	physicalReserved int64
@@ -263,6 +268,7 @@ type Store struct {
 	eviction         *evictionRun
 	remove           func(string) error
 	rename           func(string, string) error
+	syncDir          func(string) error
 	diskAvailable    func(string) (int64, error)
 	diskTotal        func(string) (int64, error)
 	diskInodes       func(string) (int64, int64, error)
@@ -428,6 +434,7 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		evicting:            make(map[string]chan struct{}),
 		remove:              os.Remove,
 		rename:              os.Rename,
+		syncDir:             syncDir,
 		diskAvailable:       cfg.DiskAvailableBytes,
 		diskTotal:           cfg.DiskTotalBytes,
 		diskInodes:          cfg.DiskInodes,
@@ -847,6 +854,17 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 		return false, 0, err
 	}
 	if exists && valid {
+		s.mu.Lock()
+		_, indexed := s.entries[sha]
+		s.mu.Unlock()
+		if !indexed {
+			// A file this store did not publish: one whose directory did not
+			// sync and that could not be removed either.
+			if err := s.syncDir(filepath.Dir(path)); err != nil {
+				s.noteDiskFailure(err)
+				return false, 0, fmt.Errorf("regional cache: sync chunk directory: %w", err)
+			}
+		}
 		if err := s.reconcileExisting(ctx, sha, existingSize, classIdx); err != nil {
 			return false, 0, err
 		}
@@ -913,6 +931,13 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 		s.noteDiskFailure(err)
 		return false, 0, fmt.Errorf("regional cache: publish chunk: %w", err)
 	}
+	// A pinned write is acknowledged on this answer. Until the directory is on
+	// disk too, a power cut can take the name of a file whose bytes survive.
+	if err := s.syncDir(dir); err != nil {
+		s.noteDiskFailure(err)
+		s.dropUnsynced(sha, path)
+		return false, 0, fmt.Errorf("regional cache: sync chunk directory: %w", err)
+	}
 	s.mu.Lock()
 	if old, ok := s.entries[sha]; ok {
 		s.removeEntryLocked(sha, old)
@@ -929,11 +954,28 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 	created = true
 	s.mu.Unlock()
 	s.noteDiskSuccess()
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
 	return created, size, nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// dropUnsynced takes back a publication whose directory did not sync: left
+// in place, the writer's next try would find it and be told it is stored.
+func (s *Store) dropUnsynced(sha, path string) {
+	_ = os.Remove(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old, ok := s.entries[sha]; ok { // the copy this one replaced
+		s.removeEntryLocked(sha, old)
+		s.used -= old.size
+	}
 }
 
 // inspectExisting reads one stable inode snapshot. Atomic replacement or
@@ -1400,25 +1442,104 @@ func (s *Store) PinAs(sha, holder string, until time.Time) error {
 	return s.pinLocked(sha, holder, until)
 }
 
+// pinRef names one holder's pin of one object.
+type pinRef struct{ sha, holder string }
+
+// pinSec is the expiry index's second for until: the first whole second at
+// or after it, so every pin filed under a second has run out once that
+// second has come.
+func pinSec(until time.Time) int64 {
+	sec := until.Unix()
+	if until.Nanosecond() != 0 {
+		sec++
+	}
+	return sec
+}
+
+// pinSecHeap is a min-heap of the expiry index's seconds.
+type pinSecHeap []int64
+
+func (h pinSecHeap) Len() int           { return len(h) }
+func (h pinSecHeap) Less(i, j int) bool { return h[i] < h[j] }
+func (h pinSecHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *pinSecHeap) Push(x any)        { *h = append(*h, x.(int64)) }
+func (h *pinSecHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// indexPinLocked files ref under the second until runs out (s.mu held).
+func (s *Store) indexPinLocked(ref pinRef, until time.Time) {
+	sec := pinSec(until)
+	if s.pinExpiry == nil {
+		s.pinExpiry = map[int64]map[pinRef]struct{}{}
+	}
+	b, queued := s.pinExpiry[sec]
+	if b == nil {
+		b = map[pinRef]struct{}{}
+		s.pinExpiry[sec] = b
+		// A second is queued once, until reclaimed: an emptied second keeps
+		// its key (nil set) so filing it again does not queue it twice.
+		if !queued {
+			heap.Push(&s.pinExpiryAt, sec)
+		}
+	}
+	b[ref] = struct{}{}
+}
+
+// unindexPinLocked removes ref, filed under until, from the expiry index
+// (s.mu held). An emptied second frees its set and stays queued (a nil
+// set) until reclaimed.
+func (s *Store) unindexPinLocked(ref pinRef, until time.Time) {
+	sec := pinSec(until)
+	if b := s.pinExpiry[sec]; b != nil {
+		delete(b, ref)
+		if len(b) == 0 {
+			s.pinExpiry[sec] = nil
+		}
+	}
+}
+
+// removePinHolderLocked drops holder's entry of sha from hs, the object's
+// holder map, and from the expiry index (s.mu held).
+func (s *Store) removePinHolderLocked(sha string, hs map[string]time.Time, holder string, until time.Time) {
+	delete(hs, holder)
+	s.pinEntries--
+	s.unindexPinLocked(pinRef{sha, holder}, until)
+	if len(hs) == 0 {
+		delete(s.pins, sha)
+	}
+}
+
 // dropPinHolderLocked removes holder's entry of sha (s.mu held).
 func (s *Store) dropPinHolderLocked(sha, holder string) {
 	hs := s.pins[sha]
 	if hs == nil {
 		return
 	}
-	if _, ok := hs[holder]; ok {
-		delete(hs, holder)
-		s.pinEntries--
-	}
-	if len(hs) == 0 {
-		delete(s.pins, sha)
+	if until, ok := hs[holder]; ok {
+		s.removePinHolderLocked(sha, hs, holder, until)
 	}
 }
 
-// sweepPinsLocked drops every pin that ran out (s.mu held).
-func (s *Store) sweepPinsLocked(now time.Time) {
-	for k := range s.pins {
-		s.pinHeldLocked(k, now)
+// reclaimPinsLocked drops the pins that ran out, from the expiry index: the
+// cost is the pins it drops (and the seconds it dequeues) plus one look at
+// the index when none ran out, so a full table pays nothing per pin for the
+// pins still held (s.mu held). A pin that ran out within the current second
+// waits for the next call.
+func (s *Store) reclaimPinsLocked(now time.Time) {
+	nowSec := now.Unix()
+	for s.pinExpiryAt.Len() > 0 && s.pinExpiryAt[0] <= nowSec {
+		sec := heap.Pop(&s.pinExpiryAt).(int64)
+		for ref := range s.pinExpiry[sec] {
+			hs := s.pins[ref.sha]
+			if until, ok := hs[ref.holder]; ok && pinSec(until) == sec {
+				s.removePinHolderLocked(ref.sha, hs, ref.holder, until)
+			}
+		}
+		delete(s.pinExpiry, sec)
 	}
 }
 
@@ -1427,24 +1548,20 @@ func (s *Store) pinLocked(sha, holder string, until time.Time) error {
 	if until.After(now.Add(MaxPinFor)) {
 		until = now.Add(MaxPinFor)
 	}
+	// Every pin reclaims what ran out, so the index only ever holds the
+	// seconds of the next MaxPinFor; with nothing run out it is one look.
+	s.reclaimPinsLocked(now)
 	hs := s.pins[sha]
 	if !until.After(now) {
 		s.dropPinHolderLocked(sha, holder)
 		return nil
 	}
 	if hs == nil && len(s.pins) >= s.pinLimit() {
-		s.sweepPinsLocked(now)
-		if len(s.pins) >= s.pinLimit() {
-			return ErrTooManyPins
-		}
+		return ErrTooManyPins
 	}
 	_, held := hs[holder]
 	if !held && s.pinEntries >= s.pinEntryLimit() {
-		s.sweepPinsLocked(now)
-		if s.pinEntries >= s.pinEntryLimit() {
-			return ErrTooManyPins
-		}
-		hs = s.pins[sha] // the sweep may have dropped it
+		return ErrTooManyPins
 	}
 	if !held && hs != nil && len(hs) >= maxPinHolders {
 		s.pinHeldLocked(sha, now)
@@ -1462,10 +1579,19 @@ func (s *Store) pinLocked(sha, holder string, until time.Time) error {
 		s.pinEntries++
 	}
 	if !ok || until.After(cur) {
+		ref := pinRef{sha, holder}
+		if ok {
+			s.unindexPinLocked(ref, cur)
+		}
 		hs[holder] = until
+		s.indexPinLocked(ref, until)
 	}
 	return nil
 }
+
+// pinExtendLockSpan is how many objects ExtendPins pins per hold of s.mu:
+// a batch of thousands lets reads in between instead of stalling them.
+const pinExtendLockSpan = 256
 
 // ExtendPin moves holder's pin of sha to until (at most MaxPinFor from now)
 // without a write, the object being here. ErrNotFound: it is not (evicted,
@@ -1486,19 +1612,23 @@ func (s *Store) extendPinLocked(sha, holder string, until time.Time) error {
 	return s.pinLocked(sha, holder, until)
 }
 
-// ExtendPins is ExtendPin for many objects under one lock. missing are the
-// ones the node does not have (the holder writes them again); refused the
-// ones it has but could not pin (the table is full: tried again later).
+// ExtendPins is ExtendPin for many objects, pinExtendLockSpan per lock hold.
+// missing are the ones the node does not have (the holder writes them
+// again); refused the ones it has but could not pin (the table is full:
+// tried again later).
 func (s *Store) ExtendPins(shas []string, holder string, until time.Time) (missing, refused []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, sha := range shas {
-		switch err := s.extendPinLocked(sha, holder, until); {
-		case errors.Is(err, ErrNotFound):
-			missing = append(missing, sha)
-		case err != nil:
-			refused = append(refused, sha)
+	for start := 0; start < len(shas); start += pinExtendLockSpan {
+		end := min(start+pinExtendLockSpan, len(shas))
+		s.mu.Lock()
+		for _, sha := range shas[start:end] {
+			switch err := s.extendPinLocked(sha, holder, until); {
+			case errors.Is(err, ErrNotFound):
+				missing = append(missing, sha)
+			case err != nil:
+				refused = append(refused, sha)
+			}
 		}
+		s.mu.Unlock()
 	}
 	return missing, refused
 }
@@ -1512,15 +1642,10 @@ func (s *Store) pinHeldLocked(sha string, now time.Time) bool {
 	}
 	for h, until := range hs {
 		if !now.Before(until) {
-			delete(hs, h)
-			s.pinEntries--
+			s.removePinHolderLocked(sha, hs, h, until)
 		}
 	}
-	if len(hs) == 0 {
-		delete(s.pins, sha)
-		return false
-	}
-	return true
+	return len(hs) > 0
 }
 
 // Unpin releases the legacy holder's pin of sha.

@@ -2,7 +2,6 @@ package nodefs
 
 import (
 	"path"
-	"path/filepath"
 	"strings"
 )
 
@@ -20,14 +19,22 @@ import (
 // ESTALE, and an open validates what the guest cached. Changed only lets a
 // reader that keeps a file open, or a cached directory, catch up at once.
 // It never blocks: a full queue drops the event (Session.Dropped).
+func (h *Hub) canonKey(root string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.canonLocked(root)
+}
+
 func (h *Hub) Changed(root string, paths []string) {
 	if h == nil || len(paths) == 0 {
 		return
 	}
-	key := filepath.Clean(root)
 	h.mu.Lock()
-	g := h.groups[key]
+	g := h.groups[h.canonLocked(root)]
 	h.mu.Unlock()
+	if t := h.leasesOf(h.canonKey(root)); t.n.Load() > 0 {
+		h.endLeases(h.canonKey(root), paths)
+	}
 	if g == nil {
 		return
 	}
@@ -52,10 +59,21 @@ func (h *Hub) Changed(root string, paths []string) {
 }
 
 // deliver queues ev for this session's notifier, or counts it dropped.
-func (s *Session) deliver(ev event) {
+func (s *Session) deliver(ev event) { s.enqueue(ev) }
+
+// enqueue numbers ev and queues it for this session's notifier, or counts
+// it dropped. The number is taken after the change was made (callers send
+// events for changes already made), so an event numbered at or below what
+// an open read when it began is for a change that open sees
+// (coveredByOpen). Two senders may queue in the other order than they
+// numbered; nothing relies on the order.
+func (s *Session) enqueue(ev event) bool {
+	ev.seq = s.evSeq.Add(1)
 	select {
 	case s.events <- ev:
+		return true
 	default:
 		s.dropped.Add(1)
+		return false
 	}
 }

@@ -34,8 +34,9 @@ const GiB = 1024 ** 3;
 test('every live-disk query states the index predicate verbatim', () => {
   expect(MIGRATION.match(new RegExp(`state ${LIVE.replace(/[()]/g, '\\$&')};`, 'g'))?.length).toBe(2);
   // orgPool.ts holds the per-org pool sum (it moved there from api/sandboxes.ts);
-  // capacitySampler.ts samples the same allocated set.
-  for (const f of ['scheduler.ts', 'reconciler.ts', 'orgPool.ts', 'capacitySampler.ts', 'diskGrow.ts']) {
+  // capacitySampler.ts samples the same allocated set; api/admin.ts's orgs.json
+  // counts it per org (2026-11-09: 3.7 s with a near-miss list, 0.9 ms verbatim).
+  for (const f of ['scheduler.ts', 'reconciler.ts', 'orgPool.ts', 'capacitySampler.ts', 'diskGrow.ts', 'api/admin.ts']) {
     const src = readFileSync(join(import.meta.dir, f), 'utf8');
     const uses = src.match(/NOT IN \('failed-start'[^)]*\)/g) ?? [];
     expect(uses.length).toBeGreaterThan(0);

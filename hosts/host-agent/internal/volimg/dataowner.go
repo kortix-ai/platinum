@@ -11,13 +11,13 @@ import (
 // an inode in use with no link (an unlinked file still open, an O_TMPFILE).
 // It keeps the last inode-table block it read: callers go in inode order.
 type rawInodes struct {
-	img       ImageIO
-	g         Geometry
-	bs        uint64
-	blk       uint64
-	buf, node []byte
-	ok        bool
-	nodes     int // extent tree nodes read, against maxRawNodes
+	img   ImageIO
+	g     Geometry
+	bs    uint64
+	blk   uint64
+	buf   []byte
+	ok    bool
+	nodes int // extent tree nodes read, against maxRawNodes
 }
 
 // maxRawNodes bounds the extent tree nodes one delta reads off the image to

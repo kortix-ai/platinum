@@ -44,13 +44,13 @@ export const CACHE_NODE_STALE_SUPPRESSION_MS = 60 * 60_000;
  * Half of the node's CPU spent in GC since its previous beat. A healthy node
  * spends a few percent; the 2026-10-15 nodes spent most of the box.
  */
-export const CACHE_NODE_GC_CPU_FRACTION_ALERT = 0.5;
+const CACHE_NODE_GC_CPU_FRACTION_ALERT = 0.5;
 
 /**
  * The live heap within a tenth of GOMEMLIMIT: the runtime is about to collect
  * continuously to stay under it. This is the warning before the CPU burn.
  */
-export const CACHE_NODE_HEAP_LIMIT_ALERT = 0.9;
+const CACHE_NODE_HEAP_LIMIT_ALERT = 0.9;
 
 const CHECK_INTERVAL_MS = 60_000;
 
@@ -140,7 +140,7 @@ export function cacheNodeGcPressure(metadata: Record<string, unknown> | null): s
 }
 
 /** One pass. Exported so a test, or an operator, can run it on demand. */
-export async function checkStaleCacheNodes(now = new Date()): Promise<StaleCacheNodeRow[]> {
+async function checkStaleCacheNodes(now = new Date()): Promise<StaleCacheNodeRow[]> {
   const cutoff = new Date(now.getTime() - CACHE_NODE_STALE_AFTER_MS);
   const ready = await db.select({
     id: cacheNodes.id, label: cacheNodes.label, region: cacheNodes.region,

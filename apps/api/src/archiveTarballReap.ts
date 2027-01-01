@@ -99,9 +99,9 @@ export const DISK_ONLY_UNARCHIVE_WIRE_VERSION = 2;
  * (There is no archived_at column; when set, age is measured from created_at,
  * which is the basis every figure above uses.)
  */
-export const ARCHIVE_REAP_MIN_AGE_DAYS = 0;
+const ARCHIVE_REAP_MIN_AGE_DAYS = 0;
 
-export type UnarchiveReaderRow = { id: string; agentVersion: string | null; unarchiveRefsV: number | null };
+type UnarchiveReaderRow = { id: string; agentVersion: string | null; unarchiveRefsV: number | null };
 export type ReapGate = { ok: true } | { ok: false; reason: string };
 
 /**

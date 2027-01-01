@@ -61,12 +61,12 @@
 
 /** Decimal: the bill is per GB of 1e9 bytes. */
 export const MB = 1e6;
-export const USD_PER_GB = 0.06;
+const USD_PER_GB = 0.06;
 
-export type EgressHook = (statement: string | null, bytes: number) => void;
+type EgressHook = (statement: string | null, bytes: number) => void;
 
 /** One statement's (or the connection's) share of a window. */
-export type EgressStatement = { pool: string; key: string; text: string; n: number; bytes: number };
+type EgressStatement = { pool: string; key: string; text: string; n: number; bytes: number };
 
 export type EgressWindow = {
   startMs: number;
@@ -135,13 +135,13 @@ export function normalizeStatement(sql: string): string {
 }
 
 /** What a log line shows: the normalized text with long column lists counted, cut at TEXT_CHARS. */
-export function displayText(normalized: string): string {
+function displayText(normalized: string): string {
   const s = normalized.replace(COLUMNS, (m) => `[${m.split(',').length} cols]`);
   return s.length > TEXT_CHARS ? s.slice(0, TEXT_CHARS - 1) + '…' : s;
 }
 
 /** 64 bits from two 32-bit string hashes (FNV-1a and a multiply-xor), as 16 hex characters. */
-export function hash64(s: string): string {
+function hash64(s: string): string {
   let a = 0x811c9dc5;
   let b = 0x9e3779b9;
   for (let i = 0; i < s.length; i++) {
@@ -295,14 +295,14 @@ export class EgressMeter {
 
 // ── formatting ───────────────────────────────────────────────────────────────
 
-export function fmtBytes(n: number): string {
+function fmtBytes(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}GB`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}MB`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(1)}KB`;
   return `${Math.round(n)}B`;
 }
 
-export const fmtRate = (bps: number): string => `${(bps / MB).toFixed(3)}MB/s`;
+const fmtRate = (bps: number): string => `${(bps / MB).toFixed(3)}MB/s`;
 
 const usdPerDay = (bps: number): number => (bps * 86_400 / 1e9) * USD_PER_GB;
 
@@ -328,12 +328,12 @@ export function formatWindow(w: EgressWindow, top = 10, tag = ''): string[] {
 
 // ── the budget ───────────────────────────────────────────────────────────────
 
-export type BudgetVerdict =
+type BudgetVerdict =
   | { kind: 'over'; level: 'error'; rateBps: number; budgetBps: number; seconds: number; message: string; top: EgressStatement[] }
   | { kind: 'recovered'; rateBps: number; budgetBps: number; seconds: number; message: string }
   | { kind: 'none'; rateBps: number | null };
 
-export const REALERT_MS = 6 * 3_600_000;
+const REALERT_MS = 6 * 3_600_000;
 
 /**
  * The rolling rate over the last `spanMs` of closed windows, and whether it
@@ -427,7 +427,7 @@ function envNumber(v: string | undefined, d: number, min: number, max: number): 
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d;
 }
 
-export const EGRESS_ENABLED = process.env.PT_DB_EGRESS !== '0';
+const EGRESS_ENABLED = process.env.PT_DB_EGRESS !== '0';
 const WINDOW_MS = envNumber(process.env.PT_DB_EGRESS_WINDOW_MIN, 5, 0.1, 60) * 60_000;
 const TOP = Math.floor(envNumber(process.env.PT_DB_EGRESS_TOP, 10, 1, 50));
 const SPAN_MS = envNumber(process.env.PT_DB_EGRESS_BUDGET_SPAN_MIN, 15, 1, 24 * 60) * 60_000;

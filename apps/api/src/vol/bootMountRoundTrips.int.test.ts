@@ -55,7 +55,7 @@ afterAll(async () => {
 });
 
 /** A sandbox with Kortix's shape: two live folder-drive mounts, each at its volume's head image of that folder. */
-async function sandboxWithTwoFolderDrives(): Promise<string> {
+async function sandboxWithTwoFolderDrives(state: 'mounted' | 'pending' = 'mounted'): Promise<string> {
   const sandboxId = `sbx_bootrt_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
   const paths = [['/drives/company', '/company'], ['/drives/me', '/me']];
   for (let i = 0; i < 2; i++) {
@@ -66,7 +66,7 @@ async function sandboxWithTwoFolderDrives(): Promise<string> {
     await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, state, generation,
                                         base_commit_id, mounted_commit_id, share_requested, share_effective)
              VALUES (${`vm_bootrt_${i}_${sandboxId}`}, ${vols[i]}, ${orgId}, ${sandboxId}, ${hostId}, ${mountPath}, ${subPath},
-                     'mounted', 1, ${heads[i]}, ${heads[i]}, 'private', 'private')`;
+                     ${state}, 1, ${heads[i]}, ${heads[i]}, 'private', 'private')`;
   }
   return sandboxId;
 }
@@ -94,8 +94,9 @@ dbTest('a create opens two folder drives at their head images in one round trip 
   const { volMountsForCommand } = await import('./mounts');
   const { db } = await import('../db/client');
   const { roundTrips } = await import('../test/roundTrips');
-  await volMountsForCommand(db, await sandboxWithTwoFolderDrives(), hostId, 'sandbox.create', true);
-  const sbx = await sandboxWithTwoFolderDrives();
+  // A create's rows are written pending on its host moments before.
+  await volMountsForCommand(db, await sandboxWithTwoFolderDrives('pending'), hostId, 'sandbox.create', true);
+  const sbx = await sandboxWithTwoFolderDrives('pending');
   const { result, rt, stmts } = await roundTrips(() => volMountsForCommand(db, sbx, hostId, 'sandbox.create', true));
   expect((result.volMounts as any[]).map((m) => m.commit.commitId)).toEqual(heads);
   console.log(`[bootrt] create: ${rt} round trips, ${stmts.length} statements`);

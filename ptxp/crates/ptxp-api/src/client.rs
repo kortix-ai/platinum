@@ -106,6 +106,11 @@ impl Client {
             Ok(u) if matches!(u.scheme(), "https" | "http") && u.host_str().is_some() => {}
             _ => return Err(ApiError::Invalid(format!("not an API URL: {api_url}"))),
         }
+        if !crate::util::bearer_url_ok(&api_url) {
+            return Err(ApiError::Invalid(format!(
+                "{api_url} is plain http: your Platinum key would travel in clear text (use https, or PTXP_ALLOW_HTTP=1 for a self-hosted Platinum without TLS)"
+            )));
+        }
         Ok(Client {
             inner: Arc::new(ClientInner { lane: None, configured: api_url.clone(), api_url, token, recorder: None }),
         })
@@ -630,6 +635,11 @@ impl Ctx {
         let settings = config::resolve(o);
         let Some(token) = config::token(&settings.profile) else {
             let who = if settings.profile == config::DEFAULT_PROFILE { String::new() } else { format!(" (profile {})", settings.profile) };
+            // The login is there but not this user's to read: say so, and the fix.
+            if let Some(why) = config::login_problem() {
+                let here = if super::spec::on_machine() { "this box is" } else { "this computer is" };
+                return Err(CliError::new(format!("{here} not signed in to Platinum{who} ({why})")).hint(config::login_fix()).into());
+            }
             return Err(CliError::new(format!("not signed in to Platinum{who}")).hint("ptxp login   (or set PLATINUM_API_KEY)").into());
         };
         Ctx::new(settings, token)

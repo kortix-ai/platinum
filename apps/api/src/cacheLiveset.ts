@@ -24,9 +24,9 @@
 
 import type { S3Cfg } from './s3';
 
-export const LIVESET_MAGIC = 'PTLIVE01';
-export const LIVESET_HEADER_BYTES = 24;
-export const LIVESET_BUILT_AT_MARGIN_MS = 60 * 60 * 1000;
+const LIVESET_MAGIC = 'PTLIVE01';
+const LIVESET_HEADER_BYTES = 24;
+const LIVESET_BUILT_AT_MARGIN_MS = 60 * 60 * 1000;
 const HEADER_CACHE_MS = 5 * 60 * 1000;
 
 export function livesetKey(cfg: { prefix?: string | null }): string {
@@ -83,4 +83,3 @@ export async function storedLivesetHeader(client: any, cfg: S3Cfg, now = Date.no
   return header;
 }
 
-export function resetLivesetCacheForTest(): void { headerCache = null; }

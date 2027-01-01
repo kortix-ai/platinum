@@ -161,7 +161,8 @@ function makeHandle() {
 
 const dbFake = makeHandle();
 mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
-mock.module('../audit', () => ({ audit: async () => undefined }));
+mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }), audit: async () => undefined }));
 
 const { hostsRoute } = await import('./hosts');
 const { sealSecret } = await import('../orgSecrets/crypto');

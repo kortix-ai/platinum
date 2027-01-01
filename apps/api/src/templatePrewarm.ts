@@ -48,6 +48,12 @@ import { servedHere } from './crossRegionProxy';
 import { publicRegionForDatacenter, resolveRegionToDatacenters } from './regions';
 import { PT_REGION } from './cpRegion';
 import { templatePublishPrewarmScope } from './config';
+import { templatePresenceSql } from './hostTemplatePresence';
+
+// A host's template presence where its last presence beat put it (hostTemplatePresence.ts),
+// for a host row `h` and for a ready_hosts row `rh` (which carries both columns).
+const H_PRESENCE = templatePresenceSql(sql`h.metadata`, sql`h.template_presence`);
+const RH_PRESENCE = templatePresenceSql(sql`rh.metadata`, sql`rh.template_presence`);
 
 // A template counts as HOT if something spawned from it recently. Long enough to
 // cover a working day's generations, short enough that we don't warm the fleet
@@ -74,10 +80,30 @@ type Row = {
 };
 
 type ExactRow = Row & {
+  gpu_host: boolean;
   has_rootfs: boolean;
   host_inflight: boolean;
   s3_configured: boolean;
 };
+
+/**
+ * BACKGROUND PREWARM IS CPU-FIRST. A create that asks for no GPU goes to a host
+ * without one whenever one has room (scheduler.ts noGpuRank), so while such a
+ * host could boot a template, its rootfs warmed on a GPU host serves no create
+ * and only spends the GPU host's disk and I/O. Judged per template, pool and
+ * guest kernel: host `rh` qualifies if it has no GPU, or if no host of
+ * `hostSet` (hosts taking work, with `pool`, `gpu_total` and `guest_kernel`)
+ * without a GPU, in `rh`'s pool, runs the template's kernel. Against every such
+ * host, not only the ones with room this pass: a GPU host is never warmed just
+ * because the hosts without one already have it. A fleet of GPU hosts only, or a
+ * kernel only GPU hosts run, is still warmed.
+ */
+export function cpuFirstSql(rh: SQL, hostSet: SQL, templateKernel: SQL): SQL {
+  return sql`(${rh}.gpu_total = 0 OR NOT EXISTS (
+         SELECT 1 FROM ${hostSet} ch
+          WHERE ch.gpu_total = 0 AND ch.pool IS NOT DISTINCT FROM ${rh}.pool
+            AND ${guestKernelMatchSql(sql`ch.guest_kernel`, templateKernel)}))`;
+}
 
 type ActiveMaterializationRow = {
   command_id: string;
@@ -129,14 +155,14 @@ async function activeTemplateMaterialization(
   return rows[0] ?? null;
 }
 
-export type TemplateMaterializationTarget = {
+type TemplateMaterializationTarget = {
   cpu?: number;
   ramMb?: number;
   diskGb?: number;
   datacenters?: string[] | null;
 };
 
-export type TemplateMaterializationResult = {
+type TemplateMaterializationResult = {
   status: 'in_progress' | 'ready' | 'unavailable' | 'failed';
   queued: number;
   hostId?: string;
@@ -187,11 +213,12 @@ export async function requestTemplateMaterialization(
     const residency = residencySql(sql`t`);
     const rows = await tx.execute(sql`
       WITH ready_hosts AS MATERIALIZED (
-        SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel
+        SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel,
+               ${hosts.gpuTotal} AS gpu_total
           FROM ${hosts}
          WHERE ${hosts.state} = 'ready'
            AND (${hosts.cpuTotal} * ${cpuAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.cpuAllocated}) >= ${cpu}
-           AND (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.ramAllocatedMb}) >= ${ramMb}
+           AND (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`, sql`${hosts.gpuTotal}`)} - ${hosts.ramAllocatedMb}) >= ${ramMb}
            AND (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) >= ${diskGb}
            AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 30
            AND ${hostHealthGate()}
@@ -240,7 +267,8 @@ export async function requestTemplateMaterialization(
                   AND c.op = 'template.materialize'
                   AND c.status IN ('pending', 'running', 'in_progress')
              ) AS host_inflight,
-             COALESCE((rh.metadata->>'s3Configured')::boolean, false) AS s3_configured
+             COALESCE((rh.metadata->>'s3Configured')::boolean, false) AS s3_configured,
+             (rh.gpu_total > 0) AS gpu_host
         FROM ready_hosts rh
         CROSS JOIN target
        WHERE target.dir IS NOT NULL
@@ -259,11 +287,17 @@ export async function requestTemplateMaterialization(
                     AND depth.status IN ('pending', 'in_progress')) ASC
     `) as ExactRow[];
 
-    const present = rows.find((row) => row.has_rootfs);
+    // The create this prepares asks for no GPU, and it goes to a host without
+    // one whenever one has room (scheduler.ts noGpuRank). So while any such host
+    // is a candidate, a rootfs on a GPU host is not "ready" for it, and a GPU
+    // host is never the one to fill.
+    const cpuRows = rows.filter((row) => !row.gpu_host);
+    const usable = cpuRows.length ? cpuRows : rows;
+    const present = usable.find((row) => row.has_rootfs);
     if (present) {
       return { kind: 'ready', hostId: present.host_id } as const;
     }
-    const candidate = rows.find((row) => !row.host_inflight && row.s3_configured);
+    const candidate = usable.find((row) => !row.host_inflight && row.s3_configured);
     if (!candidate) return { kind: 'unavailable' } as const;
 
     const commandId = await enqueueHostCommand({
@@ -406,6 +440,23 @@ export async function prewarmAfterResidency(
 // loads this module, and so registers.
 onResidencyArrival(prewarmAfterResidency);
 
+/**
+ * The data disk's used share at or above which the recurring prewarm leaves a host alone. The host's CAS warmer
+ * pauses at the same 80% (its disk-pressure pause), and the control plane cordons a host for placement above 90%
+ * (reconciler.ts, disk_pressure), lifting it only below 82%.
+ *
+ * Prod us-east 2026-12-22: this pass assembled one 17-26 GB generation of an org's templates after another onto the
+ * 1.7 TB host (1.4 TB of rootfs, 339 template dirs) until the disk crossed 90% at 23:50Z. The host was cordoned, and
+ * every create, including the next burst, landed on the region's other host until 190 GB of idle rootfs was evicted
+ * by hand. The 72 h idle evictor and the 85% reclaim never touch a live template, so nothing else stops the climb.
+ * A host with no disk report is not gated, as the reconciler reads it.
+ */
+export const PREWARM_DISK_MAX_PCT = 80;
+
+/** True for a host (alias `h`, with its `metadata`) whose data disk is below PREWARM_DISK_MAX_PCT used. */
+export const prewarmDiskOkSql = (h: SQL): SQL => sql`COALESCE((1 - (${h}.metadata->'diskUsage'->>'fsAvailBytes')::float8
+           / NULLIF((${h}.metadata->'diskUsage'->>'fsTotalBytes')::float8, 0)) * 100, 0) < ${PREWARM_DISK_MAX_PCT}::float8`;
+
 export async function prewarmTemplates(): Promise<void> {
   // The host reports presence as metadata.templatePresence.templates[] with
   // {name, hasRootfs, sizeBytes}, where `name` is the on-disk DIRECTORY
@@ -452,11 +503,12 @@ export async function prewarmTemplates(): Promise<void> {
   const residency = residencySql(sql`t`);
   const missing = (await prewarmReadDb().execute(sql`
     WITH ready_hosts AS MATERIALIZED (
-      SELECT h.id, h.metadata, h.guest_kernel, h.pool
+      SELECT h.id, h.metadata, h.template_presence, h.guest_kernel, h.pool, h.gpu_total
         FROM ${hosts} h
        WHERE h.state = 'ready'
          AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
          AND extract(epoch from now() - h.last_heartbeat) < 60
+         AND ${prewarmDiskOkSql(sql`h`)}
          AND ${regionScope(sql`h.region`)}
     ),
     -- Expanded ONCE per host. This is the fix: 3 expansions, not 1512.
@@ -464,8 +516,8 @@ export async function prewarmTemplates(): Promise<void> {
       SELECT rh.id AS host_id, e.value->>'name' AS dir
         FROM ready_hosts rh
         CROSS JOIN LATERAL jsonb_array_elements(
-               CASE WHEN jsonb_typeof(rh.metadata->'templatePresence'->'templates') = 'array'
-                    THEN rh.metadata->'templatePresence'->'templates'
+               CASE WHEN jsonb_typeof(${RH_PRESENCE}->'templates') = 'array'
+                    THEN ${RH_PRESENCE}->'templates'
                     ELSE '[]'::jsonb END) e
        WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
     ),
@@ -525,6 +577,9 @@ export async function prewarmTemplates(): Promise<void> {
      WHERE hot.dir IS NOT NULL
        -- only onto a host that can boot it: same guest kernel (guestKernel.ts)
        AND ${guestKernelMatchSql(sql`rh.guest_kernel`, sql`hot.guest_kernel`)}
+       -- A GPU host is warmed only when no host without one could boot it
+       -- (cpuFirstSql): its creates go to hosts without a GPU (scheduler.ts noGpuRank).
+       AND ${cpuFirstSql(sql`rh`, sql`ready_hosts`, sql`hot.guest_kernel`)}
        -- A DEDICATED host (hostPools.ts) only warms what its own pool spawns.
        -- "Hot" above is fleet-wide; a sandbox lands in a dedicated pool only
        -- when its create named that pool, so a template spawned only in general
@@ -621,7 +676,7 @@ export async function prewarmTemplates(): Promise<void> {
             OR COALESCE(h.metadata->>'cordoned', '') = 'true'
             OR extract(epoch from now() - h.last_heartbeat) >= 60
             OR COALESCE(
-              h.metadata->'templatePresence'->'templates',
+              ${H_PRESENCE}->'templates',
               '[]'::jsonb
             ) @> jsonb_build_array(jsonb_build_object(
               -- ::text is REQUIRED on the bound parameter. postgres.js sends a
@@ -808,10 +863,23 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
        WHERE c.created_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_WINDOW}'`)}
          AND (c.op LIKE 'template.%' OR c.op = 'volume.gateway.mkrootfs')
     ),
+    -- Every general host of the region without a GPU that takes work, whatever
+    -- its room now: whether one could boot a fresh template (cpuFirstSql).
+    cpu_hosts AS MATERIALIZED (
+      SELECT ${hosts.guestKernel} AS guest_kernel, ${GENERAL_POOL}::text AS pool, 0 AS gpu_total
+        FROM ${hosts}
+       WHERE ${hosts.state} = 'ready'
+         AND ${hosts.gpuTotal} = 0
+         AND ${hosts.pool} = ${GENERAL_POOL}
+         AND COALESCE(${hosts.metadata}->>'cordoned', '') <> 'true'
+         AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 60
+         AND ${regionScope(sql`${hosts.region}`)}
+    ),
     ready_hosts AS MATERIALIZED (
-      SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel,
+      SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.templatePresence} AS template_presence,
+             ${hosts.guestKernel} AS guest_kernel, ${hosts.pool} AS pool, ${hosts.gpuTotal} AS gpu_total,
              (${hosts.cpuTotal} * ${cpuAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.cpuAllocated}) AS cpu_free,
-             (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.ramAllocatedMb}) AS ram_free,
+             (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`, sql`${hosts.gpuTotal}`)} - ${hosts.ramAllocatedMb}) AS ram_free,
              (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) AS disk_free
         FROM ${hosts}
        WHERE ${hosts.state} = 'ready'
@@ -846,8 +914,8 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
       SELECT rh.id AS host_id, e.value->>'name' AS dir
         FROM ready_hosts rh
         CROSS JOIN LATERAL jsonb_array_elements(
-               CASE WHEN jsonb_typeof(rh.metadata->'templatePresence'->'templates') = 'array'
-                    THEN rh.metadata->'templatePresence'->'templates'
+               CASE WHEN jsonb_typeof(${RH_PRESENCE}->'templates') = 'array'
+                    THEN ${RH_PRESENCE}->'templates'
                     ELSE '[]'::jsonb END) e
        WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
     ),
@@ -909,6 +977,8 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
        AND rh.ram_free >= f.default_ram_mb
        AND rh.disk_free >= f.default_disk_gb
        AND ${guestKernelMatchSql(sql`rh.guest_kernel`, sql`f.guest_kernel`)}
+       -- not a GPU host while one without a GPU could boot it (cpuFirstSql)
+       AND ${cpuFirstSql(sql`rh`, sql`cpu_hosts`, sql`f.guest_kernel`)}
        AND NOT EXISTS (SELECT 1 FROM presence p WHERE p.host_id = rh.id AND p.dir = f.dir)
        AND NOT EXISTS (SELECT 1 FROM touched x WHERE x.host_id = rh.id AND x.template_id = f.id)
      ORDER BY f.created_at DESC, rh.id
@@ -928,7 +998,7 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
             h.state <> 'ready'
             OR COALESCE(h.metadata->>'cordoned', '') = 'true'
             OR extract(epoch from now() - h.last_heartbeat) >= 30
-            OR COALESCE(h.metadata->'templatePresence'->'templates', '[]'::jsonb)
+            OR COALESCE(${H_PRESENCE}->'templates', '[]'::jsonb)
                  @> jsonb_build_array(jsonb_build_object('name', ${r.dir}::text, 'hasRootfs', true))
             OR ${recentTemplateMaterialization(r.template_id, sql`h.metadata`)}
             OR EXISTS (

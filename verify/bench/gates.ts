@@ -14,13 +14,6 @@ export const BASELINE_MIN_RUNS = 3;
 export const BASELINE_SLACK: Record<string, number> = { 'built.all_ms': 5000, 'save_ms.edit3.p50': 500, 'restore_ms.box_boot_with_workspace.p50': 2000, 'cases.cold.full_read_ms': 5000, wave1_s: 30 };
 
 export const LIMITS = {
-  // P1d, one node: one-way visibility ≤ RTT/2, p99 < 20 ms (PAIRS=1 N=8 R=300).
-  nodeShareOneWayP99Ms: 20,
-  // P2, across nodes: same-node p99 < 20 ms, cross-node p50 < 1.5 s.
-  xnodeSameP99Ms: 20,
-  xnodeCrossP50Ms: { p2: 1500, p3: 50 },
-  // P3 (GATE=p3): cross-node p99 < 200 ms.
-  xnodeCrossP99MsP3: 200,
   // P4, restated in storage terms: a cold-host attach < 3 s.
   coldAttachMs: 3000,
 } as const;
@@ -59,38 +52,6 @@ export const BASELINE_METRICS: Record<string, string[]> = {
 type GateFn = (m: Record<string, number>, ctx: GateCtx) => Record<string, Gate>;
 
 export const GATES: Record<string, GateFn> = {
-  'node-share': (m, ctx) => ({
-    one_way_p99_ms: gate(v(m, 'one_way_upper_ms.p99'), '<', LIMITS.nodeShareOneWayP99Ms),
-    rtt_timeouts: zero(m, 'rtt_ms.timeouts'),
-    flock_exact: isTrue(m, 'flock.ok'),
-    content_mismatched: zero(m, 'content.mismatched.length'),
-    // Every child served by the node replica (no replica_elsewhere / guest_lacks_nodefs fallback).
-    node_children: gate(v(m, 'node_children'), '==', Number(ctx.params.N ?? 8)),
-    harness_ok: isTrue(m, 'ok'),
-  }),
-
-  'node-share-xnode': (m, ctx) => {
-    const p3 = (ctx.params.GATE ?? 'p2') === 'p3';
-    return {
-      same_node_p99_ms: gate(v(m, 'same_node_ms.p99'), '<', LIMITS.xnodeSameP99Ms),
-      cross_node_p50_ms: gate(v(m, 'cross_node_ms.p50'), '<', LIMITS.xnodeCrossP50Ms[p3 ? 'p3' : 'p2']),
-      ...(p3 ? { cross_node_p99_ms: gate(v(m, 'cross_node_ms.p99'), '<', LIMITS.xnodeCrossP99MsP3) } : {}),
-      converged: isTrue(m, 'converged'),
-      lost: zero(m, 'lost.length'),
-      duplicated: zero(m, 'duplicated.length'),
-      contested_bad: zero(m, 'contested.bad'),
-      reader_missed: zero(m, 'reader_missed'),
-      harness_ok: isTrue(m, 'ok'),
-    };
-  },
-
-  // Pause → resume: 0 failures over CYCLES, and a gapless log (the harness's ok).
-  'node-share-life': (m) => ({ failures: zero(m, 'failures'), harness_ok: isTrue(m, 'ok') }),
-  'node-share-restore': (m) => ({ failures: zero(m, 'failures'), harness_ok: isTrue(m, 'ok') }),
-
-  // Remount after a host-agent restart, nothing lost, no D state, drain keeps content.
-  'node-share-chaos': (m) => ({ harness_ok: isTrue(m, 'ok') }),
-
   // Every check the harness makes must hold.
   'parent-children': (m, ctx) => ({
     ...Object.fromEntries(Object.entries(ctx.raw?.checks ?? {}).map(([k, val]) => [`check.${k}`, gate(val === true ? 1 : 0, '==', 1, val === true ? {} : { note: String(val) })])),

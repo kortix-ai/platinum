@@ -10,6 +10,7 @@ package main
 
 import (
 	"crypto/rand"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -61,6 +62,30 @@ func dropCache(t *testing.T, path string) {
 	}
 }
 
+// warmUntilResident drops path's cache, runs warm and measures each range, up to
+// three times. On a shared CI runner page reclaim can evict freshly read pages
+// before mincore looks: #3374's run read all 8 MiB of a dense image and found
+// 50% resident. Eviction is transient; a warm that skips a range fails every
+// try. warm's own checks (what it read) run on every try and stay strict.
+func warmUntilResident(t *testing.T, path string, warm func(), ranges ...[2]int64) []float64 {
+	t.Helper()
+	got := make([]float64, len(ranges))
+	for try := 1; try <= 3; try++ {
+		dropCache(t, path)
+		warm()
+		ok := true
+		for i, rg := range ranges {
+			got[i] = residentRange(t, path, rg[0], rg[1])
+			ok = ok && got[i] >= 0.99
+		}
+		if ok {
+			return got
+		}
+		t.Logf("try %d: resident %.2f after the warm (page reclaim on a busy runner?); again", try, got)
+	}
+	return got
+}
+
 func writeAt(t *testing.T, path string, off int64, n int) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
@@ -97,17 +122,15 @@ func TestWarmOneSnapshotReadsTheDataAndSkipsTheHoles(t *testing.T) {
 		}
 		f.Close()
 	}
-	dropCache(t, mem)
-
-	read := warmOneSnapshot(snapDir)
-
 	want := int64(2<<20) + int64(len(state))
-	if read != want {
-		t.Fatalf("warm read %d bytes, want exactly the %d data bytes (2 MiB of extents + state.json), not the %d logical", read, want, int64(logical))
-	}
-	for _, off := range []int64{8 << 20, 40 << 20} {
-		if r := residentRange(t, mem, off, 1<<20); r < 0.99 {
-			t.Fatalf("data extent at %d MiB is %.0f%% resident after the warm; the restore would fault it off disk", off>>20, 100*r)
+	got := warmUntilResident(t, mem, func() {
+		if read := warmOneSnapshot(snapDir); read != want {
+			t.Fatalf("warm read %d bytes, want exactly the %d data bytes (2 MiB of extents + state.json), not the %d logical", read, want, int64(logical))
+		}
+	}, [2]int64{8 << 20, 1 << 20}, [2]int64{40 << 20, 1 << 20})
+	for i, off := range []int64{8 << 20, 40 << 20} {
+		if got[i] < 0.99 {
+			t.Fatalf("data extent at %d MiB is %.0f%% resident after the warm; the restore would fault it off disk", off>>20, 100*got[i])
 		}
 	}
 }
@@ -116,13 +139,14 @@ func TestWarmOneSnapshotLeavesADenseImageFullyResident(t *testing.T) {
 	snapDir := t.TempDir()
 	mem := filepath.Join(snapDir, "memory-ranges")
 	writeAt(t, mem, 0, 8<<20)
-	dropCache(t, mem)
 
-	if read := warmOneSnapshot(snapDir); read != 8<<20 {
-		t.Fatalf("warm read %d bytes of a dense 8 MiB image", read)
-	}
-	if r := residentRange(t, mem, 0, 8<<20); r < 0.99 {
-		t.Fatalf("dense image only %.0f%% resident after the warm", 100*r)
+	got := warmUntilResident(t, mem, func() {
+		if read := warmOneSnapshot(snapDir); read != 8<<20 {
+			t.Fatalf("warm read %d bytes of a dense 8 MiB image", read)
+		}
+	}, [2]int64{0, 8 << 20})
+	if got[0] < 0.99 {
+		t.Fatalf("dense image only %.0f%% resident after the warm", 100*got[0])
 	}
 }
 
@@ -143,5 +167,44 @@ func TestWarmOneSnapshotOfAnAllHoleImageReadsNothing(t *testing.T) {
 	f.Close()
 	if read := warmOneSnapshot(snapDir); read != 0 {
 		t.Fatalf("an all-hole image read %d bytes", read)
+	}
+}
+
+// The retry tolerates reclaim, never a warm that does not read: with no read at
+// all, every try measures a cold range and the helper reports it.
+func TestWarmUntilResidentReportsAWarmThatReadsNothing(t *testing.T) {
+	mem := filepath.Join(t.TempDir(), "memory-ranges")
+	writeAt(t, mem, 0, 4<<20)
+	tries := 0
+	got := warmUntilResident(t, mem, func() { tries++ }, [2]int64{0, 4 << 20})
+	if tries != 3 || got[0] >= 0.99 {
+		t.Fatalf("a warm that reads nothing: %d tries, %.2f resident; want 3 tries and a cold range", tries, got[0])
+	}
+}
+
+// The CI shape: the warm reads every byte, then reclaim takes half the pages
+// before mincore looks (50% resident). The next try measures a warm that kept them.
+func TestWarmUntilResidentRidesOutAnEviction(t *testing.T) {
+	mem := filepath.Join(t.TempDir(), "memory-ranges")
+	writeAt(t, mem, 0, 8<<20)
+	tries := 0
+	got := warmUntilResident(t, mem, func() {
+		tries++
+		f, err := os.Open(mem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if n, _ := io.Copy(io.Discard, f); n != 8<<20 {
+			t.Fatalf("read %d bytes", n)
+		}
+		if tries == 1 { // reclaim, as on the busy runner
+			if err := unix.Fadvise(int(f.Fd()), 0, 4<<20, unix.FADV_DONTNEED); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}, [2]int64{0, 8 << 20})
+	if tries != 2 || got[0] < 0.99 {
+		t.Fatalf("after one eviction: %d tries, %.2f resident; want 2 tries and a resident image", tries, got[0])
 	}
 }

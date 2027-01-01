@@ -25,7 +25,8 @@ var tenantInputUnusable = regexp.MustCompile(
 		`unauthorized: authentication required|` +
 		`manifest unknown|name unknown|invalid reference format|repository name must be lowercase|` +
 		`not found: manifest unknown|could not read username|invalid username or password|` +
-		`permission denied \(publickey\)`)
+		`permission denied \(publickey\)|` +
+		`^` + pullRefused + `|^` + pullMissing + `|^` + pullPrivate + `|^the login for \S+ was removed from the app`)
 
 // isDeferredNotFailed reports whether a "failure" is really a guard doing its
 // job and asking to be retried.
@@ -42,14 +43,20 @@ var tenantInputUnusable = regexp.MustCompile(
 // failed command (the retry and the reaper both depend on that), and it is still
 // logged locally; it just stops waking someone.
 //
+// It also refuses while the sandbox's VM has not ended. This host goes on ending
+// that one (endVM), and a hypervisor that outlives SIGKILL has its own alert.
+//
 // volume.sync gives up the same way when the mount's own commit has not merged
 // into head yet: the next head move or the control plane's minute reconcile
 // sends it again (vol_sync.go). A volume.gateway.merge that lost the race for
 // head is requeued by the control plane (commits.ts) and runs again.
 func isDeferredNotFailed(op, errMsg string) bool {
 	switch op {
+	case "template.evict":
+		return strings.Contains(errMsg, "template.evict deferred: materialize in flight")
 	case "sandbox.delete":
-		return strings.Contains(errMsg, "deferred: another command is still executing")
+		return strings.Contains(errMsg, "deferred: another command is still executing") ||
+			strings.Contains(errMsg, "deferred: its VM has not ended")
 	case "volume.gateway.merge":
 		// Optimistic: head moved under the merge and the CP requeued its jobs.
 		return strings.Contains(errMsg, "the head moved while the merge ran; the jobs were requeued")
@@ -114,9 +121,33 @@ func isGuestIPConflictRefusal(errMsg string) bool {
 	return strings.Contains(errMsg, "refusing to double-allocate")
 }
 
+// uploadNotGzip matches a build context or a patch file the tenant uploaded
+// that is not gzip at all (the control plane's BAD_BUILD_CONTEXT, buildRetry.ts).
+// It paged six times for one org (prod 2026-12-14). Anchored to the host's own wording. Only the header: an
+// upload that starts as gzip and then breaks can be our storage, and pages.
+var uploadNotGzip = regexp.MustCompile(`^(?:template\.patch: stage files\[\d+\] \([^)]*\): gunzip \S+|extract build context: gunzip build context): gzip: invalid header(?:: |$)`)
+
 func isTenantBuildInputFault(op, errMsg string, result any) bool {
+	if (op == "template.patch" || op == "template.build_from_context") && uploadNotGzip.MatchString(errMsg) {
+		return true
+	}
 	if !strings.HasPrefix(op, "template.build") {
 		return false
+	}
+	// The host refused the tenant's Containerfile before podman ran
+	// (containerfile_guard.go, specLineField). The message is the host's own,
+	// never build output, so it is matched on errMsg alone.
+	if strings.HasPrefix(errMsg, containerfileRefusedPrefix+": ") || strings.HasPrefix(errMsg, containerfileRefusedPrefix+" at line ") {
+		return true
+	}
+	// A step of a Railpack build failed, or the source could not be planned
+	// (build_railpack.go). The host's own words too.
+	if strings.HasPrefix(errMsg, railpackFailedPrefix+": ") {
+		return true
+	}
+	// The build was killed at its memory limit (build_memory.go).
+	if strings.HasPrefix(errMsg, buildMemoryPrefix) {
+		return true
 	}
 	// The exit code alone is never the signal: 125 means podman itself failed,
 	// which is OUR fault for a broken host and THEIRS for an unpullable base
@@ -192,12 +223,13 @@ func failedStepOutput(logs string) string {
 	return b.String()
 }
 
-// isTemplateVolumeRefusal: a create refused because the tenant's template
-// predates volume support. The CP answers the tenant with 409 and refuses the
-// next create up front; nothing on the host is broken, so it does not page.
+// isTemplateVolumeRefusal: a create or mount refused because the tenant's
+// template predates volume support, or a share attach because it predates
+// shared volumes. The CP answers the tenant with 409 and refuses the next one
+// up front; nothing on the host is broken, so it does not page.
 func isTemplateVolumeRefusal(result any) bool {
 	r, ok := result.(map[string]any)
-	return ok && r["code"] == volTemplateLacksSupport
+	return ok && (r["code"] == volTemplateLacksSupport || r["code"] == volTemplateLacksShare)
 }
 
 // isVolumeBusyRefusal: a pull, unmount or sync refused because the tenant's

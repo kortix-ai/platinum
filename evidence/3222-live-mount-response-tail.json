@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "live-mount-response-tail",
+  "pr": 3222,
+  "commit": "0056c99e1230c27795c9b095b0ce2f2c5f255976",
+  "claim": "Named keyed mounted creates take 5 sequential database round trips instead of 6 by pipelining the post-COMMIT live response projection after durable audit.",
+  "metrics": [
+    {
+      "name": "named keyed mounted create sequential database round trips",
+      "unit": "RT",
+      "before": 6,
+      "after": 5,
+      "n": 1,
+      "where": "bench",
+      "source": "Official full13 bin/rt base20261110T165647-90579b6d12cc-31632 candidate20261110T164633-0056c99e1230-19974. Pre-enqueue5 unchanged; other3 mounted shapes drop1, remaining9 unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/mountResponseTail.int.test.ts::tail builders map rows and isolate synchronous decoder failure",
+      "kind": "integration",
+      "command": "cd apps/api && bun --no-env-file test src/vol/mountResponseTail.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring only pipeline.ts from base90579b6d makes2/2 tests fail: decoder failure is fulfilled instead of rejected. Restored candidate passes2/2 with16 assertions, prepared and unprepared. /tmp/live-mount-tail-negative.log and /tmp/live-mount-tail-positive.log."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.mounted-identity.int.test.ts::mounted tail decoder and SQL failure preserve create and durable audit",
+      "kind": "integration",
+      "command": "cd apps/api && bun --no-env-file test src/api/sandboxes.mounted-identity.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Real database projection SQL/decoder errors preserve201, committed mount rows and exactly1 durable audit; waiting body/query creates return post-wait host report. Focused11 files passed with fresh migrated clone per file in /tmp/live-mount-tail-clean.log."
+    },
+    {
+      "id": "verify/giga/checks_mounted_identity.py::volume.mounted_identity_key_replay",
+      "kind": "giga",
+      "command": "bench giga-request volume.mounted_identity_key_replay 0056c99e1230c27795c9b095b0ce2f2c5f255976",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS volume.mounted_identity_key_replay3.6s; giga run20261110T171409-69210c. Candidate script against Development main validates live create, mount bytes and key replay contracts, not candidate runtime or latency."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "0056c99e1230c27795c9b095b0ce2f2c5f255976",
+      "result": "pass",
+      "detail": "Full13 official RT pair: named keyed mounted6 to5, other3 mounted cases each drop1, other9 unchanged. Pre-enqueue counts unchanged. Host/guest trees identical.11 isolated focused real-PG suites and tsc pass; new mapping negative control fails2/2 and restored candidate passes2/2.",
+      "source": "bin/rt base20261110T165647-90579b6d12cc-31632 candidate20261110T164633-0056c99e1230-19974; /tmp/live-mount-tail-clean.log and /tmp/live-mount-tail-tsc.log."
+    },
+    {
+      "kind": "live-dev",
+      "commit": "0056c99e1230c27795c9b095b0ce2f2c5f255976",
+      "result": "pass",
+      "detail": "Development main executed the registered mounted identity check and passed live mount read/write plus keyed replay and unkeyed name refusal. This proves the test/contracts only, not candidate effect.",
+      "source": "bench giga-status volume.mounted_identity_key_replay0056c99e1230: PASS3.6s; giga run20261110T171409-69210c."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live runtime and release lane",
+      "why": "The Dev runner uses main code. Candidate CI and release-lane validation remain required before merge."
+    },
+    {
+      "what": "Production wall-clock response latency",
+      "why": "The official instrument measures sequential database waits, not production timing. No production wall-clock claim."
+    }
+  ],
+  "rollback": "Revert this PR; nonwaiting mounted create response uses its separate postcommit live query again. No migrations or host/guest changes."
+}

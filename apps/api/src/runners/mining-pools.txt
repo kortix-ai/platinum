@@ -1,0 +1,71 @@
+# Known cryptocurrency mining pools: egress to any of these from a runner is
+# treated as mining (runners/blocklist.ts). Maintained by hand; add a host when an
+# incident turns up a new one, and say where it came from in the commit.
+#
+#   host            exact hostname
+#   *.domain        the domain and every subdomain
+#   port N          a stratum port: a weak signal, recorded for review only
+#                   (dev servers use some of these too)
+#
+# Hostnames are matched against what a producer reports (SNI, DNS, Host).
+# The listed hosts are also resolved (poolDenyCidrs) so their
+# addresses can be denied on each runner VM's egress policy; wildcards cannot be
+# resolved and are matched only.
+
+# Monero (RandomX): the bulk of CI-runner mining
+*.supportxmr.com
+*.nanopool.org
+*.hashvault.pro
+*.moneroocean.stream
+*.minexmr.com
+*.minergate.com
+*.c3pool.com
+*.c3pool.org
+*.herominers.com
+*.xmrpool.eu
+*.monerohash.com
+*.moneropool.com
+*.crypto-pool.fr
+*.xmr.pt
+*.kryptex.network
+*.unmineable.com
+# xmrig's built-in donation pools (a default-config xmrig dials these)
+donate.v2.xmrig.com
+donate.ssl.xmrig.com
+# Multi-coin pools and marketplaces
+*.2miners.com
+*.ethermine.org
+*.f2pool.com
+*.nicehash.com
+*.zergpool.com
+*.mining-dutch.nl
+*.antpool.com
+*.viabtc.com
+*.slushpool.com
+*.braiins.com
+*.poolin.com
+*.flexpool.io
+*.hiveon.net
+*.woolypooly.com
+*.zpool.ca
+*.prohashing.com
+# Concrete hosts of the wildcards above, so the firewall has something to resolve
+pool.supportxmr.com
+xmr.nanopool.org
+xmr-eu1.nanopool.org
+xmr-us-east1.nanopool.org
+pool.hashvault.pro
+gulf.moneroocean.stream
+mine.c3pool.com
+xmr.2miners.com
+randomxmonero.auto.nicehash.com
+rx.unmineable.com
+
+# Stratum ports
+port 3333
+port 4444
+port 5555
+port 7777
+port 14433
+port 14444
+port 45700

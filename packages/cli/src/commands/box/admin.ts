@@ -32,7 +32,6 @@ export function operator(env: NodeJS.ProcessEnv = process.env): string {
   try { return `${userInfo().username}@${hostname()}`.slice(0, 128); } catch { return 'unknown'; }
 }
 
-const yesNo = (b: boolean) => (b ? 'yes' : 'no');
 const COLS: Column[] = [
   { key: 'id' },
   { key: 'name', get: (o) => o.name ?? '-' },

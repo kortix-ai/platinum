@@ -89,7 +89,7 @@ export interface NeutralProc {
  *
  *  `*Dropped` is a HOLE, not a statistic: bytes the ring evicted before this
  *  read reached them, so the returned data starts at `offset + dropped`. */
-export interface NeutralProcLogs {
+interface NeutralProcLogs {
   stdout: Buffer;
   stderr: Buffer;
   stdoutOffset: number;
@@ -102,7 +102,7 @@ export interface NeutralProcLogs {
   timedOut?: boolean;
 }
 
-export interface StartProcessSpec {
+interface StartProcessSpec {
   /** argv, or a shell string the native route wraps in `sh -c`. */
   cmd: string | string[];
   cwd?: string;
@@ -188,15 +188,6 @@ export async function findByPid(auth: AuthCtx, id: string, pid: number): Promise
   return found;
 }
 
-/** One offset-addressed read. `limit` caps bytes per stream (guest hard max
- *  4 MiB); base64 is requested on the wire so the bytes survive intact. */
-export async function readProcessLogs(
-  auth: AuthCtx, id: string, handle: string,
-  opts: { stdoutOffset?: number; stderrOffset?: number; limit?: number } = {},
-): Promise<NeutralProcLogs> {
-  const full = await resolveFullId(auth, id);
-  return readProcessLogsResolved(auth, full, handle, opts);
-}
 
 /** The same read with the id already resolved.
  *
@@ -281,7 +272,7 @@ export async function resizeProcess(
 // else, so the loop lives here and each adapter only decides how to put a
 // TailEvent on its own wire.
 
-export type TailEvent =
+type TailEvent =
   | { type: 'stdout' | 'stderr'; data: Buffer; offset: number; dropped: number }
   | { type: 'exit'; exitCode: number; timedOut?: boolean; stdoutOffset: number; stderrOffset: number }
   | { type: 'keepalive' }

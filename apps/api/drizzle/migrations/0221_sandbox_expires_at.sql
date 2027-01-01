@@ -1,0 +1,11 @@
+-- A sandbox's hard lifetime (src/sandboxTtl.ts). Expand-only.
+--
+-- sandboxes.expires_at: set by ttl_seconds on POST /v1/sandboxes and PATCH
+-- /v1/sandboxes/:id; the expiry sweep (src/sandboxTtl.ts) deletes a sandbox past
+-- it. Nullable, no default: a catalog-only ADD COLUMN, null (no lifetime) for
+-- every existing row.
+--
+-- Metadata records sandboxes_expires_at_idx; the hot-table index is built
+-- CONCURRENTLY outside this transaction by
+-- migrations/2026-12-03-sandboxes-expires-at-index.sql.
+ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "expires_at" timestamp with time zone;

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // The flush chain of one (mount, generation) of a volume: one small link
@@ -106,7 +108,9 @@ func (s *S3Store) GetFlushCommit(ctx context.Context, org, volumeID, mountID str
 
 // DeleteFlushChain removes every object under the generation's chain.
 func (s *S3Store) DeleteFlushChain(ctx context.Context, org, volumeID, mountID string, gen int) error {
-	return s.removeFlushChain(ctx, org, volumeID, mountID, gen, 0)
+	return pts3.Retry(ctx, 3, func(ctx context.Context) error {
+		return s.removeFlushChain(ctx, org, volumeID, mountID, gen, 0)
+	})
 }
 
 // PruneFlushChain removes every object under the generation's chain but the link at keepSeq.
@@ -114,7 +118,9 @@ func (s *S3Store) PruneFlushChain(ctx context.Context, org, volumeID, mountID st
 	if keepSeq <= 0 {
 		return ErrPruneWithoutSeal
 	}
-	return s.removeFlushChain(ctx, org, volumeID, mountID, gen, keepSeq)
+	return pts3.Retry(ctx, 3, func(ctx context.Context) error {
+		return s.removeFlushChain(ctx, org, volumeID, mountID, gen, keepSeq)
+	})
 }
 
 func (s *S3Store) removeFlushChain(ctx context.Context, org, volumeID, mountID string, gen int, keepSeq int64) error {

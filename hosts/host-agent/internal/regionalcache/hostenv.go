@@ -176,15 +176,6 @@ func DynamicHTTPConfig(getenv func(string) string) (Config, error) {
 	return Config{HTTPClient: httpClient}, nil
 }
 
-func ValidateDynamicEndpoints(endpoints []Endpoint) error {
-	for _, endpoint := range endpoints {
-		if err := validateHostEndpointTransport(endpoint.URL); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // DynamicWireEndpoint is the heartbeat wire shape for one region cache node:
 // URL, relative weight, and the SPKI pin set the control plane recorded when
 // the node registered (a set, not a single pin, so a rotation can ship
@@ -354,11 +345,6 @@ func validateHostEndpointTransport(raw string) error {
 		return nil
 	}
 	return fmt.Errorf("plain HTTP endpoint must use loopback; use HTTPS for network endpoints")
-}
-
-func isCGNAT(ip net.IP) bool {
-	_, block, _ := net.ParseCIDR("100.64.0.0/10")
-	return block.Contains(ip)
 }
 
 func hostHTTPClient(caFile, certFile, keyFile string) (*http.Client, error) {

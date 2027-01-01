@@ -6,12 +6,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   FOREIGN_OBJECT_KEY, GENERATION_FILES, KEYS, MODE_KEY, REAPERS, keyOwnedBy, tombstoneObjectsToReap,
-  backupBehindTarballDecision, parseVmsKey, generationDirOf, generationReapDecision, buildContextDecision,
+  backupBehindTarballDecision, parseVmsKey, generationDirOf, generationReapDecision, buildContextDecision, CONTEXT_REF_PATTERN,
   templateDirDecision, ulidTimeMs, normEtag, reapMode, runListingSweep, newResult, storageLeakReapPass,
   __setPagePaceForTest, __resetMemoryCursorsForTest, type TombstoneRow, type GenRow, type SweepSpec, type GroupPlan,
 } from './storageLeakReap';
 import { REGISTRY, K } from './config';
 import { FakeBucket } from './test/fakeBucket';
+import { mintBuildContextKey } from './buildContextKey';
 
 const HERE = import.meta.dir;
 const H = 3_600_000;
@@ -304,6 +305,35 @@ describe('build contexts', () => {
     expect(buildContextDecision(old, new Set([old.key]), c)).toEqual({ reap: false, why: 'referenced' });
     expect(buildContextDecision({ ...old, key: 'build-contexts/custom-name.tar.gz' }, new Set(), c)).toEqual({ reap: false, why: 'unparseable' });
     expect(buildContextDecision({ ...old, key: 'build-contexts/sub/x.tar.gz' }, new Set(), c).reap).toBe(false);
+  });
+
+  // Presign mints build-contexts/<ulid>-<16 hex>.tar.gz now (buildContextKey.ts).
+  const tagged = { ...old, key: mintBuildContextKey('org_a', ulidAt(NOW - 20 * DAY)) };
+  test('an org-tagged key is read like an untagged one: old and unreferenced goes, young or referenced stays', () => {
+    expect(tagged.key).toMatch(/^build-contexts\/[0-9A-HJKMNP-TV-Z]{26}-[0-9a-f]{16}\.tar\.gz$/);
+    expect(buildContextDecision(tagged, new Set(), c)).toEqual({ reap: true });
+    expect(buildContextDecision(tagged, new Set([tagged.key]), c)).toEqual({ reap: false, why: 'referenced' });
+    const young = mintBuildContextKey('org_a', ulidAt(NOW - 2 * DAY));
+    expect(buildContextDecision({ ...tagged, key: young }, new Set(), c)).toEqual({ reap: false, why: 'young' });
+    expect(buildContextDecision({ ...tagged, lastModifiedMs: NOW - DAY }, new Set(), c)).toEqual({ reap: false, why: 'young' });
+  });
+  test('only the exact tag shape parses: 16 lowercase hex after one dash', () => {
+    const id = ulidAt(NOW - 20 * DAY);
+    for (const key of [
+      `build-contexts/${id}-0123456789ABCDEF.tar.gz`, `build-contexts/${id}-0123456789abcde.tar.gz`,
+      `build-contexts/${id}-0123456789abcdef0.tar.gz`, `build-contexts/${id}--0123456789abcdef.tar.gz`,
+      `build-contexts/${id}-0123456789abcdef.tar`,
+    ]) expect(buildContextDecision({ ...old, key }, new Set(), c)).toEqual({ reap: false, why: 'unparseable' });
+  });
+  test('the reference scan pulls a tagged key whole out of a host command payload and an app source', () => {
+    const scan = (text: string) => [...text.matchAll(new RegExp(CONTEXT_REF_PATTERN, 'g'))].map((m) => m[1]);
+    const legacy = `build-contexts/${ulidAt(NOW - 20 * DAY)}.tar.gz`;
+    const build = JSON.stringify({ templateId: 'tpl_x', contextS3Key: tagged.key, dockerfile: 'Dockerfile' });
+    expect(scan(build)).toEqual([tagged.key]);
+    const patch = JSON.stringify({ files: [{ s3Key: tagged.key, guestPath: '/opt/a' }, { s3Key: legacy, guestPath: '/opt/b' }] });
+    expect(scan(patch)).toEqual([tagged.key, legacy]);
+    // The scan feeds refs; a key it found keeps its object.
+    expect(buildContextDecision(tagged, new Set(scan(build)), c)).toEqual({ reap: false, why: 'referenced' });
   });
 });
 

@@ -1,0 +1,62 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "mounted-keyed-by-id",
+  "pr": 3028,
+  "commit": "7762aa4d43b7ec30527b3a9f1859b9c77c366a54",
+  "claim": "The mounted keyed gate check creates by template id, so it can reach #3025's early reads, and [create-timing] says which of them went out.",
+  "metrics": [
+    {
+      "name": "local: [create-timing] marks on a mounted create by id, routing on",
+      "unit": "marks",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "sandboxes.create-mount-wave.int.test.ts on Postgres 16; before = the charges removed"
+    },
+    {
+      "name": "lane: mounted keyed check by template id at b16a04857, before #3025",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "lane",
+      "window": "2026-11-07T11:23Z",
+      "source": "giga.py run --target lane, run 20261107T112300-90c786"
+    }
+  ],
+  "tests": [
+    {
+      "id": "sandboxes.create-mount-wave.int.test.ts::[create-timing] says which of the two early reads went out",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.create-mount-wave.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "expect(received).toEqual(expected): no marks recorded"
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_mounted",
+      "kind": "giga",
+      "command": "giga.py run --target lane --check volume.deep.keyed_create_mounted --cost light,heavy --parallel 1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "a contract check: it passes by name too, so mount_wave and route_wave are what show the path"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7762aa4d43b7ec30527b3a9f1859b9c77c366a54",
+      "result": "pass",
+      "detail": "1 of 1 on the lane at b16a04857, flags and PT_REGION as on prod",
+      "source": "lane run 20261107T112300-90c786, /var/lib/giga/keyed-try2.jsonl on the bench CP"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a mounted create reaching the branch on real hosts",
+      "why": "It needs a candidate with #3025 and this PR on the lane. The next gate reads mount_wave= and route_wave= for the keyed_sandbox."
+    }
+  ],
+  "rollback": "Revert the PR: the check creates by name again and the fields leave the log line. No schema or config change."
+}

@@ -1,0 +1,1 @@
+ALTER TABLE "runner_spawn_failures" ADD COLUMN "job_id" bigint;

@@ -23,11 +23,6 @@ describe('classifyMountFailure', () => {
     expect(JSON.stringify({ code: e.code, ...e.extra })).not.toContain('sub_path_deriving');
   });
 
-  test('a folder too large is failed, with its size and the cap', () => {
-    const e = new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', { max_bytes: 10737418240, bytes: 21474836480 });
-    expect(classifyMountFailure(e)).toEqual({ state: 'failed', code: 'sub_path_too_large', error: 'the subdir is larger than a sub_path mount allows', detail: { bytes: 21474836480, max_bytes: 10737418240 } });
-  });
-
   test('deterministic refusals are failed; contention and outages are pending', () => {
     const at = (status: number, code: string) => classifyMountFailure(new VolConflict(status, code, code)).state;
     for (const code of ['sub_path_not_found', 'not_a_directory', 'volume_not_found', 'volume_in_other_region', 'ref_not_found', 'ref_expired', 'conflict']) {

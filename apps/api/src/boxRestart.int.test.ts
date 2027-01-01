@@ -248,3 +248,30 @@ dbTest('a PTXP box on a lost host comes back elsewhere by itself; a non-PTXP one
   await pg`UPDATE volume_mounts SET host_id = ${host} WHERE sandbox_id IN (${ptxp}, ${plain})`;
   await pg`DELETE FROM hosts WHERE id = ${dead}`;
 });
+
+dbTest("a box whose lost host's mounts were already marked lost says its unsaved writes are gone, never that everything on disk was kept", async () => {
+  const { recoverLostHostBoxes, dataStatement } = await import('./boxRestart');
+  const { markHostMountsLost } = await import('./vol/mounts');
+  const dead = await makeHost(pg, { state: 'lost' });
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '20 minutes' WHERE id = ${dead}`;
+  const id = await box({});
+  try {
+    await pg`UPDATE sandboxes SET host_id = ${dead} WHERE id = ${id}`;
+    await pg`UPDATE volume_mounts SET host_id = ${dead}, dirty_bytes = 1048576, unsaved_since = now() - interval '21 minutes' WHERE sandbox_id = ${id}`;
+    // The minute reaper gets there first: the host went lost at 5 min, the box comes back at 10.
+    expect(await markHostMountsLost(dead)).toBe(1);
+    expect(await recoverLostHostBoxes(10 * 60_000, sql`s.id = ${id}`, { kick: false })).toBe(1);
+    const r = restartOf((await pg`SELECT metadata FROM sandboxes WHERE id = ${id}`)[0]!.metadata)!;
+    expect(r.losses?.map((l) => l.mount_path)).toEqual(['/']);
+    // The start re-points the mount (its error cleared) before the restart finishes.
+    await pg`UPDATE volume_mounts SET state = 'mounted', error = NULL, generation = 2, host_id = ${host} WHERE sandbox_id = ${id}`;
+    const d = dataStatement(r, [{ error: null, lastCommitAt: new Date() }]);
+    expect(d.data).toBe('lost');
+    expect(d.note).toContain('could not be saved');
+  } finally {
+    await pg`UPDATE sandboxes SET host_id = ${host} WHERE id = ${id}`;
+    await pg`UPDATE volume_mounts SET host_id = ${host} WHERE sandbox_id = ${id}`;
+    await pg`DELETE FROM host_events WHERE host_id = ${dead}`;
+    await pg`DELETE FROM hosts WHERE id = ${dead}`;
+  }
+});

@@ -8,7 +8,7 @@ The current prod fleet, what to buy next and why, and every open item from the 2
 |---|---|---|---|---|---|
 | eu-west `general` | 5 | Scaleway Elastic Metal, **Amsterdam AMS-2 (`nl-ams-2`)**, IPs `51.158.248.121/.122/.124/.125/.126` | EM-I520E-NVMe, AMD EPYC 8434P 48c (Siena, family `amd-siena-eu-west`) | 240 vCPU, 384 GB, 2×3.84 TB NVMe | list EUR 569.99/month + 569.99 setup; one host records EUR 0.83/h (~606), the other four record nothing. Check the invoice. |
 | eu-west `general` | 1 (node-7, 2026-11-04) | Scaleway Elastic Metal, `nl-ams-2`, `51.158.248.138`, private `172.16.4.14`, server `1c1f287b-8eab-4d31-9a7c-cbabcfdb7cf6`, host `host_3V62TN4D1X5QXRK6DV9J344972` | EM-I620E-NVMe, AMD EPYC 8534P 64c (Siena, `amd-siena-eu-west`), Dell PowerEdge C6615 | 320 vCPU, 566 GB, 2×3.84 TB NVMe (6.9 TB `pt-data`) | EUR 679.99/month + 679.99 setup, monthly |
-| eu-west `fast` | 1 | Redfox Cloud (AS212853), `45.81.254.124`, hostname `rfc-i22` | AMD Ryzen 9 9950X 16c (Zen 5 desktop), custom 186 GB | 80 vCPU, 186 GB, 1.7 TB | not recorded; Redfox's public 9950X tops out at 128 GB (EUR 218.99). Custom build, probably on the VULCAN owner's account. |
+| eu-west `fast` | 1 | Redfox Cloud (AS212853), `45.81.254.124`, hostname `rfc-i22` | AMD Ryzen 9 9950X 16c (Zen 5 desktop), custom 186 GB | 80 vCPU, 186 GB, 1.7 TB | not recorded; Redfox's public 9950X tops out at 128 GB (EUR 218.99). Custom build, probably on the CI-runner org owner's account. |
 | us-east `general` | 1 | Hivelocity | 32 cores | 160 vCPU, 512 GB, 7.5 TB | not recorded |
 
 Totals: 352 physical cores, 1,760 sellable vCPU, ~3.2 TB RAM, ~51 TB NVMe. eu-west placeable supply after node-7 (capacity plan 2026-11-04 03:41 UTC): general 1,520 vCPU / 3,188 GB, fast 80 vCPU / 326 GB, total 1,600 vCPU / 3,514 GB; `hosts_to_buy` general = 0. The control plane (`pt-cp`, `51.158.243.127`) is in Amsterdam too.
@@ -21,7 +21,7 @@ Totals: 352 physical cores, 1,760 sellable vCPU, ~3.2 TB RAM, ~51 TB NVMe. eu-we
 - Schedulable 03:40 UTC. The full procedure and its pitfalls: `references/scaleway-host-onboarding.md`.
 - Stock on 2026-11-04: EM-I520E empty in all 9 zones; EM-I620E empty in `nl-ams-2` after the order. `fr-par-2` reported `low` but every order answered `400 No server available`. The stock feed lags reality.
 - **80 stray orders, 2026-11-04.** An agent retried the approved `fr-par-2` EM-I620E order (hash `f75846c5c904`) every 5 min. Each `400 No server available` still created a server named `pt-host-fr-par-2` in `delivering` in the prod project: 80 by 07:26 UTC, when Scaleway's quota (80/80) stopped it. The API cannot delete them. Nothing bills while `delivering` (November consumption at 13:15 UTC showed only node-7), but Scaleway may deliver and bill them when stock arrives (EUR 679.99/month + 679.99 setup each). Scaleway support ticket #1632730 (opened 2026-11-04 13:4x UTC, console, asks to cancel all 80; Marko: no Paris box). `cm.ts` now refuses to re-order while one waits (hard rule 6).
-- Org caps after node-7 (`limits.org_overrides`, share `limits.org_max_fleet_share_pct` = 55): Kortix 864 vCPU / 1,920 GB, Kortix Dev 224 / 512 GB, VULCAN 160 / 480 GB, one external org 32 / 96 GB. Sum 1,280 vCPU / 3,008 GB against supply 1,600 / 3,514: about one host of slack. Rollback of the 11-04 changes: share 40, VULCAN 384 / 1,048,576 MB, unset the other three.
+- Org caps after node-7 (`limits.org_overrides`, share `limits.org_max_fleet_share_pct` = 55): Kortix 864 vCPU / 1,920 GB, Kortix Dev 224 / 512 GB, the CI-runner org 160 / 480 GB, one external org 32 / 96 GB. Sum 1,280 vCPU / 3,008 GB against supply 1,600 / 3,514: about one host of slack. Rollback of the 11-04 changes: share 40, the CI-runner org 384 / 1,048,576 MB, unset the other three.
 - 14-day eu-west RAM demand (2026-11-04): p50 632, p95 1,381, p99 1,980, peak 2,824 GB; vCPU peak 1,010.
 - `cm.ts` scanned 5 Scaleway zones and missed `nl-ams-2` (fixed 2026-11-04: every zone that lists Elastic Metal offers: fr-par-1/2, nl-ams-1/2, pl-waw-2/3).
 - node-7 took real work only at 04:50 UTC, after the host and guest kernel were moved to 6.8.0-88 (see the runbook, step 7). Proof: a prod Kortix session migrated onto it ran a shell command through the agent.
@@ -65,7 +65,7 @@ Usage evidence per Scaleway server (prod/dev host tables via DB and admin API, c
 |---|---|---|---|---|
 | `node-1/2-replacement/4/5/6` (prod) | eu-west general hosts | 17-33 running sandboxes each, 8k-22k creates/7d | ~2,850/mo | in use |
 | `L2-Cache-01/02` (prod) | L2 cache nodes | heartbeats 2-4 s | ~300/mo | in use |
-| Redfox `rfc-i22` | `fast` pool, VULCAN CI | 18k creates/7d, 52-77% CPU | unknown | in use |
+| Redfox `rfc-i22` | `fast` pool, Kortix CI runners | 18k creates/7d, 52-77% CPU | unknown | in use |
 | `platinum-dev-h1`, `platinum-dev-h2`, `platinum-dev-h3` | Platinum Development hosts | 190-430 creates/hour on dev | ~320/mo | in use |
 | `pt-bench-epyc8` + `pt-bench-cp` | giga bench lane twin + CP | CP up; owner budget ~300/mo | ~270/mo + CP | keep (budgeted) |
 | **`agent1-host`, `agent1-host-2` + `agent1-cp`** | "Agent-1" Platinum environment | **last GitHub deployment 2026-08-13**; no repo references | ~460/mo hourly + CP | **likely abandoned: confirm owner, then delete** |
@@ -74,7 +74,7 @@ Usage evidence per Scaleway server (prod/dev host tables via DB and admin API, c
 | **`sharingan-arena` (EM-I420E, `nl-ams-1`)** | unknown (Caddy on 80/443) | no repo references | ~900/mo hourly | **ask owner** |
 | `allen-metal`, `em-trusting-jang` | Allen's projects, Platinum edge | no registration in prod/dev/staging | ~270/mo | ask Allen |
 | `ganymede` (EM-A116X) | unknown | SSH only, created 2026-05-07 | ~28/mo | ask |
-| Instances: `scw-clever-torvalds` (BASIC3, 2026-05-13, default name), `kev-serve-par1` (L4 GPU, stopped: volumes still bill), `self-host-tester-box`, `mc-relay-ams1`, `platinum-ci-controller`, `vulcan-app`, `kdrive-1`, `platinum-cp`, `platinum-staging-cp` | various | instance price API returned 0, not priced | — | `scw-clever-torvalds` and stopped `kev-serve-par1` are cleanup candidates; the rest are named services |
+| Instances: `scw-clever-torvalds` (BASIC3, 2026-05-13, default name), `kev-serve-par1` (L4 GPU, stopped: volumes still bill), `self-host-tester-box`, `mc-relay-ams1`, `platinum-ci-controller`, the CI-runner app instance, `kdrive-1`, `platinum-cp`, `platinum-staging-cp` | various | instance price API returned 0, not priced | — | `scw-clever-torvalds` and stopped `kev-serve-par1` are cleanup candidates; the rest are named services |
 
 - **Deleted 2026-11-03 13:35 UTC (Marko approved "Agent-1 env"):** Elastic Metal `agent1-host` (EM-B130E-NVMe-64G, fr-par-2), VM `agent1-cp` (STANDARD3-X4C-16G) with its SBS volume and flexible IP `51.159.141.137`. All via the Scaleway API; each lookup now answers 404.
 - **Not deleted: `agent1-host-2`** (EM-B130E-NVMe-64G, fr-par-2, ~EUR 230/month hourly). The API refused: "Server is protected" (deletion protection on, set by someone on purpose). It is now a lone host with no control plane. Remove the protection in the console and delete it only after its owner confirms.

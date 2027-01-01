@@ -205,8 +205,8 @@ writes them.
   `volChunkV >= 1` (`scheduler.ts volGate`, `vol/gateway.ts`).
 - Its commits are chunked on hosts at 2. A host at 1 commits whole blocks
   into it, which the volume reads as well.
-- `flags.vol_chunked_format`, or the org override `volChunked`, makes new
-  volumes format 2 (`volumes.vol_format`). Existing volumes keep format 1;
+- Every new volume is format 2 (`volumes.vol_format`, `NEW_VOLUME_FORMAT`
+  in `vol/service.ts`). Existing volumes keep format 1;
   forks keep their source's.
 - A format 2 mount gets `policy.format = 2`, which also turns write-behind
   and fast ack off: both store whole blocks.
@@ -278,5 +278,4 @@ To be run after deploy:
   `depot-stored.ts` for stored bytes from the API, and `depot-chunks.ts`.
 - `depot-bars.ts` for turn-end save time and `uploaded_bytes`.
 
-The run needs `flags.vol_chunked_format`, or the org's `volChunked`, and
-every host at `volChunkV` 2.
+The run needs every host at `volChunkV` 2.

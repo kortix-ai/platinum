@@ -92,6 +92,15 @@ jobs:
           cargo="$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' ptxp/Cargo.toml)"
           want="${cargo%.*}.$n"
           [ "$ver" = "$want" ] || { echo "::error::$TAG is not this commit's version: ${sha:0:12} is build $n, so ptxp-v$want (Cargo ${cargo%.*})"; exit 1; }
+          # Every signed-in computer installs the newest release within a day
+          # and pushes it into every box as root, so only a commit that is on
+          # prod (promote-prod.yml, reviewed and deployed) may be published. A
+          # tag pushed on a side branch, which a larger build number would make
+          # "newest", is refused here.
+          if [ "$PUBLISH" = true ]; then
+            git fetch --no-tags origin +refs/heads/prod:refs/remotes/origin/prod
+            git merge-base --is-ancestor "$sha" origin/prod || { echo "::error::${sha:0:12} is not on prod: a ptxp release is only ever cut from prod"; exit 1; }
+          fi
           {
             echo "version=$ver"
             echo "sha=$sha"

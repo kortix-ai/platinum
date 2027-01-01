@@ -17,7 +17,10 @@ export const CellStateBody = z.object({
     ok: z.boolean(),
     error: z.string().optional(),
     // The host's summary: flat scalars only (cellstate.go summarizeCelldState).
-    state: z.record(z.string().max(40), z.union([z.string().max(200), z.number(), z.boolean()])).optional(),
+    // Its keys are the host's, but a string VALUE is what the guest's celld said
+    // (deployment.version): cut to 200, never refused, or one cell blanked the
+    // report of every cell on its host, every tick (2026-11-18 review).
+    state: z.record(z.string().max(40), z.union([z.string().transform((v) => v.slice(0, 200)), z.number(), z.boolean()])).optional(),
   })).max(5000),
 });
 
@@ -43,7 +46,7 @@ export async function ingestCellStates(hostId: string, cells: z.infer<typeof Cel
 }
 
 /** Older than this, a running cell's report is stale: the host reads every 30 s. */
-export const CELL_STATE_STALE_S = 120;
+const CELL_STATE_STALE_S = 120;
 
 type Cell = {
   id: string; orgId: string; orgName: string | null; worker: string | null; state: string; hostId: string | null;
@@ -111,7 +114,7 @@ export async function workerDetail(orgId: string, worker: string) {
   return { worker: summarizeWorker(cells), cells, versions, events };
 }
 
-export function summarizeWorker(cells: Cell[]) {
+function summarizeWorker(cells: Cell[]) {
   const running = cells.filter((c) => c.state === 'running');
   const read = running.filter((c) => c.ok && c.celld);
   const n = (c: Cell, k: string) => Number(c.celld?.[k] ?? 0);

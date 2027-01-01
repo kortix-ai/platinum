@@ -168,7 +168,7 @@ test('saved progress resumes on its own clock for its whole MAX_RUN_AGE_MS, save
   warn.mockRestore();
   log.mockRestore();
   // Where it is, how fast, and when it would start over.
-  expect(logged.some((l) => l.startsWith('[vol-gc] sweep org_x: walk done, ') && l.includes(`(resumed, run clock ${new Date(T0).toISOString()})`))).toBe(true);
+  expect(logged.some((l) => l.startsWith('[vol-gc] sweep org_x: walk 1 done, ') && l.includes(`(resumed, run clock ${new Date(T0).toISOString()})`))).toBe(true);
   const passes = logged.filter((l) => / shards, \d+\/h, ETA ~/.test(l));
   expect(passes.length).toBeGreaterThan(0);
   expect(passes.at(-1)).toContain('256/256 shards');

@@ -129,16 +129,40 @@ never reaches S3. Only LTX segment upload does.
 Every request the gateway forwards must have its key rewritten and then checked:
 
 ```
-guest asks for   <anything>
-gateway forwards orgs/<org_id>/<anything>          after normalising . and ..
-gateway refuses  any key that escapes that prefix after normalisation
+guest asks for   workers/<worker>/<anything>       (CELLD_BUCKET = s3://<bucket>/workers/<worker>)
+gateway forwards orgs/<org_id>/workers/<worker>/<anything>   after normalising . and ..
+gateway refuses  any key outside workers/<worker>/ after normalisation —
+                 the org root, a sibling Worker's folder, and any escape
 ```
+
+**The fence is the FLEET, not the org** (since 2026-11-13). It used to be
+`orgs/<org_id>/`, with the Worker folder only a convention the guest was told
+through `CELLD_BUCKET` — so every cell held the credential to every other
+Worker in its org. celld's own security model names exactly what that is
+(`docs/security.md` at v0.6.2): "One fleet runs one application", and "the
+fleet bucket is the root of authority. It stores the deployments, the cell
+state, the ownership and node leases, and the shared peer-authentication
+secret. A holder of the bucket credentials controls the fleet. Give each
+credential access to one fleet bucket only." Concretely, a cell of Worker A
+could read Worker B's Durable Objects, overwrite B's `deploy/current.json`
+(code execution in B's fleet on its next boot), and read B's
+`fleet/peer-auth.json`.
+
+A LIST prefix may stop mid-segment, and that is how a prefix fence leaks:
+`workers/pi` matches `workers/pi-agent/` as well as `workers/pi/`. A prefix
+that is an ancestor of the folder is answered from the folder; one that
+diverges from it is refused. Embedded keys (an error's `<Resource>`, a
+`Location` header) are unscoped by replacing the whole fence, never the org
+root alone, so a sibling's key still carries `orgs/` and trips the backstop.
+
+A cell with no Worker gets no identity: the only prefix left would be the org
+root, which contains every Worker's folder.
 
 `ListObjectsV2` needs the same treatment in both directions: prefix in, prefix
 stripped out, so a cell cannot enumerate its neighbours and cannot see that a
 neighbour exists.
 
-The org id comes from the sandbox row, not from the guest. This is the same
+The org id and the Worker come from the sandbox row, not from the guest. This is the same
 split the peer allowlist uses (`src/peerGroups.ts`): the control plane decides
 identity, the host enforces it, the guest is never asked.
 
