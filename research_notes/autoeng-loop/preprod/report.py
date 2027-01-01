@@ -34,6 +34,36 @@ FEATURE_TITLE = re.compile(r"^(feat|perf)(\(|:|!)")
 REVERT_OF = re.compile(r'^Revert "(.*)"(?:\s*\(#\d+\))?\s*$')
 
 
+REVERT_TITLE = re.compile(r"^revert\b", re.I)
+EVIDENCE_OF = re.compile(r"^(\d+)-.+\.json$")
+
+
+def reverted_by_evidence(git, base, head, files_at_head):
+    """PR numbers a revert in base..head takes back, told by what it changed rather than by its subject. A squash-merged
+    revert PR is titled as its author chose (#5573 `revert: the home page's moving 3D block scenes`), not git's
+    `Revert "<subject>"`. It counts when its subject starts with "revert", it deleted evidence/<N>-*.json, head still lacks
+    that file, and it changed a file of #N's own commit beside the evidence: the code left with the evidence.
+    2026-12-30: every gate after #5573 failed "#5341 no evidence", for a feature that no longer ships."""
+    log = git("log", "--format=%H %s", f"{base}..{head}")
+    if log.returncode != 0:
+        return set()
+    own = {int(m.group(1)): sha for line in log.stdout.splitlines() for sha, _, s in [line.partition(" ")] for m in [PR_REF.search(s)] if m}
+    def changed(sha, *flt):
+        return set(git("show", *flt, "--name-only", "--format=", sha).stdout.split())
+    out = set()
+    for line in log.stdout.splitlines():
+        sha, _, subject = line.partition(" ")
+        if not REVERT_TITLE.match(subject):
+            continue
+        took = changed(sha) - {f for f in changed(sha) if f.startswith("evidence/")}
+        for f in changed(sha, "--diff-filter=D"):
+            m = f.startswith("evidence/") and EVIDENCE_OF.match(os.path.basename(f))
+            pr = m and int(m.group(1))
+            if pr and pr in own and f not in files_at_head and took & changed(own[pr]):
+                out.add(pr)
+    return out
+
+
 def reverted_prs(subjects):
     """PR numbers whose own commit a later `Revert "... (#N)"` subject in this list takes back."""
     out = set()
@@ -111,9 +141,9 @@ def release_features(repo, base, head):
     if log.returncode != 0:
         return None
     titled = {int(m.group(1)): line for line in log.stdout.splitlines() for m in [PR_REF.search(line)] if m}
-    reverted = reverted_prs(log.stdout.splitlines())
-    prs = [pr for pr in titled if pr not in reverted]
     files = git("ls-tree", "--name-only", head, "evidence/").stdout.split()
+    reverted = reverted_prs(log.stdout.splitlines()) | reverted_by_evidence(git, base, head, set(files))
+    prs = [pr for pr in titled if pr not in reverted]
     out = {}
     for pr in prs:
         if FEATURE_TITLE.match(titled[pr]):
