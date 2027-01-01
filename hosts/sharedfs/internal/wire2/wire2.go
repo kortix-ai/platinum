@@ -250,10 +250,10 @@ type Req struct {
 	Dl int64 `json:"dln,omitempty"`
 	// Since (shared mutations, only on a request sent again): the newest
 	// position of the volume's log this client knew as it first sent it, so a
-	// record of it has a later one. metad deletes old records and knows the
-	// newest it has deleted (metad TrimOps): if that is later than Since, and
-	// there is no record, the request may have been applied, and metad does
-	// nothing and answers EFORGOT. Positions are the store's own order: no
+	// record of it has a later one. metad deletes old records and knows up to
+	// where (metad TrimOps): if that is later than Since, and there is no
+	// record, the request may have been applied, and metad does nothing and
+	// answers EFORGOT. Positions are the store's own order: no
 	// clock of the client or of a metad counts. Older metads ignore it.
 	Since string `json:"sn,omitempty"`
 	// First (client-local, never on the wire): Since, for when it is sent again.
