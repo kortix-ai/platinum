@@ -16,7 +16,7 @@ const cfg: Config = {
   buildWindowMin: 30, buildFailThreshold: 1,
   billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
   billingUnsettledWarnSec: 900,
-  dbConnLeakAt: 34, billingUnsettledCritSec: 3600,
+  dbConnLeakAt: 34, dbVcpus: {}, billingUnsettledCritSec: 3600,
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,

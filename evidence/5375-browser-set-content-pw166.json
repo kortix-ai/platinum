@@ -1,0 +1,121 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-set-content-pw166",
+ "pr": 5375,
+ "commit": "3d39a9a959d7",
+ "claim": "With console_events off, Playwright 1.66.1 setContent on a Dev browser finishes in 37-49 ms instead of timing out (0 of 3 calls before, 3 of 3 after); 1.65.1 is unchanged.",
+ "metrics": [
+  {
+   "name": "Playwright 1.66.1 setContent (waitUntil load) calls that finished within their 10 s timeout, default Dev browser",
+   "unit": "calls",
+   "before": 0,
+   "after": 3,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/dev.js trial PW (playwright-core 1.65.1, or Python playwright 1.66.1's driver package) 3 10000 against a Dev browser made with only a name; after: this commit's cdp-proxy.cjs (sha256 ca8529649986075d) swapped into the guest by /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/swap.sh; before: the stock guest proxy of brw_01MAYC4N6W5WFBB9XWGCP84048, after: brw_01MAYD6VJNWTSBW1K7978WP4P5"
+  },
+  {
+   "name": "Playwright 1.66.1 setContent (waitUntil load) time with this commit's proxy, p50, default Dev browser",
+   "unit": "ms",
+   "after": 44,
+   "n_after": 3,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/dev.js trial PW (playwright-core 1.65.1, or Python playwright 1.66.1's driver package) 3 10000 against a Dev browser made with only a name; after: this commit's cdp-proxy.cjs (sha256 ca8529649986075d) swapped into the guest by /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/swap.sh; brw_01MAYD6VJNWTSBW1K7978WP4P5: 44, 37, 49 ms"
+  },
+  {
+   "name": "Playwright 1.65.1 setContent (waitUntil load) time, p50, default Dev browser",
+   "unit": "ms",
+   "before": 56,
+   "after": 52,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/dev.js trial PW (playwright-core 1.65.1, or Python playwright 1.66.1's driver package) 3 10000 against a Dev browser made with only a name; after: this commit's cdp-proxy.cjs (sha256 ca8529649986075d) swapped into the guest by /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/swap.sh; before: stock proxy 56, 56, 43 ms (brw_01MAYC4N6W5WFBB9XWGCP84048), after: 69, 52, 49 ms (brw_01MAYD6VJNWTSBW1K7978WP4P5)"
+  },
+  {
+   "name": "Python playwright 1.66.1 set_content time with this commit's proxy, p50, default Dev browser",
+   "unit": "ms",
+   "after": 40,
+   "n_after": 3,
+   "where": "dev",
+   "source": "/tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/../repro/venv/bin/python -I /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/pytrial.py /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/devstate.json, brw_01MAYD6VJNWTSBW1K7978WP4P5: 70, 40, 40 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts: Playwright 1.66's setContent, its tag a string literal in the code, is told as 1.65's, its tag an argument (#5370)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts (Bun 1.4.2): 23 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against gh/main's cdp-proxy.cjs (699567c22): 22 pass, 1 fail, this test, with no Runtime.consoleAPICalled before the answer to the 1.66 call; with the literal regex lacking its lookbehind it fails too (an extra message for html ending in a quote and a tag-shaped string)"
+  },
+  {
+   "id": "verify/giga/checks_browsers_set_content.py::browsers.set_content",
+   "kind": "giga",
+   "command": "python3 -I /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/giga_on_dev.py: the check's _READS_PARSED, _drive() and verdict() on Dev browser brw_01MAYDC6RQ9JA4KVD8NGE593T6, this commit's proxy swapped in: marker 1, 1.66.1 load 49 ms, CHECK PASS",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same browser's stock guest proxy: marker 0 (the template gate reads it as stale), 1.66.1 setContent waitUntil=load failed after 15005 ms (Timeout 15000ms exceeded), CHECK FAIL; giga.py run --target dev --check browsers.set_content (run 20261228T131706-483c96, before the template gate was added): FAIL, 1.66.1 15010 ms, 1.65.1 49 ms"
+  },
+  {
+   "id": "real Chromium 1255, the real proxy (console_events off) and real Playwright under Node: setContent load, domcontentloaded, html holding a tag-shaped string, an iframe host page, frame.setContent",
+   "kind": "e2e",
+   "command": "node /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/local_e2e.js apps/api/src/browsers/guest/cdp-proxy.cjs PW165 PW166: every case ok for both, 3-14 ms",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "gh/main's cdp-proxy.cjs: 1.65.1 every case ok, 1.66.1 every case FAIL (page.setContent: Timeout 6000ms exceeded)"
+  },
+  {
+   "id": "verify/giga/test_browsers_set_content.py (registration, marker is the proxy's, template wait, verdict, CDP URL kept out of argv)",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_set_content test_check_bodies_called test_benchmark_inventory test_catalog_inventory test_browsers_create_needs_on test_browsers_on_serial: OK",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/image.test.ts (guest bundle, entrypoint and spec line caps) and infra/ci guards",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts (Bun 1.4.2): 62 pass; bun test infra/ci (Bun 1.3.14): 144 pass",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "3d39a9a959d7",
+   "detail": "Dev API 32d3c6be0e03, one default browser, its guest proxy swapped in place (the supervisor restarts it): stock proxy 1.66.1 setContent FAIL at 10 s; this commit's cdp-proxy.cjs (sha256 ca8529649986075d): Node playwright-core 1.65.1 3 of 3 in 49-69 ms, 1.66.1 3 of 3 in 37-49 ms, Python playwright 1.66.1 3 of 3 in 40-70 ms. Browser deleted (200).",
+   "source": "/tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/dev.js, /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/swap.sh and /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/pytrial.py against brw_01MAYD6VJNWTSBW1K7978WP4P5",
+   "result": "pass"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "8493a23a2ef8",
+   "detail": "The same on brw_01MAYC4N6W5WFBB9XWGCP84048, three proxies in turn: stock guest proxy and gh/main 699567c22's source both 1.66.1 0 of 3 (10 s timeouts), 1.65.1 3 of 3; this fix's first commit (proxy sha256 7e83aae98d599d81) 1.66.1 3 of 3 in 37-60 ms, 1.65.1 3 of 3 in 40-60 ms. Browser deleted (200).",
+   "source": "/tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/dev.js and /tmp/claude-1000/-work-dev-platinum-dev/1b8c0f3e-e5f6-4e61-ab73-0469cca7bc1c/scratchpad/cap5370/swap.sh against brw_01MAYC4N6W5WFBB9XWGCP84048",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on the PR head",
+   "why": "development agents do not dispatch release workflows; the gate runs browsers.set_content on the release that carries this PR"
+  },
+  {
+   "what": "the Bun-hosted Playwright case in apps/api/src/browsers/guest/cdp-proxy.e2e.test.ts with 1.66.1",
+   "why": "under Bun 1.3.14 its connectOverCDP times out while connecting for 1.65.1 and 1.66.1 alike, on gh/main too; the same flow ran under Node (local_e2e.js) instead"
+  },
+  {
+   "what": "browsers.set_content run whole on Dev with this commit",
+   "why": "the proxy reaches Dev browsers only with the template built after deploy; until then the check waits for that template, so its reads ran on a swapped-in proxy above"
+  }
+ ],
+ "rollback": "Revert this PR: the proxy matches the tag in the raw text again (Playwright 1.66 setContent then hangs unless the browser is created with console_events: true), and the giga check goes with it.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/issues/5370",
+  "apps/api/src/browsers/guest/cdp-proxy.cjs",
+  "verify/giga/checks_browsers_set_content.py"
+ ]
+}

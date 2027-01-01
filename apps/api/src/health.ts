@@ -15,10 +15,17 @@ export function buildInfo(sourceVersion: string): BuildInfo {
   return { version: sourceVersion, commit: m ? m[1] : null };
 }
 
-export function healthHandler(probe: () => Promise<{ ok: boolean; err: string }>, build: BuildInfo) {
+// `extra` adds fields that describe this process without deciding its status
+// code: `global_db` (db/global.ts globalDbHealth), so a process that cannot use
+// the global database while its own database answers can be told from outside
+// (alert-cron, globalDbAlert.ts).
+export function healthHandler(probe: () => Promise<{ ok: boolean; err: string }>, build: BuildInfo,
+  extra: () => Record<string, unknown> = () => ({})) {
   return async (c: Context) => {
     const r = await probe();
-    if (!r.ok) return c.json({ status: 'error', error: r.err, ...build }, 500);
-    return c.json({ status: 'ok', ts: new Date().toISOString(), ...build });
+    let more: Record<string, unknown> = {};
+    try { more = extra(); } catch { /* a description must never fail the liveness answer */ }
+    if (!r.ok) return c.json({ status: 'error', error: r.err, ...build, ...more }, 500);
+    return c.json({ status: 'ok', ts: new Date().toISOString(), ...build, ...more });
   };
 }

@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-failure-evidence",
+  "pr": 5657,
+  "commit": "6792207e97683ef1e47e3e8e1eeb1663ddec21e8",
+  "claim": "With the flag on, handled volume HTTP 500s emit 3 bounded diagnostic fields; default-off responses and retries remain unchanged.",
+  "metrics": [
+    {
+      "name": "diagnostic_context_fields",
+      "unit": "fields",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "Bun 1.4.2 test src/api/volumes.failureEvidence.test.ts; hook removed: event absent; restored: event.extra has alertKey, source, suppressed."
+    },
+    {
+      "name": "candidate_boundary_tests",
+      "unit": "tests",
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "core.run_check vol.failure_evidence_candidate, run pdev-krtx6409-1798801764: 1 pass, 23 assertions, wall_ms 21298."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumes.failureEvidence.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && Bun-1.4.2 test src/api/volumes.failureEvidence.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With reporting hook removed: 0 pass, 1 fail; expected handled volume server failure, received undefined. Restored: 1 pass, 0 fail, 23 assertions."
+    },
+    {
+      "id": "verify/giga/checks_volume_failure.py::vol.failure_evidence_candidate",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=output/pr/targets.json GIGA_REPO=$PWD PATH=Bun-1.4.2:$PATH python3 output/pr/run-live.py",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "6792207e97683ef1e47e3e8e1eeb1663ddec21e8",
+      "result": "pass",
+      "detail": "Candidate bundle in one owned 1 CPU/512 MiB Dev guest; 1 test, 23 assertions. Loopback Hono error adapter and Sentry sink only; no shared control-plane flag changes. Guest deleted, subsequent GET returned 404.",
+      "source": "run pdev-krtx6409-1798801764; vol.failure_evidence_candidate; wall_ms 21298"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Pre-prod gate and shared control-plane rollout",
+      "why": "No deployment workflow dispatched. Candidate executed in an isolated Dev guest; global flag remains off."
+    },
+    {
+      "what": "January 1 root exception and Production recovery",
+      "why": "Root exception access unavailable; this is bounded missing-evidence instrumentation, not a storage repair or retry change."
+    },
+    {
+      "what": "Whole API package suite",
+      "why": "Per-file suite still running; browser E2E failures recorded. Extensions test also fails with implementation reverted. Other browser failure relationships remain unverified."
+    }
+  ],
+  "rollback": "Disable flags.volume_failure_evidence or revert this PR through main. No schema changes.",
+  "links": [
+    "https://linear.app/kortix/issue/KRTX-6409",
+    "apps/api/src/api/volumes.failureEvidence.test.ts"
+  ]
+}

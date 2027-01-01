@@ -15,6 +15,10 @@ Type=oneshot
 # Same env files, in the same order, as platinum-control-plane@.service.
 EnvironmentFile=-/etc/platinum.env
 EnvironmentFile=-/etc/platinum/node.env
+# A script's own pools (db/client.ts): node.env sizes the API (PT_DB_POOL_MAX,
+# PT_DB_POOL_MIN), and this unit loads it. The floor is the API server's only;
+# this caps the request and control pools. node.env never sets it, so it holds.
+Environment=PT_DB_SCRIPT_POOL_MAX=4
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun scripts/vol-sweep.ts
 Nice=10

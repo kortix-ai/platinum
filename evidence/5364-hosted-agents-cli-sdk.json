@@ -1,0 +1,88 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "hosted-agents-cli-sdk",
+  "pr": 5364,
+  "commit": "3362f7ffa7b06f0391bfe48c41ec26035a78f402",
+  "claim": "A hosted agent on the platform's own models starts and replies in 4.2 s p50 from the CLI, where before its session never started; pt managed and the SDK drive it.",
+  "metrics": [
+    {
+      "name": "pt managed chat on a new session to the whole reply, model on the platform's own host, p50",
+      "unit": "ms",
+      "after": 4151,
+      "n": 5,
+      "where": "dev",
+      "source": "six runs of `pt managed chat AGENT -m 'Say hi.'` one after another, the first left out: 4073, 4151, 4033, 5376, 4587 ms; the branch's agent routes run locally, sandboxes and model on Platinum Dev"
+    },
+    {
+      "name": "sessions that start with a secret bound to the worker's own host",
+      "unit": "of 1",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "python3 verify/giga/giga.py run --target rig --match agents.secret_on; before is the same run with the control plane reading only authorization (run 20261228T120733-2808a7, failed after 93.3 s)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_agents.py::agents.secret_on_own_host",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --match agents.secret_on",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "POST /v1/sessions/:id/events answered 409: the session failed to start, after 93.3 s"
+    },
+    {
+      "id": "apps/api/src/agents/agents.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... bun test src/agents/agents.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with x-agent-token not read, the SDK test on a real worker failed: the session did not start"
+    },
+    {
+      "id": "packages/sdk-ts/test/hosted-agents.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/hosted-agents.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on this branch before its fix commit, a reviewer's scripted session saw a custom tool run once although its approval was denied, and a joined run call it a second time"
+    },
+    {
+      "id": "packages/cli/test/managed.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/managed.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "unchanged main has no pt managed command"
+    },
+    {
+      "id": "packages/pi-worker/test/worker.test.ts",
+      "kind": "unit",
+      "command": "cd packages/pi-worker && bun test",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "unchanged main has no permission_policy for an MCP server, so mcpPolicy does not exist"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "3362f7ffa7b06f0391bfe48c41ec26035a78f402",
+      "result": "pass",
+      "detail": "the branch's agent routes run locally, sandboxes and model on Platinum Dev: agents.session_roundtrip, agents.session_fork and agents.secret_on_own_host pass, run 20261228T122612-4e408d; pt managed create, connect, chat, fork and stop driven by hand and recorded.",
+      "source": "python3 verify/giga/giga.py run --target rig --match agents.s"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "it runs on the release, not on this branch"
+    },
+    {
+      "what": "sessions served by Development's own control plane",
+      "why": "it runs this code only after the merge"
+    }
+  ],
+  "rollback": "Set the organization's agents grant to false, or revert the squash commit. There is no migration."
+}
