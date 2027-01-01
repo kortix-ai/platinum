@@ -7903,7 +7903,7 @@
           },
           "missing": {
             "type": "object",
-            "description": "The variables of the app itself that its previews are not given, by name.",
+            "description": "The variables that the app has, its own and those its project shares, and that its previews are not given, by name.",
             "properties": {
               "runtime_env": {
                 "type": "array",
@@ -21698,6 +21698,44 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/apps/projects/{id}/deploy": {
+      "post": {
+        "operationId": "postV1AppsProjectsIdDeploy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "description": "`next` of the answer before. One call asks a limited number of apps, and has `next` and `not_asked` while there are more."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
           }
         }
       }
