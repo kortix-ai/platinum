@@ -1,11 +1,13 @@
-"""A program on a shared volume writes in place and appends to one file by turns, while a second
-sandbox appends to the same file: nothing of either may be lost, torn or doubled."""
+"""A program on a shared volume writes in place and appends to one file by turns, while a sandbox on
+another host appends to the same file: nothing of either may be lost, torn or doubled.
+
+SKIPS where fewer than two hosts serve shared volumes."""
 from __future__ import annotations
 
 import json
 
 from checks_deep_volumes import _VOL, Vols
-from checks_sharedfs import MNT, _attach, _pmap, _volume
+from checks_sharedfs import MNT, _attach, _need_hosts, _place, _pmap, _volume
 from core import Fail, check
 
 SLOTS, SLOT, REC, SECS = 16, 1024, 64, 10
@@ -48,17 +50,20 @@ for w in seen:
 print(json.dumps(bad[:6]))"""
 
 
-@check("volume.shared.write_and_append_by_turns", "volume", kind="correctness", cost="heavy")
+@check("volume.shared.write_and_append_by_turns", "volume", kind="correctness", cost="heavy", needs=("fleet",))
 def write_and_append_by_turns(ctx):
     """Sandbox a writes a 1 KiB slot in place and appends a 64-byte record, by turns, for 10 s, with an fsync every
-    100 rounds; sandbox b appends its own records to the same file all the while. After both closed it, each sandbox
-    must read every record of both once, whole and in its writer's order, and in each slot what a wrote there last.
+    100 rounds; sandbox b, on another host, appends its own records to the same file all the while. After both
+    closed it, each sandbox must read every record of both once, whole and in its writer's order, and in each slot
+    what a wrote there last.
     Metric: shared_write_append_rounds_s (a's rounds per second)."""
     with _VOL:
         vols = Vols(ctx)
         try:
+            hosts = _need_hosts(ctx, 2)[:2]
             v = _volume(ctx, vols, "turns")
-            sb = [ctx.create()[0] for _ in range(2)]
+            got = _place(ctx, hosts, 1)
+            sb = [got[h][0] for h in hosts]
             _pmap(lambda s: _attach(ctx, s, v), sb)
             f = f"{MNT}/turns/f"
             ctx.exec(sb[0], f"mkdir {MNT}/turns && head -c {SLOTS * SLOT} /dev/zero > {f} && sync {f}")
