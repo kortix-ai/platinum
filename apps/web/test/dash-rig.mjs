@@ -13,8 +13,8 @@ export const meOf = (features = {}) => ({
   orgs: [{ id: 'org_1', name: 'Acme', role: 'owner' }], features,
 });
 
-/** `routes`: path (no query) -> JSON, or a function of the URL. Anything else answers 404. */
-export async function mountDashboard(hash, routes) {
+/** `routes`: path (no query) -> JSON, or a function of the URL. Anything else answers 404. `load`: another page to mount. */
+export async function mountDashboard(hash, routes, load = () => import('../app/dashboard/page.tsx')) {
   const window = new Window({ url: `https://platinum.dev/dashboard#${hash}`, width: 1440, height: 900 });
   const had = new Map(GLOBALS.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   const set = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
@@ -30,7 +30,7 @@ export async function mountDashboard(hash, routes) {
   };
   set('fetch', fetch); window.fetch = fetch;
   const { createRoot } = await import('react-dom/client');
-  const { default: Page } = await import('../app/dashboard/page.tsx');
+  const { default: Page } = await load();
   const node = window.document.createElement('div');
   window.document.body.append(node);
   const root = createRoot(node);
