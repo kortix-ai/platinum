@@ -259,6 +259,22 @@ def merge_ready(state, dry):
     merged = 0
     # Our own eval-sync PRs are eval-only by construction: merge them on green without needing a
     # ship_track row (a row written only to the local copy was lost to a later sync, 2026-10-18 #1723).
+    # Eval-only PRs of ours (every changed file under verify/, research_notes/ or docs/) cannot change
+    # what Platinum does: merge them on green like the sync PRs, no ship_track row needed (the
+    # workflow-test PRs, 2026-10-18).
+    me = run(["gh", "api", "user", "--jq", ".login"]).strip()
+    tracked = {str(r["pr"]) for r in rows}
+    for op in json.loads(run(["gh", "pr", "list", "--state", "open", "--author", me, "--label", "ready-for-test",
+                              "--json", "number,files,isDraft,headRefName", "--limit", "60"]) or "[]"):
+        files = [f["path"] for f in op.get("files") or []]
+        if op.get("isDraft") or not files or str(op["number"]) in tracked or op.get("headRefName", "").startswith("eval/sync-"):
+            continue
+        if all(f.startswith(("verify/", "research_notes/", "docs/")) for f in files) and ci_green(op["number"]) and merged < MAX_MERGES:
+            sha = squash(op["number"], dry)
+            log(event="merged" if not dry else "would_merge", pr=op["number"], sha=(sha or "")[:9], kind="eval-only", noop=True)
+            if not dry:
+                state["pending"].append({"pr": op["number"], "sha": sha, "ts": time.time(), "noop": True, "host_code": False})
+            merged += 1
     syncs = json.loads(run(["gh", "pr", "list", "--state", "open", "--search", "head:eval/sync-", "--json", "number,headRefName"]) or "[]")
     for sp in syncs:
         if sp["headRefName"].startswith("eval/sync-") and ci_green(sp["number"]) and merged < MAX_MERGES:

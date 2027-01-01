@@ -506,7 +506,9 @@
  "1700": {
   "metric": "create",
   "note": "cpu_used_pct summed all /proc/stat columns: guest time counted twice (prod node-2 36.9% published vs 26.9% busy; 85% refuse line fires at ~77% real) and niced background work (backup tar|zstd, restores, builds) counted busy; lane resume storm: hosts >=85% for 275/290 s of 15 min (35/55 s without niced), victims got 503 host saturated / no capacity cpu_saturated",
-  "measure": "prod: start/create 503 cpu_saturated per day (CP journal + audit no_capacity excluded_hosts) and published cpu_used_pct vs /proc/stat busy, canary vs control; twin rating gh-fix-cpu-used-excludes-nice-84b2291"
+  "measure": "prod: start/create 503 cpu_saturated per day (CP journal + audit no_capacity excluded_hosts) and published cpu_used_pct vs /proc/stat busy, canary vs control; twin rating gh-fix-cpu-used-excludes-nice-84b2291",
+  "gate": "release",
+  "evidence": "twin NEUTRAL -4.0% (e-value 0.10, not significant; the twin is never CPU-saturated so it cannot show the fix), 0 gates, giga_failed []; lane resume storm: hosts read >=85% for 275/290 s while VMs used ~3%; prod node-2 36.9% published vs 26.9% busy. Effect: the 85% refuse line moves from ~77% to 85% real CPU on guest-heavy hosts (canary measures packing + refusals)"
  },
  "1695": {
   "gate": "release",
