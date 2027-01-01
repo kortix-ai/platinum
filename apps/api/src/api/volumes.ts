@@ -2741,6 +2741,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
   .delete('/:id/volumes/:mount', wrap(async (c) => {
     const sbx = await loadSandbox(c);
     const [m] = await Promise.all([findSandboxMount(sbx.id, mountParam(c)), notAnAppVm(sbx)]);
+    const { inMove, leaveMove } = await import('../vol/driveToShared');
+    // A change of its volume's type takes a mount off and puts it back within
+    // seconds. Detached in between, it came back all the same.
+    if ((!m || m.state === 'unmounting') && await inMove(sbx.id, mountParam(c))) {
+      throw new VolConflict(503, 'volume_converting', 'the volume is changing storage type and this mount is off for a moment; retry the detach', { retryable: true, retry_after: 5 });
+    }
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
     if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
@@ -2779,12 +2785,14 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const last = m.state === 'unmounting' ? await lastDetach(m.commandId) : null;
     const halfDone = last !== null && detachHalfDone(last);
     if (!halfDone && (sbx.state !== 'running' || !sbx.hostId || !attached)) {
-      const ended = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() })
-        .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
-      if (!ended.length) {
-        const [now] = await db.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
+      await db.transaction(async (tx: any) => {
+        await leaveMove(tx, m);
+        const ended = await tx.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() })
+          .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
+        if (ended.length) return;
+        const [now] = await tx.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
         if (now && !now.ended) throw changed();
-      }
+      });
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
@@ -2797,6 +2805,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const hostId = halfDone ? m.hostId! : sbx.hostId!;
     const { cmdId, since } = running ?? await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
+      await leaveMove(tx, m);
       // A shared-volume attachment commits nothing of its own: the host only
       // takes the share out of the guest.
       const id = m.shareEffective === 'node'
