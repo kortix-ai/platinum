@@ -16,8 +16,10 @@ import "math"
 // nothing, and the whole count stays:
 //   - a commit tried more than once: an earlier try may have stored chunks
 //     this one only found;
-//   - an epoch this process did not write alone from its start, or one open
-//     when its mount left format 1 (epoch.unsure);
+//   - an epoch this process did not write alone from its start
+//     (epoch.unsure);
+//   - an epoch write-behind stored whole blocks of, such as one open when its
+//     mount left format 1;
 //   - a job that failed once, fell back to whole blocks, or was resumed after
 //     a restart (the receipt is not on disk);
 //   - a seed (stagebehind.go) of this epoch or a later one: its chunks were

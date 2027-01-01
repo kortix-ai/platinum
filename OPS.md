@@ -490,7 +490,7 @@ This is incident headroom, not a diagnosis of measured storage. It never runs re
 - On for one org: `PATCH /internal/admin/org-overrides/{orgId}` with `{"set":{"volSettleUploads":true}}`; off: `{"unset":["volSettleUploads"]}`. It is read when a commit lands: commits made before it keep the whole count until the sweep, and those already recorded with it still settle after it is turned off.
 - The whole count stays wherever the upload is not certain: an older host-agent, a commit that was retried or recovered, blocks another host copied, a write resumed after a host-agent restart, saves of much new data at once (64 MiB or more, which the host may store ahead), volumes with durability `fsync`, and format 1 volumes.
 - Grant it only once every control plane of the region runs this version: an older one can hand a silent host's blocks to another host without keeping the whole count.
-- A settled save counts only the chunks it added. Data it shares with another volume of the org is counted where it was first stored, as the sweep does; if that volume is deleted, the next sweep moves the bytes over.
+- A settled save counts only the chunks it added. Data another volume of the org already stored is not counted again, as for a save stored before its ack. If that volume is deleted, or the data was first stored by a save that never landed, the budgets read low by those bytes until the next sweep.
 
 **Pause the warm pool (e.g. during maintenance):** edit `POOL_CONFIGS` in `apps/api/src/warmPool.ts` (set `size: 0`) + restart CP.
 

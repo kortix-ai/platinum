@@ -203,8 +203,16 @@ func TestBehindOtherUploadsReportNoStoredBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{name: "a flush copied to the store later", setup: func(t *testing.T, r *behindRig) {
+			if err := r.m.storeFlushRecord(ctx, &flushRecord{}); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{name: "a move from format 1", after: true, setup: func(t *testing.T, r *behindRig) {
 			r.m.st.Policy.Format = 1
+			ls := r.m.acquire()
+			(&writeBehind{}).upload(r.m, ls, ls.active, 0) // ahead of the commit
+			r.m.release(ls)
 			if f, err := r.m.SetFormat(ctx, FormatChunked); err != nil || f != FormatChunked {
 				t.Fatal(f, err)
 			}

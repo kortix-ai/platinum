@@ -284,6 +284,9 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 			// still takes the sha (and pins the block at its ack).
 		}
 	} else if !sha.IsZero() {
+		s.mu.Lock()
+		s.wholeThrough = max(s.wholeThrough, a.id) // stored whole, whatever its commit stores
+		s.mu.Unlock()
 		var up bool
 		if fs, ok := m.d.cfg.Store.(freshPutter); ok {
 			_, up, err = fs.PutFresh(ctx, m.org(), buf)

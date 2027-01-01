@@ -94,8 +94,7 @@ type epoch struct {
 	tried atomic.Bool
 	// unsure: something of this epoch may have been stored outside its
 	// commit's own write (settle.go): opened from an earlier process's state,
-	// replayed from another host's, folded from an older epoch, or open when
-	// its mount moved to format 2.
+	// replayed from another host's, or folded from an older epoch.
 	unsure atomic.Bool
 	// landed: the epoch's commit landed (or it held nothing), so the base
 	// holds it. A fold into the next epoch does not set it.
