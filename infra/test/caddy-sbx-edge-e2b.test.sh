@@ -42,4 +42,16 @@ main; OUT2=$(PT_E2B_DOMAIN= run); RC2=$?
 main; printf '*.e2b.sbx-dev.example {\n\trespond ok\n}\n' >> "$T/Caddyfile"; OUT=$(PT_E2B_DOMAIN=e2b.sbx-dev.example run); RC=$?
 [ $RC -eq 0 ] && ! keys | grep -qF '*.e2b.sbx-dev.example' && pass "a main file that already serves it keeps serving it (no duplicate key)" || fail "dup: $(keys) $OUT"
 
+# Apps' addresses: <slug>.apps.<sbx domain> unless PT_APPS_DOMAIN says otherwise (apps/api/src/appDomain.ts).
+main; OUT=$(run); RC=$?
+[ $RC -eq 0 ] && keys | grep -qF '*.apps.sbx-dev.example' && pass "apps' addresses are in the block with nothing set" || fail "apps default: exit $RC $(keys) $OUT"
+
+main; OUT=$(PT_APPS_DOMAIN=apps.other.example run); RC=$?
+[ $RC -eq 0 ] && ! keys | grep -qF '*.apps.' && echo "$OUT" | grep -q 'PT_APPS_DOMAIN=apps.other.example is not under' \
+  && pass "an apps domain of its own is left alone, and says why" || fail "apps elsewhere: exit $RC $(keys) $OUT"
+
+main; mkdir -p "$T/conf.d"; printf '*.apps.sbx-dev.example {\n\trespond ok\n}\n' > "$T/conf.d/apps.caddy"; OUT=$(run); RC=$?
+[ $RC -eq 0 ] && ! keys | grep -qF '*.apps.' && keys | grep -qF '*.us-east.sbx-dev.example' && grep -q 'respond ok' "$T/conf.d/apps.caddy" \
+  && pass "a file beside ours that serves it keeps serving it (no duplicate key)" || fail "beside: exit $RC $(keys) $OUT"
+
 echo "caddy-sbx-edge-e2b: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

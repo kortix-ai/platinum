@@ -53,7 +53,7 @@ const TAG_TITLES: Record<string, string> = {
   browsers: 'Browsers',
   templates: 'Templates',
   runners: 'Runners',
-  inference: 'Inference',
+  inference: 'AI Gateway',
   secrets: 'Secrets',
   webhooks: 'Webhooks',
   billing: 'Billing',
@@ -100,6 +100,12 @@ async function loadSpec() {
         continue;
       }
       if (tag === 'billing' && !PUBLIC_BILLING_PATHS.has(path)) {
+        delete ops[method];
+        continue;
+      }
+      // A volume operation the API marks deprecated still answers but left the
+      // reference: its replacement is a field on one that stays (apps/api/src/vol/publicApi.ts).
+      if (op?.deprecated && /\/volumes(\/|$)/.test(path)) {
         delete ops[method];
         continue;
       }

@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "chatgpt-sign-in",
+  "pr": 4661,
+  "commit": "841c53eb4ee11bc9b9f49e86b94b3106bf362ba9",
+  "claim": "Codex can run on a ChatGPT plan through a login file that holds a pt_secret_ token, never the real one; 6 parallel refreshes of one login send 1 refresh call, not 6.",
+  "metrics": [
+    {
+      "name": "refresh calls sent when 6 callers refresh one login at once (before: without the claim)",
+      "unit": "calls",
+      "before": 6,
+      "after": 1,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "local",
+      "source": "chatgpt.int.test.ts 'a refresh runs once however many ask' against a fake auth server, fresh Postgres 16 with both migration lanes applied"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/agentProfiles/chatgpt/chatgpt.int.test.ts: a refresh runs once however many ask, rotates both tokens and makes bound sandboxes re-lease",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/agentProfiles/chatgpt/chatgpt.int.test.ts (fresh Postgres 16 with both migration lanes applied): 11 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the claim condition replaced by true: 8 pass, 3 fail, and the auth server receives 'rt-1' 6 times where 1 is expected"
+    },
+    {
+      "id": "verify/giga/checks_agent_profiles.py::profiles.chatgpt_login_file",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match profiles.create_env,profiles.providers_env,profiles.key_order,profiles.chatgpt_login_file --parallel 1: PASS (the switch off, then a pasted token; 10.9 s, 1 sandbox)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "dd0b8d8c56e645e95745c9dc53488d59c0de0c95",
+      "result": "pass",
+      "detail": "profiles.chatgpt_login_file passed on a real VM. With its own switch off a ChatGPT token was refused with 403 chatgpt_sign_in_off; on, /root/.codex/auth.json had mode 600 and held a pt_secret_ value, not the token. Rig: private control plane and KVM host, both built from the top of the stack (dd0b8d8c56e6, which contains this commit), in a throwaway sandbox; run 20261221T011018-16d3a7.",
+      "source": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match profiles.create_env,profiles.providers_env,profiles.key_order,profiles.chatgpt_login_file --parallel 1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a sign-in with a real ChatGPT account",
+      "why": "flags.chatgpt_sign_in stays off until OpenAI's terms are cleared for a hosted platform; the tests use a fake auth server and a made-up token"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it was not run for this stack; the feature is off by default and the release gate runs the same giga check before prod"
+    }
+  ],
+  "rollback": "flags.chatgpt_sign_in is off by default, and turning it off hides the provider and refuses its keys; or revert the PR. Migration 0267 only adds the chatgpt_logins table.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4661"
+  ]
+}

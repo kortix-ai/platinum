@@ -15,6 +15,7 @@ import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { loadConfig, K, __setConfigValueForTest } from './config';
 import { flushAudit } from './audit';
+import { siteHome } from './apps/siteStore';
 import {
   orgErasurePass, orgErasureInventory, orgErasurePlan, rowlessSandboxSweep, orphanTemplateCopySweep,
   __setOrgErasureStoreForTest, type ErasureStore,
@@ -40,6 +41,23 @@ type Seeded = { orgId: string; sandboxes: string[]; keys: string[]; hostId: stri
 const seeded: Seeded[] = [];
 const hosts: string[] = [];
 const extraTemplates: string[] = [];
+
+/** A sign-in client that is no org's, and somebody of an org that is not here. */
+const OURS = `ocl_ours_${process.pid}`, STRANGER = `usr_stranger_${process.pid}`;
+const SIGN_INS = ['bauth_oauth_consent', 'bauth_oauth_refresh_token', 'bauth_oauth_access_token'];
+/** Somebody signed in through a client, for an org. */
+async function signIn(client: string, user: string, org: string): Promise<void> {
+  const id = `${client}:${user}`;
+  await pg`INSERT INTO bauth_oauth_consent (id, client_id, user_id, reference_id, scopes) VALUES (${id}, ${client}, ${user}, ${org}, '{openid}')`;
+  await pg`INSERT INTO bauth_oauth_refresh_token (id, token, client_id, user_id, reference_id, expires_at, scopes)
+           VALUES (${id}, ${id}, ${client}, ${user}, ${org}, now() + interval '30 days', '{openid}')`;
+  await pg`INSERT INTO bauth_oauth_access_token (id, token, client_id, user_id, reference_id, refresh_id, expires_at, scopes)
+           VALUES (${id}, ${id}, ${client}, ${user}, ${org}, ${id}, now() + interval '15 minutes', '{openid}')`;
+}
+
+/** How many rows, table by table, are for the org or through its client. */
+const signInsOf = (org: string) => Promise.all(SIGN_INS.map(async (t) =>
+  (await pg.unsafe(`SELECT 1 FROM ${t} WHERE reference_id = $1 OR client_id = $2`, [org, 'ocl_' + org])).length));
 
 /** One org with a row or an object in every store the erasure covers, plus the records it keeps. */
 async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = {}): Promise<Seeded> {
@@ -70,6 +88,8 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
     `${PREFIX}/vol/${orgId}/vol_x/commits/c1/commit.json`,
     `${PREFIX}/templates/${templateId}/rootfs.manifest`,
     `${PREFIX}/backups/sbx_gone_${orgId.slice(-6)}.tar.zst`,
+    `${PREFIX}/${await siteHome()}apps/sites/${orgId}/site_x/${'c'.repeat(64)}`,
+    `${PREFIX}/${await siteHome()}static-bundles/${orgId}/01JTESTKEY0000000000000000.tar.gz`,
   ];
   for (const k of keys) objects.add(k);
   s.keys = keys;
@@ -99,9 +119,24 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
   await pg`INSERT INTO org_secret_versions (secret_id, gen, value_enc) VALUES (${'sec_' + orgId}, 1, '{"c": "x"}'::jsonb)`;
   await pg`INSERT INTO sandbox_secret_bindings (id, sandbox_id, org_id, secret_id, env_name, placeholder)
            VALUES (${'bnd_' + orgId}, ${stopped}, ${orgId}, ${'sec_' + orgId}, 'DB_PASSWORD', ${'ph_' + orgId})`;
+  await pg`INSERT INTO agent_profiles (id, org_id, name, keys, deleted_at)
+           VALUES (${'apf_' + orgId}, ${orgId}, 'ci', ${pg.json({ openai: 'sec_' + orgId })}, NULL), (${'apf_old_' + orgId}, ${orgId}, 'old', '{}'::jsonb, now())`;
   await pg`INSERT INTO oidc_trusts (id, org_id, issuer, audience, subject_pattern, scopes, ttl_seconds)
            VALUES (${'oidc_' + orgId}, ${orgId}, 'https://token.actions.githubusercontent.com', 'platinum', 'repo:acme/*', '["*"]'::jsonb, 600)`;
   await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${'app_' + orgId}, ${orgId}, ${'a' + orgId.slice(-8).toLowerCase()}, '{}'::jsonb, 3000)`;
+  await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, site_id)
+           VALUES (${'dpl_' + orgId}, ${'app_' + orgId}, ${orgId}, 1, '{}'::jsonb, 'live', ${'site_' + orgId})`;
+  await pg`INSERT INTO app_vms (id, app_id, deployment_id, sandbox_id, state) VALUES (${'avm_' + orgId}, ${'app_' + orgId}, ${'dpl_' + orgId}, ${running}, 'serving')`;
+  await pg`INSERT INTO app_runtime (app_id, health, detail) VALUES (${'app_' + orgId}, 'unhealthy', 'GET /health answered 500')`;
+  await pg`INSERT INTO app_sites (id, app_id, org_id) VALUES (${'site_' + orgId}, ${'app_' + orgId}, ${orgId})`;
+  await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind) VALUES (${'ale_' + orgId}, ${'app_' + orgId}, ${orgId}, 'app_down')`;
+  await pg`INSERT INTO app_alert_state (app_id, org_id, kind, state, since) VALUES (${'app_' + orgId}, ${orgId}, 'app_down', 'bad', now())`;
+  await pg`INSERT INTO app_pull_requests (org_id, repository_id, number, installation_id) VALUES (${orgId}, 700, 1, 90)`;
+  await pg`INSERT INTO app_projects (id, org_id, name) VALUES (${'prj_' + orgId}, ${orgId}, 'shop')`;
+  await pg`INSERT INTO app_log_targets (id, org_id, slot, format, host, secret_enc) VALUES (${'alt_' + orgId}, ${orgId}, 1, 'jsonl', 'logs.example.test', '{"v": 2, "n": "x", "c": "x"}'::jsonb)`;
+  await pg`INSERT INTO app_log_target_state (target_id, box, org_id, rev, status, since) VALUES (${'alt_' + orgId}, 'box', ${orgId}, 1, 'ok', now())`;
+  await pg`INSERT INTO git_connections (id, org_id, kind, token_enc) VALUES (${'gc_' + orgId}, ${orgId}, 'pat', '{"n": "x", "c": "x"}'::jsonb)`;
+  await pg`INSERT INTO app_site_files (site_id, path, sha256, size_bytes, content_type) VALUES (${'site_' + orgId}, 'index.html', ${'c'.repeat(64)}, 1, 'text/html')`;
   await pg`INSERT INTO browser_profiles (id, org_id, name) VALUES (${'bp_' + orgId}, ${orgId}, 'shop login')`;
   const userId = s.userId;
   await pg`INSERT INTO bauth_user (id, email) VALUES (${userId}, ${userId + '@example.test'})`;
@@ -110,6 +145,10 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
            VALUES (${'inv_' + orgId}, ${orgId}, 'friend@example.test', now() + interval '1 day', ${userId})`;
   await pg`INSERT INTO bauth_session (id, user_id, token, expires_at, active_organization_id)
            VALUES (${'ses_' + orgId}, ${userId}, ${'tok_' + orgId}, now() + interval '1 day', ${orgId})`;
+  const client = 'ocl_' + orgId;
+  await pg`INSERT INTO bauth_oauth_client (id, client_id, name, redirect_uris, reference_id) VALUES (${client}, ${client}, 'their tool', '{https://example.test/cb}', ${orgId})`;
+  await signIn(OURS, userId, orgId);
+  await signIn(client, STRANGER, 'org_elsewhere');
   await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method)
            VALUES (${Math.floor(Math.random() * 1e12)}, ${orgId}, 'acme', 'app')`;
   await pg`INSERT INTO orphan_backups (s3_key, sandbox_id, bucket, size_bytes, org_id)
@@ -144,26 +183,26 @@ async function theWorldMovesOn(orgId: string): Promise<void> {
 
 /** The measurement the evidence file quotes: rows (every inventory kind but the
  *  sandboxes_live subset) and objects the org still holds. */
-async function leftOf(s: Seeded): Promise<{ rows: number; objects: number }> {
-  const inv = await orgErasureInventory(s.orgId, { home: true });
+async function leftOf(s: Seeded, home: boolean): Promise<{ rows: number; objects: number }> {
+  const inv = await orgErasureInventory(s.orgId, { home });
   const rows = Object.entries(inv).filter(([k]) => k !== 'sandboxes_live').reduce((a, [, v]) => a + v, 0);
   return { rows, objects: objectsOf(s).length };
 }
 
-async function eraseToTheEnd(orgId: string, maxPasses = 12) {
+async function eraseToTheEnd(orgId: string, home = true, maxPasses = 12) {
   const s = seeded.find((x) => x.orgId === orgId)!;
-  const start = await leftOf(s);
+  const start = await leftOf(s, home);
   for (let i = 0; i < maxPasses; i++) {
-    const results = await orgErasurePass({ mode: 'on', limit: 50, home: true });
+    const results = await orgErasurePass({ mode: 'on', limit: 50, home });
     const mine = results.find((r) => r.orgId === orgId);
     if (mine?.outcome === 'erased') {
-      const end = await leftOf(s);
+      const end = await leftOf(s, home);
       console.log(`[org-erasure.int] ${orgId}: ${start.rows} rows + ${start.objects} objects before, ${end.rows} rows + ${end.objects} objects after ${i + 1} passes`);
       return { passes: i + 1, result: mine };
     }
     await theWorldMovesOn(orgId);
   }
-  const end = await leftOf(s);
+  const end = await leftOf(s, home);
   console.log(`[org-erasure.int] ${orgId}: ${start.rows} rows + ${start.objects} objects before, ${end.rows} rows + ${end.objects} objects after ${maxPasses} passes`);
   const [row] = await pg`SELECT state, remaining, last_error FROM org_erasures WHERE org_id = ${orgId}`;
   throw new Error(`org ${orgId} not erased after ${maxPasses} passes: ${JSON.stringify(row)}`);
@@ -178,10 +217,14 @@ beforeAll(async () => {
   if (!DB_READY) return;
   await loadConfig();
   __setOrgErasureStoreForTest(store);
+  await pg`INSERT INTO bauth_user (id, email) VALUES (${STRANGER}, ${STRANGER + '@example.test'})`;
+  await pg`INSERT INTO bauth_oauth_client (id, client_id, redirect_uris) VALUES (${OURS}, ${OURS}, '{https://example.test/cb}')`;
   A = await seedOrg({ archivedDaysAgo: 31 });
   B = await seedOrg({});
   C = await seedOrg({ archivedDaysAgo: 10 });
   I = await seedOrg({ archivedDaysAgo: 31, internal: true });
+  await pg`INSERT INTO regional_create_generations (org_id, operation_id, generation, closed_at, resource_id)
+    VALUES (${A.orgId}, 'erasure-retained-fence', 1, now(), 'erased-resource')`;
   for (const s of [A, B, C, I]) before[s.orgId] = await orgErasureInventory(s.orgId, { home: true });
 });
 
@@ -195,22 +238,28 @@ afterAll(async () => {
       await pg`DELETE FROM host_commands WHERE sandbox_id = ANY(${[...ids, ...s.sandboxes]})`;
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${s.sandboxes})`;
       for (const t of ['sandbox_secret_bindings', 'sandbox_schedules', 'browser_recordings', 'browsers', 'orphan_backups',
-                       'runner_installations', 'api_keys', 'webhook_deliveries', 'webhooks', 'oidc_trusts', 'apps',
-                       'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
+                       'runner_installations', 'api_keys', 'webhook_deliveries', 'webhooks', 'agent_profiles', 'oidc_trusts', 'apps',
+                       'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'app_projects', 'app_log_targets', 'app_log_target_state', 'git_connections', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
         await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [s.orgId]);
       }
+      for (const t of ['app_vms', 'app_runtime']) await pg.unsafe(`DELETE FROM ${t} WHERE app_id = $1`, ['app_' + s.orgId]);
       await pg`DELETE FROM snapshots WHERE sandbox_id = ANY(${s.sandboxes})`;
       await pg`DELETE FROM org_secrets WHERE org_id = ${s.orgId}`;
       await pg`DELETE FROM sandboxes WHERE org_id = ${s.orgId}`;
       await pg`DELETE FROM volume_mounts WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${s.orgId})`;
       await pg`DELETE FROM volumes WHERE org_id = ${s.orgId}`;
       await pg`DELETE FROM templates WHERE org_id = ${s.orgId}`;
+      await pg`DELETE FROM bauth_oauth_client WHERE reference_id = ${s.orgId}`;
       await pg`DELETE FROM bauth_session WHERE user_id = ${s.userId}`;
       await pg`DELETE FROM bauth_invitation WHERE organization_id = ${s.orgId}`;
       await pg`DELETE FROM bauth_member WHERE organization_id = ${s.orgId}`;
       await pg`DELETE FROM bauth_user WHERE id = ${s.userId}`;
+      // Test participants have stopped; fixture-only removal is not a production cleanup.
+      await pg`DELETE FROM regional_create_generations WHERE org_id = ${s.orgId}`;
       await cleanupOrg(pg, s.orgId);
     }
+    await pg`DELETE FROM bauth_oauth_client WHERE client_id = ${OURS}`;
+    await pg`DELETE FROM bauth_user WHERE id = ${STRANGER}`;
     for (const t of extraTemplates) await pg`DELETE FROM templates WHERE id = ${t}`;
     for (const h of hosts) { await pg`DELETE FROM host_commands WHERE host_id = ${h}`; await pg`DELETE FROM hosts WHERE id = ${h}`; }
   }
@@ -222,9 +271,9 @@ describe('org erasure (DPA Section 6)', () => {
     for (const s of [A, B, C, I]) {
       const inv = before[s.orgId];
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
-                       'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'oidc_trusts',
-                       'apps', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
-                       'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
+                       'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'agent_profiles', 'oidc_trusts',
+                       'apps', 'app_deployments', 'app_vms', 'app_runtime', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'app_projects', 'app_log_targets', 'app_log_target_state', 'git_connections', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
+                       'bauth_oauth_client', ...SIGN_INS, 'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
       }
       expect(objectsOf(s).length).toBe(s.keys.length);
@@ -248,6 +297,7 @@ describe('org erasure (DPA Section 6)', () => {
       expect(r.remaining.sandboxes).toBe(3);
       expect(r.remaining.api_keys).toBe(1);
       expect(r.remaining.volume_objects).toBe(2);
+      expect(r.remaining.static_site_objects).toBe(2);
     }
     for (const s of [A, B, C, I]) {
       expect(nonZero(await orgErasureInventory(s.orgId, { home: true }))).toEqual(nonZero(before[s.orgId]));
@@ -268,10 +318,15 @@ describe('org erasure (DPA Section 6)', () => {
     // Nothing of A is left: every row kind and every object.
     expect(nonZero(await orgErasureInventory(A.orgId, { home: true }))).toEqual({});
     expect(objectsOf(A)).toEqual([]);
+    expect((await pg`SELECT 1 FROM app_site_files WHERE site_id = ${'site_' + A.orgId}`).length).toBe(0);
+    expect((await pg`SELECT id FROM agent_profiles WHERE org_id = ${A.orgId}`).length).toBe(0);
     const [env] = await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${A.orgId}`;
     expect(env.n).toBe(0);
     const [tpl] = await pg`SELECT count(*)::int AS n FROM templates WHERE org_id = ${A.orgId}`;
     expect(tpl.n).toBe(0);
+    // Its people signed in through our client, and a stranger through its own. The same two of B stay.
+    expect(await signInsOf(A.orgId)).toEqual([0, 0, 0]);
+    expect(await signInsOf(B.orgId)).toEqual([2, 2, 2]);
     const [org] = await pg`SELECT name, logo, metadata FROM bauth_organization WHERE id = ${A.orgId}`;
     expect(org.name).toBe('test org');       // the billing identity stays
     expect(org.logo).toBeNull();
@@ -280,6 +335,13 @@ describe('org erasure (DPA Section 6)', () => {
     const ops = (await pg`SELECT op FROM host_commands WHERE sandbox_id = ANY(${A.sandboxes})`).map((r: any) => r.op).sort();
     expect(ops).toContain('sandbox.delete');
     expect(ops).toContain('snapshot.delete');
+
+    // A paused old generation must remain fenced after org erasure, even though
+    // its original resource has disappeared and public receipt retention ended.
+    const [fence] = await pg`SELECT closed_at, resource_id FROM regional_create_generations
+      WHERE org_id = ${A.orgId} AND operation_id = 'erasure-retained-fence' AND generation = 1`;
+    expect(fence.closed_at).not.toBeNull();
+    expect(fence.resource_id).toBe('erased-resource');
 
     // Kept: the ledger, billing events, the tombstone, the audit trail, and the evidence row.
     for (const t of ['credit_ledger', 'billing_events', 'org_tombstones', 'audit_events']) {
@@ -313,6 +375,46 @@ describe('org erasure (DPA Section 6)', () => {
       const [e] = await pg`SELECT count(*)::int AS n FROM org_erasures WHERE org_id = ${s.orgId}`;
       expect(e.n).toBe(0);
     }
+  });
+
+  dbTest('a region that is not the home one erases its own git connections and sign-ins, and leaves the global rows to the home region', async () => {
+    __setConfigValueForTest(K.ORG_ERASURE, 'on');
+    const G = await seedOrg({ archivedDaysAgo: 33 });
+    await eraseToTheEnd(G.orgId, false);
+    expect((await pg`SELECT id FROM git_connections WHERE org_id = ${G.orgId}`).length).toBe(0);
+    const left = nonZero(await orgErasureInventory(G.orgId, { home: true }));
+    expect(left).toMatchObject({ api_keys: 1, apps: 1, org_secrets: 1, agent_profiles: 2, bauth_oauth_client: 1, members: 1 });
+    expect(await signInsOf(G.orgId)).toEqual([0, 0, 0]);
+    expect(objectsOf(G)).toEqual([]);
+  });
+
+  dbTest('there it finds the VMs and the health of an app by its row or by its releases, whichever is left', async () => {
+    __setConfigValueForTest(K.ORG_ERASURE, 'on');
+    // The home region was first, or the app had been deleted before. With replica role, as replication applies it: no cascade.
+    for (const gone of ['apps', 'app_deployments']) {
+      const J = await seedOrg({ archivedDaysAgo: 34 });
+      await pg.begin(async (tx: any) => {
+        await tx`SET LOCAL session_replication_role = replica`;
+        await tx.unsafe(`DELETE FROM ${gone} WHERE org_id = $1`, [J.orgId]);
+      });
+      expect(await orgErasureInventory(J.orgId, { home: false }), `without ${gone}`).toMatchObject({ app_vms: 1, app_runtime: 1 });
+      await eraseToTheEnd(J.orgId, false);
+      for (const t of ['app_vms', 'app_runtime']) {
+        expect((await pg.unsafe(`SELECT 1 FROM ${t} WHERE app_id = $1`, ['app_' + J.orgId])).length, `${t} without ${gone}`).toBe(0);
+      }
+    }
+  });
+
+  dbTest('an app keeps its rows while a sandbox of the org is still to be ended', async () => {
+    __setConfigValueForTest(K.ORG_ERASURE, 'on');
+    const L = await seedOrg({ archivedDaysAgo: 36 });
+    // Three more than one pass ends.
+    await pg`INSERT INTO sandboxes SELECT (jsonb_populate_record(s, jsonb_build_object('id', s.id || '_' || n))).*
+               FROM sandboxes s, generate_series(1, 200) n WHERE s.id = ${L.sandboxes[2]}`;
+    const [first] = (await orgErasurePass({ mode: 'on', limit: 50, home: true })).filter((r) => r.orgId === L.orgId);
+    expect(first.blocked.apps_wait_for_sandboxes).toBe(3);
+    expect(first.remaining).toMatchObject({ sandboxes_live: 3, app_vms: 1, app_runtime: 1, app_deployments: 1, apps: 1 });
+    await eraseToTheEnd(L.orgId);
   });
 
   dbTest('the operator plan (GET /internal/admin/org-erasure/:orgId) says why each org is or is not due', async () => {

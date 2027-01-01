@@ -404,8 +404,9 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   }, [api, id]);
   // Not live any more (paused, lost, no page): nothing to drive.
   useEffect(() => { if (!canDrive && interactRef.current) void release(false); }, [canDrive]);
-  // Headless Chromium takes input in its front tab only: a switch while driving brings the new tab forward.
-  useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);
+  // Chromium draws only its front tab: a switch while driving brings the new tab forward, once it is attached
+  // (`switching` ends; before that the command has no page to go to).
+  useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched, live.switching]);
   // The New Tab, shown: the address bar is focused, as Chrome's is on a new tab.
   useEffect(() => { if (ntp) setTimeout(() => addrRef.current?.focus(), 0); }, [ntp, live.watched]);
   // A notice or a refusal from the browser stays a few seconds.

@@ -1,12 +1,12 @@
 ---
 icon: Timer
 title: Auto-stop & cleanup
-description: Stop idle sandboxes, archive stopped ones and delete archived ones on timers you set at create.
+description: Stop idle sandboxes, archive stopped ones, delete archived ones, and give a sandbox a hard lifetime.
 ---
 
-Three timers put a sandbox away for you: stop it when idle, archive it when stopped, and delete it when archived. Set them at create to keep idle sandboxes from running up a bill.
+Three timers put a sandbox away for you: stop it when idle, archive it when stopped, and delete it when archived. A hard lifetime deletes a sandbox at a fixed time, whatever it is doing. Set them at create to keep idle sandboxes from running up a bill.
 
-## Quickstart
+## Set all three timers
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -28,6 +28,14 @@ client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"]
 
 sbx = client.sandboxes.create(template="pt-base", auto_stop_minutes=15,
                               auto_archive_days=1, auto_delete_days=30)
+```
+```bash
+# no CLI flags for the timers: use the SDK or cURL tab
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template":"pt-base","auto_stop_minutes":15,"auto_archive_days":1,"auto_delete_days":30}'
 ```
 
 This sandbox stops after 15 idle minutes and archives 1 day after the stop. It is deleted 30 days after the stop.
@@ -107,6 +115,54 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
 
 The count starts at the stop, not at the archive. A fork or clone keeps all three timers of its source.
 
+## Change the idle timer
+
+Change `auto_stop_minutes` on an existing sandbox. `0` turns it off. The other two timers are set at create only.
+
+```ts
+// no SDK method: use the cURL tab
+```
+```python
+# no SDK method: use the cURL tab
+```
+```bash
+# no CLI command: use the cURL tab
+```
+```curl
+curl -sS -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"auto_stop_minutes":60}'
+```
+
+## Delete a sandbox after a fixed time
+
+> **Warning:** At the end of its lifetime the sandbox is deleted, not stopped, in any state. You cannot undo it.
+
+Set `ttl_seconds` to give a sandbox a hard lifetime. Use it for jobs that must never outlive a deadline.
+
+```ts
+const sbx = await client.sandboxes.create({ template: "pt-base", ttl_seconds: 3600 });
+await client.sandboxes.update(sbx.id, { ttl_seconds: 7200 });
+```
+```python
+sbx = client.sandboxes.create(template="pt-base", ttl_seconds=3600)
+client.sandboxes.update(sbx.id, ttl_seconds=7200)
+```
+```bash
+pt sandbox create -t pt-base --ttl 1h
+pt sandbox ttl $SBX 2h
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template":"pt-base","ttl_seconds":3600}'
+curl -sS -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"ttl_seconds":7200}'
+```
+
+The lifetime counts from the create. An update sets a new lifetime counted from now, so it extends or shortens what is left. The sandbox shows its deadline in `expires_at`.
+
 ## Limits
 
 | Field | Range |
@@ -114,5 +170,4 @@ The count starts at the stop, not at the archive. A fork or clone keeps all thre
 | `auto_stop_minutes` | 0 to 43,200 (30 days) |
 | `auto_archive_days` | 0 to 365, lowered to your organization's retention limit (7 by default, at most 30) |
 | `auto_delete_days` | 0 to 365 |
-
-The timers are set at create. `auto_stop_minutes` can also change on an existing sandbox: send `{"auto_stop_minutes": 0}` (or another value in range) to `PATCH /v1/sandboxes/:id`.
+| `ttl_seconds` | 60 to 86,400 (24 hours) |

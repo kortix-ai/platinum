@@ -63,6 +63,11 @@ const maxTemplateVariants = 3
 
 var pregrowInflight sync.Map // "<template path>#<GiB>" -> struct{}
 
+// Register before copying, under the cleanup lock: an old sweep must finish
+// before a builder reuses the same temporary path.
+var pregrowCleanupMu sync.Mutex
+var pregrowActiveCopies = map[string]bool{}
+
 func templatePregrowOn() bool { return os.Getenv("PT_TEMPLATE_PREGROW") != "0" }
 
 // templateIdentity hashes what makes a template file THIS generation: the
@@ -192,6 +197,14 @@ func prepareVariant(tpl string, diskGb int) (string, error) {
 		return "", fmt.Errorf("already %d sizes pre-grown (cap %d)", n, maxTemplateVariants)
 	}
 	tmp := v + ".tmp"
+	pregrowCleanupMu.Lock()
+	pregrowActiveCopies[tmp] = true
+	pregrowCleanupMu.Unlock()
+	defer func() {
+		pregrowCleanupMu.Lock()
+		delete(pregrowActiveCopies, tmp)
+		pregrowCleanupMu.Unlock()
+	}()
 	_ = os.Remove(tmp)
 	defer os.Remove(tmp) // a no-op once renamed
 	if err := templateJournalCopy(tpl, tmp); err != nil {
@@ -263,7 +276,12 @@ func currentVariants(tpl, id string) []string {
 // an older generation, and pins and temp copies left by a crash (an hour is
 // far longer than any clone or preparation).
 func sweepTemplateVariants(tpl, id string) {
+	pregrowCleanupMu.Lock()
+	defer pregrowCleanupMu.Unlock()
 	for _, p := range variantFiles(tpl) {
+		if pregrowActiveCopies[p] {
+			continue
+		}
 		switch {
 		case strings.Contains(p, ".pin-"):
 			// A pin is a hard link: its mtime is the variant's, however old.
@@ -285,7 +303,12 @@ func sweepTemplateVariants(tpl, id string) {
 // removeTemplateVariants goes with the template: every eviction that removes a
 // template's rootfs calls it.
 func removeTemplateVariants(tpl string) {
+	pregrowCleanupMu.Lock()
+	defer pregrowCleanupMu.Unlock()
 	for _, p := range variantFiles(tpl) {
+		if pregrowActiveCopies[p] {
+			continue
+		}
 		_ = os.Remove(p)
 	}
 }

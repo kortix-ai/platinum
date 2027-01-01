@@ -28,6 +28,7 @@ class FakeStore {
   file(k: string) {
     const o = this.objects;
     return {
+      async exists() { return o.has(k); },
       async json() { const v = o.get(k); if (!v) throw Object.assign(new Error('NoSuchKey'), { code: 'NoSuchKey' }); return JSON.parse(new TextDecoder().decode(v)); },
       stream() { return new Response(o.get(k) ?? new Uint8Array()).body!; },
     };
@@ -128,4 +129,46 @@ test('a dropped upload\'s parts are not counted after the drop, even when a part
   store.delete = del;
   expect(checked).toBe(true);
   expect((await mp.stagedBytes('org_d', 'vol_d')).total).toBe(0);
+});
+
+test('multipart cleanup verifies an ambiguous delete before dropping upload metadata', async () => {
+  const id = idAt(Date.now(), 31);
+  const dir = `s3-multipart/org_d/vol_d/${id}/`;
+  const meta = dir + 'meta.json', part = dir + 'parts/00001.bin';
+  await store.write(meta, '{}');
+  await store.write(part, 'contents');
+  let applied = false;
+  store.delete = async (key) => {
+    if (applied) store.objects.delete(key);
+    throw Object.assign(new Error('lost delete reply'), { code: 'ConnectionClosed' });
+  };
+  await expect(mp.dropUpload('org_d', 'vol_d', id)).rejects.toThrow('lost delete reply');
+  expect(store.objects.has(meta)).toBe(true);
+  applied = true;
+  await mp.dropUpload('org_d', 'vol_d', id);
+  expect(store.objects.size).toBe(0);
+});
+
+test('a new upload counts the open ones from one listing: no meta is read, an expired one is dropped, the cap holds', async () => {
+  store = new FakeStore(1000);
+  const now = Date.now();
+  const dir = (id: string) => `s3-multipart/org/vol/${id}/`;
+  for (let i = 0; i < mp.MAX_UPLOADS_PER_VOLUME - 1; i++) await store.write(`${dir(idAt(now - 60_000, i))}meta.json`, JSON.stringify({ key: `k${i}`, created: now }));
+  const stale = dir(idAt(now - mp.UPLOAD_TTL_MS - 60_000, 7));
+  for (const k of ['meta.json', 'parts/00001.bin']) await store.write(`${stale}${k}`, '{}');
+  // Another volume's uploads are not this one's.
+  await store.write(`s3-multipart/org/vol2/${idAt(now, 1)}/meta.json`, '{}');
+  let reads = 0;
+  const file = store.file.bind(store);
+  store.file = (k: string) => { const f = file(k); return { ...f, json: () => { reads++; return f.json(); } }; };
+  // Before: one read an open upload, one after another (99 here).
+  const id = await mp.createUpload('org', 'vol', 'new', { contentType: 'image/png' });
+  expect(reads).toBe(0);
+  expect([...store.objects.keys()].some((k) => k.startsWith(stale))).toBe(false);
+  expect(await mp.createUpload('org', 'vol', 'one too many')).toBeNull();
+  expect(reads).toBe(0);
+  // A listing of them still names each key, oldest first.
+  const ups = await mp.openUploads('org', 'vol');
+  expect([ups.length, ups.at(-1)!.id, ups.at(-1)!.meta!.key]).toEqual([mp.MAX_UPLOADS_PER_VOLUME, id!, 'new']);
+  expect(ups.map((u) => u.id)).toEqual(ups.map((u) => u.id).toSorted());
 });

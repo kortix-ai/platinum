@@ -14,6 +14,7 @@ import { Hono } from 'hono';
 
 let enqueued = 0;
 let execCalls = 0;
+let queued: { result: unknown; errorMessage: string | null };
 let execError: () => Error = () => new Error('unset');
 
 let selectQueue: any[][] = [];
@@ -47,7 +48,7 @@ mock.module('../hostCommandPolicy', () => ({
 const actualHelpers = await import('./_helpers');
 mock.module('./_helpers', () => ({
   ...actualHelpers,
-  waitForCommand: async () => ({ result: { ok: true }, errorMessage: null }),
+  waitForCommand: async () => queued,
 }));
 
 const { sandboxesRoute } = await import('./sandboxes');
@@ -72,7 +73,7 @@ const forms: Array<[string, () => Error]> = [
   ['RpcReplyTooLarge', () => new (actualInvm as any).RpcReplyTooLarge(hostText, 17_000_123)],
 ];
 
-beforeEach(() => { enqueued = 0; execCalls = 0; });
+beforeEach(() => { enqueued = 0; execCalls = 0; queued = { result: { ok: true }, errorMessage: null }; });
 
 const post = (path: string, body: unknown) => {
   // Enough copies of the row for every lookup the route makes.
@@ -130,4 +131,23 @@ test('a lost dial is still what it was: exec falls through to the queue, run-cod
   const r2 = await post('/sbx_out/run-code', { code: 'print(1)', lang: 'python' });
   expect(r2.status).toBe(502);
   expect(((await r2.json()) as any).error).toBe('exec failed');
+});
+
+test('the same through the host queue: 413, from a host that caps the guest and from one that does not', async () => {
+  execError = () => Object.assign(new Error('connect ECONNREFUSED /var/platinum/data/vms/sbx_out/vsock.sock'), { code: 'ECONNREFUSED' });
+  const exec = () => post('/sbx_out/exec', { cmd: ['yes'], timeout_ms: 30000 });
+  for (const [label, answer] of [
+    ['the guest kept to the cap', { result: { stdout: '', stderr: '', exit_code: 0, error: 'output_too_large', output_too_large: true }, errorMessage: null }],
+    ['the host refused the reply', { result: null, errorMessage: 'response too large: 67108901' }],
+  ] as const) {
+    queued = answer;
+    const res = await exec();
+    expectOutputTooLarge(label, res.status, await res.json());
+  }
+  expect(enqueued).toBe(2);
+  // What a command prints is never taken for the host's word.
+  queued = { result: { stdout: 'response too large: 1', stderr: '', exit_code: 0, error: '' }, errorMessage: null };
+  expect((await exec()).status).toBe(200);
+  queued = { result: null, errorMessage: 'vsock dial: connection refused' };
+  expect([(await exec()).status]).toEqual([200]);
 });

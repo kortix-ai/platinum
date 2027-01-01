@@ -1011,6 +1011,24 @@ def _shared_beside(ctx, v, tpl):
     raise_bad(bad)
 
 
+@check("volume.deep.required_workspace_first_exec", "volume", kind="correctness", cost="light", needs=("fleet",))
+def required_workspace_first_exec(ctx):
+    """A managed boot must admit its first exec only with the required volume mounted.
+    No polling or retry here: returning running first and mounting later is a failure."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("required")
+            marker = uuid.uuid4().hex
+            must_put(ctx, v, "/boot-marker", marker.encode())
+            sid, _ = ctx.create(volumes={"/workspace": {"volume": v, "required": True}})
+            out, _, _ = ctx.exec(sid, "grep -q ' /workspace ' /proc/self/mountinfo && cat /workspace/boot-marker")
+            if out.strip() != marker:
+                raise Fail("first exec after boot could not read the required workspace marker")
+        finally:
+            vols.cleanup()
+
+
 @check("volume.deep.persists_stop_start_delete_subdir", "volume", cost="heavy", needs=("fleet",))
 def persists(ctx):
     """A writes 32 MiB + a unicode file to its mount; stop commits it (the files API sees it while

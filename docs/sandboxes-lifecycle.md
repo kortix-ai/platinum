@@ -8,7 +8,7 @@ Stop a sandbox to pause it with its memory and processes kept. A stopped sandbox
 
 Stop and start a sandbox from its row in the **Sandboxes** tab of the [dashboard](https://www.platinum.dev/dashboard#sandboxes).
 
-## Quickstart
+## Stop and start in one go
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -35,6 +35,23 @@ sbx.start(wait_for_running=True)
 # {'id': 'sbx_…', 'state': 'running', 'restore': 'memory', 'ram_restored': True}
 sbx.delete()
 ```
+```bash
+SBX=$(pt sandbox create -t pt-base -q)
+pt sandbox stop $SBX
+pt sandbox start $SBX
+pt sandbox rm $SBX
+```
+```curl
+SBX=$(curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template":"pt-base"}' | jq -r .id)
+
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Authorization: Bearer $PT_TOKEN"
+# {"id":"sbx_…","state":"stopped","memory_saved":true}
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
+# {"id":"sbx_…","state":"running","restore":"memory","ram_restored":true,…}
+curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
+```
 
 The stop saved memory, and the start resumed it. Processes that ran before the stop run again.
 
@@ -52,6 +69,7 @@ The stop saved memory, and the start resumed it. Processes that ran before the s
 | `unarchiving` | An archived sandbox returns from cold storage, then starts. |
 | `resuming` | The sandbox boots from a snapshot. See [Snapshots](snapshots.md). |
 | `restoring` | The sandbox boots from its backup. See [Snapshots](snapshots.md#back-up-a-sandbox). |
+| `failed-provision` | The first boot failed. Delete the sandbox and create a new one. |
 | `failed-start` | The sandbox did not come up. If it ran before, `start` tries again. |
 | `deleted` | The sandbox and its disk are gone. |
 
@@ -73,6 +91,8 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" \
   -H "Authorization: Bearer $PT_TOKEN"
 # {"id":"sbx_…","state":"stopped","memory_saved":true}
 ```
+
+To stop without saving memory, pass `memory: "discard"` (Python: `memory="discard"`, cURL: `{"memory":"discard"}`). The next start cold-boots from the disk. Use it when the memory state itself is the problem.
 
 ## Start a sandbox
 
@@ -97,7 +117,7 @@ Start is safe to call again. On a running sandbox it changes nothing, during a s
 
 ### When a wait runs out
 
-`wait_for_state` waits up to `wait_timeout_ms`, 30 seconds by default and 60 at most. If the sandbox is not there yet, the call returns `wait_timed_out: true`: call again, or poll the state. The SDKs keep polling until their own timeout runs out.
+`wait_for_state` waits up to `wait_timeout_ms`, 30 seconds by default and 60 at most. If the sandbox is not there yet, the call returns `202` with `wait_timed_out: true`. Call again, or poll the state. The SDKs keep polling until their own `waitTimeoutMs` (Python: `wait_timeout_ms`) runs out, then throw a timeout error.
 
 ## Check what a stop kept
 
@@ -147,13 +167,13 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bear
 
 ## Resume a sandbox on a call
 
-Resume a stopped sandbox by adding `?resume=true` to the call that needs it. The call starts the sandbox, then runs.
+Pass `resume` to the call that needs a running sandbox. The call starts a stopped or archived sandbox, then runs.
 
 ```ts
-// no SDK option in @platinum-dev/sdk 0.10.1: use the cURL tab
+const r = await sbx.exec(["python3", "-c", "print(42)"], { resume: true });
 ```
 ```python
-# no SDK option in platinum-sdk 0.8.0: use the cURL tab
+r = sbx.exec(["python3", "-c", "print(42)"], resume=True)
 ```
 ```bash
 # no CLI flag: use the cURL tab
@@ -165,7 +185,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec?resume=true" \
 # {"result":{"ok":true,"stdout":"42\n","exit_code":0}}
 ```
 
-`resume=true` works on `exec`, `run-code`, the file routes and the process routes. The start counts against the call's own time limit. The key needs `sandboxes:write`, also on a read such as `GET /files`.
+In the SDKs, `exec`, `sh` and `runCode` (Python: `run_code`) take `resume`. In the API, `?resume=true` works on `exec`, `run-code`, the file routes and the process routes. The start counts against the call's own time limit. The key needs `sandboxes:write`, also on a read such as `GET /files`.
 
 ## Turn off wake on preview
 

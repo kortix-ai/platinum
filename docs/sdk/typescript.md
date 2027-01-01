@@ -229,15 +229,19 @@ console.log(await vol.files.readText("/result.txt"));   // "done\n"
 
 | `client.volumes` | Returns |
 | --- | --- |
-| `open(name, { syncMode? })` | `Volume`. Creates it when the name is free |
-| `create(name, { syncMode? })` | `Volume`. Throws `VolumeExistsError` when the name is taken |
+| `open(name, { type? })` | `Volume`. Creates it when the name is free |
+| `create(name, { type?, source? })` | `Volume`. Throws `VolumeExistsError` when the name is taken |
 | `get(nameOrId)` | `Volume` |
 | `list({ limit?, before?, includeTemporary? })` | Await it for one page `{ volumes, nextCursor }`, or use `for await` for every volume |
 | `rename(oldName, newName)` | `Volume` |
-| `setSyncMode(nameOrId, syncMode)` | `Volume`. `syncMode` is `drive` or `git` |
 | `delete(nameOrId, { missingOk? })` | Nothing. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` deletes it |
 | `limits()` | The volume limits and usage of your organization |
+| `s3Credentials({ volume?, prefix?, access?, ttlSeconds?, maxObjectBytes?, contentTypes? })` | [S3 credentials](../volumes-s3.md#get-credentials) for your API key, or for one volume |
+| `s3Config(nameOrId)` / `setS3Config(nameOrId, config)` | The volume's [S3 settings](../volumes-s3.md#set-cors-lifecycle-and-upload-rules) |
+| `testSource(source)` | `{ ok, objects_found, more }`. Tests a bucket's keys before you [connect it](../volumes-buckets.md) |
+
+`type` is `"sharedfs"` for a [Drive](../volumes.md#pick-a-type) (the default) or `"block"` for a Disk.
 
 | `Volume` | Returns |
 | --- | --- |
@@ -250,8 +254,11 @@ console.log(await vol.files.readText("/result.txt"));   // "done\n"
 | `history({ limit?, before? })` | `{ commits, nextCursor }`, newest first |
 | `getCommit(ref)` / `diff({ from?, to?, path? })` | One commit / the changed files |
 | `tag(name, commit?)` / `untag(name)` / `tags()` | Named commits |
-| `restore(ref)` / `fork(name, { at? })` | A new head commit / a new `Volume` |
+| `restore(ref)` / `fork(name, { at? })` | A new head commit / a new `Volume`, as a [branch](../volumes-branches.md) |
+| `connectSource(source)` / `source()` / `testSource()` / `disconnectSource()` | Connects, reads, tests or disconnects [your own bucket](../volumes-buckets.md) |
+| `syncSource(direction?, { resume? })` / `cancelSourceSync()` / `sourceRuns({ limit? })` | Starts, cancels or lists syncs of that bucket |
 | `subdir(path)` / `readOnly()` / `optional()` | Mount specs for `volumes` and `attach` |
+| `convert(to, { dryRun? })` / `conversion()` | Starts making the volume a Drive (`"shared"`) or a Disk (`"block"`) / the latest conversion |
 | `mounts()` / `health()` | The live mounts / why a volume is stuck |
 | `refresh()` / `rename(name)` / `delete()` | The volume, re-read or renamed / nothing |
 
@@ -288,7 +295,7 @@ await client.browsers.delete(browser.id);
 | `resume(id)` | The browser with a fresh `cdp_url` |
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | `{ cdp_url, expires_at }`. `rotate` stops every earlier URL and live link |
 | `liveUrl(id, { mode?, ttlSeconds?, allowedOrigins?, allowSubdomains? })` / `revokeLiveUrl(id, linkId)` | A [live link](../browsers-manage.md#share-a-live-view) `{ id, url, cdp_url, expires_at }`, [limited to origins](../browsers-manage.md#limit-a-link-to-origins) with `allowedOrigins` / `{ id, revoked: true }` |
-| `handoff.start(id, { instructions?, timeoutSeconds?, block? })` / `handoff.get(id)` / `handoff.complete(id, { result?, note? })` | A control link with its `handoff` / `{ handoff }`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
+| `handoff.start(id, { instructions?, timeoutSeconds?, block?, mode? })` / `handoff.get(id)` / `handoff.complete(id, { result?, note? })` | A live link with its `handoff` / `{ handoff }`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
 | `recordings.list(id, { limit?, before? })` / `recordings.get(id, recordingId)` / `recordings.delete(id, recordingId)` | `{ rows, has_more }`, newest first / the recording with its MP4 `url` / `{ id, deleted }`. See [Record sessions](../browsers-recordings.md) |
 | `delete(id)` | `{ id, status: "deleted" }`. The profile goes too |
 | `saveProfile(id, profileId, { requireOrigins?, minCookies? })` | The saved profile. It holds the browser's cookies and localStorage. `requireOrigins` [guards the save](../browsers-profiles.md#guard-a-save): `ConflictError` `profile_save_refused` when the browser holds too few cookies for them |

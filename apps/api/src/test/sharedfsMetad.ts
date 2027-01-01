@@ -19,14 +19,21 @@ async function freePort(): Promise<number> {
   });
 }
 
-export type TestMetad = { url: string; token: string; stop(): void };
+export type TestMetad = {
+  url: string; token: string; stop(): void;
+  /** SIGKILL, as a crash: only a pg store is still there after. */
+  crash(): void;
+  /** The same metad again, on the same store. */
+  restart(): Promise<void>;
+};
 
 /**
  * Build and start metad with `-files`, and point the control plane's file
  * client at it. requireCred: metad and its file API require a credential
  * ("cred" in -allow), and this control plane signs with the token.
+ * pg: keep its metadata in this Postgres (a migrated one) instead of memory.
  */
-export async function startTestMetad(o: { requireCred?: boolean } = {}): Promise<TestMetad> {
+export async function startTestMetad(o: { requireCred?: boolean; pg?: string } = {}): Promise<TestMetad> {
   const dir = mkdtempSync(join(tmpdir(), 'sfs-metad-'));
   const bin = join(dir, 'sharedfs');
   const b = spawnSync('go', ['build', '-o', bin, './cmd/sharedfs'], { cwd: SFS_DIR, encoding: 'utf8' });
@@ -40,9 +47,14 @@ export async function startTestMetad(o: { requireCred?: boolean } = {}): Promise
   // another process's metad on a port this one failed to bind.
   let p: ChildProcess;
   let url = '';
-  for (let attempt = 1; ; attempt++) {
+  const prefix = `sfs-test-${crypto.randomUUID().slice(0, 8)}`;
+  if (o.pg) { // a new store refuses to serve until it is initialized
+    const r = spawnSync(bin, ['metad-init', '-kv', 'pg', '-cluster', o.pg, '-prefix', prefix], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`metad-init: ${r.stderr}`);
+  }
+  const start = async () => { for (let attempt = 1; ; attempt++) {
     const [ops, http, files] = [await freePort(), await freePort(), await freePort()];
-    p = spawn(bin, ['metad', '-kv', 'mem', '-listen', `127.0.0.1:${ops}`, '-http', `127.0.0.1:${http}`,
+    p = spawn(bin, ['metad', ...(o.pg ? ['-kv', 'pg', '-cluster', o.pg, '-prefix', prefix] : ['-kv', 'mem']), '-listen', `127.0.0.1:${ops}`, '-http', `127.0.0.1:${http}`,
       '-files', `127.0.0.1:${files}`, '-chunks', join(dir, 'chunks'), '-fsync=false',
       ...(o.requireCred ? ['-allow', 'cred,127.0.0.1/32,::1/128'] : [])], {
       env: { ...process.env, SFS_FILES_TOKEN: token }, stdio: ['ignore', 'ignore', 'pipe'],
@@ -67,9 +79,13 @@ export async function startTestMetad(o: { requireCred?: boolean } = {}): Promise
     throw new Error(`metad did not start: ${log}`);
   }
   __setSharedfsFilesForTests({ url, token });
+  };
+  await start();
   if (o.requireCred) __setSharedfsAccessSecretForTests(token);
   return {
     url, token,
+    crash() { p.kill('SIGKILL'); },
+    restart: start,
     stop() {
       __setSharedfsFilesForTests(null);
       if (o.requireCred) __setSharedfsAccessSecretForTests(undefined);

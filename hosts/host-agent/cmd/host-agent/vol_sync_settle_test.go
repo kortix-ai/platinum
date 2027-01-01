@@ -28,8 +28,12 @@ type settleRig struct {
 	commit func(w http.ResponseWriter, r *http.Request)
 	// head, when set, answers a settled head read.
 	head func(w http.ResponseWriter, r *http.Request, waitMs int)
+	// info, when set, changes what the daemon says of the mount.
+	info func(mi *vold.MountInfo)
 	// hold, when set, answers a hold first (true: answered).
 	hold func(w http.ResponseWriter, r *http.Request, holdMs int64) bool
+	// adopt, when set, runs before the daemon answers that it recorded copies.
+	adopt func()
 }
 
 func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
@@ -48,6 +52,9 @@ func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
 			mi.MountID, mi.SandboxID, mi.Generation = mount, sbx, 1
 			mi.BaseRef = vold.CommitRef{CommitID: "vc_base", ImageSha: "a", IndexSha: "b"}
 			mi.Policy.DriveLog = driveLog
+			if rig.info != nil {
+				rig.info(&mi)
+			}
 			_ = json.NewEncoder(w).Encode(mi)
 		case strings.HasSuffix(r.URL.Path, "/commit"):
 			if rig.commit != nil {
@@ -68,6 +75,9 @@ func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
 			rig.mu.Unlock()
 			_, _ = w.Write([]byte(`{}`))
 		default:
+			if rig.adopt != nil && strings.HasSuffix(r.URL.Path, "/adopt") {
+				rig.adopt()
+			}
 			_, _ = w.Write([]byte(`{}`))
 		}
 	})}

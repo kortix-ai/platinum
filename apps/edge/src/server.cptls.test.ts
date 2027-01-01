@@ -8,46 +8,26 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startFakePostgres, TEXT } from './fakePostgres.fixture';
+import { EDGE_BOOT_LIMIT_MS, freePort, startEdge, stopEdges, type Edge } from './edgeProcess.fixture';
 import { CP_TLS_NAME, loadOrMakeIdentity } from './cpTls';
 
 const LAN = Object.values(networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && !a.internal)?.address;
 let pg: ReturnType<typeof startFakePostgres>;
 let cp: ReturnType<typeof Bun.serve>;
 const published: Array<{ path: string; auth: string | null; body: any }> = [];
-type Edge = { port: number; tlsPort: number; dir: string; proc: ReturnType<typeof Bun.spawn>; logs: () => string };
-const edges: Edge[] = [];
+type TlsEdge = Edge & { tlsPort: number; dir: string };
 
-async function freePort(): Promise<number> {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const p = l.port; l.stop(true); return p;
-}
-
-async function spawnEdge(extra: Record<string, string>, tls: boolean): Promise<Edge> {
-  const [port, tlsPort] = [await freePort(), await freePort()];
+async function spawnEdge(name: string, extra: Record<string, string>, tls: boolean): Promise<TlsEdge> {
+  const tlsPort = freePort();
   const dir = mkdtempSync(join(tmpdir(), 'pt-edge-cptls-'));
-  const proc = Bun.spawn([process.execPath, join(import.meta.dir, 'server.ts')], {
-    env: {
-      PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp',
-      EDGE_PORT: String(port),
-      DATABASE_URL: `postgres://edge:edge@127.0.0.1:${pg.port}/platinum`,
-      EDGE_HINT_SECRET: 'cptls-hint', EDGE_HMAC_SECRET: 'cptls-test-edge-hmac-key-0123456789abcdef',
-      CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'per-host-key',
-      PT_DIRECT_TCP: '0',
-      ...(tls ? { EDGE_CP_TLS_PORT: String(tlsPort), EDGE_CP_TLS_DIR: dir } : {}),
-      ...extra,
-    },
-    stdout: 'pipe', stderr: 'pipe',
-  });
-  let out = '';
-  for (const stream of [proc.stdout, proc.stderr] as ReadableStream<Uint8Array>[]) {
-    void (async () => { const d = new TextDecoder(); for await (const c of stream) out += d.decode(c); })();
-  }
-  const ready = tls ? '[edge-cp-tls] listening on' : '[edge-cp-tls] control-plane TLS listener off';
-  for (let i = 0; i < 300 && !out.includes(ready); i++) await Bun.sleep(25);
-  if (!out.includes(ready)) throw new Error(`edge did not start:\n${out}`);
-  const e = { port, tlsPort, dir, proc, logs: () => out };
-  edges.push(e);
-  return e;
+  const edge = await startEdge(name, {
+    DATABASE_URL: `postgres://edge:edge@127.0.0.1:${pg.port}/platinum`,
+    EDGE_HINT_SECRET: 'cptls-hint', EDGE_HMAC_SECRET: 'cptls-test-edge-hmac-key-0123456789abcdef',
+    CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'per-host-key',
+    ...(tls ? { EDGE_CP_TLS_PORT: String(tlsPort), EDGE_CP_TLS_DIR: dir } : {}),
+    ...extra,
+  }, tls ? '[edge-cp-tls] certificate published' : '[edge-cp-tls] control-plane TLS listener off');
+  return { ...edge, tlsPort, dir };
 }
 
 /** One raw request; over TLS pinned to `ca` when given. Status and verdict, or the TLS failure. */
@@ -81,7 +61,7 @@ function send(opts: { port: number; host: string; from?: string; ca?: string; se
   });
 }
 
-let gated: Edge, plain: Edge;
+let gated: TlsEdge, plain: TlsEdge;
 beforeAll(async () => {
   if (!LAN) throw new Error('this test needs a non-loopback IPv4 address on this machine to stand in for an outside peer');
   pg = startFakePostgres((sql) => {
@@ -96,12 +76,11 @@ beforeAll(async () => {
   } });
   [gated, plain] = await Promise.all([
     // Only loopback (this host) and the CP's address may use the edge, on either listener.
-    spawnEdge({ EDGE_PEER_GATE: 'enforce', EDGE_TRUSTED_PEERS: '192.0.2.10' }, true),
-    spawnEdge({}, false),
+    spawnEdge('gated', { EDGE_PEER_GATE: 'enforce', EDGE_TRUSTED_PEERS: '192.0.2.10' }, true),
+    spawnEdge('plain', {}, false),
   ]);
-  for (let i = 0; i < 200 && !published.length; i++) await Bun.sleep(10);
-});
-afterAll(() => { for (const e of edges) e.proc.kill(); cp?.stop(true); pg?.stop(); });
+}, EDGE_BOOT_LIMIT_MS);
+afterAll(() => { stopEdges(); cp?.stop(true); pg?.stop(); });
 
 const SBX = '8080-01k7aaaaaaaaaaaaaaaaaaaaaa.eu-west.sbx.example';
 

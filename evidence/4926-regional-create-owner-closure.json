@@ -1,0 +1,90 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "regional-create-owner-closure",
+  "pr": 4926,
+  "commit": "653a9e5fc099047ea39c35672e34a19f5137b971",
+  "claim": "Home-region org erasure closes foreign regional create fences through the owning control plane and refuses misdirected peers with HTTP 409.",
+  "metrics": [
+    {
+      "name": "regional_closure_integration_failures",
+      "unit": "tests",
+      "before": 2,
+      "after": 0,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "local",
+      "source": "Bun 1.4.2: DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun --no-env-file test src/regionalCreateClosure.int.test.ts with fencedNativeCreate.ts reverted to origin/main (1 pass, 2 fail) and at 653a9e5fc (3 pass, 0 fail); logs /tmp/k5902-without-change3.log and /tmp/k5902-r5.log."
+    },
+    {
+      "name": "misdirected_peer_closure_http_status",
+      "unit": "HTTP status",
+      "after": 409,
+      "n": 1,
+      "where": "local",
+      "source": "BUN_BIN=$(bash /workspace/scripts/pdev bun 1.4.2 | tail -1) python3 /tmp/k5902-dynamic-run.py: POST /internal/regional-creates/close with admin token for ownerRegion=giga-misdirected-region returned 409 wrong_region; anonymous 401 and invalid identity 400."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/regionalCreateClosure.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun 1.4.2 --no-env-file test src/regionalCreateClosure.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With fencedNativeCreate.ts reverted to origin/main, the home erasure and closure-evidence cases failed (1 pass, 2 fail); restored at 653a9e5fc: 3 pass, 0 fail."
+    },
+    {
+      "id": "apps/api/src/regionalCreateFence.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun 1.4.2 --no-env-file test src/regionalCreateFence.int.test.ts src/globalRegionalCreate.int.test.ts src/api/sandboxes.fenced-create.int.test.ts src/api/globalCreates.idempotency.int.test.ts src/peerWake.test.ts src/peerWake.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/orgErasure.test.ts + src/orgErasure.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun 1.4.2 --no-env-file test src/orgErasure.test.ts src/orgErasure.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_regional_create_closure.py::lifecycle.regional_create_closure_auth",
+      "kind": "giga",
+      "command": "BUN_BIN=$(bash /workspace/scripts/pdev bun 1.4.2 | tail -1) python3 /tmp/k5902-dynamic-run.py; local HTTP Hono owner route with PostgreSQL, anonymous 401, invalid 400, misdirected admin 409 wrong_region",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "653a9e5fc099047ea39c35672e34a19f5137b971",
+      "detail": "Local real HTTP owner closure route, independent migrated regional PostgreSQL databases and two Bun server processes: wrong credential 401, misdirected peer 409 wrong_region with zero rows, bigint overflow 400, resource-lock contention, closure evidence mismatch refusal, repeated closure, unavailable-owner erasure retry. Local synthetic proof, not shared Dev or pre-prod.",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun 1.4.2 --no-env-file test src/regionalCreateClosure.int.test.ts; /tmp/k5902-r5.log at 653a9e5fc; /tmp/k5902-dynamic-run.py",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Shared Development or pre-prod gate run of this change",
+      "why": "The change is not deployed or enabled; the registered giga check ran against a local HTTP owner with PostgreSQL, and no release workflow was dispatched."
+    },
+    {
+      "what": "Remaining all-create preparation and compatibility scope in KRTX-5902",
+      "why": "This PR only closes the remote-owner closure transport and erasure integration; runner, cache, build, root, volume, Daytona/E2B token response and public expiry/reuse remain follow-up scope."
+    },
+    {
+      "what": "Staging and Production behavior",
+      "why": "Platinum sessions never deploy, promote or touch Staging or Production; the regionalCreateIdempotency grant stays off by default."
+    },
+    {
+      "what": "Real VM execution and network-level lost COMMIT replies",
+      "why": "Integration hosts are synthetic and acknowledgement loss is tested with an unreachable peer origin, not a packet-level fault injector."
+    }
+  ],
+  "rollback": "Disable the regionalCreateIdempotency per-org grant, keep permanent fence identities and compatible writers, and revert this PR's commits (38ff24675 and 653a9e5fc).",
+  "links": [
+    "docs/internal/regional-create-fencing.md",
+    "https://github.com/kortix-ai/platinum/pull/4926"
+  ]
+}

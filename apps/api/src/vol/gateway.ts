@@ -1,3 +1,4 @@
+import { operationStart, noteOperationStage } from '../reliabilityMetrics';
 // The volume gateway: file access without a sandbox. Every vol_v>=1 host-agent
 // serves it on the existing vsock-rpc HTTPS listener (:18048) under
 // /v1/vol-gw/. The CP picks one gateway host per volume (volumes.gateway_host_id)
@@ -10,7 +11,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { signPurposeGrant } from '../cacheGrant';
-import { vsockProxyTLSOpts, VSOCK_PROXY_TOKEN_EXPORT, VSOCK_PROXY_PORT_EXPORT } from '../invmAgent';
+import { hostDialIp, vsockProxyTLSOpts, VSOCK_PROXY_TOKEN_EXPORT, VSOCK_PROXY_PORT_EXPORT } from '../invmAgent';
 import { myDatacenters } from '../regions';
 import type { CommitRef } from './format';
 
@@ -72,14 +73,17 @@ async function hostState(hostId: string, fingerprint: string | null, minChunkV =
   const hit = hostUrlCache.get(key);
   if (hit && hit.until > now) return hit;
   const rows = await db.execute(sql`
-    SELECT COALESCE(NULLIF(h.internal_ip, ''), h.public_ip) AS ip,
+    SELECT NULLIF(h.internal_ip, '') AS internal_ip, h.public_ip, h.proxy_via,
            (${COMMANDABLE} AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`} AND ${chunkGate(minChunkV)}) AS commandable,
            COALESCE(h.proxy_reachable, true) AS reachable
       FROM hosts h WHERE h.id = ${hostId}
   `) as any[];
-  if (!rows[0]?.ip) return null;
+  // The same address the RPC path dials (invmAgent hostDialIp): private unless the private path is down
+  // (proxy_via / this process's probe) or this node is off the private network (PT_VSOCK_DIAL_PUBLIC).
+  const ip = rows[0] ? hostDialIp(rows[0]) : undefined;
+  if (!ip) return null;
   const commandable = rows[0].commandable === true;
-  const v = { url: `https://${rows[0].ip}:${VSOCK_PROXY_PORT_EXPORT}`, healthy: commandable && rows[0].reachable === true, commandable, until: now + 5000 };
+  const v = { url: `https://${ip}:${VSOCK_PROXY_PORT_EXPORT}`, healthy: commandable && rows[0].reachable === true, commandable, until: now + 5000 };
   hostUrlCache.set(key, v);
   return v;
 }
@@ -180,16 +184,21 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
   const replayable = !(body instanceof ReadableStream);
   const started = Date.now();
   for (;;) {
+    let metric: ReturnType<typeof operationStart> = null;
     try {
+      const tls = await vsockProxyTLSOpts();
+      metric = operationStart();
       res = await fetch(url, {
         method, headers, body, signal: ctl.signal,
         // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
-        tls: await vsockProxyTLSOpts(),
+        tls,
         // A streamed request body needs half-duplex.
         ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as any);
+      noteOperationStage(metric, 'storage_gateway_round_trip', res.ok ? 'ok' : 'error');
       break;
     } catch (e: any) {
+      noteOperationStage(metric, 'storage_gateway_round_trip', e?.name === 'AbortError' ? 'deadline' : 'error');
       if (replayable && e?.name !== 'AbortError' && isConnectRefused(e) && Date.now() - started < CONNECT_RETRY_MS) {
         await Bun.sleep(250);
         continue;

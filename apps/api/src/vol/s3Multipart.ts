@@ -74,26 +74,50 @@ async function listAll(s3: any, prefix: string, delimiter?: string): Promise<{ k
 }
 
 async function deleteAll(s3: any, keys: string[]): Promise<void> {
-  for (let i = 0; i < keys.length; i += 16) await Promise.all(keys.slice(i, i + 16).map((k) => s3.delete(k)));
+  for (let i = 0; i < keys.length; i += 16) {
+    await Promise.all(keys.slice(i, i + 16).map(async (key) => {
+      try {
+        await s3.delete(key);
+      } catch (e: any) {
+        // The store may have applied DELETE before the response was lost.
+        // Keep the upload discoverable unless absence is confirmed.
+        if (e?.code !== 'ConnectionClosed' || await s3.file(key).exists()) throw e;
+      }
+    }));
+  }
 }
 
-/** The volume's open uploads, oldest first; an expired one found here is deleted. */
-export async function openUploads(org: string, vol: string): Promise<Array<{ id: string; meta: UploadMeta | null }>> {
+/** The ids of the volume's open uploads, oldest first, from one folder listing; an expired one found here is deleted. */
+async function openUploadIds(org: string, vol: string): Promise<string[]> {
   const { s3, root } = store();
   const { prefixes } = await listAll(s3, volumeDir(root, org, vol), '/');
-  const out: Array<{ id: string; meta: UploadMeta | null }> = [];
+  const out: string[] = [];
   for (const p of prefixes) {
     const id = p.slice(0, -1).split('/').pop()!;
     if (!validUploadId(id)) continue;
     if (Date.now() - createdAt(id) > UPLOAD_TTL_MS) { await dropUpload(org, vol, id); continue; }
-    out.push({ id, meta: await uploadMeta(org, vol, id) });
+    out.push(id);
   }
-  return out.sort((a, b) => (a.id < b.id ? -1 : 1));
+  return out.sort();
 }
 
-/** A new upload of `key`, or null when the volume already has MAX_UPLOADS_PER_VOLUME open. */
+/** The volume's open uploads, oldest first, each with its meta (one object-store read an upload). */
+export async function openUploads(org: string, vol: string): Promise<Array<{ id: string; meta: UploadMeta | null }>> {
+  const ids = await openUploadIds(org, vol);
+  const out: Array<{ id: string; meta: UploadMeta | null }> = [];
+  for (let i = 0; i < ids.length; i += 16) {
+    out.push(...await Promise.all(ids.slice(i, i + 16).map(async (id) => ({ id, meta: await uploadMeta(org, vol, id) }))));
+  }
+  return out;
+}
+
+/**
+ * A new upload of `key`, or null when the volume already has
+ * MAX_UPLOADS_PER_VOLUME open. The open ones are counted by their folders: an
+ * upload's id carries its age, so none of their metas is read.
+ */
 export async function createUpload(org: string, vol: string, key: string, object: Omit<UploadMeta, 'key' | 'created'> = {}): Promise<string | null> {
-  if ((await openUploads(org, vol)).length >= MAX_UPLOADS_PER_VOLUME) return null;
+  if ((await openUploadIds(org, vol)).length >= MAX_UPLOADS_PER_VOLUME) return null;
   const { s3, root } = store();
   const id = Date.now().toString(36).padStart(9, '0') + randomBytes(16).toString('hex');
   const meta: UploadMeta = { key, created: createdAt(id), ...object };

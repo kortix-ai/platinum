@@ -470,6 +470,26 @@ dbTest('a scoped credential reaches its bucket and prefix, read or read-write, u
     const j: any = await r.json();
     return { j, s3: client(j.access_key_id, j.secret_access_key) };
   };
+  // A device reads the shared policy without seeing a sibling and cannot shadow it.
+  const shared = 'users/policy.json', local = 'users/1/policy.json';
+  expect((await call(o.s3, 'PUT', `/${b}/${shared}`, { body: 'account' })).status).toBe(200);
+  const { s3: device, j } = await mint({ volume: b, prefix: 'users/1/', access: 'read-write', read_only_keys: [shared, local] });
+  expect(j.access_key_id.startsWith('PTV2')).toBe(true);
+  expect(j.read_only_keys).toEqual([shared, local]);
+  expect(await (await call(device, 'GET', `/${b}/${shared}`)).text()).toBe('account');
+  expect((await call(device, 'GET', `/${b}/users/2/b`)).status).toBe(403);
+  expect((await call(device, 'GET', `/${b}?list-type=2&prefix=users/`)).status).toBe(403);
+  for (const key of [shared, local, local + '/', local + '/nested']) {
+    expect((await call(device, 'PUT', `/${b}/${key}`, { body: 'blocked' })).status).toBe(403);
+    expect((await call(device, 'DELETE', `/${b}/${key}`)).status).toBe(403);
+    expect((await call(device, 'POST', `/${b}/${key}?uploads`)).status).toBe(403);
+  }
+  expect((await call(device, 'PUT', `/${b}/users/1/tmp`, { body: 'probe' })).status).toBe(200);
+  const bulk = await call(device, 'POST', `/${b}?delete`, { body: `<Delete><Object><Key>${local}</Key></Object><Object><Key>users/1/tmp</Key></Object></Delete>` });
+  const xml = await bulk.text();
+  expect(xml).toContain(`<Error><Key>${local}</Key><Code>AccessDenied</Code>`);
+  expect(xml).toContain('<Deleted><Key>users/1/tmp</Key></Deleted>');
+  expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: b, read_only_keys: ['x/../y'] })).status).toBe(400);
   const { j: rwInfo, s3: rw } = await mint({ volume: b, prefix: 'users/1/', access: 'read-write', ttl_seconds: 600, max_object_bytes: 100, content_types: ['text/plain'] });
   expect([rwInfo.access_key_id.slice(0, 4), rwInfo.bucket, rwInfo.prefix, rwInfo.access]).toEqual(['PTV1', b, 'users/1/', 'read-write']);
   expect((await call(rw, 'GET', `/${b}/users/1/a`)).status).toBe(200);
@@ -620,6 +640,49 @@ dbTest('Postgres per S3 write: the files API takes the volume the S3 call read; 
   // again), CopyObject 9, DeleteObject 3, DeleteObjects 2 a key, Complete 5.
 }, 60_000);
 
+dbTest('a GET or HEAD asks for the file and its S3 record at once, and answers the record of the version it gives', async () => {
+  if (!hasGo) return;
+  const { sql } = await import('../db/client');
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3pair-${process.pid}`);
+  expect((await call(o.s3, 'PUT', `/${b}/k`, { body: 'one', headers: { 'content-type': 'image/png', 'x-amz-meta-v': '1' } })).status).toBe(200);
+  const realFetch = globalThis.fetch;
+  const opts = (sql as unknown as { options: { debug?: unknown } }).options;
+  const was = opts.debug;
+  const events: string[] = [];
+  let beforeStat: (() => Promise<unknown>) | null = null;
+  opts.debug = (_c: number, q: string) => { if (/^\s*select .* from "volume_s3_objects"/s.test(q)) events.push('record asked'); };
+  globalThis.fetch = (async (u: any, init: any) => {
+    const stat = /\/stat\?/.test(String(u?.url ?? u));
+    if (stat) { const f = beforeStat; beforeStat = null; await Bun.sleep(30); await f?.(); }
+    const r = await realFetch(u, init);
+    if (stat) events.push('stat answered');
+    return r;
+  }) as typeof fetch;
+  try {
+    for (const method of ['HEAD', 'GET']) {
+      events.length = 0;
+      const r = await call(o.s3, method, `/${b}/k`);
+      expect([r.status, r.headers.get('content-type'), r.headers.get('x-amz-meta-v')]).toEqual([200, 'image/png', '1']);
+      // Before: the record was asked for only once the stat had answered, one round trip more.
+      expect(events).toEqual(['record asked', 'stat answered']);
+    }
+    // The key is written again after its record was read and before its stat: the record is read again for the file that is there.
+    events.length = 0;
+    beforeStat = () => call(o.s3, 'PUT', `/${b}/k`, { body: 'two!', headers: { 'content-type': 'text/csv', 'x-amz-meta-v': '2' } });
+    const r = await call(o.s3, 'GET', `/${b}/k`);
+    expect([r.status, r.headers.get('content-type'), r.headers.get('x-amz-meta-v'), await r.text()]).toEqual([200, 'text/csv', '2', 'two!']);
+    // A file S3 did not write, and a key that is not there.
+    expect((await o.writeFile(b, '/k', 'three')).status).toBe(201);
+    const plain = await call(o.s3, 'GET', `/${b}/k`);
+    expect([plain.headers.get('content-type'), plain.headers.get('x-amz-meta-v'), await plain.text()]).toEqual(['application/octet-stream', null, 'three']);
+    expect((await call(o.s3, 'HEAD', `/${b}/none`)).status).toBe(404);
+  } finally {
+    globalThis.fetch = realFetch;
+    opts.debug = was;
+  }
+}, 60_000);
+
 dbTest('a DeleteObjects keeps the record of a key written again after its delete', async () => {
   if (!hasGo) return;
   const { forgetDeleted } = await import('../vol/s3Objects');
@@ -708,6 +771,12 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       .rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
     const { VersionId } = await writerClient.send(new sdk.PutObjectCommand(ingest));
     expect(VersionId).toBeTruthy();
+    const large = Buffer.alloc(32 * 1024 * 1024, 0x41);
+    const batch = { ...ingest, Key: 'week/batch.gz', Body: large, ChecksumSHA256: checksumOf('sha256', large) };
+    const saved = await writerClient.send(new sdk.PutObjectCommand(batch));
+    const batchHead = await archive.send(new sdk.HeadObjectCommand({ Bucket, Key: batch.Key, VersionId: saved.VersionId, ChecksumMode: 'ENABLED' }));
+    expect(batchHead.ContentLength).toBe(large.length);
+    expect(batchHead.ChecksumSHA256).toBe(batch.ChecksumSHA256);
     const first = { ...object, VersionId };
     // Neither a different tenant nor an administrator naming an external
     // copy source may exercise the independent provider credentials.
@@ -721,7 +790,7 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
     await archive.send(new sdk.PutObjectCommand({ ...object, Body: 'second' }));
     await o.writeFile(Bucket, '/' + Key, 'mounted');
     expect((await archive.send(new sdk.DeleteObjectCommand(object))).DeleteMarker).toBe(true);
-    const list = await archive.send(new sdk.ListObjectVersionsCommand({ Bucket }));
+    const list = await archive.send(new sdk.ListObjectVersionsCommand({ Bucket, Prefix: Key }));
     expect([list.Versions?.length, list.DeleteMarkers?.length]).toEqual([2, 1]);
     const old = await archive.send(new sdk.GetObjectCommand(first));
     expect(await old.Body!.transformToString()).toBe(Body);
@@ -736,6 +805,14 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       expect((await store.send(new sdk.HeadObjectCommand(first))).ObjectLockMode).toBe('COMPLIANCE');
     }
     await expect(writerClient.send(new sdk.DeleteObjectCommand(first))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+    // Nobody shortens the lock, not the storage owner either. It may only grow.
+    const retain = (ms: number) => new sdk.PutObjectRetentionCommand({ ...first, BypassGovernanceRetention: true,
+      Retention: { Mode: 'COMPLIANCE', RetainUntilDate: new Date(until.getTime() + ms) } });
+    for (const store of [archive, backend]) await expect(store.send(retain(-3600_000))).rejects.toThrow();
+    await expect(writerClient.send(retain(3600_000))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+    await archive.send(retain(3600_000));
+    expect((await backend.send(new sdk.GetObjectRetentionCommand(first))).Retention?.RetainUntilDate?.getTime()).toBeGreaterThan(until.getTime() + 3590_000);
+    expect(await (await backend.send(new sdk.GetObjectCommand(first))).Body!.transformToString()).toBe(Body);
     const gov = { Bucket, Key: 'governance' };
     const g = await archive.send(new sdk.PutObjectCommand({ ...gov, Body, ChecksumSHA256, ObjectLockMode: 'GOVERNANCE', ObjectLockRetainUntilDate: until }));
     const held = { ...gov, VersionId: g.VersionId };
@@ -748,6 +825,41 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
     const rules = { Rules: [{ ID: 'old', Status: 'Enabled' as const, Filter: { Prefix: '' }, NoncurrentVersionExpiration: { NoncurrentDays: 7 } }] };
     await archive.send(new sdk.PutBucketLifecycleConfigurationCommand({ Bucket, LifecycleConfiguration: rules }));
     expect((await archive.send(new sdk.GetBucketLifecycleConfigurationCommand({ Bucket }))).Rules?.[0]?.NoncurrentVersionExpiration?.NoncurrentDays).toBe(7);
+    // Inspect the signed provider request without requiring a live KMS account.
+    const kmsKeyArn = 'arn:aws:kms:us-east-1:111122223333:key/12345678-1111-2222-3333-444455556666';
+    const received: Headers[] = [];
+    const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      await req.arrayBuffer();
+      received.push(req.headers);
+      return new Response(null, { status: 403 });
+    } });
+    try {
+      const binding = JSON.parse(await fs.readFile(file, 'utf8'));
+      await fs.writeFile(file, JSON.stringify({ ...binding, kmsKeyArn, testEndpoint: probe.url.origin }));
+      await expect(writerClient.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+      expect(received).toHaveLength(1);
+      expect(received[0]!.get('x-amz-server-side-encryption')).toBe('aws:kms');
+      expect(received[0]!.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(kmsKeyArn);
+      expect(received[0]!.has('x-amz-server-side-encryption-bucket-key-enabled')).toBe(false);
+      expect(received[0]!.get('authorization')).toContain('x-amz-server-side-encryption-aws-kms-key-id');
+      await expect(writerClient.send(new sdk.PutObjectCommand({ ...ingest, ServerSideEncryption: 'AES256' }))).rejects.toThrow();
+      expect(received).toHaveLength(1);
+      // The other provider names its key by id.
+      const kmsKeyId = '7b2d1f5e-6f0c-4c55-9f0e-0f6f3a5c9d11';
+      await fs.writeFile(file, JSON.stringify({ ...binding, provider: 'scaleway', region: 'nl-ams', kmsKeyId, testEndpoint: probe.url.origin }));
+      await expect(writerClient.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+      expect(received[1]!.get('x-amz-server-side-encryption')).toBe('aws:kms');
+      expect(received[1]!.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(kmsKeyId);
+      expect(received[1]!.get('x-amz-server-side-encryption-bucket-key-enabled')).toBe('true');
+      expect(received[1]!.get('authorization')).toContain('/nl-ams/s3/');
+      // Or encrypts with a key of its own, when the binding says so.
+      await fs.writeFile(file, JSON.stringify({ ...binding, provider: 'scaleway', region: 'nl-ams', providerEncryption: true, testEndpoint: probe.url.origin }));
+      await expect(writerClient.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+      expect(received[2]!.get('x-amz-server-side-encryption')).toBe('AES256');
+      expect(received[2]!.has('x-amz-server-side-encryption-aws-kms-key-id')).toBe(false);
+    } finally {
+      probe.stop(true);
+    }
     writerClient.destroy();
     archive.destroy();
   } finally {

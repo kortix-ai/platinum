@@ -304,10 +304,11 @@ describe('the _platform reference rule', () => {
     for (const [kind, s] of LIVE) expect(has(platformObjKey(s3.cfg, kind, s))).toBe(true);
   });
 
-  test('an org segment that cannot be read aborts the sweep before anything is deleted', async () => {
+  test('an org segment that cannot be read holds every delete of the sweep', async () => {
     store.delete(objKey(s3.cfg, 'org_a', 'maps', M('A2')));
     const before = new Set(store.keys());
-    await expect(sweepSharded(io(), { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 })).rejects.toThrow(/maps\/.* is referenced but missing/);
+    const out = await sweepSharded(io(), { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 });
+    expect(out.held).toMatch(/maps\/.* is referenced but missing/);
     expect(new Set(store.keys())).toEqual(before);
   });
 });

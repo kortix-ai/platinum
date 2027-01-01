@@ -472,11 +472,14 @@ export async function stickyView(auth: AuthCtx) {
  * Delete one of the org's sticky disks: the next job starts cold. Its current
  * version is discarded by the sweep; copies still mounted are discarded when
  * their VM ends (their disk is gone). False when the org has no such disk.
+ * A named API cache is a disk too, but not one stickyView lists: only
+ * `namedCache` (apiCaches.ts deleteCache) deletes it, and it deletes no other.
  */
-export async function deleteDisk(orgId: string, diskId: string): Promise<boolean> {
+export async function deleteDisk(orgId: string, diskId: string, { namedCache = false } = {}): Promise<boolean> {
   return db.transaction(async (tx: any) => {
     const [d] = await tx.select({ id: runnerStickyDisks.id }).from(runnerStickyDisks)
-      .where(and(eq(runnerStickyDisks.id, diskId), eq(runnerStickyDisks.orgId, orgId))).limit(1).for('update');
+      .where(and(eq(runnerStickyDisks.id, diskId), eq(runnerStickyDisks.orgId, orgId),
+        (namedCache ? eq : ne)(runnerStickyDisks.repo, API_CACHE_REPO))).limit(1).for('update');
     if (!d) return false;
     await tx.update(runnerStickyLeases).set({ state: 'discarding', reason: 'the disk was deleted', updatedAt: now() })
       .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.diskId, diskId), eq(runnerStickyLeases.state, 'current')));

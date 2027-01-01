@@ -6,12 +6,19 @@
 // own bytes are elsewhere (a test metad).
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-export type MemS3Server = { endpoint: string; bucket: string; objects: Map<string, Uint8Array>; stop(): void; use(): () => void };
+export type MemS3Server = {
+  endpoint: string; bucket: string; objects: Map<string, Uint8Array>; stop(): void; use(): () => void;
+  /** Every request served, oldest first: method and key ('' for the bucket). */
+  requests: { method: string; key: string }[];
+  /** When set and it returns a Response, that is the answer (a 503 to inject, say). */
+  fault: ((method: string, key: string) => Response | null | undefined) | null;
+};
 
 export function startMemS3Server(bucket = 'pt-test'): MemS3Server {
   const objects = new Map<string, Uint8Array>();
   const uploads = new Map<string, Map<number, Uint8Array>>();
   let nextUpload = 0;
+  const self = { requests: [], fault: null } as unknown as MemS3Server;
   const server = Bun.serve({
     port: 0, hostname: '127.0.0.1', maxRequestBodySize: 1024 ** 3,
     async fetch(req) {
@@ -19,6 +26,9 @@ export function startMemS3Server(bucket = 'pt-test'): MemS3Server {
       const parts = url.pathname.slice(1).split('/');
       if (decodeURIComponent(parts[0]!) !== bucket) return new Response('NoSuchBucket', { status: 404 });
       const key = parts.slice(1).map(decodeURIComponent).join('/');
+      self.requests.push({ method: req.method, key });
+      const injected = self.fault?.(req.method, key);
+      if (injected) return injected;
       const q = url.searchParams;
       if (!key && req.method === 'GET') {
         const prefix = q.get('prefix') ?? '', delim = q.get('delimiter') ?? '';
@@ -74,7 +84,7 @@ export function startMemS3Server(bucket = 'pt-test'): MemS3Server {
     },
   });
   const endpoint = `http://127.0.0.1:${server.port}`;
-  return {
+  Object.assign(self, {
     endpoint, bucket, objects,
     stop: () => server.stop(true),
     /** Point PT_S3_* at this server; returns a restore. */
@@ -84,5 +94,6 @@ export function startMemS3Server(bucket = 'pt-test'): MemS3Server {
       Object.assign(process.env, { PT_S3_BUCKET: bucket, PT_S3_ENDPOINT: endpoint, PT_S3_ACCESS_KEY: 'test', PT_S3_SECRET_KEY: 'test', PT_S3_PREFIX: '' });
       return () => { for (const k of keys) { if (before[k] === undefined) delete process.env[k]; else process.env[k] = before[k]; } };
     },
-  };
+  });
+  return self;
 }

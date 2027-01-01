@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import contextlib
 import glob
 import importlib
+import itertools
 import json
 import os
 import queue
@@ -59,6 +61,11 @@ def select(reg, a, target, required_ids=None):
             continue
         allowed = a.cost.split(",") if a.cost else list(target.allow)
         if c.cost not in allowed:
+            continue
+        # A check that needs its target set up for it (Check.requires_meta) is not selected until the target's meta
+        # names every key: not a Skip, which a release gate counts against the release.
+        meta = getattr(target, "meta", None) or {}
+        if any(not meta.get(k) for k in getattr(c, "requires_meta", ())):
             continue
         out.append(c)
     return out
@@ -150,7 +157,7 @@ def cmd_catalog(a):
                 selected = select(reg, a, target, result["check_ids"])
                 allowed = {c.id for c in selected}
                 result = {**result, "selected_check_ids": [c.id for c in selected],
-                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters"}
+                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters or target meta"}
                                               for cid in result["check_ids"] if cid not in allowed],
                           "execution_scope": "Giga checks only; suite refs require tests/test.ts resolution",
                           "target_safety": "not evaluated; run retains target, fixture and budget gates",
@@ -182,7 +189,7 @@ def cmd_run(a):
     requested = set(selection["check_ids"]) if selection else {x.strip() for x in (a.check or "").split(",") if x.strip()}
     omitted = requested - {c.id for c in checks}
     if omitted or not checks:
-        print("No valid run: " + ("requested checks unknown or excluded by filters/cost: "
+        print("No valid run: " + ("requested checks unknown or excluded by filters/cost/target meta: "
                                   + ", ".join(sorted(omitted)) if omitted else "no checks selected"),
               file=sys.stderr)
         if selection:
@@ -208,31 +215,17 @@ def cmd_run(a):
     results = []
     # Correctness checks run in parallel (they are independent and cheap); destructive
     # ones (host-side tricks, fleet-wide accounting) and perf checks run one at a time
-    # afterwards so they neither disturb nor measure each other. With --serial-pool N (N > 1),
-    # the serial checks proven to share nothing run first: SERIAL_POOL_SAFE N at a time, then
-    # SERIAL_CHAINS side by side; every other one still runs alone.
+    # afterwards so they neither disturb nor measure each other. With --serial-pool N (N > 1), the
+    # browser checks run beside the parallel ones and the serial ones proven to share nothing run
+    # side by side (correctness); every other one still runs alone.
     corr = [c for c in checks if c.kind == "correctness" and c.cost != "destructive" and not c.serial]
     if getattr(a, "longest_first", None):
         corr = longest_first(corr, a.longest_first)
     serial = [c for c in checks if c.kind == "correctness" and (c.cost == "destructive" or c.serial)]
     perf = [c for c in checks if c.kind == "perf"]
-    with cf.ThreadPoolExecutor(max(1, a.parallel)) as ex:
-        for r in ex.map(lambda c: core.run_check(c, target, run_id), corr):
-            r["label"] = label
-            results.append(r)
-            _emit(r, out)
-    pooled, chained, serial = serial_plan(serial, getattr(a, "serial_pool", 1) or 1)
-    if pooled:
-        for r in serial_pool(pooled, target, run_id, a.serial_pool, getattr(a, "longest_first", None)):
-            r["label"] = label
-            results.append(r)
-            _emit(r, out)
-    for r in serial_chains(chained, target, run_id):
-        r["label"] = label
-        results.append(r)
-        _emit(r, out)
-    for c in serial + perf:
-        r = core.run_check(c, target, run_id)
+    for r in itertools.chain(correctness(corr, serial, target, run_id, a.parallel, getattr(a, "serial_pool", 1) or 1,
+                                         getattr(a, "longest_first", None)),
+                             one_at_a_time(perf, target, run_id)):
         r["label"] = label
         results.append(r)
         _emit(r, out)
@@ -262,7 +255,9 @@ def cmd_run(a):
 # 2026-12-07: answer_at_restore and the two credentials checks joined, read the same way: each makes and reads only
 # its own browser or its own randomly named saved login, sets no flag or org override, and times nothing it asserts.
 # files_large_upload joined the same way: its own browser and uploads only, no flag, and its upload time is not asserted.
-# The other serial browser checks stay alone: each sets an org override or global config (action_speed, captcha_*,
+# 2026-12-14: watch_holds_late_proxy joined: it starves and stops only its own guest's proxy, and asserts no time.
+# 2026-12-24: handoff_drive joined, read the same way: its own browser and its own handoff only, no flag, no asserted time.
+# The other serial browser checks stay out of the pool: each sets an org override or global config (action_speed, captcha_*,
 # exit_race*, instant_release, proxy_saver, proxy_targeting, warm_pool*, live_display, pause_keeps_tabs), reads the
 # org's totals (cost_*), asserts a time a neighbour skews (restart_on_request, memory_pressure), or needs two of its
 # own creates restored from one host's image (humanoid_day); resume_twice (passes only with fork_stop_keeps_memory
@@ -280,8 +275,15 @@ SERIAL_POOL_SAFE = frozenset({
     "browsers.survive", "browsers.profiles", "browsers.tenancy", "browsers.profile_tenancy", "browsers.web_bot_auth",
     "browsers.web_bot_auth_own_key", "browsers.signing_keys", "browsers.camouflage_wave4", "browsers.camouflage_page",
     "browsers.restored_start", "browsers.root_no_barrier", "browsers.answer_at_restore", "browsers.credentials_contract",
-    "browsers.credentials_login", "browsers.files_large_upload",
+    "browsers.credentials_login", "browsers.files_large_upload", "browsers.watch_holds_late_proxy", "browsers.handoff_drive",
 })
+
+# Serial browser checks that run at the same time as each other and beside no other browser check, 2026-12-14. Each
+# turns one launch switch of every browser the org creates (browserBackForwardCache, browserLeanLaunch,
+# browserUnlocked): a browser with one takes no live image (image.ts LIST_STEP_ENVS), which other browser checks
+# assert. The three are list steps, which "compose, in any order" (image.ts listStep); each check reads only its own
+# switch, and the override PATCH merges one field under a lock. About 120 of each one's 130 s waits for the config.
+SERIAL_LAUNCH_TOGETHER = frozenset({"browsers.bfcache", "browsers.lean_launch", "browsers.unlocked"})
 
 
 def serial_pool(checks, target, run_id, width, walls_path=None):
@@ -323,84 +325,85 @@ def serial_pool(checks, target, run_id, width, walls_path=None):
         hold.__exit__(None, None, None)
 
 
-# Serial checks that run in chains side by side (--serial-pool N > 1, after the pool), 2026-12-07. A chain runs its
-# checks one at a time in registry order, as the serial tail did; the chains run beside each other; a serial check in
-# no chain runs alone after them, as before. A check is listed only when, read line by line, nothing it switches,
-# counts or loads is touched by a check of another chain, and it asserts no time a neighbour skews (its bounds are
-# liveness, many times what it measures):
-# - browsers: serial only among browsers. Each turns flags.browsers_enabled on and off around itself (it gates the
-#   /v1/browsers namespace, browser template builds, the hosts' browser warm image and browser warm pools: browsers
-#   only) and may set a browser-only switch: org overrides captchaSolving/captchaClick, browserActionSpeed,
-#   proxySaver*, browserExitRace, browserWarmPool, residentialTargeting/Provider (read only by a create that asks for
-#   a residential exit: no storage check does); config browsers.warm_pool_*, residential.targeting_enabled, and
-#   flags.fork_stop_keeps_memory (sent as keepForkMemory only WHEN the stopped sandbox is a browser:
-#   sandboxStopAdmission.ts). cost_guardrails counts browsers only. Bounds: a click within 40-60 s, a pool claim within
-#   240 s, an expiry pause within 240 s. Room: the lane org's pool fits 132 browsers (browsers_max_running) and a
-#   lane host sells ~213 GB (max_one_host_mb), so warm_pool's ~10 browsers leave the storage chain its room.
-# - storage: no browser. The snapshot.memory_* pair switches flags.memory_clone, read only by POST
-#   /v1/sandboxes/:id/fork {"memory": true}, which no browser check calls; the volume checks hold gutil.VOLUME_LOCK
-#   for the org's volume count (browsers make no volume rows) and move a sandbox that lands on the wrong host
-#   (checks_sharedfs _place: 6 moves of ~10 s with the tail alone, gate b0f9aff20). Bounds: a write visible in 10 s
-#   (5 ms measured), trees agree in 30 s (first read), a run's exec far inside the API's ~85 s cut.
+# Serial checks that run in chains (--serial-pool N > 1), 2026-12-07, widened 2026-12-14. A chain runs its checks one at
+# a time in registry order, so nothing in it meets another check of its own kind; a serial check in no list runs
+# alone at the end. A check is listed only when, read line by line, nothing it switches, counts or loads is touched by
+# what runs beside its chain (browser_side and other_side below), and it asserts no time a neighbour skews (its bounds
+# are liveness, many times what it measures):
+# - browsers: each turns flags.browsers_enabled on and off around itself and may set a switch read only for a browser
+#   (test_serial_pool BROWSER_ONLY_KEYS and BROWSER_ONLY_OVERRIDES name them all). cost_guardrails asks only for at
+#   least one running browser; the warm-pool checks and prefer_hosts read the org's browsers, which is why no other
+#   browser check runs beside the chain. Bounds: a click within 40-60 s, a pool claim within 240 s.
+# - platform: no browser but srso_org_override's own (the hold covers it). Its switches are read for plain sandboxes
+#   and the org's own templates only (PLATFORM_KEYS, PLATFORM_OVERRIDES); the volume checks hold gutil.VOLUME_LOCK and
+#   move a sandbox that lands on the wrong host (checks_sharedfs _place). Bounds: a write visible in 10 s (5 ms
+#   measured), trees agree in 30 s, a run's exec far inside the API's ~85 s cut.
 # Alone, by what each holds: deliberate host load or a time a neighbour skews (browsers.memory_pressure,
-# instant_release, restart_on_request, captcha_wait_ends_on_checkbox's 4.5 s, live_display's 1.5 s "no key reached
-# the page" window, volume.shared.small_fsyncs_read_back's 80 s writer, which ran past the cut under gate load once,
-# capacity.org_ram_overcommit, startkind.*under_host_load, template.stateful_burst_restore); two warm creates restored
-# from one host's image (browsers.humanoid_day); the org's per-sandbox caps every create reads (browsers.vcpu4 sets
-# maxCpu/maxRamMb); the org write limiter (sandbox.delete_*_tail_burst, compat.own_clients_core_flow, workers.*);
-# compat's global browser flags (compat.agent_browser, compat.browserbase_*, compat.kernel_*). test_serial_pool
-# guards the lists against config.ts's keys and org override fields, through the helpers each check calls.
-# Gate b0f9aff20 (2026-12-07): the serial tail was 1123 s one at a time; browsers 347 s beside storage 220 s, then
-# 555 s alone, is ~902 s.
+# instant_release, restart_on_request, captcha_wait_ends_on_checkbox's 4.5 s, captcha_solve_seen_at_once's 1.8 s,
+# captcha_turnstile_at_detection's 1.5 s, live_display's 1.5 s, fresh_*'s settle windows, volume.shared.small_fsyncs_
+# and bulk_writes_read_back's writers, template.delete_during_materialize's aimed window, capacity.org_ram_overcommit,
+# startkind.*under_host_load, placement.*burst*, template.stateful_burst_restore); browser templates recaptured under
+# every browser (proxy_prestart, dense_template_clone); two creates restored from one host's image (humanoid_day);
+# what every create of the org reads (browsers.vcpu4's caps, sandbox.org_default_pool, sandbox.warm_pool_claim, sandbox.warm_pool_batch_claim,
+# browsers.region_default's placement.regions); the org's exact totals (sandbox.delete_answer_frees_pool); the org
+# write limiter (sandbox.delete_*_tail_burst, compat.own_clients_core_flow, workers.*); compat's own browser flags.
+# Gates of 2026-12-13 (six): the heavy run took 60-63 min, 40 of them one check at a time, 59 checks in no list.
 SERIAL_CHAINS = {
     "browsers": frozenset({
         "browsers.resume_twice", "browsers.pause_keeps_tabs", "browsers.proxy_targeting", "browsers.action_speed",
         "browsers.action_speed_contexts", "browsers.reduced_motion",
         "browsers.proxy_saver", "browsers.block_ads", "browsers.captcha_challenge_click", "browsers.captcha_widget_click",
         "browsers.captcha_turnstile_render", "browsers.cost_guardrails", "browsers.exit_race", "mcp.browser_tools",
-        "mcp.browser_captcha", "browsers.warm_pool",
+        "mcp.browser_captcha", "browsers.warm_pool", "browsers.warm_pool_fast_claim", "browsers.warm_pool_fallback_floor",
+        "browsers.prefer_hosts", "browsers.exit_quality_create", "browsers.fast_cdp_connect", "browsers.fit_window",
+        "browsers.live_clipboard_paste", "browsers.platform_auto", "browsers.captcha_datadome_slide",
+        "browsers.captcha_recaptcha_token_waits_for_field", "browsers.captcha_solve_survives_reload",
+        "browsers.recover_ladder", "browsers.recover_cloudflare", "browsers.recover_perimeterx",
+        "browsers.captcha_hedged_solve",
     }),
-    "storage": frozenset({
+    "platform": frozenset({
         "volume.drive_to_shared.live", "snapshot.memory_clone_processes_survive", "snapshot.memory_fork_running_source",
         "volume.shared.cross_host_visibility", "volume.shared.concurrent_files_tree_hash", "volume.shared.same_file_race",
         "volume.shared.persists_stop_start", "volume.shared.private_cap_ignores_shared",
         "volume.shared.xattrs_listing_and_cross_host_rm", "volume.shared.sqlite_two_hosts",
+        "template.stateful_stop_keeps_memory", "template.stateful_compact_rootfs", "template.stateful_compact_only_rootfs",
+        "sandbox.restore_attach_fast", "sandbox.l2_bind_group_commit", "sandbox.meter_bind_group_commit",
+        "template.stateful_page_cache_warm",
+        "sandbox.inline_stateful", "guest.srso_org_override", "agents.session_roundtrip",
+        "agents.session_fork", "agents.secret_on_own_host",
     }),
 }
 SERIAL_CHAIN_OF = {cid: name for name, ids in SERIAL_CHAINS.items() for cid in ids}
 
 
 def serial_plan(serial, width):
-    """(pooled, chained, alone) of the serial checks, each in registry order. Without a pool (width 1, the default)
-    every one is alone, as before; a check in neither SERIAL_POOL_SAFE nor SERIAL_CHAINS is always alone."""
+    """(pooled, launch, chained, alone) of the serial checks, each in registry order. Without a pool (width 1, the
+    default) every one is alone, as before; a check in no list is always alone."""
     if width <= 1:
-        return [], [], list(serial)
+        return [], [], [], list(serial)
     pooled = [c for c in serial if c.id in SERIAL_POOL_SAFE]
-    chained = [c for c in serial if c.id not in SERIAL_POOL_SAFE and c.id in SERIAL_CHAIN_OF]
-    alone = [c for c in serial if c.id not in SERIAL_POOL_SAFE and c.id not in SERIAL_CHAIN_OF]
-    return pooled, chained, alone
+    launch = [c for c in serial if c.id in SERIAL_LAUNCH_TOGETHER]
+    chained = [c for c in serial if c.id in SERIAL_CHAIN_OF]
+    listed = SERIAL_POOL_SAFE | SERIAL_LAUNCH_TOGETHER | set(SERIAL_CHAIN_OF)
+    return pooled, launch, chained, [c for c in serial if c.id not in listed]
 
 
-def serial_chains(checks, target, run_id):
-    """The chained serial checks: each chain of SERIAL_CHAINS one check at a time, the chains side by side. Yields each
-    result as its check finishes, so the run's output keeps up with it."""
-    chains = {}
-    for c in checks:
-        chains.setdefault(SERIAL_CHAIN_OF[c.id], []).append(c)
-    if not chains:
-        return
-    print("[serial-chains] " + " beside ".join(f"{k} ({len(v)})" for k, v in chains.items()), flush=True)
+def beside(*lanes):
+    """Iterators of results, each on its own thread; yields a result as its check finishes, so the run's output keeps up.
+    An error of the runner itself (a check's own is its result) is raised once every lane has ended."""
     done = queue.Queue()
 
-    def run(chain):
+    def run(lane):
         try:
-            for c in chain:
-                done.put(core.run_check(c, target, run_id))
+            for r in lane:
+                done.put(r)
         finally:
-            done.put(None)  # this chain is over, whatever happened
+            done.put(None)  # this lane is over, whatever happened
 
-    with cf.ThreadPoolExecutor(len(chains)) as ex:
-        futs = [ex.submit(run, ch) for ch in chains.values()]
+    if not lanes:
+        return
+    with cf.ThreadPoolExecutor(len(lanes)) as ex:
+        futs = [ex.submit(run, lane) for lane in lanes]
         left = len(futs)
         while left:
             r = done.get()
@@ -409,7 +412,100 @@ def serial_chains(checks, target, run_id):
             else:
                 yield r
         for f in futs:
-            f.result()  # an error of the runner itself (a check's own is its result) surfaces here, as in the pool
+            f.result()
+
+
+def one_at_a_time(checks, target, run_id):
+    for c in checks:
+        yield core.run_check(c, target, run_id)
+
+
+def needs_apps(c):
+    """Whether this check has Apps switched on for it (checks_apps.apps_on)."""
+    return c.id.startswith("apps.") and hasattr(sys.modules.get(c.fn.__module__), "apps_on")
+
+
+def with_apps_on(checks, target, run_id):
+    """The checks that need Apps, one at a time, with Apps switched on once for all of them, 2026-12-27: turning it on
+    takes 45 s, and the 59 checks of a gate did it each for itself (44 of their 66 min). The first that needs it does
+    it, as it does when it runs alone, and fails if it cannot; where all of them Skip before that, nothing waits. If Apps
+    cannot be put back the last check fails."""
+    if not checks:
+        return
+    try:
+        with importlib.import_module("checks_apps").kept_on():
+            yield from one_at_a_time(checks[:-1], target, run_id)
+            last = core.run_check(checks[-1], target, run_id)
+    except core.Fail as e:
+        last = {**last, "status": "fail", "detail": " | ".join(filter(None, (last["detail"], str(e))))}
+    yield last
+
+
+def at_once(checks, width, target, run_id):
+    with cf.ThreadPoolExecutor(max(1, width)) as ex:
+        yield from ex.map(lambda c: core.run_check(c, target, run_id), checks)
+
+
+def serial_chains(checks, target, run_id):
+    """The chained serial checks: each chain of SERIAL_CHAINS one check at a time, the chains side by side."""
+    chains = {}
+    for c in checks:
+        chains.setdefault(SERIAL_CHAIN_OF[c.id], []).append(c)
+    if chains:
+        print("[serial-chains] " + " beside ".join(f"{k} ({len(v)})" for k, v in chains.items()), flush=True)
+    yield from beside(*(one_at_a_time(ch, target, run_id) for ch in chains.values()))
+
+
+@contextlib.contextmanager
+def browsers_held(target, run_id):
+    """Browsers switched on for everything inside; yields whether they are. A check's own browsers_on then finds them on
+    and changes nothing, so none can switch them off under another."""
+    hold = importlib.import_module("checks_browsers").browsers_on(core.Ctx(target, run_id))
+    try:
+        hold.__enter__()
+    except (core.Skip, core.Fail) as e:
+        print(f"[side-by-side] browsers not held ({e}): the browser checks wait for the parallel ones", flush=True)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        hold.__exit__(None, None, None)
+
+
+def correctness(corr, serial, target, run_id, parallel, width, walls=None):
+    """Every correctness check once. Width 1: the parallel checks, then each serial one alone. Wider: the browser side
+    (the pool, the browsers chain, then the launch checks together) beside the other side (the parallel checks, then the
+    platform chain), because no parallel check reaches a browser (test_serial_pool) and what the browser side switches
+    is read for browsers only; then the rest, alone, those that need Apps at the end."""
+    pooled, launch, chained, alone = serial_plan(serial, width)
+    chain = lambda name: [c for c in chained if SERIAL_CHAIN_OF[c.id] == name]
+
+    def browser_side():
+        if pooled:
+            yield from serial_pool(pooled, target, run_id, width, walls)
+        yield from serial_chains(chain("browsers"), target, run_id)
+        yield from at_once(launch, len(launch), target, run_id)
+
+    def other_side():
+        yield from at_once(corr, parallel, target, run_id)
+        yield from serial_chains([c for c in chained if SERIAL_CHAIN_OF[c.id] != "browsers"], target, run_id)
+
+    held = False
+    if pooled or launch or chain("browsers"):
+        with browsers_held(target, run_id) as held:
+            if held:
+                print(f"[side-by-side] {len(pooled) + len(launch) + len(chain('browsers'))} browser checks beside "
+                      f"{len(corr) + len(chained) - len(chain('browsers'))} others", flush=True)
+                yield from beside(browser_side(), other_side())
+    if not held:
+        yield from other_side()
+        if pooled:
+            yield from serial_pool(pooled, target, run_id, width, walls)
+        yield from one_at_a_time(chain("browsers") + launch, target, run_id)
+    # Apps last: nothing else runs while it is on.
+    yield from one_at_a_time([c for c in alone if not needs_apps(c)], target, run_id)
+    yield from with_apps_on([c for c in alone if needs_apps(c)], target, run_id)
 
 
 def longest_first(checks, path):
@@ -826,7 +922,7 @@ def _run_age_min(run):
 
 
 def cmd_sweep(a):
-    """Delete sandboxes giga runs left behind, in EVERY org giga holds a key for on the target:
+    """Delete sandboxes giga runs left behind, each with its snapshots, in EVERY org giga holds a key for on the target:
     its own key, meta.org_key_files and meta.other_key_file (a Load Lab run spreads its boxes over
     all of them), plus any --key-file. Only boxes that belong to a giga run are touched: tagged
     metadata.giga_run, named after a run id (every Load Lab box is <ll id>-<hex>), or forked from
@@ -858,7 +954,20 @@ def cmd_sweep(a):
                 if r.get("id") not in seen:
                     seen.add(r.get("id"))
                     found.append((label, c, r.get("id"), a.run or run, r.get("state")))
+    snaps_found = snaps_deleted = 0
     for label, c, sid, run, st in found:
+        # Its snapshots first: in an org with durable snapshots they outlive the box, still count
+        # against the org's snapshot cap, and no list shows them once the box is deleted. A box
+        # whose snapshots could not be listed is kept for the next sweep (and counted as left).
+        snaps, code = _box_snapshots(c, sid)
+        if snaps is None:
+            print(f"kept {sid} (run {run}, {st}, org {label}): its snapshot list -> HTTP {code}")
+            continue
+        for snap in snaps:
+            code, _, _ = c.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}", timeout=60)
+            snaps_found += 1
+            snaps_deleted += code in lk.GONE
+            print(f"swept snapshot {snap} of {sid} (run {run}, org {label}) -> HTTP {code}")
         code, _, _ = c.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
         deleted += code in lk.GONE
         print(f"swept {sid} (run {run}, {st}, org {label}) -> HTTP {code}")
@@ -867,8 +976,21 @@ def cmd_sweep(a):
         gone = gutil.sweep_stale_volumes(core.Ctx(target, "sweep"), older_min=max(a.older_min, gutil.STALE_VOLUME_MIN), once=False)
         print(f"{target.name}: {len(gone)} stale giga volumes swept" + (f" ({', '.join(gone)})" if gone else ""))
     print(f"{target.name}: {len(found)} giga sandboxes left behind in {len(orgs)} org(s), {deleted} deleted"
+          + (f"; {snaps_found} of their snapshots, {snaps_deleted} deleted" if snaps_found else "")
           + (f", {bad_lists} org list(s) failed" if bad_lists else ""))
-    return 1 if len(found) != deleted or bad_lists else 0
+    return 1 if len(found) != deleted or snaps_found != snaps_deleted or bad_lists else 0
+
+
+def _box_snapshots(c, sid):
+    """(snapshot ids, HTTP code) of GET /v1/sandboxes/:id/snapshots for one box the sweep is about
+    to delete. A sealed browser's box refuses every snapshot route (403 profile_sealed), so it never
+    had one taken: none. Any other failure, ids None: the box must not be deleted yet."""
+    code, rows, _ = c.req("GET", f"/v1/sandboxes/{sid}/snapshots", timeout=60)
+    if code == 403 and isinstance(rows, dict) and rows.get("code") == "profile_sealed":
+        return [], code
+    if code != 200 or not isinstance(rows, list):
+        return None, code
+    return [str(r["id"]) for r in rows if isinstance(r, dict) and str(r.get("id") or "").startswith("snap_")], code
 
 
 def main():
@@ -912,8 +1034,8 @@ def main():
     r.add_argument("--cost", help="comma list; default = what the target allows")
     r.add_argument("--parallel", type=int, default=4)
     r.add_argument("--serial-pool", type=int, default=1, metavar="N",
-                   help="run the serial checks in SERIAL_POOL_SAFE N at a time, browsers held on, after the parallel pass, "
-                        "then the SERIAL_CHAINS side by side; the other serial checks one at a time, as without it")
+                   help="above 1: run the browser checks beside the parallel ones, those in SERIAL_POOL_SAFE N at a time, "
+                        "and the SERIAL_CHAINS side by side; the other serial checks one at a time, as without it")
     r.add_argument("--longest-first", metavar="JSONL",
                    help="start the parallel checks longest first, by their wall_ms in this past run's output")
     r.add_argument("--out")

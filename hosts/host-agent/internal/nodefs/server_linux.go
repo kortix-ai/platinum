@@ -745,6 +745,40 @@ func (r *rawFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	return r.RawFileSystem.Flush(cancel, in)
 }
 
+// Read leaves go-fuse an empty reply to send, which pump swaps for the one
+// with the bytes. They must not go through go-fuse's socket: the kernel
+// wants most of a seqpacket message in one contiguous piece, and a host
+// short of those refuses it (ENOBUFS). go-fuse only logs a reply it could
+// not write, and the guest then waits for it forever, the page locked.
+//
+// The file is read into buf, which is page aligned as a host fd opened
+// O_DIRECT needs, and copied behind the reply's header.
+func (r *rawFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.ReadResult, fuse.Status) {
+	res, st := r.RawFileSystem.Read(cancel, in, buf)
+	if st != fuse.OK {
+		return nil, st
+	}
+	defer res.Done()
+	b, st := res.Bytes(buf)
+	if st != fuse.OK {
+		return nil, st
+	}
+	const hdr = nodefswire.FuseOutHeaderLen
+	msg := getBuf(hdr + len(b))[:hdr+len(b)]
+	copy(msg[hdr:], b)
+	r.s.ch.putRead(in.Unique, msg)
+	return fuse.ReadResultData(nil), fuse.OK
+}
+
+// Write gets the bytes from the channel, which kept them (channel.toFuse).
+func (r *rawFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
+	if b, ok := r.s.ch.takeWrite(in.Unique); ok {
+		defer putBuf(b)
+		data = b
+	}
+	return r.RawFileSystem.Write(cancel, in, data)
+}
+
 func (r *rawFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
 	start := r.s.attrStart()
 	return r.entry(start, r.RawFileSystem.Create(cancel, in, name, out), &out.EntryOut)

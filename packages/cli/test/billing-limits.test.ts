@@ -145,10 +145,10 @@ describe('pt billing limits — a bad amount never removes the cap', () => {
     ['a thousands separator', '1,000', /must be a number of US dollars/],
     ['plain words', 'abc', /must be a number of US dollars/],
     ['Infinity', 'Infinity', /must be a number of US dollars/],
-    ['-Infinity', '-Infinity', /must be a number of US dollars/],
+    ['-Infinity', '-Infinity', /--limit needs a value/],
     ['NaN spelled out', 'NaN', /must be a number of US dollars/],
     ['zero', '0', /must be greater than 0/],
-    ['a negative amount', '-50', /must be greater than 0/],
+    ['a negative amount', '-50', /--limit needs a value/],
   ];
 
   for (const [label, value, msg] of badLimits) {
@@ -161,10 +161,8 @@ describe('pt billing limits — a bad amount never removes the cap', () => {
     });
   }
 
-  // `--limit -50` is the nastiest of the set: the arg parser reads a token
-  // starting with `-` as the NEXT flag and hands the command an empty string,
-  // which is the clear sentinel. A negative amount the API would reject
-  // outright therefore arrived as "remove the cap".
+  // A word that starts with `-` is the next flag, so `--limit -50` has no value.
+  // It must be refused as that, never read as "", which clears the cap.
   test('a negative typed as its own token still refuses, and does not clear', async () => {
     for (const argv of [['--limit', '-50'], ['--limit=-50'], ['--limit', '-Infinity']]) {
       seen = [];
@@ -177,7 +175,7 @@ describe('pt billing limits — a bad amount never removes the cap', () => {
   test('a bad --alert is refused the same way, negative included', async () => {
     for (const [value, msg] of [['12 dollars', /must be a number of US dollars/], ['-1', /cannot be negative/]] as const) {
       seen = [];
-      const r = await pt(['billing', 'limits', '--alert', value]);
+      const r = await pt(['billing', 'limits', `--alert=${value}`]);
       expect(r.code, `--alert ${value}`).not.toBe(0);
       expect(r.err).toMatch(msg);
       expect(seen).toEqual([]);
@@ -208,7 +206,7 @@ describe('pt billing ledger — a bad --limit is refused, not silently defaulted
   test('garbage errors instead of quietly fetching the default page', async () => {
     for (const bad of ['abc', '0', '-5', '1.5', 'Infinity']) {
       seen = [];
-      const r = await pt(['billing', 'ledger', '--limit', bad]);
+      const r = await pt(['billing', 'ledger', `--limit=${bad}`]);
       expect(r.code, `--limit ${bad}`).not.toBe(0);
       expect(r.err).toContain('positive whole number');
       expect(seen).toEqual([]);
@@ -249,11 +247,9 @@ describe('pt billing — the empty string is a clear on limits and a no-op on le
   });
 
   test('an empty ledger --limit is still not a licence for a swallowed token', async () => {
-    // `--limit -5` also parses to "", but argv recovery finds the real token —
-    // it is a bad row count, not an absent flag.
     const r = await pt(['billing', 'ledger', '--limit', '-5']);
     expect(r.code).not.toBe(0);
-    expect(r.err).toContain('positive whole number');
+    expect(r.err).toContain('--limit needs a value');
     expect(seen).toEqual([]);
   });
 
@@ -285,20 +281,15 @@ describe('pt billing — the empty string is a clear on limits and a no-op on le
   });
 });
 
-describe('pt billing — argv recovery respects the end-of-options marker', () => {
+describe('pt billing — words after the end-of-options marker are never flags', () => {
   test('a positional spelling --limit cannot become the amount', async () => {
-    // Without the terminator check the backwards scan walked into the tail and
-    // read 999, turning a deliberate clear into a $999 cap.
     const r = await pt(['billing', 'limits', '--limit', '', '--', '--limit', '999'], { envUrl: true });
-    expect(r.code).toBe(0);
-    expect(writes()).toHaveLength(1);
-    expect(writes()[0].body).toEqual({ usage_limit_usd: null });
+    expect([r.code, r.err.includes('too many words'), seen]).toEqual([1, true, []]);
   });
 
   test('the same tail cannot become a ledger row count', async () => {
     const r = await pt(['billing', 'ledger', '--limit', '', '--', '--limit', '999'], { envUrl: true });
-    expect(r.code).toBe(0);
-    expect(seen[0].query).toEqual({});
+    expect([r.code, r.err.includes('too many words'), seen]).toEqual([1, true, []]);
   });
 
   test('a bare --limit before the marker is a typo, not a clear', async () => {
@@ -348,11 +339,19 @@ describe('pt billing — amounts are decimal, not whatever Number() will swallow
   });
 });
 
+describe('pt billing — a group of short flags goes in front too', () => {
+  for (const group of [['-qo=json'], ['-qo', 'json'], ['-qq', '-o', 'json']]) test(group.join(' '), async () => {
+    const r = await pt([...group, 'billing', 'limits', '--limit', '50']);
+    expect([r.code, r.err, JSON.parse(r.out)]).toEqual([0, '', expect.any(Object)]);
+    expect(seen.length).toBeGreaterThan(0);
+  });
+});
+
 describe('pt billing — a repeated flag is named for what it is', () => {
   test('--limit twice says so instead of blaming a comma', async () => {
     const r = await pt(['billing', 'limits', '--limit', '100', '--limit', '200']);
     expect(r.code).not.toBe(0);
-    expect(r.err).toContain('--limit was given 2 times');
+    expect(r.err).toContain('--limit was given more than once');
     // The old message complained about the thousands separator in "100,200",
     // a string the operator never typed.
     expect(r.err).not.toContain('100,200');
@@ -364,7 +363,7 @@ describe('pt billing — a repeated flag is named for what it is', () => {
       seen = [];
       const r = await pt(['billing', 'limits', ...argv]);
       expect(r.code, argv.join(' ')).not.toBe(0);
-      expect(r.err).toContain('was given 2 times');
+      expect(r.err).toContain('was given more than once');
       expect(seen, argv.join(' ')).toEqual([]);
     }
   });
@@ -372,7 +371,25 @@ describe('pt billing — a repeated flag is named for what it is', () => {
   test('a repeated ledger --limit is refused, not joined into garbage', async () => {
     const r = await pt(['billing', 'ledger', '--limit', '10', '--limit', '20']);
     expect(r.code).not.toBe(0);
-    expect(r.err).toContain('--limit was given 2 times');
+    expect(r.err).toContain('--limit was given more than once');
     expect(seen).toEqual([]);
   });
 });
+
+// The default parser drops a flag it does not know and reads -limit as five one-letter flags, so each of these used to
+// run the command without what was asked for.
+test('pt billing — a line that says something the command does not take sends no request', async () => {
+  const lines = [
+    ['limits', '--limits', '250'], ['limits', '-limit', '250'], ['limits', '--limit', '250', '--alrt', '200'], ['limits', '--limit', '250', '200'],
+    ['limits', '--limit', '250', '--quiet=no'], ['limits', '--limit', '250', '-o', 'jsn'], ['--limit', '250', 'limits'], ['ledger', '10'], ['usage', '--limit', '5'],
+  ];
+  const codes = await Promise.all(lines.map(async (l) => (await pt(['billing', ...l], { envUrl: true })).code));
+  expect([codes, seen]).toEqual([lines.map(() => 1), []]);
+}, 30_000);
+
+test('pt billing — the flags every command has still go in front too', async () => {
+  const r = await pt(['-q', '--output', 'json', 'billing', 'limits', '--limit', '250'], { envUrl: true });
+  expect([r.code, writes().map((w) => w.body)]).toEqual([0, [{ usage_limit_usd: 250 }]]);
+  const g = await pt(['--no-debug', 'billing', 'limits', '--limit', '250', '--limit=250', '--debug', '--no-debug', '-qo', 'json', '-q'], { envUrl: true });
+  expect([g.code, g.err, writes().length]).toEqual([0, '', 2]);
+}, 30_000);

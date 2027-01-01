@@ -224,10 +224,10 @@ agent start (the baseline exec):
    never page cache charged to it that no one maps. The
    agent runs at `oom_score_adj` -999 (0 while it starts a command, so commands
    start at 0) and pt-ka at -900: under OOM the kernel takes a command first.
-   The agent locks its pages (`mlockall(MCL_CURRENT)`). The keepalive's
-   lock and the guard live on `/run/pt` (tmpfs). Host-internal execs use
-   `sh -c` with an explicit PATH, not a login shell that reads profile files
-   from the disk.
+   The agent and pt-ka lock their pages: their own file up front, the rest once
+   used (`MCL_ONFAULT`). The keepalive's lock and the guard live on `/run/pt`
+   (tmpfs). Host-internal execs use `sh -c` with an explicit PATH, not a login
+   shell that reads profile files from the disk.
 3. **Pressure guard (throttle first).** `pt-guard` reads PSI, and counts it
    only while one of the guest's own virtio disks is busy (`io_ticks` in
    `/sys/block/vd*/stat`): PSI also counts waits on FUSE and network mounts,

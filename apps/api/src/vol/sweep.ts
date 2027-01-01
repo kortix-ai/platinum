@@ -368,13 +368,36 @@ export type SweepOutcome = SweepCounters & {
    */
   brokenRoots?: BrokenRoot[];
   /**
+   * Set when a live volume's walk could not be completed: a map segment no
+   * read can find named by a root that may not fence it (its head, a young or
+   * pending commit, a volume whose head is not known), or a commit root that
+   * is gone. The org was still walked and billed, and nothing was deleted
+   * (as with `keep`). Names the first volume and root. The roots involved are
+   * left out of their volume's reach record, so every run walks them again
+   * and deletes nothing until the volume is repaired. Also set when more
+   * candidates than UNREADABLE_MAX or COPY_DEFER_MAX could not be copied to
+   * trash: the org was still walked and billed, and nothing more was moved or
+   * deleted after that point (copies already in flight finish).
+   */
+  held?: string;
+  /**
+   * Every live volume a walk held, whatever `held` names first (a store hold
+   * set in an earlier walk's pass comes first): none of them is billed from
+   * this call.
+   */
+  heldVolumes?: string[];
+  /**
    * A dry run only: what it would have quarantined, the objects that are
    * unreferenced, past the trash window and older than the oldest intent,
    * by kind (a real run quarantines them, less the ones a writer claims).
    */
   dryRunCandidates?: DryRunCandidates;
 };
-export type BrokenRoot = { volumeId: string; commitId: string; segment: string };
+export type BrokenRoot = {
+  volumeId: string; commitId: string; segment: string;
+  /** Not fenceable (see `held`): this run deleted nothing. */
+  held?: boolean;
+};
 export type DryRunCandidates = { objects: number; bytes: number; kinds: Partial<Record<ObjKind, { objects: number; bytes: number }>> };
 
 const DEFAULT_SHARDS = 256;
@@ -1470,9 +1493,9 @@ async function resolvePacks(
 }
 
 const zero = (): SweepCounters => ({ live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 });
-/** Lost-bytes candidates one run leaves in place before it treats them as a store failure and aborts. */
+/** Lost-bytes candidates one run leaves in place before it treats them as a store failure and holds its deletes. */
 export const UNREADABLE_MAX = 25;
-/** Candidate copies that failed only for now, left for the next pass, before one run treats it as a store failure. */
+/** Candidate copies that failed only for now, left for the next pass, before one run treats it as a store failure and holds. */
 export const COPY_DEFER_MAX = 25;
 
 /** One org's sweep, shard by shard. Throws on abort; what finished before it is kept in progress. */
@@ -1500,6 +1523,20 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const label = opts.label ?? 'org';
   /** Segments this call's walks fenced (walkRoots), by volume and segment. */
   const broken = new Map<string, BrokenRoot>();
+  /**
+   * Why this call deletes nothing, once a live volume's walk could not be
+   * completed (SweepOutcome.held): set during a walk, so before any pass of
+   * this call quarantines or empties the trash. Or why it deletes nothing
+   * more, once more candidates than UNREADABLE_MAX or COPY_DEFER_MAX could not
+   * be copied to trash (the store, not one object): set during a pass, after
+   * which no further candidate is moved and no trash is emptied (work already
+   * in flight finishes; across kinds running side by side, best effort).
+   */
+  let held: string | null = null;
+  /** Every live volume a walk of this call held (hold): not billed from it, whatever `held` names first. */
+  const heldVolumes = new Set<string>();
+  /** Whether a walk held (not only the store): the census of a partial walk is not recorded. */
+  let walkHeld = false;
 
   // On the caller's clock: `now` plus the time this call has taken.
   const callStart = Date.now();
@@ -1747,6 +1784,24 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         /** Segments named by roots that may not fence. */
         const strictSegs = new Set<string>();
         const missingWhy = (r: SweepRoot, seg: string) => `volume ${v.id} root ${r.commitId ?? r.imageKey}: maps/${seg} is referenced but missing`;
+        /**
+         * A live volume's walk that cannot be completed: the call goes on
+         * walking and billing, deletes nothing (held), and none of this
+         * volume's roots enter its reach record, so the next run walks them
+         * again and holds again until the volume is repaired.
+         */
+        let holding = false;
+        const hold = (why: string, r: SweepRoot, seg?: string) => {
+          held ??= why;
+          walkHeld = true;
+          heldVolumes.add(v.id);
+          holding = true;
+          if (seg) {
+            const key = `${v.id}|${seg}`;
+            const b = broken.get(key);
+            if (b) b.held = true; else broken.set(key, { volumeId: v.id, commitId: r.commitId ?? r.imageKey, segment: seg, held: true });
+          }
+        };
         const mayFence = (r: SweepRoot) => !v.deleted && !!v.headCommitId && !!r.commitId && r.commitId !== v.headCommitId
           && !r.indexPending && r.createdAtMs !== undefined && r.createdAtMs < walkStart - FENCE_MIN_AGE_MS;
         const walk = async (r: SweepRoot) => {
@@ -1754,7 +1809,11 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           alive();
           rootReads++;
           const root = await io.readRoot(r);
-          if (!root) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
+          if (!root) {
+            if (v.deleted) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
+            hold(`volume ${v.id}: commit root missing: ${r.imageKey}`, r);
+            return;
+          }
           const fence = mayFence(r);
           const segs: string[] = [];
           const named: string[] = [...root.pages];
@@ -1764,7 +1823,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             if (!fence && !v.deleted) {
               strictSegs.add(seg);
               // Fenced by a root that read it first: not for this one.
-              if (fencedSegs.has(seg)) throw new SweepAbort(missingWhy(r, seg));
+              if (fencedSegs.has(seg)) hold(`${missingWhy(r, seg)}, and a root that cannot fence it (the head, a sub_path image, a young or pending commit) names it too`, r, seg);
             }
             if (seenMaps.has(seg)) continue;
             seenMaps.add(seg);
@@ -1783,7 +1842,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
                 // Named first: an alert shortens the reason, and without the
                 // volume and root finding them meant reading every image.json.
                 if (v.deleted) { missing.n++; return; }
-                if (!fence || strictSegs.has(seg)) throw new SweepAbort(missingWhy(r, seg));
+                if (!fence || strictSegs.has(seg)) { hold(missingWhy(r, seg), r, seg); return; }
                 fencedSegs.set(seg, r);
                 fencedRoots.add(rootId(r));
                 const key = `${v.id}|${seg}`;
@@ -1803,7 +1862,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         } finally { meter.add(-seenMaps.size * SEEN_ENTRY_BYTES); }
         // A strict root that named a fenced segment after it was fenced is
         // caught in walk; one that named it before, here.
-        for (const [seg, r] of fencedSegs) if (strictSegs.has(seg)) throw new SweepAbort(`${missingWhy(r, seg)}, and a root that cannot fence it (the head, a sub_path image, a young or pending commit) names it too`);
+        for (const [seg, r] of fencedSegs) if (strictSegs.has(seg)) hold(`${missingWhy(r, seg)}, and a root that cannot fence it (the head, a sub_path image, a young or pending commit) names it too`, r, seg);
+        if (holding) for (const r of roots) fencedRoots.add(rootId(r));
         return fencedRoots;
       };
       /**
@@ -2153,6 +2213,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           const gonepacks: string[] = [];
           const justQuarantined = new Set<string>();
           const quarantine = async (c: { key: string; kind: ObjKind; sha: string; mtimeMs: number }) => {
+            // Held during this page (the store failing): the rest of it stays where it is.
+            if (held) { counters.kept = (counters.kept ?? 0) + 1; return; }
             const tk = io.trashKey(c.kind, c.sha);
             try {
               await io.copy(c.key, tk);
@@ -2160,20 +2222,23 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
               // A candidate is unreferenced, and nothing is deleted without its copy in trash, so an object
               // whose bytes the store lost is left where it is and counted: one such object used to abort the
               // org's whole pass, every night, its bill unrefreshed and nothing reclaimed. Any other copy
-              // failure still aborts, and so do more than UNREADABLE_MAX of these (that is the store, not one object).
+              // failure still aborts. More than UNREADABLE_MAX of these is the store, not one object: the run
+              // holds (deletes nothing more, as with `keep`) and still walks and bills the org. It aborted
+              // instead, and one lost key range did that every night (prod 2026-12-07..15: Kortix Dev, 29 of
+              // 36 maps under one prefix answered HEAD but no GET, so no volume of the org was measured).
               if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) {
                 // A copy that failed only for now leaves the candidate in place for the next pass, the same
                 // way: it is unreferenced, and nothing is deleted without its copy. More than COPY_DEFER_MAX
-                // in one run is the store, not one object, and aborts.
+                // in one run is the store, not one object, and holds the same way.
                 if (!io.transient?.(e)) throw e;
                 counters.copyDeferred = (counters.copyDeferred ?? 0) + 1;
                 console.warn(`[vol-gc] sweep ${label}: ${c.key} not moved to trash this pass (copy failed for now: ${(e as Error)?.message ?? e}); left for the next`);
-                if (counters.copyDeferred > COPY_DEFER_MAX) throw new Error(`${counters.copyDeferred} candidate copies failed for now in one run: the object store, not one object`);
+                if (counters.copyDeferred > COPY_DEFER_MAX) held ??= `${counters.copyDeferred} candidate copies failed for now in one run: the object store, not one object`;
                 return;
               }
               counters.unreadable = (counters.unreadable ?? 0) + 1;
               console.warn(`[vol-gc] sweep ${label}: ${c.key} is listed but its bytes do not come back (copy: ${(e as Error)?.message ?? e}); left in place`);
-              if (counters.unreadable > UNREADABLE_MAX) throw new Error(`${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`);
+              if (counters.unreadable > UNREADABLE_MAX) held ??= `${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`;
               return;
             }
             const st = await io.stat(c.key);
@@ -2215,15 +2280,18 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
                 wouldQuarantine.bytes += o.size;
                 continue;
               }
-              if (opts.keep) { counters.kept = (counters.kept ?? 0) + 1; continue; }
+              if (opts.keep || held) { counters.kept = (counters.kept ?? 0) + 1; continue; }
               if (quarantineLeft <= 0) { capped++; continue; }
               quarantineLeft--;
               page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
               if (page.length >= 1000) { await drain(page, quarantine); page = []; }
             }
             await drain(page, quarantine);
-            if (opts.dryRun || opts.keep) return;
+            if (opts.dryRun || opts.keep || held) return;
             const handle = async (o: SweepListed) => {
+              // Held since this kind's own pass (another kind's copies failing): nothing more is deleted.
+              // Best effort across kinds running side by side: what one deleted before the hold stands.
+              if (held) return;
               const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
               // What this pass moved to the trash sits there a full window
               // whatever the clocks say.
@@ -2305,7 +2373,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   // A last snapshot that did not land leaves an earlier one, as consistent:
   // the next call redoes the shards it lacks.
   if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
-  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...(broken.size ? { brokenRoots: [...broken.values()] } : {}), ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
+  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial && !walkHeld ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...(broken.size ? { brokenRoots: [...broken.values()] } : {}), ...(held ? { held } : {}), ...(heldVolumes.size ? { heldVolumes: [...heldVolumes] } : {}), ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
 }
 
 /**

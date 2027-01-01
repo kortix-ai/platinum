@@ -122,8 +122,7 @@ export async function browserHostRooms(ex: Exec, scope: BrowserScope): Promise<H
        AND ${hostHealthGate()}
        AND ${hostRunnerKindGate(DEFAULT_RUNTIME)}
        AND ${guestKernelGate(scope.guestKernel)}
-       AND ${scope.datacenters ? sql`region = ANY(${pgTextArray(scope.datacenters)}::text[])` : sql`true`}
-       AND (gpu_total - gpu_allocated) >= 0`) as any;
+       AND ${scope.datacenters ? sql`region = ANY(${pgTextArray(scope.datacenters)}::text[])` : sql`true`}`) as any;
   const list: any[] = Array.isArray(rows) ? rows : (rows?.rows ?? []);
   return list.map((r) => ({
     cpu: Number(r.cpu_room), ramMb: Number(r.ram_room), diskGb: Number(r.disk_room),

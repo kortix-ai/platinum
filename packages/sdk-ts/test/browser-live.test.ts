@@ -13,6 +13,7 @@ test('live links and the handoff: each call sends its method, path and only the 
   await dn.browsers.liveUrl('brw_1', { mode: 'control', ttlSeconds: 600 });
   await dn.browsers.revokeLiveUrl('brw_1', 'lvl_1');
   await dn.browsers.handoff.start('brw_1', { instructions: 'Solve the CAPTCHA', timeoutSeconds: 300, block: 'all' });
+  await dn.browsers.handoff.start('brw_1', { mode: 'drive' });
   await dn.browsers.handoff.get('brw_1');
   await dn.browsers.handoff.complete('brw_1', { result: 'failed', note: 'no code' });
   await dn.browsers.handoff.complete('brw_1');
@@ -22,6 +23,7 @@ test('live links and the handoff: each call sends its method, path and only the 
     ['POST', '/v1/browsers/brw_1/live-url', { mode: 'control', ttl_seconds: 600 }],
     ['DELETE', '/v1/browsers/brw_1/live-url/lvl_1', undefined],
     ['POST', '/v1/browsers/brw_1/handoff', { instructions: 'Solve the CAPTCHA', timeout_seconds: 300, block: 'all' }],
+    ['POST', '/v1/browsers/brw_1/handoff', { mode: 'drive' }],
     ['GET', '/v1/browsers/brw_1', undefined],
     ['POST', '/v1/browsers/brw_1/handoff/complete', { result: 'failed', note: 'no code' }],
     ['POST', '/v1/browsers/brw_1/handoff/complete', {}],

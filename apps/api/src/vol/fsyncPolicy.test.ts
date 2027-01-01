@@ -29,8 +29,12 @@ const ref = { commitId: 'c1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64)
 describe('fsync-class mounts', () => {
   test('a root disk and an exclusive mount of an fsync volume flush at peer on a host at VOL_V_FSYNC', () => {
     for (const r of [row({}), row({ mountPath: '/work', exclusive: true })]) {
-      expect(fsyncMount(r, 'git', 'fsync', VOL_V_FSYNC)).toBe(true);
-      expect(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync').policy.durability).toBe('peer');
+      for (const mode of ['git', 'drive']) {
+        const payload = volMountPayload(r, ref, VOL_V_FSYNC, mode, 2, 'fsync');
+        expect(payload.policy.durability).toBe('peer');
+        expect(payload.drive).toBeUndefined();
+        expect(payload.policy.driveLog).toBeUndefined();
+      }
     }
   });
 

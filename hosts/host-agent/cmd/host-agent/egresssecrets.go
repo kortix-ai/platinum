@@ -328,6 +328,13 @@ type armedBinding struct {
 	// constant carry so its exact bytes can be redacted from an echo, and a
 	// static per-binding answer is not a per-request length oracle.
 	basicOK bool
+	// bindingID names this key in reports; keyID is its secret and generation.
+	bindingID, keyID string
+	// fallbacks are the keys to use, in order, when this one is exhausted
+	// (egressfailover.go). Only on the binding whose placeholder the guest holds.
+	fallbacks []*armedBinding
+	// refuseWebsocket: a ChatGPT login (SecretBindingView.RefuseWebsocket).
+	refuseWebsocket bool
 }
 
 // scrubExtra is an encoded form of a credential that THIS proxy wrote onto a
@@ -457,6 +464,10 @@ type armedSet struct {
 	values    [][]byte
 	blockMask uint64
 	maxLen    int
+	// tried: keys this request already failed on. spent: the substitutions the
+	// last substituteGuestRequest made (egressfailover.go).
+	tried map[string]bool
+	spent []spentKey
 }
 
 // Format prints what an armed set holds, never a value, whatever the verb:
@@ -484,6 +495,8 @@ func armedFor(sandboxID string) *armedSet {
 	}
 	set := &armedSet{sandboxID: sandboxID, byPlaceholder: make(map[string]*armedBinding, len(views))}
 	valueSeen := map[string]int{}
+	fallbacks := map[string][]*armedBinding{} // first key's placeholder -> its fallbacks
+	ranks := map[*armedBinding]int{}
 	for _, v := range views {
 		if !isPlaceholder(v.Placeholder) {
 			// The lease path validates this; a malformed one reaching here
@@ -508,6 +521,10 @@ func armedFor(sandboxID string) *armedSet {
 			headers:     make(map[string]bool, len(v.Headers)),
 			guestPlaced: v.Mode == secretModePlaceholder,
 			basicOK:     base64.StdEncoding.EncodedLen(maxBasicGuest-placeholderLen+len(value)) <= maxSecretValueLen,
+			bindingID:   v.BindingID,
+			keyID:       fmt.Sprintf("%s@%d", v.SecretID, v.Gen),
+
+			refuseWebsocket: v.RefuseWebsocket,
 		}
 		for _, h := range v.Headers {
 			ab.headers[textproto.CanonicalMIMEHeaderKey(h)] = true
@@ -522,7 +539,13 @@ func armedFor(sandboxID string) *armedSet {
 			ab.allow = append(ab.allow, egresspolicy.NormalizeHost(a))
 		}
 		if len(ab.allow) > 0 && len(ab.headers) > 0 {
-			set.byPlaceholder[v.Placeholder] = ab
+			if v.FallbackFor == "" {
+				set.byPlaceholder[v.Placeholder] = ab
+			} else if ab.guestPlaced {
+				// Never in the table under its own placeholder: no guest has it.
+				fallbacks[v.FallbackFor] = append(fallbacks[v.FallbackFor], ab)
+				ranks[ab] = v.FallbackRank
+			}
 		}
 		// A binding that can never FIRE — no allow-list left after the wildcard
 		// filter, or no header names — is not put in the substitution table.
@@ -546,6 +569,12 @@ func armedFor(sandboxID string) *armedSet {
 			if len(value) > set.maxLen {
 				set.maxLen = len(value)
 			}
+		}
+	}
+	for ph, keys := range fallbacks {
+		if b := set.byPlaceholder[ph]; b != nil && b.guestPlaced {
+			sort.SliceStable(keys, func(i, j int) bool { return ranks[keys[i]] < ranks[keys[j]] })
+			b.fallbacks = keys
 		}
 	}
 	if len(set.byPlaceholder) == 0 && len(set.values) == 0 {
@@ -880,6 +909,7 @@ func (a *armedSet) substituteGuestRequest(req *http.Request, substitute []string
 	names := append([]string(nil), substitute...)
 	sort.Strings(names)
 	used := make(map[string]int, len(a.byPlaceholder))
+	a.spent = nil
 	for _, raw := range names {
 		name := textproto.CanonicalMIMEHeaderKey(raw)
 		if set[name] {
@@ -906,8 +936,13 @@ func (a *armedSet) substituteGuestRequest(req *http.Request, substitute []string
 			if b == nil {
 				return nil, false
 			}
+			k := a.pickKey(b, name, h)
+			if k == nil {
+				return nil, false
+			}
 			used[ph]++
-			return b.value, true
+			a.spent = append(a.spent, spentKey{first: b, key: k})
+			return k.value, true
 		}
 		vals := req.Header[name]
 		for i, v := range vals {
@@ -927,12 +962,17 @@ func (a *armedSet) substituteGuestRequest(req *http.Request, substitute []string
 			var hit *armedBinding
 			basicResolve := func(ph string) ([]byte, bool) {
 				b := eligible(ph)
-				if b == nil || !b.basicOK || hit != nil {
+				if b == nil || hit != nil {
 					return nil, false
 				}
-				hit = b
+				k := a.pickKey(b, name, h)
+				if k == nil || !k.basicOK {
+					return nil, false
+				}
+				hit = k
 				used[ph]++
-				return b.value, true
+				a.spent = append(a.spent, spentKey{first: b, key: k})
+				return k.value, true
 			}
 			if nv, token, n := substituteBasic(name, v, basicResolve); n > 0 {
 				vals[i] = nv
@@ -1063,6 +1103,35 @@ func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) 
 }
 
 // ── request hygiene on an armed connection ──────────────────────────────────
+
+// refusesWebsocket reports whether a ChatGPT login armed here is for this host.
+func (a *armedSet) refusesWebsocket(host string) bool {
+	if a == nil {
+		return false
+	}
+	for _, b := range a.byPlaceholder {
+		if b.refuseWebsocket && b.matches(host) {
+			return true
+		}
+	}
+	return false
+}
+
+// isWebsocketHandshake reports whether req opens a WebSocket: both the Upgrade
+// token and the Connection option that makes it apply (RFC 6455 §4.1).
+func isWebsocketHandshake(req *http.Request) bool {
+	if !strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, v := range req.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // sanitizeArmedRequest strips everything that would let a response escape the
 // scrubber, and reports whether the guest asked for a 100-continue (which the

@@ -41,6 +41,8 @@ export type ProxyAdmission = {
    * waits. `clientKey` (rateIpKey(clientIp)) is counted against maxPerIp.
    */
   acquire(sandboxKey: string, clientKey?: string): () => void;
+  /** Slots held for this sandbox now. */
+  held(sandboxKey: string): number;
   stats(): ProxyAdmissionStats;
   resetForTests(): void;
 };
@@ -95,6 +97,7 @@ export function createProxyAdmission(limits: ProxyAdmissionLimits): ProxyAdmissi
 
   return {
     acquire,
+    held: (sandboxKey) => perSandbox.get(sandboxKey) ?? 0,
     stats: () => {
       let busiestSandbox = 0;
       for (const n of perSandbox.values()) if (n > busiestSandbox) busiestSandbox = n;

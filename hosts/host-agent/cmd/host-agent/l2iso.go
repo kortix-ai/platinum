@@ -34,7 +34,6 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
@@ -57,7 +56,9 @@ var (
 )
 
 var (
-	l2Mu               sync.Mutex
+	// A sync.Mutex whose starts can go ahead of queued teardowns
+	// (netlocks_create_first.go).
+	l2Mu               createFirstMutex
 	antispoofInstalled bool
 	// antispoofExempt is the exempt set's content as last armed: the bridge
 	// ports with no binding. Sorted. Empty in the steady state.
@@ -303,6 +304,15 @@ func ignoreGuestRouterAdverts() {
 // 60s. Called BEFORE the TAP joins the bridge so no unprotected frame ever
 // reaches the segment.
 func addTapBindings(tap string, binds ...l2iso.Binding) {
+	adds := tapBindingAdds(binds)
+	if len(adds) == 0 {
+		return
+	}
+	addTapBindingAdds(tap, adds)
+}
+
+// tapBindingAdds is the set elements a TAP's bindings ask for.
+func tapBindingAdds(binds []l2iso.Binding) []tapBindingAdd {
 	var adds []tapBindingAdd
 	for _, b := range binds {
 		if b.IP != "" {
@@ -318,9 +328,12 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 			adds = append(adds, tapBindingAdd{l2iso.SetTapIP6, v6})
 		}
 	}
-	if len(adds) == 0 {
-		return
-	}
+	return adds
+}
+
+// addTapBindingAdds commits one TAP's elements: native, then one nft script,
+// then element by element.
+func addTapBindingAdds(tap string, adds []tapBindingAdd) {
 	if err := tryNativeTapBindings(tap, adds); err == nil {
 		return
 	}
@@ -351,7 +364,11 @@ func stageTapBindings(tap string, binds ...l2iso.Binding) {
 	if tap == "" {
 		return
 	}
-	l2Mu.Lock()
+	if l2BindGroupCommit.Load() {
+		stageTapBindingsGrouped(tap, binds) // l2_bind_group.go: the same critical section, shared by a round
+		return
+	}
+	l2Mu.LockStart()
 	defer l2Mu.Unlock()
 	managedTaps[tap] = struct{}{}
 	addTapBindings(tap, binds...)
@@ -368,6 +385,22 @@ func releaseTapBindings(tap string) {
 		return
 	}
 	l2Mu.Lock()
+	releaseTapBindingsLocked(tap)
+}
+
+// releaseTapBindingsBehindStarts is teardownTAP's call. Its two nft processes
+// let a queued start's one-millisecond staging go first
+// (netlocks_create_first.go).
+func releaseTapBindingsBehindStarts(tap string) {
+	if tap == "" {
+		return
+	}
+	l2Mu.LockBehindStarts()
+	releaseTapBindingsLocked(tap)
+}
+
+// releaseTapBindingsLocked does the release and unlocks l2Mu.
+func releaseTapBindingsLocked(tap string) {
 	defer l2Mu.Unlock()
 	delete(managedTaps, tap)
 	// PEER ELEMENTS FIRST, and this order is load-bearing rather than tidy.
@@ -484,13 +517,13 @@ func applyNftDeletes(dels []nftDelete) {
 // desiredBindings snapshots the running VMs. This is the truth the sets are
 // reconciled against.
 func desiredBindings() []l2iso.Binding {
-	// VMs held for recovery adoption are alive on the bridge too (see
-	// pendingBindings). Read BEFORE vms[] and never nested with it: adoption
-	// tracks the VM before it drops it from the pending set, so a VM adopted
-	// between the two reads is in vms[] by the second, and one cannot fall
-	// through both (an unaccounted port disarms the whole host).
-	held := pendingBindings()
+	// VMs held for recovery adoption, and those that are ending, are on the bridge
+	// too (see pendingBindings). One look at all of them under the lock that moves
+	// a VM from one to the other, so that none can fall through (an unaccounted
+	// port disarms the whole host).
 	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	held := pendingBindings()
 	out := make([]l2iso.Binding, 0, len(vms)+len(held))
 	for _, v := range vms {
 		if v == nil || v.tapName == "" {
@@ -499,12 +532,8 @@ func desiredBindings() []l2iso.Binding {
 		out = append(out, l2iso.Binding{Tap: v.tapName, IP: v.ip, MAC: v.mac})
 	}
 	for _, p := range held {
-		if _, tracked := vms[p.id]; tracked {
-			continue // adopted meanwhile: its entry above is the truth
-		}
 		out = append(out, l2iso.Binding{Tap: p.tap, IP: p.ip, MAC: p.mac})
 	}
-	vmsMu.Unlock()
 	return out
 }
 

@@ -10,6 +10,8 @@ class BootCandidates(unittest.TestCase):
         rows = [{"name": "giga-patch-20261205t195426-07f74c", "state": "ready"},
                 {"name": "giga-img-1796500000", "state": "ready"},
                 {"name": "giga-drv-x", "state": "ready"},
+                {"name": "live-browser-us-en-bare-84d66f8d-202612210135", "state": "ready"},
+                {"name": "live-browser-us-en-managed-97117124-202612210309", "state": "ready"},
                 {"name": "headful-browser-de0a4992", "state": "ready"},
                 {"name": "giga-deep-20261205t19542", "state": None},
                 {"name": "building", "state": "building"},
@@ -18,21 +20,22 @@ class BootCandidates(unittest.TestCase):
                          ["headful-browser-de0a4992", "giga-deep-20261205t19542"])
 
     def test_a_reserved_template_is_skipped_with_a_note_not_failed(self):
-        # 2026-12-06 preprod gate: live-browser-us-en-bare-6cc77772-202612052339 -> 403 template_reserved.
+        # 2026-12-06 preprod gate: a reserved template -> 403 template_reserved (live-browser-* are no longer
+        # candidates at all; any other reserved template is still skipped this way).
         ctx = Mock()
         ctx.t.shape = (1, 1024, 4)
-        ctx.req.return_value = (200, [{"name": "live-browser-us-en-bare-x", "state": "ready"}, {"name": "plain", "state": "ready"}], {})
+        ctx.req.return_value = (200, [{"name": "reserved-x", "state": "ready"}, {"name": "plain", "state": "ready"}], {})
 
         def create(template=None, **_):
-            if template == "live-browser-us-en-bare-x":
-                raise Fail("create live-browser-us-en-bare-x 4c/8192MB -> HTTP 403: {'error': 'this template is reserved"
+            if template == "reserved-x":
+                raise Fail("create reserved-x 4c/8192MB -> HTTP 403: {'error': 'this template is reserved"
                            " for Platinum Browsers; create a browser with POST /v1/browsers', 'code': 'template_reserved'}")
             return ("sbx-plain", {})
         ctx.create.side_effect = create
         ctx.exec.return_value = ["boot-ok\n"]
         every_ready(ctx)
-        self.assertIn("live-browser-us-en-bare-x is reserved for Platinum Browsers", ctx.note.call_args.args[0])
-        self.assertEqual([c.kwargs.get("template") for c in ctx.create.call_args_list], ["live-browser-us-en-bare-x", "plain"])
+        self.assertIn("reserved-x is reserved for Platinum Browsers", ctx.note.call_args.args[0])
+        self.assertEqual([c.kwargs.get("template") for c in ctx.create.call_args_list], ["reserved-x", "plain"])
 
     def test_any_other_refusal_still_fails(self):
         ctx = Mock()

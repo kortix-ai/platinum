@@ -264,15 +264,11 @@ export const DESTROY_SITES = {
        + 'its CDP URL out only after ready_at is set. The sandbox is the one the row records, else the one tagged '
        + 'with its browser_id, which only the browsers service can set.',
   },
-  'app-delete-vm': {
-    file: 'api/apps.ts', sites: 1, safety: 'user-requested',
-    why: 'DELETE /v1/apps/:id tears down the app\'s live VM through the sandbox route; the owner asked.',
-  },
   'app-retire-vm': {
-    file: 'apps/rollout.ts', sites: 1, safety: 'user-requested',
-    why: 'retireVm, inside the owner\'s deploy of their app: blue-green replaces the VM by design, the new one when '
-       + 'its health check fails and the old one after the flip. An app VM boots from its deployment\'s template; '
-       + 'the deploy keeps nothing written inside one (apps/rollout.ts).',
+    file: 'apps/platform.ts', sites: 1, safety: 'user-requested',
+    why: 'deleteVm, called by the deploy worker for a release that is over: replaced by the owner\'s newer deploy (after '
+       + 'the drain), failed or cancelled before it served, or its app deleted by the owner. Never the VM the app\'s URL '
+       + 'points at (apps/worker.ts giveBack). An app VM boots from its release\'s template; a deploy replaces its disk by design.',
   },
   'compat-delete-sandbox': {
     file: 'compat/core/sandboxService.ts', sites: 1, safety: 'user-requested',
@@ -414,8 +410,18 @@ export const DESTROY_SITES = {
     why: 'writes org_tombstones.deleted_at; touches no sandbox row.',
   },
   'app-delete': {
-    file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
-    why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
+    file: 'apps/remove.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE of an app; the backing sandbox is released, not tombstoned, here. A preview of a pull request also goes '
+       + 'by itself (apps/previews.ts dropPreview): only the one its pull request names, and only while noPreview() says '
+       + 'why, both asked in the transaction that deletes it. One audit row each.',
+  },
+  'git-connection-delete': {
+    file: 'api/apps.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE of a git connection; touches no sandbox row.',
+  },
+  'apps-test-rig': {
+    file: 'apps/testRig.ts', sites: 1, safety: 'never-customer-data',
+    why: 'the integration tests\' stand-in for a host: it reports as ended a VM the test\'s own app already deleted (deleted_at is set). Nothing outside tests imports it.',
   },
   'volume-delete': {
     file: 'vol/service.ts', sites: 1, safety: 'not-a-sandbox',
@@ -430,6 +436,11 @@ export const DESTROY_SITES = {
        + 'catalogue lives elsewhere cannot erase inside the regional transaction. One site is '
        + 'the single-database path, the other the global-database half that follows the '
        + 'regional revoke.',
+  },
+  'agent-profile-delete': {
+    file: 'agentProfiles/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/secrets/profiles/:ref soft-deletes an agent_profiles row the org owner/admin named. '
+       + 'The secrets it points at stay, and so do the sandboxes created with it.',
   },
   'oidc-trust-delete': {
     file: 'oidc/service.ts', sites: 1, safety: 'not-a-sandbox',

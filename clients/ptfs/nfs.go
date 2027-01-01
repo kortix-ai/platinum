@@ -236,9 +236,14 @@ func (i info) Name() string {
 	}
 	return i.a.Name
 }
-func (i info) Size() int64        { return i.a.Size }
-func (i info) ModTime() time.Time { return i.a.Mtime }
-func (i info) IsDir() bool        { return i.a.IsDir() }
+func (i info) Size() int64 { return i.a.Size }
+func (i info) ModTime() time.Time {
+	if i.a.nfsTick != 0 {
+		return i.a.Mtime.Truncate(time.Millisecond).Add(i.a.nfsTick)
+	}
+	return i.a.Mtime
+}
+func (i info) IsDir() bool { return i.a.IsDir() }
 func (i info) Mode() fs.FileMode {
 	m := fs.FileMode(i.a.Mode & 0o777)
 	switch i.a.Type {

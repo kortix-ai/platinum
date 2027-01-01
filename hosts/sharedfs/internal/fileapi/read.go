@@ -336,29 +336,22 @@ func (a *API) copyRange(ctx context.Context, s *sess, in *wire2.Inode, off, n in
 	if err != nil {
 		return err
 	}
-	for pos := off; pos < end; {
-		i := pos / cs
-		cstart := i * cs
-		cend := min(cstart+cs, in.Size)
-		var b []byte
-		if k := i - first; int(k) < len(shas) && shas[k] != "" {
-			if b, err = a.getChunk(ctx, s.org, shas[k]); err != nil {
-				return err
+	return a.eachChunk(ctx, s.org, shas, func(k int, b []byte) error {
+		cstart := (first + int64(k)) * cs
+		// the chunk's part of [off, end); bytes past a short chunk's end
+		// (or a hole) read as zeros
+		from, to := max(off, cstart)-cstart, min(cstart+cs, end)-cstart
+		if to > int64(len(b)) {
+			piece := make([]byte, to-from)
+			if from < int64(len(b)) {
+				copy(piece, b[from:])
 			}
-		}
-		// the chunk's part of [pos, min(cend, end)); bytes past a short
-		// chunk's end (or a hole) read as zeros
-		from, to := pos-cstart, min(cend, end)-cstart
-		piece := make([]byte, to-from)
-		if from < int64(len(b)) {
-			copy(piece, b[from:min(to, int64(len(b)))])
-		}
-		if _, err := w.Write(piece); err != nil {
+			_, err := w.Write(piece)
 			return err
 		}
-		pos = cstart + to
-	}
-	return nil
+		_, err := w.Write(b[from:to])
+		return err
+	})
 }
 
 func (a *API) getChunk(ctx context.Context, org, sha string) ([]byte, error) {
@@ -382,7 +375,11 @@ func (a *API) getChunk(ctx context.Context, org, sha string) ([]byte, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		time.Sleep(time.Duration(try+1) * 200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(try+1) * 200 * time.Millisecond):
+		}
 	}
 	return nil, last
 }

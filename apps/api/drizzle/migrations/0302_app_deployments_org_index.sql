@@ -1,0 +1,4 @@
+-- Snapshot-only. Intentionally no SQL.
+-- app_deployments_org_idx is declared in src/apps/schema.ts and this snapshot, but built CONCURRENTLY by
+-- apps/api/migrations/2026-12-30-app-deployments-org-index.sql after db:migrate, outside this transaction, so that no
+-- release waits for it.

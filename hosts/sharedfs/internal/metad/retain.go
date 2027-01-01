@@ -42,8 +42,8 @@ import (
 type snapMeta struct {
 	Ns   int64  `json:"ns"`
 	Kind string `json:"k,omitempty"`
-	// the volume's statfs counters when it was made (a snapshot of the
-	// head; one at an earlier point carries none)
+	// the volume's statfs counters when it was made (one at an earlier
+	// point carries another's of that point, or none)
 	Files int64 `json:"f,omitempty"`
 	Bytes int64 `json:"b,omitempty"`
 }
@@ -97,23 +97,23 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 	if !validSnapKind(kind) {
 		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "bad snapshot kind"}}, 0
 	}
+	if v.beforeFork(at) {
+		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: beforeForkDetail}}, 0
+	}
 	now := time.Now().UnixNano()
 	var files, nbytes int64
-	r, stamp, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
+	snap := func(tx Tx) (any, error) {
 		if !replace && must(tx.Get(v.k.snap(name))) != nil {
 			return nil, fail(wire2.EEXIST, "snapshot %s exists", name)
 		}
 		m := snapMeta{Ns: now, Kind: kind}
-		counters := func() (int64, int64) {
-			return leInt(must(tx.SnapGet(v.k.stat("files")))), leInt(must(tx.SnapGet(v.k.stat("bytes"))))
-		}
 		put := func() {
 			files, nbytes = m.Files, m.Bytes
 			meta, _ := json.Marshal(m)
 			tx.Set(v.k.snapMeta(name), meta)
 		}
 		if at == nil {
-			m.Files, m.Bytes = counters()
+			m.Files, m.Bytes, _ = countersAt(tx, v.k, nil, nil, nil)
 			put()
 			tx.SetVersionstampedValue(v.k.snap(name), make([]byte, stampLen), 0)
 			// FDB: the head moves with it (PostgreSQL drops this write)
@@ -125,14 +125,21 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 			return nil, fail(wire2.EINVAL, "snapshot stamp is in the future")
 		}
 		// as a fork at a point: refused below the history floor unless at is a pin
-		if err := (&txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}).checkHistFloor(); err != nil {
+		if err := v.checkPoint(tx, at); err != nil {
 			return nil, err
 		}
-		m.Files, m.Bytes = countersAt(tx, v.k, at, head, counters)
+		var err error
+		if m.Files, m.Bytes, err = countersAt(tx, v.k, at, head, nil); errors.Is(err, errCountMoved) {
+			// not counted here: a checkpoint of a busy volume comes this way
+			// every time. What another snapshot of the point recorded, or none
+			// (0, 0: the control plane counts it when someone lists it)
+			m.Files, m.Bytes = recordedAt(tx, v.k, at)
+		}
 		put()
 		tx.Set(v.k.snap(name), at)
 		return at, nil
-	})
+	}
+	r, stamp, n, err := v.srv.kv.Update(snap)
 	if err != nil {
 		return resultL(nil, err), n
 	}
@@ -144,16 +151,12 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 	return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp)}, Snaps: []wire2.Snap{{Name: name, Stamp: stampHex(stamp), Ns: now, Kind: kind, Files: files, Bytes: nbytes}}}, n
 }
 
-// countersAt: the volume's statfs counters (files, bytes) as of at, for a
-// snapshot named at a point (a checkpoint of the head it just read, a tag or
-// a fork of an earlier commit). The counters are kept for now only, so they
-// are the answer when nothing changed after at (the newest log entry is at
-// or below it; with no log kept, at is the head); otherwise those another
-// snapshot of the same stamp recorded; otherwise none (0, 0).
-func countersAt(tx Tx, k *keys, at, head []byte, now func() (int64, int64)) (int64, int64) {
-	if ch := lastChange(tx, k); (ch != nil && bytes.Compare(ch, at) <= 0) || (ch == nil && bytes.Equal(at, head)) {
-		return now()
-	}
+// errCountMoved: the volume changed after countPoint found its counters of
+// now good for the point: count again (atPoint).
+var errCountMoved = errors.New("the volume changed while it was counted")
+
+// recordedAt: the counters a snapshot of the point at recorded (0, 0: none did).
+func recordedAt(tx Tx, k *keys, at []byte) (int64, int64) {
 	st := stampHex(at)
 	for _, s := range readSnaps(tx, k) {
 		if s.Stamp == st && (s.Files != 0 || s.Bytes != 0) {
@@ -161,6 +164,43 @@ func countersAt(tx Tx, k *keys, at, head []byte, now func() (int64, int64)) (int
 		}
 	}
 	return 0, 0
+}
+
+// countersAt: the volume's counters (files, bytes) as of at, for a snapshot
+// or a fork made there. The counters are kept for now only, so they are the
+// answer at the head and when nothing changed after at (the newest log entry
+// is at or below it); otherwise pc is, counted before this transaction: what
+// the volume held at a point never changes.
+func countersAt(tx Tx, k *keys, at, head []byte, pc *pointCount) (int64, int64, error) {
+	if pc != nil {
+		return pc.files, pc.bytes, nil
+	}
+	if at != nil && !bytes.Equal(at, head) {
+		if ch := lastChange(tx, k); ch == nil || bytes.Compare(ch, at) > 0 {
+			return 0, 0, errCountMoved
+		}
+	}
+	return leInt(must(tx.SnapGet(k.stat("files")))), leInt(must(tx.SnapGet(k.stat("bytes")))), nil
+}
+
+// atPoint runs do with the volume's counters as of at, again when a write
+// landed between the count and do's transaction.
+func (v *Volume) atPoint(at []byte, do func(*pointCount) (int, error)) (n int, err error) {
+	for try := 0; try < 5; try++ {
+		pc, cerr := v.countPoint(at)
+		if errors.Is(cerr, errTooManyInodes) {
+			return n, fail(wire2.EINVAL, "this volume holds too many files to branch from that version; branch from the latest files")
+		} else if cerr != nil {
+			return n, cerr
+		}
+		var m int
+		m, err = do(pc)
+		n += m
+		if !errors.Is(err, errCountMoved) {
+			return n, err
+		}
+	}
+	return n, err
 }
 
 func (v *Volume) unsnapshot(name string) (*wire2.RespL, int) {

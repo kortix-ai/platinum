@@ -39,6 +39,7 @@
   },
   "patchedDependencies": {
     "drizzle-orm@0.45.2": "patches/drizzle-orm@0.45.2.patch",
+    "ulid@2.4.0": "patches/ulid@2.4.0.patch",
     "postgres@3.4.9": "patches/postgres@3.4.9.patch",
   },
   "overrides": {

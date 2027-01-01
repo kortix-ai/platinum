@@ -354,6 +354,24 @@ dbTest('DeleteObjects draws one S3 write per 10 keys: past the burst a block wai
   expect((await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text())).not.toContain('<Key>k/');
 }, 60_000);
 
+dbTest('deleting the key "a/" removes the folder a, never the file a', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3slash-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/a`, { body: 'keep me' })).status).toBe(200);
+  expect((await call(s3, 'HEAD', `/${b}/a/`)).status).toBe(404);
+  expect((await call(s3, 'DELETE', `/${b}/a/`)).status).toBe(204);
+  const r = await call(s3, 'POST', `/${b}?delete`, { body: '<Delete><Object><Key>a/</Key></Object></Delete>' });
+  expect(r.status).toBe(200);
+  expect(await (await call(s3, 'GET', `/${b}/a`)).text()).toBe('keep me');
+  // A real folder key still goes.
+  expect((await call(s3, 'PUT', `/${b}/d/`, { body: '' })).status).toBe(200);
+  expect((await call(s3, 'HEAD', `/${b}/d/`)).status).toBe(200);
+  expect((await call(s3, 'DELETE', `/${b}/d/`)).status).toBe(204);
+  expect((await call(s3, 'HEAD', `/${b}/d/`)).status).toBe(404);
+});
+
 dbTest('a 1000-key DeleteObjects writes one audit row, not one per key; a single DeleteObject still writes its own', async () => {
   if (!hasGo) return;
   const { org, s3 } = await orgWithKey();

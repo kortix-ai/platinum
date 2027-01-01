@@ -10,7 +10,9 @@ sdk.learned_create_region runs the repo's own SDK source under bun, with routing
 on (the lane is not the hosted default URL, where it is on by itself), and a fetch
 that records every request: two sandbox creates from the target template, naming
 no region, then a delete of each by bare id. The first create must go to the
-default host as the caller wrote it; the second to the host GET /v1/regions names
+default host as the caller wrote it (or, for a default-template create the SDK
+steered by GET /v1/me's create_region, to the host of the region it landed in,
+naming it: checks_sdk_create_region.py); the second to the host GET /v1/regions names
 for the first one's region, naming that region only when that host is not the
 default one; both must land in the same region. On a single-region deployment
 both stay on the default host, region-less: the check then proves the change
@@ -104,11 +106,19 @@ def learned_create_region(ctx):
     if len(creates) != 2 or len(posts) != 2:
         raise Fail(f"expected 2 creates and 2 POST /v1/sandboxes, got {len(creates)} and {posts}")
     first, second = posts
-    if first["origin"] != home or first["region"] is not None:
-        raise Fail(f"the first region-less create went to {first['origin']} naming {first['region']!r}, not to {home} as written")
     landed = creates[0]["region"]
     if not landed:
         raise Fail(f"the first create's sandbox has no region: {creates[0]}")
+    if first["origin"] != home:
+        # Steered by GET /v1/me's create_region (CREATE REGION LOOKUP, a default-template create): to the host
+        # GET /v1/regions names for the region it landed in, naming it, after that read.
+        if first["origin"] != hosts.get(landed) or first["region"] != landed:
+            raise Fail(f"the first region-less create went to {first['origin']} naming {first['region']!r}, "
+                       f"neither {home} as written nor {hosts.get(landed)} naming {landed}")
+        if not any(s["path"] == "/v1/me" for s in result.get("sent", [])):
+            raise Fail(f"the first create went to {first['origin']} without a GET /v1/me read to steer it")
+    elif first["region"] is not None:
+        raise Fail(f"the first region-less create went to {home} naming {first['region']!r}: it must go as written")
     if creates[1]["region"] != landed:
         raise Fail(f"the two creates landed in {landed} and {creates[1]['region']}: a learned create must land where the default host would put it")
     want = hosts.get(landed, home)

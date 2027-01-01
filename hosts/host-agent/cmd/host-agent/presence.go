@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,6 +76,11 @@ func walkSize(root string) (int64, int) {
 			return nil
 		}
 		if !info.Mode().IsRegular() {
+			return nil
+		}
+		// A template's per-org image (restore_mmap.go) is a reflink of its memory-ranges: the same
+		// blocks, counted once.
+		if strings.HasPrefix(info.Name(), orgImagePrefix) {
 			return nil
 		}
 		bytes += info.Size()

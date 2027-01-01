@@ -104,7 +104,7 @@ export function hint(x: HintInput): Hint {
     return { ...base, kind: 'unknown', message: 'Not enough samples to size this job yet.', suggest: null };
   }
   const cpuOf = guestVcpu > vcpu ? `${guestVcpu} vCPU (${vcpu} billed)` : `${vcpu} vCPU`;
-  const used = `peaked at ${fmt(x.peakCpu)} of ${cpuOf} and ${fmt(x.peakMemBytes / GiB)} of ${ramBytes / GiB} GB`;
+  const used = `peaked at ${fmt(x.peakCpu)} of ${cpuOf} and ${fmt(x.peakMemBytes / GiB)} of ${ramBytes / GiB} GiB`;
   const cpuBound = (x.p95Cpu ?? x.peakCpu) >= guestVcpu * CPU_BOUND;
   const memBound = x.peakMemBytes >= ramBytes * MEM_BOUND;
   const most = x.maxVcpu ?? VCPUS[VCPUS.length - 1]!;

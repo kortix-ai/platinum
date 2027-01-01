@@ -28,7 +28,7 @@ import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserReducedMotionEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
+  browserBurstVcpusFor, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { browserBackForwardCacheEnabled } from '../config';
@@ -36,7 +36,7 @@ import { creditGateBlockReason, creditGateRefusal } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialOverride, residentialPaidRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
-import { browserLeanLaunchEnabled } from '../config';
+import { browserFastReadyEnabled, browserLeanLaunchEnabled } from '../config';
 import { ulid } from 'ulid';
 import { spawnFewerRoundTripsEnabled } from '../config';
 import { creditGateCached } from '../creditGateCache';
@@ -45,8 +45,9 @@ import type { RawBrowserEvent } from './events';
 import { placeOf, type Place } from './poolPlace';
 import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
 import { PT_REGION } from '../cpRegion';
-import { fillBudget, maxRegionShare, minFreeVcpu, regionRoom } from './poolCapacity';
+import { fillBudget, fillPlaceable, maxRegionShare, minFreeVcpu, regionRoom } from './poolCapacity';
 import { preferredHostIds } from './preferHosts';
+import { GENERAL_POOL } from '../hostPools';
 import { pgTextArray } from '../scheduler';
 
 /** The keeper's region in its log lines: each region's leader keeps its own region's pools. */
@@ -160,6 +161,11 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
     // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
     vcpu: browserVcpuFor(orgId),
+    // The org's browser burst vCPUs (config.ts browserBurstVcpusFor): a fill restores the burst capture under
+    // the grant (api/sandboxes.ts reads it), so a grant or a revoke retires what was filled before it. A key of its
+    // own only where granted, so every other org's keys stay as they were. It keys the grant, not what a fill got: a
+    // fill before its host has the burst capture, or in a create storm, is a plain browser under this key.
+    ...(browserBurstVcpusFor(orgId) ? { burst: browserBurstVcpusFor(orgId) } : {}),
     // Chromium's back/forward cache (image.ts BFCACHE_ENV): a pooled browser started with it or without it.
     ...(browserBackForwardCacheEnabled(orgId) ? { bf: 1 } : {}),
     // Reduced motion is in the guest's env (REDUCED_MOTION_ENV): a key of its own only where it is on, so the
@@ -173,6 +179,9 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
     // The lean launch picks Chromium's switch list at each start, from the env the fill was made with.
     ...(browserLeanLaunchEnabled(orgId) ? { lean: 1 } : {}),
+    // Fast ready is in the guest's env (FAST_READY_ENV), read again at each Chromium start: a key of its own only
+    // where it is on, so the keys of every other org stay as they were.
+    ...(browserFastReadyEnabled(orgId) ? { fr: 1 } : {}),
     // The place its fingerprints are drawn for, with no proxy (poolPlace.ts): another place, another browser.
     ...(b.place ? { place: [b.place.country ?? '', b.place.locale ?? '', b.place.timezone ?? ''] } : {}),
     // The release: what the create path applies at a create (the fingerprint's drawing, the launch
@@ -649,12 +658,14 @@ let kicked = false;
 type KeeperDeps = {
   keyFor: (orgId: string, b: PoolBucket) => Promise<string | null>;
   admits: (orgId: string, b: PoolBucket) => Promise<boolean>;
+  /** Where a fill would be placed (service.ts poolFillTarget); read only in a region with a GPU host. */
+  target?: (orgId: string, b: PoolBucket) => Promise<{ region: string | null; hostId: string | null }>;
   fill: (orgId: string, b: PoolBucket) => Promise<string>;
   retire: (orgId: string, id: string, why: string) => Promise<boolean>;
 };
 async function serviceDeps(): Promise<KeeperDeps> {
   const s = await import('./service');
-  return { keyFor: s.poolKeyFor, admits: s.poolBucketAdmits, fill: s.fillPoolBrowser, retire: s.retirePoolBrowser };
+  return { keyFor: s.poolKeyFor, admits: s.poolBucketAdmits, target: s.poolFillTarget, fill: s.fillPoolBrowser, retire: s.retirePoolBrowser };
 }
 
 /** One pass: retire what must go, start the fills each granted org's pools need. The fills run on. */
@@ -759,11 +770,15 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
     const orgInflight = [...inflight.entries()].filter(([k]) => k.startsWith(`${need.orgId} `)).reduce((a, [, n]) => a + n, 0);
     const cpu = cpuOf(need.orgId, need.key);
     const wanted = Math.min(need.n, limits.perOrg - orgInflight, limits.all - total);
-    const n = Math.min(wanted, Math.floor(roomCpu / cpu));
+    // A browser names no pool: its fill goes to the general fleet, whatever its org's default pool.
+    const placeable = !room?.rm.fleet || wanted <= 0 || fillPlaceable(room.rm, {
+      pools: [GENERAL_POOL], ...(await d.target?.(need.orgId, b).catch(() => null) ?? { region: null, hostId: null }) });
+    const n = placeable ? Math.min(wanted, Math.floor(roomCpu / cpu)) : 0;
     if (n > 0) { roomCpu -= n * cpu; lastPass.started += n; }
     if (wanted > n && room) {
       lastPass.held += wanted - n;
-      lastPass.why = room.by === 'share'
+      lastPass.why = !placeable || room.by === 'gpu' ? 'no host without a GPU takes them, and a fill never takes a GPU host'
+        : room.by === 'share'
         ? `pooled browsers hold the region's share (browsers.warm_pool_max_region_share ${maxRegionShare()} of ${room.rm.allocatable} allocatable vCPU)`
         : `a fill would leave the region less than browsers.warm_pool_min_free_vcpu ${minFreeVcpu()} free (${room.rm.free} of ${room.rm.allocatable} vCPU free)`;
     }

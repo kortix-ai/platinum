@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-cli",
+  "pr": 4681,
+  "commit": "1adeea42676573a323d0028f9e186db70904cc15",
+  "claim": "pt app create --wait returns once the app is live (1 of 1, 0 of 1 before); pt app also takes repositories, secrets and build variables.",
+  "metrics": [
+    {
+      "name": "apps live when pt app create --wait returns",
+      "unit": "apps",
+      "before": 0,
+      "after": 1,
+      "where": "local",
+      "source": "apps_cli_live_when_it_returns of apps.cli with the CLI of the parent commit and of this one",
+      "n": 1
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.cli",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent's CLI: pt app create --wait exited 0 and the app is deploying"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1adeea42676573a323d0028f9e186db70904cc15",
+      "result": "pass",
+      "detail": "apps.cli passed against a local stack of this repository with a real host agent in a KVM VM; the CLI's own 378 tests pass.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit; the CLI is not released until a version is published."
+}

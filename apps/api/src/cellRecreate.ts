@@ -63,6 +63,7 @@ export type CellRecreateSource = {
   ramMb: number;
   diskGb: number;
   gpus: number | null;
+  gpuType: string | null;
   region: string | null;
   envVars: Record<string, string> | null;
   pool?: string | null;
@@ -188,7 +189,7 @@ export async function recreateCell(sbx: CellRecreateSource): Promise<CellRecreat
   const gpus = sbx.gpus ?? 0;
   const pool = poolPlacementOf(sbx);
   const shape = {
-    cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus,
+    cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus, gpuType: sbx.gpuType,
     runtime: sbx.runtime,
     minSecretPolicyV: await requiredSecretPolicyVForSandbox(sbx.id),
     // The template's guest kernel bounds the hosts that can boot it.

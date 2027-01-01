@@ -2,6 +2,7 @@ package hostd
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"io"
 	"net"
@@ -240,6 +241,9 @@ func (r *ring) join(g *gconn, from string, declared, declaredDirs []uint64) stri
 		// older than the ring: read the gap from metad's log first
 		g.catchup, g.after = from, from
 	}
+	if !g.filtered() {
+		g.resume = from
+	}
 	return r.head
 }
 
@@ -263,12 +267,14 @@ func (r *ring) send(g *gconn, bw *bufio.Writer, budget int) (int, bool, error) {
 	for {
 		r.mu.Lock()
 		end := r.base + uint64(len(r.els))
-		if g.seq < r.base && g.after != "" && !g.resyncNow {
+		if pos := cmp.Or(g.resume, g.after); g.seq < r.base && pos != "" && !g.resyncNow {
 			// the ring moved past a guest that has sent nothing from it
-			// since it joined or caught up (a short ring, a loaded host):
-			// it is not slow and its position is exact, so it catches up
-			// from metad's log again instead of resyncing
-			g.catchup = g.after
+			// since it joined or caught up, or is still sending the backlog
+			// it resumed into (a catch-up hands off at the ring's oldest
+			// element, the next one an append trims; a short ring, a
+			// loaded host): it is not slow and its position is exact, so
+			// it catches up from metad's log again instead of resyncing
+			g.catchup = pos
 			r.mu.Unlock()
 			return sent, true, nil
 		}
@@ -276,7 +282,7 @@ func (r *ring) send(g *gconn, bw *bufio.Writer, budget int) (int, bool, error) {
 			g.resyncNow = false
 			// fell behind: resync (drop caches, revalidate), continue at the end
 			h := r.head
-			g.seq, g.after = end, ""
+			g.seq, g.after, g.resume = end, "", ""
 			g.posHead = h
 			r.mu.Unlock()
 			st.resyncsOut.Add(1)
@@ -286,6 +292,7 @@ func (r *ring) send(g *gconn, bw *bufio.Writer, budget int) (int, bool, error) {
 			continue
 		}
 		if g.seq >= end {
+			g.resume = "" // at the live end: from here on, falling off the ring is slow
 			g.lag.Store(0)
 			r.mu.Unlock()
 			return sent, false, g.beat(bw)
@@ -332,9 +339,12 @@ func (r *ring) send(g *gconn, bw *bufio.Writer, budget int) (int, bool, error) {
 			}
 			continue
 		}
+		if g.resume != "" {
+			g.resume = e.head
+		}
 		switch {
 		case e.resync:
-			g.after = ""
+			g.after, g.resume = "", ""
 			g.posHead = e.head
 		case g.after != "" && e.last <= g.after:
 			continue
@@ -391,7 +401,7 @@ func (g *gconn) runCatchup(bw *bufio.Writer) error {
 	st.catchupFails.Add(1)
 	r := g.v.ring
 	r.mu.Lock()
-	g.seq, g.after = r.base+uint64(len(r.els)), ""
+	g.seq, g.after, g.resume = r.base+uint64(len(r.els)), "", ""
 	h := r.head
 	r.mu.Unlock()
 	st.resyncsOut.Add(1)
@@ -427,7 +437,7 @@ func (g *gconn) catchupFrom(bw *bufio.Writer, from string) bool {
 		r.mu.Lock()
 		if pos >= r.start {
 			i := sort.Search(len(r.els), func(i int) bool { return r.els[i].head > pos })
-			g.seq, g.after = r.base+uint64(i), pos
+			g.seq, g.after, g.resume = r.base+uint64(i), pos, pos
 			r.mu.Unlock()
 			return true
 		}

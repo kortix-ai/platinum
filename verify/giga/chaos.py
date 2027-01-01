@@ -8,6 +8,7 @@ Every injector:
      before / during / after the fault.
 
   agent_restart   (a) systemctl restart platinum-host-agent on one host
+  agent_kill          SIGKILL to that agent and all it runs in its unit, the volume daemon too
   cp_bluegreen    (b) a real blue→green→blue swap of the bench CP on :3000 (SO_REUSEPORT,
                       SIGTERM drain), the same mechanism as infra/cp-swap.sh on prod
   kill_vmm        (c) SIGKILL one sandbox's cloud-hypervisor scope
@@ -44,17 +45,17 @@ def _local_cp(ctx):
     return urllib.parse.urlparse(ctx.t.api).hostname in ("127.0.0.1", "localhost")
 
 
-def cp_run(ctx, cmd, timeout=120, check=False):
+def cp_run(ctx, cmd, timeout=120, check=False, stdin=None):
     """Run on the control-plane box: locally when the runner sits on it (bench), else over
-    meta.cp_ssh {"host", "key"} (the load lane)."""
+    meta.cp_ssh {"host", "key"} (the load lane). A secret goes in stdin: cmd is in every process list on the way."""
     if _local_cp(ctx):
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(["bash", "-c", cmd], input=stdin, capture_output=True, text=True, timeout=timeout)
     else:
         cs = ctx.t.meta.get("cp_ssh") or {}
         if not cs.get("host"):
             raise Skip("no CP shell: the runner is not on the CP box and meta.cp_ssh is unset")
         r = subprocess.run(["ssh", "-i", cs.get("key", ""), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", cs["host"],
-                            "sudo -n bash -c " + shlex.quote(cmd)], capture_output=True, text=True, timeout=timeout)
+                            "sudo -n bash -c " + shlex.quote(cmd)], input=stdin, capture_output=True, text=True, timeout=timeout)
     if check and r.returncode != 0:
         raise Fail(f"CP command failed ({r.returncode}): {cmd[:80]!r}: {r.stderr.strip()[:200]}")
     return r.stdout
@@ -131,6 +132,7 @@ def host_id_of(ctx, host):
 
 class AgentRestart(Fault):
     name = "agent_restart"
+    how = "systemctl restart platinum-host-agent"
 
     def __init__(self, ctx, host):
         super().__init__(ctx)
@@ -150,7 +152,7 @@ class AgentRestart(Fault):
         self.details["host"] = self.host[0]
         self.details["host_id"] = host_id_of(self.ctx, self.host)
         self.t_inject = time.time()
-        run("systemctl restart platinum-host-agent", check=True)
+        run(self.how, check=True)
         t0 = time.time()
         while time.time() - t0 < 90:
             if host_run(self.host, "systemctl is-active platinum-host-agent", timeout=30).strip() == "active":
@@ -177,6 +179,12 @@ class AgentRestart(Fault):
                             f"WHERE host_id = '{hid}' AND status = 'in_progress' "
                             f"AND picked_at < to_timestamp({t_new:.3f}) ORDER BY picked_at LIMIT 50")
         return [{"id": r[0], "op": r[1], "age_s": int(float(r[2] or 0))} for r in rows]
+
+
+class AgentKill(AgentRestart):
+    """All that runs in the agent's unit dies at once, its volume daemon too. systemd starts the agent again."""
+    name = "agent_kill"
+    how = "kill -9 $(cat /sys/fs/cgroup$(systemctl show -P ControlGroup platinum-host-agent)/cgroup.procs)"
 
 
 # ----------------------------------------------------------------------------- (b) CP blue-green
@@ -342,14 +350,14 @@ class KillVmm(Fault):
                 self.details.update(host=h[0], unit=u[0])
                 self.t_inject = time.time()
                 # `systemctl kill` on a pt-vm scope can refuse ("Failed to send signal SIGKILL to
-                # auxiliary processes: Invalid argument", load lane 2026-10-16): then kill every pid
-                # in the scope's cgroup directly — what a host OOM-kill or a crash does to the VMM.
+                # auxiliary processes: Invalid argument", load lane 2026-10-16), also when it did kill the
+                # VMM. So every pid the scope's cgroup had is killed directly too — what a host OOM-kill
+                # or a crash does to the VMM.
                 cg = f"/sys/fs/cgroup/pt.slice/pt-vms.slice/{u[0]}/cgroup.procs"
-                out = host_run(h, f"systemctl kill -s SIGKILL {u[0]} 2>&1 && echo KILLED || "
-                                  f"{{ for p in $(cat {cg} 2>/dev/null || cat $(find /sys/fs/cgroup -name {u[0]} -type d | head -1)/cgroup.procs); "
-                                  f"do kill -9 $p && n=$((n+1)); done; echo KILLED_PIDS=${{n:-0}}; }}", timeout=60)
+                out = host_run(h, f"p=$(cat {cg} 2>/dev/null || cat $(find /sys/fs/cgroup -name {u[0]} -type d | head -1)/cgroup.procs); "
+                                  f"systemctl kill -s SIGKILL {u[0]} 2>&1; kill -9 $p 2>/dev/null; [ -n \"$p\" ] && echo KILLED", timeout=60)
                 self.details["kill"] = out.strip()[-120:]
-                if "KILLED" not in out or "KILLED_PIDS=0" in out:
+                if "KILLED" not in out:
                     raise Fail(f"kill_vmm: could not kill {u[0]}: {out.strip()[-200:]}")
                 self.t_restored = time.time()
                 return

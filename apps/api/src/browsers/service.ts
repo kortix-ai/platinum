@@ -36,20 +36,20 @@ import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION } from '../cpRegion';
 import { servedHere } from '../crossRegionProxy';
 import { requestResidency, residencyFor } from '../templateResidency';
-import { cpuAllocRatio, hostHealthGate, ramAllocRatioFor } from '../scheduler';
+import { cpuAllocRatio, hostHealthGate, ramAllocRatioSql } from '../scheduler';
 import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
 import { auditRaw } from '../audit';
 import { LIST_STEP_ENVS } from './image';
-import { blockRecoveryCloudflareEnabled, blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserReducedMotionEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
+import { blockRecoveryCloudflareEnabled, blockRecoveryEnabled, blockRecoveryLadderEnabled, blockRecoveryPerimeterXEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserReducedMotionEnabled, browserFastReadyEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   browserSpec, DEFAULT_BROWSER_VCPU, type BrowserVcpu,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  ACTION_SPEED_ENV, REDUCED_MOTION_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  ACTION_SPEED_ENV, REDUCED_MOTION_ENV, FAST_READY_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
@@ -305,7 +305,7 @@ async function currentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BR
   return keep ? keptTemplate(kind, vcpu) : readCurrentTemplate(kind, vcpu);
 }
 async function readCurrentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) {
-  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
+  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region, hostId: templates.hostId }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -1729,6 +1729,8 @@ async function initializeSteps(
       ...(browserLeanLaunchEnabled(auth.orgId) ? { [LEAN_ENV]: '1' } : {}),
       // Reduced motion (flags.browser_reduced_motion, the org's browserReducedMotion): read at the create.
       ...(browserReducedMotionEnabled(auth.orgId) ? { [REDUCED_MOTION_ENV]: '1' } : {}),
+      // Fast ready (flags.browser_fast_ready, the org's browserFastReady): read at the create.
+      ...(browserFastReadyEnabled(auth.orgId) ? { [FAST_READY_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
@@ -1954,7 +1956,9 @@ async function initializeSteps(
       const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
       // A first page Cloudflare's edge refused outright switches its exit too (browserBlockCloudflare).
       const cf = recover && blockRecoveryCloudflareEnabled(auth.orgId);
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder, cf, platformAuto }); }
+      // A first page PerimeterX challenged gets one switch without the ladder too (browserBlockPerimeterX).
+      const px = recover && blockRecoveryPerimeterXEnabled(auth.orgId);
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder, cf, px, platformAuto }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -2291,12 +2295,13 @@ async function claimFromPool(
       const recover = blockRecoveryEnabled(auth.orgId);
       const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
       const cf = recover && blockRecoveryCloudflareEnabled(auth.orgId);
+      const px = recover && blockRecoveryPerimeterXEnabled(auth.orgId);
       // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
       // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
       const t1 = Date.now();
       const platformAuto = input.captcha.platform_auto ? await claimPlatformAuto(auth, id, input).catch(() => null) : null;
-      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder, cf, platformAuto });
-      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder, cf, platformAuto });
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder, cf, px, platformAuto });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder, cf, px, platformAuto });
       console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
@@ -2373,6 +2378,12 @@ function ownRegion(): string | null {
 export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<boolean> {
   const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
   return poolAdmits(orgId, b, poolRegion(t?.region ?? null));
+}
+
+/** Where a fill of the bucket is placed: its region, and the one host its template is pinned to, if any. */
+export async function poolFillTarget(orgId: string, b: PoolBucket): Promise<{ region: string | null; hostId: string | null }> {
+  const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
+  return { region: poolRegion(t?.region ?? null), hostId: t?.hostId ?? null };
 }
 
 /** The key the org's pool of a bucket has now (warmPool.ts poolClass), or null while the bucket's
@@ -2511,7 +2522,7 @@ export async function evictPooledFor(req: { cpu: number; ramMb: number; pool: st
   const rows = await db.execute(sql`
     SELECT b.id, b.org_id, s.host_id, s.cpu, s.ram_mb,
            FLOOR(h.cpu_total * ${cpuAllocRatio()}::float8) - h.cpu_allocated AS cpu_free,
-           FLOOR(h.ram_total_mb * ${ramAllocRatioFor(pool)}::float8) - h.ram_allocated_mb AS ram_free
+           FLOOR(h.ram_total_mb * ${ramAllocRatioSql(sql`h.pool`, sql`h.gpu_total`)}) - h.ram_allocated_mb AS ram_free
       FROM ${browsers} b JOIN ${sandboxes} s ON s.id = b.sandbox_id JOIN ${hosts} h ON h.id = s.host_id
      WHERE b.pool_key IS NOT NULL AND b.deleted_at IS NULL AND s.deleted_at IS NULL AND s.metadata->>'pool' = 'true'
        AND s.host_id IN (SELECT id FROM ${hosts}

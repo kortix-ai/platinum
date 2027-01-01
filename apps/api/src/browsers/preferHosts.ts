@@ -54,7 +54,12 @@ export function __resetPreferHostsForTests(): void { zoneMemo.clear(); floorPend
 /** The host ids this org's browsers prefer: the listed ids, and every host registered in a listed zone.
  *  [] when the org has no preference (the default). */
 export async function preferredHostIds(orgId: string | null | undefined, now = Date.now()): Promise<string[]> {
-  const list = browserPreferHostsFor(orgId);
+  return preferListHostIds(browserPreferHostsFor(orgId), now);
+}
+
+/** A prefer-hosts list's host ids (browsers.prefer_hosts' shape, also sandboxPreferHosts.ts): the listed ids, and
+ *  every host registered in a listed zone. [] for an empty list. */
+export async function preferListHostIds(list: readonly string[], now = Date.now()): Promise<string[]> {
   if (!list.length) return [];
   const { ids, zones } = splitPreferEntries(list);
   if (!zones.length) return [...new Set(ids)];

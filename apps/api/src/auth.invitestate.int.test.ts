@@ -206,6 +206,61 @@ describe('accepting an invite is a guarded transition', () => {
   });
 });
 
+describe('only a pending invite can be revoked', () => {
+  const revoke = (orgId: string, userId: string, id: string) =>
+    appAs({ orgId, userId, orgRole: 'owner' }).request(`/v1/auth/orgs/invites/${id}`, { method: 'DELETE' });
+  const audited = async (id: string) =>
+    Number((await pg`
+      SELECT (SELECT count(*) FROM audit_events WHERE action = 'org.invite_revoked' AND resource_id = ${id})
+           + (SELECT count(*) FROM audit_outbox WHERE payload->>'action' = 'org.invite_revoked' AND payload->>'resourceId' = ${id}) AS n`)[0].n);
+
+  dbTest('one that was accepted, declined or cancelled is 409, keeps its record and is not audited', async () => {
+    const o = await org();
+    const owner = await user();
+    for (const status of ['accepted', 'rejected', 'cancelled']) {
+      const inv = await invite(o, owner.id, { status });
+      const r = await revoke(o, owner.id, inv);
+      expect({ status, code: r.status, body: await r.json() }).toEqual({ status, code: 409, body: { error: `invite already ${status}`, code: 'invite_not_pending' } });
+      expect(await statusOf(inv)).toBe(status);
+      expect(await audited(inv)).toBe(0);
+    }
+  });
+
+  dbTest('a pending one is removed, expired or not', async () => {
+    const o = await org();
+    const owner = await user();
+    for (const expiresInMs of [60_000, -60_000]) {
+      const inv = await invite(o, owner.id, { expiresInMs });
+      const r = await revoke(o, owner.id, inv);
+      expect(r.status).toBe(200);
+      expect(await r.json()).toEqual({ ok: true });
+      expect(await statusOf(inv)).toBeUndefined();
+      expect(await audited(inv)).toBe(1);
+    }
+  });
+
+  dbTest('a revoke that waits on an accept does not remove what the accept made', async () => {
+    const o = await org();
+    const owner = await user();
+    const inv = await invite(o, owner.id);
+    let revoked!: Promise<Response>;
+    await dbGlobal.transaction(async (tx) => {
+      expect(await moveInvitation(tx, inv, 'accepted')).toBe(true);
+      revoked = Promise.resolve(revoke(o, owner.id, inv));
+      // Commit only once the delete is waiting on this row.
+      for (let i = 0; ; i++) {
+        const [w] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity
+                              WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE 'delete from "bauth_invitation"%'`;
+        if (w.n > 0) break;
+        if (i > 200) throw new Error('the revoke never waited on the invite');
+        await Bun.sleep(20);
+      }
+    });
+    expect((await revoked).status).toBe(409);
+    expect(await statusOf(inv)).toBe('accepted');
+  });
+});
+
 describe('an expired invite does not block a re-invite', () => {
   dbTest('re-inviting after expiry creates a fresh invite instead of returning the dead one', async () => {
     const o = await org();

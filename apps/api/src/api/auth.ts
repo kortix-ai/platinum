@@ -22,25 +22,29 @@ import { db } from '../db/client';
 // api/auth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
 import { moveInvitation } from '../inviteState';
-import { apiKeys } from '../db/schema';
+import { apiKeys, orgSuspensions, orgTombstones } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
-import { eq, and, desc, isNull, sql } from 'drizzle-orm';
+import { eq, and, desc, isNull, sql, getTableColumns } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
-import { refuseOAuth } from './_helpers';
+import { refuseOAuth, refuseScopedKey } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { resolveVolumeScopes } from '../volumeScope';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
-import { getOrgSuspension } from '../orgSuspension';
+import { getOrgSuspension, invalidateOrgSuspension, suspendedResponse } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { orgGpusHeld } from '../orgPool';
+import { COUNTS_IN_TEMPLATE_LIMIT } from '../contractRebuild';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
+import { telemetryOn } from '../telemetry/store';
+import { previewsOffered } from '../apps/previewSwitch';
 // Count an org's owners behind a row lock on every owner row, inside the
 // caller's transaction. Shared with better-auth's own organization routes
 // (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
@@ -245,15 +249,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         personal: isPersonalOrg(r, r.my_email ?? null),
       }));
     }
-    const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
+    // gpuEnabled as create reads it: drizzle decodes an owner's jsonb string too, whose keys say nothing.
+    const [org] = await db.select({ ...getTableColumns(bauthOrganization), gpuEnabled: sql<string | null>`${bauthOrganization.metadata}->>'gpuEnabled'` })
+      .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
     if (org) activeOrg = { id: org.id, name: org.name, slug: org.slug };
     // gpu_enabled feature — was an int flag on legacy `orgs`. Now lives in
     // bauth_organization.metadata.gpuEnabled (set via /internal/admin/orgs/:id/gpu-enabled).
     const features = {
-      gpuEnabled: !!(org?.metadata as any)?.gpuEnabled,
+      gpuEnabled: org?.gpuEnabled === 'true',
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
-      appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
+      appsEnabled: appsEnabled(auth.orgId),
       // Platinum Browsers (flags.browsers_enabled): the same predicate the
       // /v1/browsers namespace 404s behind, so the tab and the API agree.
       browsersEnabled: browsersEnabled(auth.orgId, auth.role === 'admin'),
@@ -283,6 +289,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // override). The one answer the web's /ptxp pages, installer and releases
       // routes, `ptxp` and `pt box` all check before showing or doing anything.
       ptxpEnabled: ptxpEnabled(auth.orgId),
+      // Agent profiles (flags.agent_profiles / the org's `agentProfiles` override): gates the dashboard
+      // Agents page. The same predicate /v1/secrets/profiles answers 404 behind. Absent while off:
+      // the answer must not name a feature the org does not have.
+      ...(agentProfilesEnabled(auth.orgId) ? { agentProfilesEnabled: true } : {}),
+      // Logs and metrics of apps are kept here (telemetry/store.ts): the dashboard then reads those, else a VM's own.
+      // The same predicate the routes answer 404 telemetry_off behind. Absent while off.
+      ...(appsEnabled(auth.orgId) && telemetryOn() ? { appsTelemetry: true } : {}),
+      // An app can have previews of its pull requests here: the dashboard then shows them. Absent while none can.
+      ...(appsEnabled(auth.orgId) && previewsOffered() ? { appPreviews: true } : {}),
       // Residential proxy (network.residential_proxy): a provider credential is
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.
@@ -517,6 +532,63 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id, name: body.name, slug, my_role: 'owner' });
   })
 
+  // Rename the caller's own org. The dashboard renames through better-auth's
+  // /organization/update, which takes a session only; this is the same rule for
+  // an API key: an owner or an admin of the org (`organization:update`, which
+  // better-auth's member role lacks). Only the name: slug, logo and metadata,
+  // with its reserved keys (auth/index.ts), are never read from the body.
+  //
+  // Not PATCH /orgs: TOMBSTONE_WRITE_ALLOW (writeGatePolicy.ts) opens that exact
+  // path to deleted and suspended orgs, whatever the method.
+  //
+  // Nothing to evict: the auth caches hold no org name. Admin reports do (the
+  // top-orgs one, topOrgsQuery.ts), and show the new name when they expire.
+  .patch('/orgs/current', async (c) => {
+    { const no = refuseOAuth(c as any, 'renaming an organization') ?? refuseScopedKey(c as any, 'renaming an organization'); if (no) return no; }
+    const auth = c.get('auth');
+    const may = (role: unknown) => hasRole(role, 'owner') || hasRole(role, 'admin');
+    const userId = auth.userId;
+    if (!userId || !may(auth.orgRole)) return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
+    const body = z.object({ name: z.string().trim().min(2).max(80) }).parse(await c.req.json());
+    // Everything that allows the rename is read again here, from the rows and
+    // under locks held to the commit: the /v1 gates and auth.orgRole answer from
+    // caches, and the gates let a platform admin through. A failed read throws,
+    // and nothing is renamed.
+    //
+    // The org row comes first. A first suspension or a delete inserts a row whose
+    // foreign key takes a KEY SHARE lock on it, so each waits for this rename or
+    // is seen by it. A suspension that is edited locks only its own row, hence
+    // the lock on that. Member changes lock member rows and never the org's after
+    // them, and none of these paths takes two of these locks the other way round.
+    const done = await dbGlobal.transaction(async (tx) => {
+      const [org] = await tx.select({ name: bauthOrganization.name, slug: bauthOrganization.slug })
+        .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).for('update');
+      if (!org) return { no: 'gone' as const };
+      const [deleted] = await tx.select({ id: orgTombstones.orgId }).from(orgTombstones).where(eq(orgTombstones.orgId, auth.orgId));
+      if (deleted) return { no: 'deleted' as const };
+      const [suspension] = await tx.select({ live: sql<boolean>`${orgSuspensions.expiresAt} > clock_timestamp()` }).from(orgSuspensions)
+        .where(eq(orgSuspensions.orgId, auth.orgId)).for('share');
+      if (suspension?.live) return { no: 'suspended' as const };
+      const [member] = await tx.select({ role: bauthMember.role }).from(bauthMember)
+        .where(and(eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, userId))).limit(1).for('share');
+      if (!may(member?.role)) return { no: 'role' as const };
+      await tx.update(bauthOrganization).set({ name: body.name }).where(eq(bauthOrganization.id, auth.orgId));
+      return { org, role: member!.role };
+    });
+    if (done.no === 'gone') return c.json({ error: 'organization not found', code: 'org_not_found' }, 404);
+    if (done.no === 'deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    if (done.no === 'role') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
+    if (done.no === 'suspended') {
+      invalidateOrgSuspension(auth.orgId);   // the response reads the reason through the cache
+      return suspendedResponse(c, auth.orgId);
+    }
+    await audit(c, 'org.renamed', {
+      resourceType: 'org', resourceId: auth.orgId, sync: true,
+      metadata: { from: done.org.name, to: body.name },
+    });
+    return c.json({ id: auth.orgId, name: body.name, previous_name: done.org.name, slug: done.org.slug, my_role: done.role });
+  })
+
   // Switch the session's active organization. Direct DB UPDATE on
   // bauth_session — server-side state is correct immediately. Better Auth's
   // session-data cookie cache (30 s TTL, set in src/auth/index.ts) serves
@@ -573,7 +645,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // enforcement + per-host cpu_allocated use — stopped/archived free it).
     const poolUsed = (async () => {
       const rows = await db.execute<any>(sql`
-        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(ram_mb),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
+        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
           FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
            AND state NOT IN ('failed-start','archived','archiving','stopped','deleted')`);
@@ -581,8 +653,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb), diskGb: Number(r.disk_gb) };
     })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
-    // sandboxes.ts cap/inflight gates and templates.ts:67 non-derived ready/building).
-    const [sandboxesUsed, inflightUsed, templatesUsed] = await Promise.all([
+    // sandboxes.ts cap/inflight gates and contractRebuild.ts, the templates of the limit).
+    const [sandboxesUsed, inflightUsed, templatesUsed, gpusUsed] = await Promise.all([
       count(sql`
         SELECT count(*)::int AS used FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
@@ -592,9 +664,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
            AND state IN ('provisioning','starting')`),
       count(sql`
-        SELECT count(*)::int AS used FROM templates
-         WHERE org_id = ${auth.orgId} AND state IN ('ready','building')
-           AND build_spec->>'derived_from' IS NULL`),
+        SELECT count(*)::int AS used FROM templates WHERE org_id = ${auth.orgId} AND ${COUNTS_IN_TEMPLATE_LIMIT}`),
+      orgGpusHeld(db, auth.orgId),
     ]);
 
     // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap
@@ -627,6 +698,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },
         diskGb: { used: used.diskGb, cap: pool.maxTotalDiskGb > 0 ? pool.maxTotalDiskGb : null },
+        gpus:   { used: gpusUsed,    cap: pool.maxTotalGpus },
       },
     });
   })
@@ -993,12 +1065,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     { const no = refuseOAuth(c as any, 'revoking an invite'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
-    const deleted = await dbGlobal.delete(bauthInvitation).where(and(
+    const mine = and(
       eq(bauthInvitation.id, c.req.param('id')),
       eq(bauthInvitation.organizationId, auth.orgId),
-    )).returning({ id: bauthInvitation.id });
-    // Another org's invite id reads as absent, as on PATCH below.
-    if (!deleted.length) return c.json({ error: 'invite not found', code: 'invite_not_found' }, 404);
+    );
+    // Only a pending invite, in the statement that removes it: an accept that lands first keeps its record, and one
+    // that lands second finds no invite. An expired one is still pending, and the dashboard offers to revoke it.
+    // Not moveInvitation: a revoked invite leaves the org's list, and 'cancelled' would stay in it.
+    const deleted = await dbGlobal.delete(bauthInvitation).where(and(mine, eq(bauthInvitation.status, 'pending')))
+      .returning({ id: bauthInvitation.id });
+    if (!deleted.length) {
+      const [now] = await dbGlobal.select({ status: bauthInvitation.status }).from(bauthInvitation).where(mine).limit(1);
+      // Another org's invite id reads as absent, as on PATCH below.
+      if (!now) return c.json({ error: 'invite not found', code: 'invite_not_found' }, 404);
+      return c.json({ error: `invite already ${now.status}`, code: 'invite_not_pending' }, 409);
+    }
     await audit(c, 'org.invite_revoked', { resourceType: 'invite', resourceId: c.req.param('id'), sync: true });
     return c.json({ ok: true });
   })

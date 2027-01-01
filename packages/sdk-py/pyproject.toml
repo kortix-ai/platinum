@@ -1,6 +1,6 @@
 [project]
 name = "platinum-sdk"
-version = "0.11.1"
+version = "0.12.0"
 description = "Platinum Python SDK — client for hardware-isolated sandbox microVMs."
 readme = "README.md"
 license = { text = "MIT" }
@@ -41,6 +41,27 @@ adk = ["google-adk>=2.14,<3"]  # PlatinumEnvironment implements BaseEnvironment,
 # Browser options between 1.0.x releases. Its pydantic-ai-slim==2.66.0 pin cannot share an environment
 # with the pydantic-ai extra. websockets (browser-use installs it too) waits for a new browser's CDP URL.
 browser-use = ["browser-use==1.0.9", "websockets>=15"]
+# platinum.inspect_ai — the `platinum` sandbox environment for Inspect AI (UK AISI). Optional:
+# `import platinum` never imports it. inspect-ai itself needs Python 3.10+.
+inspect-ai = ["inspect-ai>=0.3.298,<0.4"]  # SandboxTimeoutError(reason=) and the file `user=` contract are recent 0.3.x additions
+# platinum.smolagents — PlatinumExecutor, a remote Python executor for smolagents' CodeAgent. Optional:
+# `import platinum` never imports it.
+smolagents = ["smolagents>=1.26,<2"]  # PlatinumExecutor subclasses RemotePythonExecutor
+
+# Plugin registrations. An entry point is only a name until its framework loads it, and
+# each target module imports its framework then, so `import platinum` stays dependency-free.
+[project.entry-points."deepagents_code.sandbox_providers"]
+# `dcode --sandbox platinum` (Deep Agents CLI). deepagents-code already depends on deepagents.
+platinum = "platinum.deepagents:PlatinumSandboxProvider"
+
+[project.entry-points.inspect_ai]
+# Inspect loads this module, which registers `sandbox="platinum"` with @sandboxenv.
+platinum = "platinum.inspect_ai"
+
+[project.entry-points."smolagents.executors"]
+# The group proposed in huggingface/smolagents#2722 for CodeAgent(executor_type="platinum").
+# Until smolagents resolves it, pass the instance: CodeAgent(..., executor=PlatinumExecutor()).
+platinum = "platinum.smolagents:PlatinumExecutor"
 
 [project.urls]
 Homepage = "https://www.platinum.dev"

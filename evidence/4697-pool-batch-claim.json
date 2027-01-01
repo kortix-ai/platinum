@@ -1,0 +1,97 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "pool-batch-claim",
+  "pr": 4697,
+  "commit": "d6d797ddd72fb5097564f6127e082e291466a288",
+  "claim": "With sandboxPoolBatchClaim, 100 warm-pool claims at once take p50 35 / 31 ms and max 47 / 45 ms in 6 transactions, not p50 391 / 306 and max 679 / 623 ms in 100, at a 5 ms commit.",
+  "metrics": [
+    {
+      "name": "pool claim latency, 100 claims at once, 5 ms commit",
+      "unit": "ms p50",
+      "before": 391,
+      "after": 35,
+      "n_before": 200,
+      "n_after": 200,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=(postgres:16 container, both migration lanes, ALTER SYSTEM SET commit_delay = 5000, commit_siblings = 0 to stand in for prod's synchronous commit) bun scripts/pool-claim-burst.ts 100: 100 pooled sandboxes of one bucket, then 100 claimPooledSandbox calls at once, flag off then on, two rounds each; per round p50 off 391 / 306, on 35 / 31"
+    },
+    {
+      "name": "slowest pool claim, 100 claims at once, 5 ms commit",
+      "unit": "ms max",
+      "before": 679,
+      "after": 47,
+      "n_before": 200,
+      "n_after": 200,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=(postgres:16 container, both migration lanes, ALTER SYSTEM SET commit_delay = 5000, commit_siblings = 0 to stand in for prod's synchronous commit) bun scripts/pool-claim-burst.ts 100: 100 pooled sandboxes of one bucket, then 100 claimPooledSandbox calls at once, flag off then on, two rounds each; per round max off 679 / 623, on 47 / 45"
+    },
+    {
+      "name": "transactions for 100 claims at once",
+      "unit": "transactions",
+      "before": 100,
+      "after": 6,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=(postgres:16 container, both migration lanes, ALTER SYSTEM SET commit_delay = 5000, commit_siblings = 0 to stand in for prod's synchronous commit) bun scripts/pool-claim-burst.ts 100: 100 pooled sandboxes of one bucket, then 100 claimPooledSandbox calls at once, flag off then on, two rounds each; claimBatchCounters().batches delta per round: 6 / 6 with the flag on (2 sent alone, then batches of up to 32)"
+    },
+    {
+      "name": "Prod pool claim latency of a 100-create burst all served from a ready window, before",
+      "unit": "ms p50",
+      "before": 707,
+      "after": null,
+      "n_before": 100,
+      "where": "prod",
+      "source": "us-cp journalctl -u 'platinum*' 2026-12-20 13:25:05-13:25:50Z, bench-lab [create-timing] ... pool lines (pool_claim=) of the c100 tti-pool2-us (benchmarks/sandbox/tti.bench.ts --iterations 100 --concurrency 100, 120 ready from sandboxWarmPoolWindows): pool_claim p50 707 / p90 895 ms, 100 of 100 from the pool; a lone claim on the same host 165 ms; run score 84.22, create step p50 1255 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxPoolBatchClaim.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(postgres:16, both migration lanes) bun test src/sandboxPoolBatchClaim.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's sandboxPool.ts, config.ts and server.ts under the same test file: SyntaxError: Export named 'claimBatchCounters' not found, 0 pass. The flag-off case asserts 0 batches, the 12-claim case 3 transactions for 12 claims."
+    },
+    {
+      "id": "apps/api/src/sandboxPool.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(same) bun test src/sandboxPool.int.test.ts (existing, flag off)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Existing behavior with the flag off: 20 pass on this branch, as on main."
+    },
+    {
+      "id": "verify/giga/checks_sandbox_pool_batch.py::sandbox.warm_pool_batch_claim",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m pytest -q test_sandbox_pool_batch.py test_serial_pool.py (33 pass); the check runs on the load lane in the pre-prod gate (operator credential: grants its org sandboxWarmPool 8 + sandboxPoolBatchClaim, 8 unnamed plain creates at once; asserts 8 distinct sandboxes, at least 2 from the pool, each answering exec with its own metadata)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the check module does not exist; on a build without the change the operator PATCH of sandboxPoolBatchClaim is refused as an unknown org field, so org_override fails the check. The batching counters are recorded as metrics (pool_batch_transactions, pool_batch_claims), not a verdict: overlap depends on the target's commit latency."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "d6d797ddd72fb5097564f6127e082e291466a288",
+      "result": "pass",
+      "detail": "Integration tests above pass per file (one bun process per file, as CI runs them); bunx tsc --noEmit clean for config.ts, sandboxPool.ts, server.ts; giga unit tests 33 pass.",
+      "source": "cd apps/api && bun test src/sandboxPoolBatchClaim.int.test.ts; bun test src/sandboxPool.int.test.ts; bunx tsc --noEmit -p .; cd verify/giga && python3 -m pytest -q test_sandbox_pool_batch.py test_serial_pool.py"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Prod pool claim latency with sandboxPoolBatchClaim",
+      "why": "needs this release in Production and the org override; this PR makes no Production write"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge, with sandbox.warm_pool_batch_claim among its dynamic tests"
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].sandboxPoolBatchClaim (or flags.sandbox_pool_batch_claim): every claim is one transaction again; a batched claim leaves the same rows a lone claim would.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4697"
+  ]
+}

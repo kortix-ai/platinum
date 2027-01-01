@@ -80,9 +80,18 @@
 //     answer is the same one. A region served by the default host changes
 //     nothing.
 //   - Only for bodies whose fields cannot move a create (createShape): no
-//     image, volumes, parent, snapshot, runner, pool, worker, runtime or GPUs;
-//     a sandbox create with an Idempotency-Key stays as it is (the key is bound
+//     volumes, parent, snapshot, runner, pool, worker, runtime or GPUs; a
+//     sandbox create with an Idempotency-Key stays as it is (the key is bound
 //     to the body's hash). A client pinned to a regional host never learns.
+//   - A create from an `image` (and no template) is a shape of its own,
+//     "images", whatever the image: the API places it by the organization
+//     alone. Without flags.image_creates_follow_placement it lands on the
+//     control plane that takes it (the default host's region: eu-west), so
+//     what is learned is the default host's own region and nothing moves. With
+//     the flag on for the organization, the default host forwards it to the
+//     region of the organization's default template (apps/api/src/
+//     imageCreateRegion.ts): learned from that answer, later image creates go
+//     straight to that region's host, naming it, as the forward would.
 //   - When LANDED_TTL_MS has passed (LANDED_SESSION_TTL_MS for a token that is
 //     not a pt_live_ key), one create goes to the default host again and learns
 //     afresh: an organization whose default region changed is followed within
@@ -104,7 +113,81 @@
 //     default browser region changed, a template moved, or a session token
 //     (not a pt_live_ key) switched its active organization. A session token's
 //     landings last LANDED_SESSION_TTL_MS.
-//   PLATINUM_REGIONAL_CREATES=0 turns learned creates off alone.
+//   PLATINUM_REGIONAL_CREATES=0 turns learned creates off alone, and the
+//   lookup below with them.
+//
+// CREATE REGION LOOKUP
+// A burst from a fresh process leaves before any create has answered, so every
+// create of the first burst went the long way (Prod 2026-12-13, an organization
+// whose sandboxes land in us-east, 100 concurrent creates: control-plane create
+// p50 1,241 ms, client time to interactive p50 2,721 ms). So before a
+// region-less create of a shape GET /v1/me answers for (createRegionKind: a
+// browser, or a sandbox naming no template or `pt-base`), with nothing learned
+// for it yet, the client reads GET /v1/me once per caller (single flight: one
+// round of reads however many creates wait on it, per default host and token). Its
+// `create_region` (sandboxes) and `browser_create_region` (browsers) are where
+// the API itself says such creates land (apps/api/src/createRegion.ts). Each is
+// recorded as a create's answer would be (`landed`), for as long as that answer
+// is fresh (the caller's LANDED_TTL_MS), when the region map holds a host for
+// it, and the create goes on as a learned one: to that region's host (from the
+// region map, never from the answer) with the region named, a region served by
+// the default host changing nothing. A region the map does not know teaches
+// nothing (the create goes as before; its answer teaches, as it always did).
+//   - The read is asked of every host of the region map at once: the default
+//     host and each regional host (the seed or GET /v1/regions, so only hosts
+//     regionalHost() accepted; never one that is down), with the same
+//     credential the creates then take there. From a US client the default
+//     host took 227-543 ms to answer cold (TLS and the Atlantic) where us-east
+//     took 74 ms (Prod 2026-12-14), and every create of a burst waited for it.
+//     The first answer that names a create_region or browser_create_region
+//     releases the waiting creates. A field it leaves out (a server whose
+//     template read took over 500 ms) may come from a later regional answer;
+//     once both are known the other regional reads are aborted. An answer that
+//     fails or names neither field decides nothing; a regional host the read
+//     could not connect to is marked down, as after any call.
+//   - The default host's read is never aborted for a regional answer, and when
+//     it names a field its answer replaces what regional hosts said: exactly
+//     what the SDK learned before they were asked. Its control plane reads the
+//     home database; a regional one reads a logical-replication copy of the
+//     organization settings and templates (docs/multi-region-db.md) that can
+//     lag (a lost slot lasted ~18 h, 2026-12-10), and a default template with
+//     no region lands where the create is received, so each control plane
+//     names its own region for it (on Prod every template carries one: 41 of
+//     41 GET /v1/templates lists for a test organization, 2026-12-14). A
+//     landing the lookup taught from a value the default host changes is
+//     dropped: the creates after its answer follow it. The giga check
+//     sdk.create_region_every_host fails wherever two hosts of the map answer
+//     differently.
+//   - A create waits for the reads at most CREATE_REGION_READ_MS, at most its
+//     own timeout, and not past its caller's abort; the time waited is added to
+//     its deadline, so its retries and its regional resend keep their whole
+//     budget. Reads that all fail, are late, or answer without the fields teach
+//     nothing: the create goes as before. A late answer still teaches the
+//     creates after it.
+//   - No read while the region map holds no host but the default one (another
+//     apiUrl with `regionalRouting: true` before GET /v1/regions was read):
+//     nothing it said could steer a create.
+//   - One round of reads per caller per LANDED_TTL_MS (whatever it answered),
+//     then one again: a create that is still in a fresh landing never waits for it.
+//   - A learned create refused for its region (learnedCreateFallback `forget`)
+//     also drops what the read said for that kind: the next create asks the
+//     default host, as before.
+//   - Image creates read `image_create_region` (images), which the API names
+//     only while flags.image_creates_follow_placement moves such a create
+//     (apps/api/src/createRegion.ts). Without the field (the flag off, or an API
+//     before it) the read teaches nothing for images: the first image create
+//     goes to the default host, as before, and its answer teaches. As for the
+//     other kinds, a regional answer may release the first burst before the
+//     default host's (whose answer then replaces it): a regional control plane
+//     whose copy of the settings lags (the flag just turned off) can steer that
+//     burst to the region the flag named, a region the org may use and its other
+//     creates land in. And a learned region steers for its landing TTL: turning
+//     the flag off reaches a client within LANDED_TTL_MS (a session token's
+//     LANDED_SESSION_TTL_MS). The first image create of a token waits for the
+//     read, as a template create's does (one read per token per TTL).
+//   - Off with learned creates: `regionalRouting: false`,
+//     PLATINUM_REGIONAL_ROUTING=0, PLATINUM_REGIONAL_CREATES=0, a client pinned
+//     to a regional host, and a create naming a region or another template.
 
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from './errors.js';
 import { pinnableOrigin } from './origin.js';
@@ -132,6 +215,12 @@ export const LANDED_TTL_MS = 10 * 60_000;
 export const LANDED_SESSION_TTL_MS = 60_000;
 /** Learned create regions remembered per default host, oldest dropped first. */
 export const MAX_LANDINGS = 1_000;
+/** How long a region-less create waits for GET /v1/me (CREATE REGION LOOKUP). */
+export const CREATE_REGION_READ_MS = 2_000;
+/** Callers whose GET /v1/me answer is remembered per default host, oldest dropped first. */
+export const MAX_CREATE_REGION_CALLERS = 1_000;
+// The shape of a region name in GET /v1/me (apps/api config.ts BROWSER_REGION_RE).
+const REGION_NAME = /^[a-z][a-z0-9-]{1,31}$/;
 
 /** How long what a token's creates taught steers its later creates. */
 export function landedTtlFor(token: string): number {
@@ -272,13 +361,67 @@ export function createShape(method: string, path: string, body: unknown, headers
   if (b.region !== undefined) return null;
   if (m[1] === 'browsers') return 'browsers';
   for (const k of Object.keys(headers ?? {})) if (k.toLowerCase() === 'idempotency-key') return null;
+  // An image create (apps/api/src/imageCreateRegion.ts isNeutralImageCreate): an
+  // `image` object and no template; null and undefined fields are absent there.
+  const image = b.image !== undefined && b.image !== null;
+  if (image && (typeof b.image !== 'object' || Array.isArray(b.image))) return null;
   for (const [k, v] of Object.entries(b)) {
-    if (v === undefined || NEUTRAL_SANDBOX_FIELDS.has(k)) continue;
+    if (v === undefined || (image && v === null) || NEUTRAL_SANDBOX_FIELDS.has(k)) continue;
+    if (k === 'image' && image) continue;
     if (k === 'gpus' && v === 0) continue;
     return null;
   }
   const tpl = typeof b.template === 'string' ? b.template : typeof b.templateID === 'string' ? b.templateID : '';
+  if (image) return b.template === undefined && b.templateID === undefined ? IMAGE_SHAPE : null;
   return `sandboxes\u0000${tpl}`;
+}
+
+/** The createShape of a sandbox create from an image (and no template). */
+export const IMAGE_SHAPE = 'images';
+
+/** A kind of create GET /v1/me names a landing region for. */
+export type CreateRegionKind = 'sandboxes' | 'browsers' | 'images';
+
+/** Which of GET /v1/me's create regions a create of `shape` (createShape) may
+ *  learn from: 'browsers' (browser_create_region), 'images' for a create from
+ *  an image (image_create_region), 'sandboxes' for a sandbox naming no
+ *  template or the default alias `pt-base` (create_region), else null: the API
+ *  answers for no other template. */
+export function createRegionKind(shape: string): CreateRegionKind | null {
+  if (shape === 'browsers') return 'browsers';
+  if (shape === IMAGE_SHAPE) return 'images';
+  if (!shape.startsWith('sandboxes\u0000')) return null;
+  const tpl = shape.slice('sandboxes\u0000'.length).trim().toLowerCase();
+  return tpl === '' || tpl === 'pt-base' ? 'sandboxes' : null;
+}
+
+const KINDS = ['sandboxes', 'browsers', 'images'] as const;
+
+/** One caller's CREATE REGION LOOKUP: until when it steers, the reads while the
+ *  creates wait on them, what the answers said, the landings recorded from it
+ *  (key → kind, so an answer of the default host can take them back), and the
+ *  kinds a learned create was refused for. */
+interface CreateRegionEntry {
+  until: number;
+  read: Promise<void> | null;
+  sandboxes?: string;
+  browsers?: string;
+  images?: string;
+  taught: Map<string, CreateRegionKind>;
+  refused: Set<CreateRegionKind>;
+}
+
+/** What a GET /v1/me answer says about where region-less creates land:
+ *  `create_region` (sandboxes), `browser_create_region` (browsers) and
+ *  `image_create_region` (images), each only when it is a region name; null
+ *  when it names none. */
+export function createRegionsIn(answer: unknown): { sandboxes?: string; browsers?: string; images?: string } | null {
+  const a = answer && typeof answer === 'object' && !Array.isArray(answer) ? answer as Record<string, unknown> : {};
+  const out: { sandboxes?: string; browsers?: string; images?: string } = {};
+  if (typeof a.create_region === 'string' && REGION_NAME.test(a.create_region)) out.sandboxes = a.create_region;
+  if (typeof a.browser_create_region === 'string' && REGION_NAME.test(a.browser_create_region)) out.browsers = a.browser_create_region;
+  if (typeof a.image_create_region === 'string' && REGION_NAME.test(a.image_create_region)) out.images = a.image_create_region;
+  return out.sandboxes || out.browsers || out.images ? out : null;
 }
 
 /** A digest of a token, so learned creates are kept per caller without
@@ -357,6 +500,9 @@ export class RegionalRoutes {
   private readonly landings = new Map<string, { region: string; until: number }>();
   private regionsReadAt = Number.NEGATIVE_INFINITY;
   private regionsRead: Promise<void> | null = null;
+  // caller → what its GET /v1/me said about where its region-less creates land,
+  // until when that steers, and the read while it is under way.
+  private readonly createRegions = new Map<string, CreateRegionEntry>();
 
   constructor(readonly home: string, seed: Readonly<Record<string, string>> = {}) {
     for (const [region, host] of Object.entries(seed)) this.setRegion(region, host);
@@ -480,6 +626,130 @@ export class RegionalRoutes {
   /** Forgets where creates of `key` land: the next one asks the default host. */
   forgetLanding(key: string): void { this.landings.delete(key); }
 
+  /** The hosts GET /v1/me is asked on (CREATE REGION LOOKUP): the default host
+   *  first, then every other host of the region map that is not down. Only the
+   *  seed and GET /v1/regions put a host in the map, and only one
+   *  regionalHost() accepts: no other host ever gets the credential. */
+  createRegionHosts(): string[] {
+    const hosts = [this.home];
+    for (const h of this.regions.values()) if (!hosts.includes(h) && !this.isDown(h)) hosts.push(h);
+    return hosts;
+  }
+
+  /**
+   * CREATE REGION LOOKUP: reads GET /v1/me for `caller` once per `ttl` (single
+   * flight: a create that finds the reads under way waits for those), from
+   * every host createRegionHosts() names at once through `read(host, signal)`.
+   * The first answer naming a create region releases the waiting creates; a
+   * regional answer fills only what no answer gave yet, the default host's
+   * replaces it (settleCreateRegions). Waits at most `waitMs` and
+   * CREATE_REGION_READ_MS, or until `signal` fires. Failed, late or field-less
+   * answers teach nothing.
+   */
+  async readCreateRegions(caller: string, read: (host: string, signal: AbortSignal) => Promise<unknown>, ttl: number, waitMs: number, signal?: AbortSignal): Promise<void> {
+    const now = regionalRuntime.now();
+    let entry = this.createRegions.get(caller);
+    if (entry && !entry.read && entry.until <= now) {
+      this.createRegions.delete(caller);
+      entry = undefined;
+    }
+    if (!entry) {
+      const fresh: CreateRegionEntry = { until: now + ttl, read: null, taught: new Map(), refused: new Set() };
+      const timer = regionalRuntime.after(CREATE_REGION_READ_MS);
+      const hosts = this.createRegionHosts();
+      const stops = hosts.map(() => new AbortController());
+      const stopAll = (keep: (j: number) => boolean) => stops.forEach((s, j) => { if (!keep(j)) s.abort(); });
+      let homeSaid = false;
+      // Settles on the first answer that names a create region, or once every read has ended without one.
+      const answered = new Promise<void>((resolve) => {
+        let left = hosts.length;
+        hosts.forEach((host, i) => {
+          let asked: Promise<unknown>;
+          try { asked = read(host, stops[i].signal); } catch (e) { asked = Promise.reject(e); }
+          asked.then((answer) => {
+            const got = createRegionsIn(answer);
+            if (!got) return;
+            if (host === this.home) {
+              // The default host reads the home database: what it says stands, and no other read can change it.
+              homeSaid = true;
+              this.settleCreateRegions(fresh, got);
+              stopAll((j) => j === i);
+            } else if (!homeSaid) {
+              for (const k of KINDS) if (got[k] && !fresh[k] && !fresh.refused.has(k)) fresh[k] = got[k];
+              // Both known: the other regional reads can add nothing. The default host's goes on.
+              if (fresh.sandboxes && fresh.browsers) stopAll((j) => j === i || hosts[j] === this.home);
+            }
+            resolve();
+          }, (e: unknown) => {
+            // A regional host the read could not connect to is skipped by the creates as well, as after any call's.
+            if (host !== this.home && !stops[i].signal.aborted && e instanceof PlatinumConnectionError && failedToConnect(e)) {
+              this.down.set(host, regionalRuntime.now() + DOWN_MS);
+            }
+          }).finally(() => { if (--left === 0) resolve(); });
+        });
+      });
+      fresh.read = Promise.race([answered, timer.wait]).finally(() => { timer.cancel(); fresh.read = null; });
+      this.createRegions.set(caller, fresh);
+      if (this.createRegions.size > MAX_CREATE_REGION_CALLERS) this.createRegions.delete(this.createRegions.keys().next().value as string);
+      entry = fresh;
+    }
+    const pending = entry.read;
+    const ms = Math.min(waitMs, CREATE_REGION_READ_MS);
+    if (!pending || ms <= 0 || signal?.aborted) return;
+    const timer = regionalRuntime.after(ms);
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<void>((resolve) => { onAbort = resolve; signal?.addEventListener('abort', onAbort); });
+    try {
+      await Promise.race([pending, timer.wait, aborted]);
+    } finally {
+      timer.cancel();
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /** The default host answered GET /v1/me with a create region: its answer
+   *  replaces what a regional host said (what the SDK learned before regional
+   *  hosts were asked too), and a landing taught by a value it changes is
+   *  dropped, so the next create of that shape follows the default host. A
+   *  kind a learned create was refused for stays unset. */
+  private settleCreateRegions(entry: CreateRegionEntry, got: { sandboxes?: string; browsers?: string; images?: string }): void {
+    for (const k of KINDS) {
+      const was = entry[k];
+      const next = entry.refused.has(k) ? undefined : got[k];
+      if (was === next) continue;
+      if (next === undefined) delete entry[k]; else entry[k] = next;
+      for (const [key, kind] of entry.taught) {
+        if (kind !== k) continue;
+        if (this.landings.get(key)?.region === was) this.landings.delete(key);
+        entry.taught.delete(key);
+      }
+    }
+  }
+
+  /** Records what GET /v1/me said about creates of `kind` as where creates of
+   *  `key` land, for as long as that answer is fresh, when the region map holds
+   *  a host for that region (seed or GET /v1/regions) and nothing is learned
+   *  for `key` already. A region the map does not know teaches nothing: the
+   *  create goes as before, and its answer teaches. */
+  landedFromCreateRegion(caller: string, kind: CreateRegionKind, key: string): void {
+    const entry = this.createRegions.get(caller);
+    const region = entry?.[kind];
+    const left = entry ? entry.until - regionalRuntime.now() : 0;
+    if (!entry || !region || left <= 0 || !this.regions.has(region) || this.landedRegion(key) !== null) return;
+    this.landed(key, { region }, left);
+    entry.taught.set(key, kind);
+  }
+
+  /** Drops what GET /v1/me said about creates of `kind` for `caller` (a learned
+   *  create was refused for its region), and what a later answer of the same
+   *  round would say; the read is not repeated within its TTL. */
+  forgetCreateRegion(caller: string, kind: CreateRegionKind): void {
+    const entry = this.createRegions.get(caller);
+    if (!entry) return;
+    delete entry[kind];
+    entry.refused.add(kind);
+  }
+
   private usable(host: string | undefined): string {
     return host && host !== this.home && !this.isDown(host) ? host : this.home;
   }
@@ -487,6 +757,13 @@ export class RegionalRoutes {
   private setRegion(region: string, host: string): void {
     const o = regionalHost(this.home, host);
     if (o) this.regions.set(region, o);
+  }
+
+  /** Whether the map holds a host other than the default one: only then can
+   *  GET /v1/me's create regions steer a create (CREATE REGION LOOKUP). */
+  holdsRegionalHost(): boolean {
+    for (const h of this.regions.values()) if (h !== this.home) return true;
+    return false;
   }
 
   /** Whether `host` is one of the map's regional hosts (seed or GET /v1/regions). */

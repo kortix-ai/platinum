@@ -18,7 +18,6 @@
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { oneSyncMode } from '../config';
 import { auditRaw } from '../audit';
 import type { VolumeRecord } from './commits';
 import { convertDrive, driveCheck, rollbackCheck, rollbackDrive, type DriveCheck, type D2sOutcome } from './driveToShared';
@@ -72,23 +71,22 @@ export async function convertRefusal(vol: VolumeRecord, to: ConvertTarget): Prom
   if (!c) return null;
   switch (c.code) {
     case 'not_drive_mode':
-      return new VolConflict(409, 'not_drive_mode', oneSyncMode(vol.orgId)
-        ? `volume ${vol.name} is in git sync mode; only a drive-mode volume can become a shared volume, and this organization's git-mode volumes are moved to drive mode by the platform, not from the API`
-        : `volume ${vol.name} is in git sync mode; only a drive-mode volume can become a shared volume. Switch it first with PATCH /v1/volumes/${vol.name} {"sync_mode": "drive"}`,
+      return new VolConflict(409, 'not_drive_mode',
+        `volume ${vol.name} is an older Disk whose sync has not been updated yet. Detach it from all sandboxes, wait for Platinum to update it, then retry.`,
         { sync_mode: vol.syncMode });
     case 'own_retention':
-      return new VolConflict(409, 'own_retention', `volume ${vol.name} has its own history retention, which a shared volume cannot keep (it keeps history on the default policy). Remove it first with PATCH /v1/volumes/${vol.name} {"retention": null}`);
+      return new VolConflict(409, 'own_retention', `volume ${vol.name} has its own history retention, which a Drive cannot keep (it keeps history on the default policy). Remove it first with PATCH /v1/volumes/${vol.name} {"retention": null}`);
     case 'root_disk':
-      return new VolConflict(409, 'root_disk', "a sandbox's root disk cannot become a shared volume");
+      return new VolConflict(409, 'root_disk', "a sandbox's root disk cannot become a Drive");
     case 'sharedfs_unavailable':
-      return new VolConflict(503, 'sharedfs_unavailable', 'shared volumes are not served in this region right now; retry later', { retryable: true, retry_after: 30 });
+      return new VolConflict(503, 'sharedfs_unavailable', 'Drives are not served in this region right now; retry later', { retryable: true, retry_after: 30 });
     case 'exclusive_mount':
-      return new VolConflict(409, 'exclusive_mount', `volume ${vol.name} is mounted exclusively; a shared volume has no exclusive mounts. Detach that mount first`);
+      return new VolConflict(409, 'exclusive_mount', `volume ${vol.name} is mounted exclusively; a Drive has no exclusive mounts. Detach that mount first`);
     case 'guest_cannot_share':
     case 'host_cannot_share':
-      return new VolConflict(409, c.code, `volume ${vol.name} cannot become a shared volume yet: ${c.detail}`);
+      return new VolConflict(409, c.code, `volume ${vol.name} cannot become a Drive yet: ${c.detail}`);
     default:
-      return new VolConflict(409, 'not_convertible', `volume ${vol.name} cannot become a shared volume (${c.detail})`);
+      return new VolConflict(409, 'not_convertible', `volume ${vol.name} cannot become a Drive (${c.detail})`);
   }
 }
 
@@ -97,13 +95,13 @@ function blockRefusal(vol: VolumeRecord, c: DriveCheck | null): VolConflict | nu
   if (!c) return null;
   switch (c.code) {
     case 'too_large':
-      return new VolConflict(409, 'too_large', `volume ${vol.name} is too large for a block volume: ${c.detail}`);
+      return new VolConflict(409, 'too_large', `volume ${vol.name} is too large for a Disk: ${c.detail}`);
     case 'block_head_gone':
-      return new VolConflict(409, 'block_head_gone', `volume ${vol.name} no longer has the block version it was converted from, so it cannot be converted back to block`);
+      return new VolConflict(409, 'block_head_gone', `volume ${vol.name} no longer has the Disk version it was converted from, so it cannot be converted back to a Disk`);
     case 'sharedfs_unavailable':
-      return new VolConflict(503, 'sharedfs_unavailable', 'shared volumes are not served in this region right now; retry later', { retryable: true, retry_after: 30 });
+      return new VolConflict(503, 'sharedfs_unavailable', 'Drives are not served in this region right now; retry later', { retryable: true, retry_after: 30 });
     default:
-      return new VolConflict(409, 'not_convertible', `volume ${vol.name} cannot become a block volume (${c.detail})`);
+      return new VolConflict(409, 'not_convertible', `volume ${vol.name} cannot become a Disk (${c.detail})`);
   }
 }
 

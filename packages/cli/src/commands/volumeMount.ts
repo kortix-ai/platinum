@@ -141,7 +141,7 @@ function tail(file: string, n = 12): string {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const mount = defineCommand({
-  meta: { name: 'mount', description: 'Mount a volume as a folder on this machine: `pt vol mount NAME DIR`. Shared volumes are read-write and live; block volumes, --at and read-only keys mount read-only.' },
+  meta: { name: 'mount', description: 'Mount a volume as a folder on this machine: `pt vol mount NAME DIR`. Drives mount live with read-write access. Disks, --at and read-only keys mount read-only.' },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },

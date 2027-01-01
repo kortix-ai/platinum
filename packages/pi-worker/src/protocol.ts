@@ -43,6 +43,8 @@ export interface McpServerConfig {
   name: string;
   url: string;
   headers?: Record<string, string>;
+  /** Its tools ask first unless this is always_allow. */
+  permission_policy?: PermissionPolicy;
 }
 
 export interface SkillConfig {
@@ -68,11 +70,17 @@ export interface AgentConfig {
 /** What the worker boots with, from the control plane (or a file, locally). */
 export interface WorkerBoot {
   session_id: string;
+  /** Names this configuration (agent and env): a worker asked to sync on the one it has does nothing. */
+  rev?: string;
   agent: AgentConfig;
   /** The working directory of the agent's tools, in the session's sandbox. Null only in a test without a computer. */
   computer: { cwd: string } | null;
   /** Volumes the session mounted besides its own, shared with whoever else mounts them. */
   mounts?: { path: string; read_only: boolean }[];
+  /** The session's own variables, for the commands the agent runs. Never recorded or logged. */
+  env?: Record<string, string>;
+  /** Set on a session forked from another: its volumes start as copies of that session's. */
+  forked_from?: { session_id: string } | null;
 }
 
 // ── events ──────────────────────────────────────────────────────────────
@@ -93,7 +101,8 @@ export type InputBlock = { type: 'text'; text: string } | ImageInput;
 
 /** What a client sends: POST /v1/events {"events": [...]}. */
 export type UserEvent =
-  | { type: 'user.message'; content: InputBlock[] }
+  /** client_id: the client's own id for the message. The same id again is the same message: answered as it was recorded, never run twice. */
+  | { type: 'user.message'; content: InputBlock[]; client_id?: string }
   | { type: 'user.interrupt' }
   | { type: 'user.tool_confirmation'; tool_use_id: string; result: 'allow' | 'deny'; deny_message?: string }
   | { type: 'user.custom_tool_result'; custom_tool_use_id: string; content: InputBlock[]; is_error?: boolean };
@@ -112,7 +121,7 @@ export interface EventMeta {
 }
 
 export type SessionEventBody =
-  | { type: 'user.message'; content: ContentBlock[] }
+  | { type: 'user.message'; content: ContentBlock[]; client_id?: string }
   | { type: 'user.interrupt' }
   | { type: 'user.tool_confirmation'; tool_use_id: string; result: 'allow' | 'deny'; deny_message?: string }
   | { type: 'user.custom_tool_result'; custom_tool_use_id: string; content: ContentBlock[]; is_error: boolean }
@@ -121,6 +130,8 @@ export type SessionEventBody =
   | { type: 'session.status_rescheduled'; reason: string }
   /** The session came back on another agent version or worker release (an update, a restart, a rebuilt sandbox). */
   | { type: 'session.updated'; agent_version: { from: number; to: number } | null; worker: { from: string; to: string } | null }
+  /** The first event of a fork: every event before it is the history it was forked with. */
+  | { type: 'session.forked'; session_id: string; from: { session_id: string; at_seq: number } }
   | { type: 'session.error'; error: { message: string } }
   | { type: 'agent.message'; content: TextBlock[] }
   | { type: 'agent.thinking'; thinking: string }
@@ -132,7 +143,7 @@ export type SessionEventBody =
 export type SessionEvent = EventMeta & SessionEventBody;
 
 /** Stream-only: never persisted, never listed, sent only to a stream that asked with deltas=true. */
-export type DeltaEvent = { type: 'agent.message_delta'; delta: string };
+export type DeltaEvent = { type: 'agent.message_delta' | 'agent.thinking_delta'; delta: string };
 
 export interface Usage {
   input_tokens: number;

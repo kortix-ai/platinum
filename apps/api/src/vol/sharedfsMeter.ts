@@ -9,7 +9,9 @@
 // rows, in the columns block volumes use:
 //
 //   logical_bytes, file_count   GET /v1/volumes/:v usage, every minute
-//   unique_bytes                the bill and the org's stored-bytes budget:
+//   unique_bytes                (a fork: only what it adds to the volume it
+//                               was forked from, metad/forkusage.go)
+//                               the bill and the org's stored-bytes budget:
 //                               volume_billing_record opens a billing
 //                               interval at the volume price when it moves,
 //                               and volume_org_usage sums it per org. Written
@@ -81,8 +83,13 @@ export function billMoves(prev: number, next: number, sweptAt: Date | null, now 
   return d >= BILL_BYTES || d >= BILL_FRACTION * Math.max(prev, 1);
 }
 
-/** The billed figure for a measurement: stored when measured, else logical (never less than stored). */
-export function billedBytes(m: SfsMeter): number {
+/**
+ * The billed figure for a measurement: stored when measured, else logical
+ * (never less than stored). A fork not measured yet has none (null): most of
+ * its logical bytes are its source's, billed there, so its bill stays put.
+ */
+export function billedBytes(m: SfsMeter): number | null {
+  if (m.fork && !m.stored_exact) return null;
   return Math.max(0, Math.trunc(m.stored_exact ? Number(m.stored) : Number(m.bytes)));
 }
 
@@ -189,8 +196,8 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
              AS x(id text, l bigint, f bigint)
        WHERE v.id = x.id AND (v.logical_bytes <> x.l OR v.file_count <> x.f)`);
     const bills = measured
-      .map(({ r, m }) => ({ id: r.id, bytes: billedBytes(m), moves: billMoves(Number(r.unique_bytes), billedBytes(m), r.swept_at ? new Date(r.swept_at) : null, now) }))
-      .filter((b) => b.moves);
+      .map(({ r, m }) => ({ r, bytes: billedBytes(m) }))
+      .flatMap(({ r, bytes }) => (bytes !== null && billMoves(Number(r.unique_bytes), bytes, r.swept_at ? new Date(r.swept_at) : null, now) ? [{ id: r.id, bytes }] : []));
     if (bills.length) {
       const r = await recordSharedfsBill(bills);
       out.billed += r.billed;
@@ -232,10 +239,10 @@ async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): 
 }
 
 /** A new shared volume's quota, as the metering pass would set it: its size, lowered to its org's stored-bytes room. */
-export async function newSharedfsQuota(orgId: string, v: { maxBytes: number | null; sizeGb: number }): Promise<number | null> {
+export async function newSharedfsQuota(orgId: string, v: { maxBytes: number | null; sizeGb: number; logicalBytes?: number }): Promise<number | null> {
   const gib = volLimits(orgId).volMaxStoredGiB;
   const room = gib === null ? null : gib * GIB - await orgStoredBytes(orgId, db, { bounded: true });
-  return sharedfsQuota({ ...v, logicalBytes: 0 }, room);
+  return sharedfsQuota({ ...v, logicalBytes: v.logicalBytes ?? 0 }, room);
 }
 
 /**

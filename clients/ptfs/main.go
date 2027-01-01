@@ -181,6 +181,24 @@ func mountCmd(args []string) {
 	if err != nil {
 		fail(err)
 	}
+	if writable {
+		if inf.ID == "" {
+			fail(fmt.Errorf("volume has no stable ID for write recovery"))
+		}
+		home, e := os.UserConfigDir()
+		if e != nil {
+			fail(e)
+		}
+		// Use the immutable ID even if the name is reassigned while we are mounted.
+		a.volume = inf.ID
+		v.stageDir = filepath.Join(home, "platinum", "ptfs", "pending", safe(a.base+"\x00"+inf.ID))
+		if e = os.MkdirAll(v.stageDir, 0700); e != nil {
+			fail(e)
+		}
+		if e = v.recoverWrites(); e != nil {
+			fail(e)
+		}
+	}
 	label := vol
 	if !live {
 		label += "@" + commit

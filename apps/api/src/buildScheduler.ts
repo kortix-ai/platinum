@@ -24,8 +24,9 @@ import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL, safeIntEnv } from './buildOps';
 import { regionScope } from './regionSql';
+import { waitsForAHost } from './buildVmHosts';
 import { wakeHost } from './commandWake';
-import { isDeterministicInputFailure } from './buildRetry';
+import { isDeterministicInputFailure, NO_RAILPACK_HOST, NO_ROOM_HOST } from './buildRetry';
 
 // How long a build waits as `pending` on a full host before it may move. It
 // only moves to a host with a free slot now, so moving early never delays it;
@@ -37,8 +38,9 @@ export const BUILD_REBALANCE_AFTER_S = safeIntEnv('PT_BUILD_REBALANCE_AFTER_S', 
 const LINEAGE_WINDOW_H = 6;
 
 // Failures that end whatever a host was running, so say nothing about the host:
-// a cancel, a roll kill, a reaped visibility timeout.
-const NOT_THE_HOSTS_FAULT = ['cancelled', 'host-agent restarted mid-op', 'past visibility_timeout'];
+// a cancel, a roll kill, a reaped visibility timeout. Nor does a build it had no
+// room for.
+const NOT_THE_HOSTS_FAULT = ['cancelled', 'host-agent restarted mid-op', 'past visibility_timeout', NO_ROOM_HOST];
 
 /**
  * The lineage of a template name: the name without its content hash.
@@ -147,6 +149,21 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
 }
 
 /**
+ * What a queued build's command says of the hosts it can go to, for pickHealthyBuildHost:
+ * what they must have, and those to avoid because they had no room for it (afterRefusal).
+ */
+export function hostNeeds(payload: unknown) {
+  const p = (payload ?? {}) as { builder?: unknown; store?: unknown; login?: unknown; tokenSealed?: unknown; noRoomOn?: unknown };
+  return {
+    railpack: p.builder === 'railpack' ? 'require' as const : undefined,
+    ownStore: p.store === 'own',
+    login: p.login === true,
+    asksToken: !!p.tokenSealed,
+    avoidHostIds: Array.isArray(p.noRoomOn) ? p.noRoomOn as string[] : [],
+  };
+}
+
+/**
  * Where a build leaving its host should go: a healthy host in its region with a
  * free build slot that its lineage is not failing on. Null when there is none;
  * the build then stays where it is.
@@ -157,17 +174,40 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
  * it; a retry that leaves a healthy host for one of those would likely stall.
  */
 export async function buildMoveTarget(
-  build: { orgId: string | null | undefined; name: string; region: string | null | undefined },
+  // `payload`: its command's. It moves only to a host that has what it needs.
+  build: { orgId: string | null | undefined; name: string; region: string | null | undefined; payload?: unknown },
   srcHostId: string,
   opts: { sourceCanRun?: boolean } = {},
 ): Promise<string | null> {
-  const avoid = await lineageAvoidHosts(build.orgId, build.name);
+  const needs = hostNeeds(build.payload);
+  const avoid = [...needs.avoidHostIds, ...await lineageAvoidHosts(build.orgId, build.name)];
   const { pickHealthyBuildHost } = await import('./api/templates');
   // The pick counts pending builds as load, so each move is seen by the next.
-  const target = await pickHealthyBuildHost(build.region ?? undefined, srcHostId, { avoidHostIds: avoid });
+  // forMove: a full or avoided host without a GPU never hides a GPU host with a free slot.
+  const target = await pickHealthyBuildHost(build.region ?? undefined, srcHostId, { ...needs, avoidHostIds: avoid, forMove: true });
   if (!target || target.freeSlots <= 0 || avoid.includes(target.id)) return null;
   if (opts.sourceCanRun && (target.cordoned || target.stale)) return null;
   return target.id;
+}
+
+/**
+ * Where a build goes that `hostId` refused (buildRetry.ts hostRefusal), busy or not, and what
+ * changes in its command; null when no host is left for it. `hostId` itself is asked again only
+ * when it is the last that can, as it may have been rolled since. One that had no room is not.
+ */
+export async function afterRefusal(cmd: { op: string; payload: unknown }, hostId: string, refusal: string): Promise<{ hostId: string; payload: Record<string, unknown> } | null> {
+  const was = (cmd.payload ?? {}) as Record<string, unknown>;
+  if (typeof was.templateId !== 'string') return null;
+  const [t] = await db.execute(sql`
+    SELECT COALESCE(t.region, h.region) AS region FROM templates t, hosts h
+     WHERE t.id = ${was.templateId} AND h.id = ${hostId} AND t.state = 'building'`) as any[];
+  if (!t) return null;
+  const { pickHealthyBuildHost, railpackRetry } = await import('./api/templates');
+  const payload = refusal === NO_RAILPACK_HOST ? railpackRetry(cmd.op, was)
+    : refusal === NO_ROOM_HOST ? { noRoomOn: [...hostNeeds(was).avoidHostIds, hostId] } : {};
+  const needs = hostNeeds({ ...was, ...payload });
+  const host = await pickHealthyBuildHost(t.region ?? undefined, null, { ...needs, avoidHostIds: [...needs.avoidHostIds, hostId] });
+  return host && !needs.avoidHostIds.includes(host.id) ? { hostId: host.id, payload } : null;
 }
 
 /**
@@ -186,11 +226,12 @@ export async function followMovedBuild(templateId: string, srcHostId: string, ta
 /**
  * Move builds that wait `pending` on a host that cannot start them (no free
  * slot, or not polling) to a healthy host in the same region with a free slot.
- * A lost host's pending builds are reconcileWedgedTemplateBuilds' job.
+ * A lost host's pending builds are reconcileWedgedTemplateBuilds' job, except those
+ * that were put there to wait (pickHealthyBuildHost orWait): it was away already.
  */
 export async function reconcileQueuedBuilds(): Promise<void> {
   const rows = await db.execute(sql`
-    SELECT hc.id AS cmd_id, hc.host_id AS src_host_id, hosts.region AS src_region,
+    SELECT hc.id AS cmd_id, hc.host_id AS src_host_id, hosts.region AS src_region, hc.payload,
            t.id AS template_id, t.org_id, t.name AS template_name, t.region AS template_region
       FROM host_commands hc
       JOIN hosts ON hosts.id = hc.host_id
@@ -199,7 +240,7 @@ export async function reconcileQueuedBuilds(): Promise<void> {
        AND hc.status = 'pending' AND hc.picked_at IS NULL AND hc.finished_at IS NULL
        AND hc.created_at < now() - (${BUILD_REBALANCE_AFTER_S} || ' seconds')::interval
        AND t.state = 'building'
-       AND hosts.state <> 'lost'
+       AND (hosts.state <> 'lost' OR ${waitsForAHost('hosts')})
        AND ${regionScope(sql`hosts.region`)}
        AND (
          hosts.state <> 'ready'
@@ -216,7 +257,7 @@ export async function reconcileQueuedBuilds(): Promise<void> {
   const { recordHostEvent } = await import('./hostEvents');
   for (const row of rows as any[]) {
     const target = await buildMoveTarget(
-      { orgId: row.org_id, name: row.template_name, region: row.template_region ?? row.src_region },
+      { orgId: row.org_id, name: row.template_name, region: row.template_region ?? row.src_region, payload: row.payload },
       row.src_host_id,
     );
     if (!target) continue;

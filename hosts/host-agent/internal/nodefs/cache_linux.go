@@ -30,6 +30,15 @@ import (
 //     and delivered after this reply). The stamp stays untrusted until
 //     an open finds no such handle.
 //
+// A guest's own writes are in its pages (its kernel writes through them),
+// but they change the stamp, so a file it just wrote would be read again
+// from the host. While the guest holds the lease on the file's directory
+// nobody else changes the file without ending that lease first
+// (lease_linux.go): so if the lease an open finds is the one held when the
+// guest's pages were last known to be the file's, every change since is
+// the guest's own, and the pages stay. sole is that lease's id. It is read
+// before the file is looked at, so the lease covers the look too.
+//
 // Changes made while a handle is open are what they were before this
 // cache existed: the host's FUSE_NOTIFY_INVAL_INODE to the other guests
 // (asynchronous), and the next open validates again.
@@ -43,6 +52,8 @@ type cacheState struct {
 	// is sending ahead of its reply is on the wire (store_linux.go).
 	used    bool
 	storing chan struct{}
+	sole    uint64 // the lease the guest's pages have been current under; 0 = none
+	around  bool   // a handle wrote past the guest's pages (O_APPEND): never sole
 }
 
 type stamp struct {
@@ -76,7 +87,7 @@ type cacheHold struct {
 // says the guest may fill its cache from this handle and have it trusted
 // by a later open. The handle releases its hold when it closes.
 func (c *cacheState) opened(st *syscall.Stat_t, mayKeep bool) (h *cacheHold, keep, cacheable bool) {
-	h, keep, cacheable, _ = c.openedStore(st, mayKeep, false)
+	h, keep, cacheable, _ = c.openedStore(st, mayKeep, false, 0)
 	return h, keep, cacheable
 }
 
@@ -88,7 +99,10 @@ func (c *cacheState) opened(st *syscall.Stat_t, mayKeep bool) (h *cacheHold, kee
 // Any open of the object meanwhile waits for that before it replies, so
 // the guest has no handle to read or write through, and no page locked,
 // until the store is in its kernel.
-func (c *cacheState) openedStore(st *syscall.Stat_t, mayKeep, mayStore bool) (h *cacheHold, keep, cacheable, store bool) {
+//
+// sole is the lease the guest holds on the object's directory (soleLease),
+// read before the open.
+func (c *cacheState) openedStore(st *syscall.Stat_t, mayKeep, mayStore bool, sole uint64) (h *cacheHold, keep, cacheable, store bool) {
 	now := stampOf(st)
 	ok := settled(st)
 	c.mu.Lock()
@@ -104,8 +118,18 @@ func (c *cacheState) openedStore(st *syscall.Stat_t, mayKeep, mayStore bool) (h 
 	if store {
 		c.storing = make(chan struct{})
 	}
-	keep = mayKeep && c.valid && c.stamp == now
-	if !keep {
+	if c.around || st.Nlink != 1 {
+		sole = 0 // another name is under another directory's lease
+	}
+	same := mayKeep && c.valid && c.stamp == now
+	own := mayKeep && sole != 0 && c.sole == sole
+	keep = same || own
+	if sole != c.sole && (sole == 0 || len(c.open) == 0) {
+		c.sole = sole // the pages are the file's now: kept as such, or dropped
+	} else if sole != c.sole {
+		c.sole = 0 // an older handle may still bring bytes from before
+	}
+	if !same {
 		c.stamp = now
 		c.valid = ok
 		for at, n := range c.open {
@@ -133,6 +157,15 @@ func (c *cacheState) usedBy() {
 		c.mu.Lock()
 	}
 	c.used = true
+	c.around, c.sole = true, 0
+	c.mu.Unlock()
+}
+
+// spoiled: a write of the guest failed here, so its pages may hold bytes
+// the object does not.
+func (c *cacheState) spoiled() {
+	c.mu.Lock()
+	c.valid, c.sole = false, 0
 	c.mu.Unlock()
 }
 
@@ -142,7 +175,7 @@ func (c *cacheState) usedBy() {
 func (h *cacheHold) storeDone(stale bool) {
 	h.c.mu.Lock()
 	if stale {
-		h.c.valid = false
+		h.c.valid, h.c.sole = false, 0
 	}
 	if h.c.storing != nil {
 		close(h.c.storing)

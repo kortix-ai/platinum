@@ -1,7 +1,7 @@
 """Parallel writes and flushes to distinct files on one mounted block volume."""
 from checks_deep_template import shared_template
-from checks_deep_volumes import _VOL, Vols, mount_of, wait_mounted
-from core import check, Fail
+from checks_deep_volumes import _VOL, Vols, get, mount_of, wait_mounted
+from core import check, clock, Fail
 
 # POSIX sh and coreutils only: the shared template is debian:12-slim, which has
 # no python3 (the Python version of this workload exited 127 on every gate run
@@ -73,5 +73,37 @@ def parallel_flush(ctx):
             if rc or "512 flushes verified" not in out:
                 raise Fail(f"the parallel write, fsync and readback workload did not complete (exit {rc}): {str(out)[-300:]}")
             return "512 flushes verified across 8 files"
+        finally:
+            vols.cleanup()
+
+
+@check("volume.clean_checkpoint", "volume", kind="correctness", cost="light", needs=("fleet",))
+def clean_checkpoint(ctx):
+    """A repeated API checkpoint and a same-size buffered overwrite return readable snapshots."""
+    _, template = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            name, _ = vols.make("checkpoint", sync_mode="drive")
+            sid, _ = ctx.create(template=template, volumes={"/data": {"volume": name}})
+            wait_mounted(ctx, sid, mount_of(ctx, sid, "/data")["id"])
+            refs = []
+            for i, value in enumerate(("alpha", None, "bravo")):
+                if value is not None:
+                    _, rc, _ = ctx.exec(sid, f"printf %s {value} > /data/probe", timeout_ms=30000)
+                    if rc:
+                        raise Fail(f"checkpoint write {i} exited {rc}")
+                start = clock()
+                code, body, _ = ctx.req("POST", f"/v1/volumes/{name}/commit", {}, timeout=90)
+                if code != 200 or not (body or {}).get("commit_id"):
+                    raise Fail(f"checkpoint {i} returned HTTP {code} without a completed commit")
+                if i == 1:
+                    ctx.time("clean_checkpoint", (clock() - start) * 1000)
+                refs.append(body["commit_id"])
+            for ref, expected in zip(refs, (b"alpha", b"alpha", b"bravo")):
+                code, data, _ = get(ctx, name, "/probe", at=ref)
+                if code != 200 or data != expected:
+                    raise Fail(f"wrong bytes at checkpoint {ref} (HTTP {code})")
+            return "three checkpoints verified across a buffered overwrite"
         finally:
             vols.cleanup()

@@ -44,7 +44,7 @@ func withRestoreSeams(t *testing.T, flag string) *restoreSeams {
 	useSystemdRunV.Store(true) // a host whose VMs get pt-vms.slice scopes
 	dataRoot = t.TempDir()
 	s := &restoreSeams{t: t}
-	prelaunchVia.admit = func(ctx context.Context, unit string, pid, cpu, ramMb int) error {
+	prelaunchVia.admit = func(ctx context.Context, unit string, pid, cpu, cpuMax, ramMb int) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.admitted = append(s.admitted, pid)
@@ -313,7 +313,7 @@ func TestRestoreClonePrelaunchesBeforeTheCloneAndReleasesAtTheSpawn(t *testing.T
 	if !strings.Contains(fn, "if pre == nil || errors.Is(err, errPrelaunchArgs) || errors.Is(err, errPrelaunchGone) {") {
 		t.Fatal("startCH must take over when there is no prelaunch (flag off), the gate refused the arguments or it died waiting")
 	}
-	if !strings.Contains(fn, " scope=%s (oldIp=") {
+	if !strings.Contains(fn, " scope=%s netlocks=%s (oldIp=") {
 		t.Fatal("the TOTAL line must say how CH got its scope (classic, native or systemd-run)")
 	}
 }

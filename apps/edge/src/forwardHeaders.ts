@@ -46,7 +46,10 @@ export function isInternalEdgeHeader(name: string): boolean {
 /**
  * Build the headers the edge sends upstream to the guest.
  *
- * `incoming` is the client's request headers, `host` the public Host it used.
+ * `incoming` is the client's request headers, `host` the public Host it used:
+ * the request's own, or for an app URL the one the CP's signed hint names
+ * (routeHint.ts publicHost), since the CP has to rewrite Host to reach the VM.
+ * Never the incoming x-forwarded-host, which a client can send.
  * Returns a NEW Headers object; the input is never mutated.
  */
 export function buildForwardHeaders(

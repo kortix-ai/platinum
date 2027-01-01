@@ -145,7 +145,11 @@ func TestNewHostClientFromEnvRejectsTokenValuesAndUnsafeFiles(t *testing.T) {
 	}
 
 	openPath := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(openPath, []byte("secret"), 0o644); err != nil {
+	if err := os.WriteFile(openPath, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Chmod, not WriteFile's mode: a 077 umask would make the file private.
+	if err := os.Chmod(openPath, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, err := NewHostClientFromEnv(mapEnv(map[string]string{

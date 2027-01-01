@@ -67,9 +67,66 @@ export function oauthIssuer(): string {
     ?? (isProd ? HOSTED_API_URL : 'http://localhost:3000')).replace(/\/+$/, '');
 }
 
+/**
+ * An RFC 9728 protected-resource document. The API's lives at the root
+ * well-known path with `resource` = the API origin; the MCP endpoint's at the
+ * path-inserted one (/.well-known/oauth-protected-resource/mcp) with
+ * `resource` = "<api>/mcp", the URL a client derived it from (RFC 9728 §3.3).
+ */
+export function protectedResourceMetadata(resource: string, authorizationServer: string) {
+  return {
+    resource,
+    authorization_servers: [authorizationServer],
+    bearer_methods_supported: ['header'],
+    // One list with the authorization server's: a hand-copied duplicate once
+    // advertised scopes it refused, or omitted ones it granted.
+    scopes_supported: [...OAUTH_RESOURCE_SCOPES],
+    resource_name: 'Platinum API',
+    resource_documentation: 'https://www.platinum.dev/auth.md',
+    'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
+    'https://platinum.dev/api_key_management': 'https://platinum.dev/dashboard',
+  };
+}
+
 export function oauthResource(): string {
   return publicApiUrl(oauthIssuer()).replace(/\/+$/, '');
 }
+
+/**
+ * Every spelling of this API an access token may name as its audience, which
+ * is also every `resource` (RFC 8707) the authorization server accepts.
+ *
+ * The bare origin, the same origin with a trailing slash, and the MCP endpoint.
+ * The slash form is the one MCP clients send for the root document: MCP SDK
+ * clients and pydantic-based ones read its `resource` ("https://api.platinum.dev")
+ * into a URL and send `url.href`, which is "https://api.platinum.dev/". The provider
+ * matches resources exactly, so without this spelling every SDK-based client
+ * (Claude, Cursor, VS Code, Codex, connector platforms) got `invalid_target` on
+ * its first authorize redirect and never reached the sign-in page: prod held
+ * 193 registered clients and not one consent from a real MCP client.
+ */
+export function oauthResourceAudiences(resource = oauthResource()): string[] {
+  return [resource, `${resource}/`, `${resource}/mcp`];
+}
+
+/**
+ * The scopes the hosted MCP endpoint asks a client to request, sent as the
+ * `scope` of its 401 challenge (MCP authorization, scope selection: a client
+ * uses the challenge's scope before the metadata's `scopes_supported`).
+ *
+ * Without it a client requests `scopes_supported`, which lists no
+ * `offline_access`, so it gets no refresh token and its connection dies when
+ * the 15-minute access token expires. The resource scopes are what the
+ * endpoint's default tool groups (read, exec, write) call; a narrower grant at
+ * consent still works and a tool outside it answers `insufficient_scope`.
+ */
+export const MCP_OAUTH_SCOPES = [
+  'openid', 'offline_access',
+  'sandboxes:read', 'sandboxes:write',
+  'templates:read',
+  'volumes:read', 'volumes:write',
+  'browsers:read', 'browsers:write',
+] as const;
 
 export function oauthAgentAuthMetadata(issuer = oauthIssuer()) {
   const authBase = `${issuer}/api/auth`;
@@ -121,13 +178,26 @@ function escapeHtml(value: unknown): string {
 const htmlShell = (title: string, body: string) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(title)} · Platinum</title><style>
-:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#09090b;color:#e4e4e7;font:14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:24px}.card{width:min(460px,100%);border:1px solid #3f3f46;background:#101014;padding:28px}h1{font-size:20px;margin:0 0 8px}p{color:#a1a1aa;line-height:1.55}label{display:block;color:#a1a1aa;margin:16px 0 6px}input{width:100%;border:1px solid #3f3f46;background:#09090b;color:#fafafa;padding:11px;font:inherit}button,.button{display:inline-block;border:1px solid #71717a;background:#e4e4e7;color:#09090b;padding:10px 14px;font:inherit;text-decoration:none;cursor:pointer}.secondary{background:transparent;color:#d4d4d8}.actions{display:flex;gap:10px;margin-top:22px}.error{color:#fca5a5}.scopes{border:1px solid #27272a;background:#09090b;padding:12px;margin:16px 0}.scopes code{display:block;padding:4px 0;color:#d4d4d8}.warn{border:1px solid #854d0e;background:#1c1405;color:#fde68a;padding:10px 12px}.dest{border:1px solid #3f3f46;background:#09090b;padding:12px;margin:8px 0}.dest strong{display:block;color:#fafafa;font-size:16px;word-break:break-all}.dest span{display:block;color:#a1a1aa;margin-top:4px}.uri{word-break:break-all}small{display:block;color:#71717a;margin-top:16px;line-height:1.45}</style></head><body><main class="card">${body}</main></body></html>`;
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#09090b;color:#e4e4e7;font:14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:24px}.card{width:min(460px,100%);border:1px solid #3f3f46;background:#101014;padding:28px}h1{font-size:20px;margin:0 0 8px}p{color:#a1a1aa;line-height:1.55}label{display:block;color:#a1a1aa;margin:16px 0 6px}input{width:100%;border:1px solid #3f3f46;background:#09090b;color:#fafafa;padding:11px;font:inherit}button,.button{display:inline-block;border:1px solid #71717a;background:#e4e4e7;color:#09090b;padding:10px 14px;font:inherit;text-decoration:none;cursor:pointer}.secondary{background:transparent;color:#d4d4d8}.actions{display:flex;gap:10px;margin-top:22px}.error{color:#fca5a5}.social{margin-top:16px}.social button{width:100%}.or{margin:18px 0 0;font-size:13px;color:#71717a}.scopes{border:1px solid #27272a;background:#09090b;padding:12px;margin:16px 0}.scopes code{display:block;padding:4px 0;color:#d4d4d8}.warn{border:1px solid #854d0e;background:#1c1405;color:#fde68a;padding:10px 12px}.dest{border:1px solid #3f3f46;background:#09090b;padding:12px;margin:8px 0}.dest strong{display:block;color:#fafafa;font-size:16px;word-break:break-all}.dest span{display:block;color:#a1a1aa;margin-top:4px}.uri{word-break:break-all}small{display:block;color:#71717a;margin-top:16px;line-height:1.45}</style></head><body><main class="card">${body}</main></body></html>`;
 
-export function renderOAuthLoginHtml(oauthQuery: string, error?: string): string {
+const SOCIAL_LABELS: Record<string, string> = { google: 'Google', github: 'GitHub' };
+
+/**
+ * The sign-in page an OAuth authorization lands on. `socialProviders` adds a
+ * "Continue with …" button per provider (oauthSocial.ts); each posts the same
+ * signed oauth_query, so the authorization resumes after that sign-in.
+ */
+export function renderOAuthLoginHtml(oauthQuery: string, error?: string, socialProviders: readonly string[] = []): string {
+  const social = oauthQuery ? socialProviders.filter((p) => SOCIAL_LABELS[p]).map((p) => `
+<form method="post" action="/oauth/social" class="social">
+<input type="hidden" name="oauth_query" value="${escapeHtml(oauthQuery)}">
+<input type="hidden" name="provider" value="${escapeHtml(p)}">
+<button type="submit" class="secondary">Continue with ${escapeHtml(SOCIAL_LABELS[p])}</button>
+</form>`).join('') : '';
   return htmlShell('Authorize agent', `
 <h1>Sign in to authorize an agent</h1>
 <p>Use your Platinum account. The next screen shows the client and every requested permission before anything is granted.</p>
-${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
+${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}${social}${social ? '<p class="or">or sign in with your email</p>' : ''}
 <form method="post" action="/oauth/login">
 <input type="hidden" name="oauth_query" value="${escapeHtml(oauthQuery)}">
 <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required>

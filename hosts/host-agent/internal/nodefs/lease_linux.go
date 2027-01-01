@@ -303,6 +303,33 @@ func (s *Session) touchTree(p string) (done func()) {
 	}
 }
 
+// soleLease is the id of the lease s holds on directory dir (a path below
+// Options.Root), or 0. Until that lease ends, only s changes the names in
+// dir and the files they name: any other guest ends it first (touch), and
+// another host waits for the host client, whose term must not have run out.
+// The client gives terms on one key only while it has held that lease at
+// metad without a break, so the same id found later means nobody else came
+// in between.
+func (s *Session) soleLease(dir string) uint64 {
+	t := s.leaseTab()
+	if t.n.Load() == 0 {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	l := t.byPath[dir]
+	now := time.Now()
+	if l == nil || l.s != s || l.key == nil || !now.Before(l.key.until) {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.state != leaseGranted || !now.Before(l.until) {
+		return 0
+	}
+	return l.id
+}
+
 func parentOf(p string) string {
 	d := path.Dir(p)
 	if d == "." || d == "/" {

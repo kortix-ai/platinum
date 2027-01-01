@@ -1,0 +1,92 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-preview-comment",
+  "pr": 5191,
+  "commit": "7a622a32c1fdbb63bf5f93651c4f2d9bf487b8d1",
+  "claim": "A pull request that gets a preview has 1 comment that says which commit is there after it was opened, pushed to, closed and opened again, where main says nothing on it.",
+  "metrics": [
+    {
+      "name": "comments on a pull request that was opened, pushed to, closed and opened again",
+      "unit": "comments",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, on what main has of #5189 and on this commit (metric comments)"
+    },
+    {
+      "name": "which comments are to be written, with the 500 previews there can be and nothing to write, median",
+      "unit": "ms",
+      "after": 20.2,
+      "n": 9,
+      "where": "local",
+      "source": "9 calls of due() (previewComment.ts) timed in a bun test process, against Postgres 16 with 500 pull requests that have a preview, 5,525 apps and 50,000 releases: 19.8 to 22.3 ms"
+    },
+    {
+      "name": "the same with 19,500 more pull requests that say nothing, median",
+      "unit": "ms",
+      "after": 29.6,
+      "n": 9,
+      "where": "local",
+      "source": "the same on the same database with 20,000 pull requests, the most there can be: 28.8 to 32.1 ms"
+    },
+    {
+      "name": "the same when all of those 19,500 wait for room and have a comment, median",
+      "unit": "ms",
+      "after": 303.7,
+      "n": 9,
+      "where": "local",
+      "source": "the same on the same database, each comment saying what is so: 300.7 to 308.7 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github_previews.py::apps.github_previews",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of what main has of #5189: 0 comments on the pull request after it was opened, pushed to, closed and opened again"
+    },
+    {
+      "id": "apps/api/src/apps/previewComment.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/previewComment.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with one rule of the change broken at a time, 76 runs, 72 of them of this file: 1 or more tests fail in each"
+    },
+    {
+      "id": "apps/api/src/apps/previewLife.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/previewLife.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the comments taken out of the leader's loop: no comment comes, and the test that opens the preview by its link fails"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7a622a32c1fdbb63bf5f93651c4f2d9bf487b8d1",
+      "result": "pass",
+      "detail": "apps.github_previews passed in 54.0 s against a local control plane on Postgres with no real host, with GitHub stood in for, on a database that had seen the check before: the pull request had 1 comment, which named the first commit once it was opened, the second once it was pushed to, said that it is closed once it was, and named the second commit once it was opened again.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, run 20261227T131526-228044"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a comment on github.com itself",
+      "why": "nobody has installed the App yet; that comes before the switch"
+    },
+    {
+      "what": "a preview that a real host runs",
+      "why": "nothing turns previews on yet; a run on a real host comes before the switch"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration, and no app can have previews yet."
+}

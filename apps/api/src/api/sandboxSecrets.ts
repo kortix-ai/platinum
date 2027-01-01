@@ -64,6 +64,7 @@ import {
 import {
   defaultPlaceholderEnvName, placeholderEnvConflictMessage, syncPlaceholderEnv,
 } from '../orgSecrets/placeholderEnv';
+import { fallbackAlias } from '../orgSecrets/keyFailover';
 import {
   ALL_TRAFFIC, boundSecretHosts, deriveRules, derivedForSandbox, lockSandboxPolicy,
   secretTrustEnvConflicts, storedPolicy, unplacedBindings, withDerivedRules,
@@ -76,6 +77,7 @@ import {
   isSecretId, jsonBody, parseAlias, parsePlaceholderEnvName, policyTarget, pushEffectivePolicy,
   POLICY_APPLY_WAIT_MS, readAlias, UNKNOWN_POLICY_STATE_MESSAGE,
 } from './secrets';
+import { agentProfilesEnabled } from '../config';
 import { orgScope } from './_helpers';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
@@ -106,6 +108,11 @@ export type AttachSpec = {
   /** Absent ⇒ default to the secret's own name once it is resolved. */
   alias: string | null;
   header: string | null;
+  /** The alias of another entry this one is a further key for. Array order is
+   *  the order the keys are used in (orgSecrets/keyFailover.ts). As the caller
+   *  sent it: resolveAttachSet checks it, and drops it like any unknown field
+   *  for an org without agent profiles, the only thing that asks for it. */
+  fallbackFor?: unknown;
 };
 
 /** A spec whose `ref` resolved to a live secret in the caller's org. */
@@ -113,6 +120,8 @@ export type ResolvedAttach = {
   spec: AttachSpec;
   alias: string;
   header: string | null;
+  fallbackFor?: string | null;
+  fallbackRank?: number | null;
   secret: { id: string; name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string; mode: string };
 };
 
@@ -165,8 +174,10 @@ export function parseAttachSpecs(raw: unknown, field = 'secrets'): AttachSpec[] 
     if (header !== undefined && header !== null && typeof header !== 'string') {
       throw new SecretInputError(`${field}: header must be a string`);
     }
+    const fallbackFor = e.fallback_for ?? e.fallbackFor;
     out.push({
       ref: ref.trim(),
+      ...(fallbackFor === undefined || fallbackFor === null ? {} : { fallbackFor }),
       alias: aliasRaw === undefined ? null : parseAlias(aliasRaw),
       // Lowercased because HTTP field names are case-insensitive and the
       // secret's `headers[]` is stored lowercased — comparing the two without
@@ -251,19 +262,24 @@ export async function resolveAttachSet(
   const idMap = new Map(byIdRows.map((r) => [r.id, r]));
   const nameMap = new Map(byNameRows.map((r) => [r.name, r]));
 
+  const profiles = agentProfilesEnabled(orgId);
   const out: ResolvedAttach[] = [];
   const seenSecret = new Set<string>();
   const seenAlias = new Set<string>();
+  const ranks = new Map<string, number>();
   for (const spec of specs) {
     const row = isSecretId(spec.ref) ? idMap.get(spec.ref) : nameMap.get(spec.ref);
     if (!row) {
       throw new SecretInputError(`no such secret in this organization: ${JSON.stringify(spec.ref)}`, 'secret_not_found', 404);
     }
-    if (seenSecret.has(row.id)) {
+    if (seenSecret.has(row.id) && !(row.mode === 'placeholder' && profiles)) {
       // Two bindings of ONE secret on one sandbox is never what the caller
       // meant: the host substitutes each binding at most once per request, so
       // the second one lands in a second header on the same hosts and every
-      // origin sees two copies of the same credential.
+      // origin sees two copies of the same credential. Placeholder mode is
+      // exempt: the proxy writes nothing there, so a second alias is the same
+      // key under another env name, for a client that reads that one. Only
+      // agent profiles ask for it, so without them it stays refused.
       throw new SecretInputError(`secret ${JSON.stringify(spec.ref)} is listed twice`, 'duplicate_secret');
     }
     seenSecret.add(row.id);
@@ -271,7 +287,10 @@ export async function resolveAttachSet(
     // In placeholder mode the alias IS the env var the guest reads, so its
     // default is the secret's name as one (`openai-key` → OPENAI_KEY) and an
     // explicit one has to be a valid, unreserved env var name.
-    const alias = placeholderMode
+    const fallbackFor = profiles && spec.fallbackFor !== undefined ? parseAlias(spec.fallbackFor, 'fallback_for') : null;
+    const fallbackRank = fallbackFor ? (ranks.get(fallbackFor) ?? 0) + 1 : null;
+    if (fallbackFor) ranks.set(fallbackFor, fallbackRank!);
+    const alias = fallbackFor ? spec.alias ?? fallbackAlias(fallbackFor, fallbackRank!) : placeholderMode
       ? parsePlaceholderEnvName(spec.alias ?? defaultPlaceholderEnvName(row.name))
       : spec.alias ?? row.name;
     if (placeholderMode && spec.header) {
@@ -301,12 +320,22 @@ export async function resolveAttachSet(
       );
     }
     out.push({
-      spec, alias, header: spec.header,
+      spec, alias, header: spec.header, fallbackFor, fallbackRank,
       secret: {
         id: row.id, name: row.name, allow: (row.allow ?? []) as string[],
         headers, currentGen: row.currentGen, onEcho: row.onEcho, mode: row.mode ?? 'header',
       },
     });
+  }
+  for (const r of out) {
+    if (!r.fallbackFor) continue;
+    const first = out.find((o) => o.alias === r.fallbackFor && !o.fallbackFor);
+    if (!first || first.secret.mode !== 'placeholder' || r.secret.mode !== 'placeholder') {
+      throw new SecretInputError(
+        `secret ${JSON.stringify(r.secret.name)}: fallback_for must name the alias of another entry in this list, and both secrets must be in placeholder mode`,
+        'invalid_fallback',
+      );
+    }
   }
   return out;
 }
@@ -385,7 +414,10 @@ function describeSandboxSecrets(args: {
   leasedEpoch: number;
   policy: NetworkPolicy | null;
   derived: DerivedForSandbox;
-  bindings: Array<{ id: string; secretId: string; envName: string; headerName: string | null; placeholder: string }>;
+  bindings: Array<{
+    id: string; secretId: string; envName: string; headerName: string | null; placeholder: string;
+    fallbackFor: string | null; fallbackRank: number | null; exhaustedUntil: Date | null;
+  }>;
   secrets: Map<string, { name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string; mode?: string | null }>;
 }): Record<string, unknown> {
   // Secret transforms are valid on both default-open and restricted bases.
@@ -421,7 +453,10 @@ function describeSandboxSecrets(args: {
       // Placeholder mode: the variable the guest reads. Never its value — the
       // placeholder is a capability for this sandbox and the sandbox already
       // has it in its own env.
-      ...(placeholderMode ? { env: b.envName } : {}),
+      ...(placeholderMode && !b.fallbackFor ? { env: b.envName } : {}),
+      // A further key for another alias, and its order.
+      ...(b.fallbackFor ? { fallback_for: b.fallbackFor, fallback_rank: b.fallbackRank } : {}),
+      ...(b.exhaustedUntil && b.exhaustedUntil > new Date() ? { exhausted_until: b.exhaustedUntil.toISOString() } : {}),
       hosts: s?.allow ?? [],
       // Header mode: the one header the proxy writes. Placeholder mode: none —
       // the client picks among `headers`.
@@ -518,6 +553,8 @@ async function liveSet(dbOrTx: any, sandboxId: string) {
     id: sandboxSecretBindings.id, secretId: sandboxSecretBindings.secretId,
     envName: sandboxSecretBindings.envName, headerName: sandboxSecretBindings.headerName,
     placeholder: sandboxSecretBindings.placeholder,
+    fallbackFor: sandboxSecretBindings.fallbackFor, fallbackRank: sandboxSecretBindings.fallbackRank,
+    exhaustedUntil: sandboxSecretBindings.exhaustedUntil,
   }).from(sandboxSecretBindings)
     .where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
   const ids: string[] = [...new Set(bindings.map((b: { secretId: string }) => b.secretId))] as string[];
@@ -540,14 +577,15 @@ async function liveSet(dbOrTx: any, sandboxId: string) {
 /** The diff key. Two entries are THE SAME BINDING iff all three agree — the
  *  secret (what is spent), the alias (how it is addressed) and the header (where
  *  it lands). Any difference is a different attachment and gets a fresh row and
- *  a fresh placeholder.
+ *  a fresh placeholder. A fallback key also differs by what it stands in for and
+ *  its order.
  *
  *  NUL separated, not space or colon separated: alias accepts '-' and '_' and
  *  header accepts every RFC 7230 token character, so a printable separator can
  *  be produced by the fields themselves and two different triples would collide
  *  onto one key — which in a set-replace means silently keeping the wrong row. */
-const attachKey = (secretId: string, alias: string, header: string | null) =>
-  `${secretId}\u0000${alias}\u0000${header ?? ''}`;
+const attachKey = (secretId: string, alias: string, header: string | null, fallbackFor?: string | null, rank?: number | null) =>
+  `${secretId}\u0000${alias}\u0000${header ?? ''}${fallbackFor ? `\u0000${fallbackFor}\u0000${rank}` : ''}`;
 
 // ---------------------------------------------------------------------------
 // Routes
@@ -676,15 +714,15 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       const { bindings: live } = await liveSet(tx, id);
 
-      const want = new Map(resolved.map((r) => [attachKey(r.secret.id, r.alias, r.header), r]));
+      const want = new Map(resolved.map((r) => [attachKey(r.secret.id, r.alias, r.header, r.fallbackFor, r.fallbackRank), r]));
       const keep = new Map<string, { id: string; placeholder: string }>();
       const revoke: string[] = [];
-      for (const b of live as Array<{ id: string; secretId: string; envName: string; headerName: string | null; placeholder: string }>) {
-        const k = attachKey(b.secretId, b.envName, b.headerName ?? null);
+      for (const b of live as Parameters<typeof describeSandboxSecrets>[0]['bindings']) {
+        const k = attachKey(b.secretId, b.envName, b.headerName ?? null, b.fallbackFor, b.fallbackRank);
         if (want.has(k) && !keep.has(k)) keep.set(k, { id: b.id, placeholder: b.placeholder });
         else revoke.push(b.id);
       }
-      const insert = resolved.filter((r) => !keep.has(attachKey(r.secret.id, r.alias, r.header)));
+      const insert = resolved.filter((r) => !keep.has(attachKey(r.secret.id, r.alias, r.header, r.fallbackFor, r.fallbackRank)));
 
       // Existing bindings remain operable for backwards compatibility, but a
       // new attachment may not enter a guest whose user env overrides the
@@ -715,6 +753,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await tx.insert(sandboxSecretBindings).values({
           id: bindingId, sandboxId: id, orgId: row.orgId, secretId: r.secret.id,
           envName: r.alias, headerName: r.header, placeholder: mint(),
+          fallbackFor: r.fallbackFor, fallbackRank: r.fallbackRank,
         });
         insertedBindingIds.push(bindingId);
       }
@@ -978,6 +1017,8 @@ function committedSecretSetQuery(sandboxId: string, readFrom = db) {
       id: sandboxSecretBindings.id, secretId: sandboxSecretBindings.secretId,
       envName: sandboxSecretBindings.envName, headerName: sandboxSecretBindings.headerName,
       placeholder: sandboxSecretBindings.placeholder,
+      fallbackFor: sandboxSecretBindings.fallbackFor, fallbackRank: sandboxSecretBindings.fallbackRank,
+      exhaustedUntil: sandboxSecretBindings.exhaustedUntil,
     },
     secret: {
       id: orgSecrets.id, name: orgSecrets.name, allow: orgSecrets.allow,

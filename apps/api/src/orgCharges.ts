@@ -151,7 +151,7 @@ function shapeCharge(r: any): ChargeRow {
     id: r.id,
     created_at: r.created_at,
     kind,
-    description: kind === 'purchase' ? 'Credit purchase' : 'Automatic top-up',
+    description: kind === 'purchase' ? 'Compute credits · purchase' : 'Compute credits · auto top-up',
     amount_cents: num(r.amount_cents),
     status,
     refunded_cents: num(r.refunded_cents),

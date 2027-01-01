@@ -4,7 +4,8 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spoolProgress, spoolTail } from './fileUploadSpool';
-import { filePutStreamEnabled, spoolWhileWriting, wantsStreamedPut } from './filePutStream';
+import { filePutStreamEnabled, filePutStreamNewMinBytes, spoolWhileWriting, statSaysMissing, wantsNewFileStream, wantsStreamedPut } from './filePutStream';
+import { __setConfigValueForTest, configValidationError, filesPutStreamNewEnabled, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from './config';
 
 const dir = mkdtempSync(join(tmpdir(), 'pt-spool-tail-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -116,4 +117,106 @@ test('stream=true streams only a plain PUT with a declared, non-empty body, unle
   expect(filePutStreamEnabled({})).toBe(true);
   expect(filePutStreamEnabled({ PT_FILE_PUT_STREAM: '1' })).toBe(true);
   expect(filePutStreamEnabled({ PT_FILE_PUT_STREAM: ' 0 ' })).toBe(false);
+});
+
+test('a new-file PUT streams only with the org on, a plain-route PUT, a declared body at the minimum, unless switched off', () => {
+  const MiB = 4 * 1024 * 1024;
+  expect(filePutStreamNewMinBytes({})).toBe(MiB);
+  expect(filePutStreamNewMinBytes({ PT_FILE_PUT_STREAM_NEW_MIN_BYTES: '4096' })).toBe(4096);
+  for (const bad of ['0', '-1', 'x', '1.5', ' ']) expect(filePutStreamNewMinBytes({ PT_FILE_PUT_STREAM_NEW_MIN_BYTES: bad })).toBe(MiB);
+  expect(wantsNewFileStream(undefined, false, MiB, true, {})).toBe(true);
+  expect(wantsNewFileStream(undefined, false, MiB, false, {})).toBe(false);
+  expect(wantsNewFileStream(undefined, false, MiB - 1, true, {})).toBe(false);
+  expect(wantsNewFileStream('true', false, MiB, true, {})).toBe(false);
+  expect(wantsNewFileStream(undefined, true, MiB, true, {})).toBe(false);
+  expect(wantsNewFileStream(undefined, false, null, true, {})).toBe(false);
+  expect(wantsNewFileStream(undefined, false, MiB, true, { PT_FILE_PUT_STREAM: '0' })).toBe(false);
+});
+
+test('only a stat that says the path does not exist lets a plain PUT stream', () => {
+  expect(statSaysMissing({ ok: false, error: 'stat /a/b: no such file or directory' })).toBe(true);
+  expect(statSaysMissing({ ok: true })).toBe(false);
+  expect(statSaysMissing({ ok: false, error: 'stat /a/b: permission denied' })).toBe(false);
+  expect(statSaysMissing({ ok: false, error: 'volume_busy: /a' })).toBe(false);
+  expect(statSaysMissing({ ok: false })).toBe(false);
+  expect(statSaysMissing(null)).toBe(false);
+});
+
+test('streamIf: asked only once the first byte is spooled; false, a throw or a rejection writes the complete spool the plain way', async () => {
+  const path = join(dir, 'gated.upload');
+  writeFileSync(path, '');
+  const fakeSpool = (fail?: Error) => (async (_b: unknown, _n: unknown, _s: unknown, o: { onProgress: (p: string, n: number) => void }) => {
+    await nap(10);
+    appendFileSync(path, 'ab'); o.onProgress(path, 2);
+    await nap(30);
+    if (fail) throw fail;
+    appendFileSync(path, 'cd'); o.onProgress(path, 4);
+    return { path, size: 4, openReadable: async () => new Blob([]).stream(), dispose: async () => {} };
+  }) as any;
+  for (const answer of [async () => false, () => { throw new Error('stat failed'); }, async () => { throw new Error('stat failed'); }]) {
+    let writes = 0;
+    let rewrites = 0;
+    let spooledSeen = 0;
+    const plain = await spoolWhileWriting({
+      body: null, size: 4, signal: new AbortController().signal, streamIf: answer as () => Promise<boolean>,
+      onSpooled: () => { spooledSeen++; },
+      write: async () => { writes++; return { ok: true }; },
+      rewrite: async () => { rewrites++; return { ok: true, size: 4 }; },
+      spool: fakeSpool(),
+    });
+    expect([writes, rewrites, plain.streamed, plain.rewritten, spooledSeen]).toEqual([0, 1, false, false, 1]);
+  }
+
+  // Refused at admission: never asked.
+  let asked = 0;
+  const refused = spoolWhileWriting({
+    body: null, size: 4, signal: new AbortController().signal, streamIf: async () => { asked++; return true; },
+    write: async () => ({ ok: true }), rewrite: async () => ({ ok: true }),
+    spool: (async () => { await nap(20); throw new Error('file upload spool is busy (org-cap), retry shortly'); }) as any,
+  });
+  await expect(refused).rejects.toThrow('spool is busy');
+  expect(asked).toBe(0);
+
+  // A body that fails before streamIf answers starts nothing.
+  let writes = 0;
+  const early = spoolWhileWriting({
+    body: null, size: 4, signal: new AbortController().signal, streamIf: () => nap(80).then(() => true),
+    write: async () => { writes++; return { ok: true }; },
+    rewrite: async () => { throw new Error('not expected'); },
+    spool: fakeSpool(new Error('client gone')),
+  });
+  await expect(early).rejects.toThrow('client gone');
+  await nap(100);
+  expect(writes).toBe(0);
+
+  // True: streamed.
+  const yes = await spoolWhileWriting({
+    body: null, size: 4, signal: new AbortController().signal, streamIf: async () => true,
+    write: async (source) => ({ ok: true, size: (await new Response(source).arrayBuffer()).byteLength }),
+    rewrite: async () => { throw new Error('not expected'); },
+    spool: fakeSpool(),
+  });
+  expect([yes.streamed, yes.rewritten, yes.ack]).toEqual([true, false, { ok: true, size: 4 }]);
+});
+
+test('flags.files_put_stream_new is off by default; the org override wins either way and must be a boolean', () => {
+  try {
+    expect(REGISTRY[K.FILES_PUT_STREAM_NEW]?.default).toBe(false);
+    expect(filesPutStreamNewEnabled('org_a')).toBe(false);
+    expect(filesPutStreamNewEnabled(null)).toBe(false);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { filesPutStreamNew: true }, org_b: { filesPutStreamNew: false } });
+    expect(filesPutStreamNewEnabled('org_a')).toBe(true);
+    expect(filesPutStreamNewEnabled('org_c')).toBe(false);
+    __setConfigValueForTest(K.FILES_PUT_STREAM_NEW, true);
+    expect(filesPutStreamNewEnabled('org_b')).toBe(false);
+    expect(filesPutStreamNewEnabled('org_c')).toBe(true);
+    expect(filesPutStreamNewEnabled(undefined)).toBe(false);
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('filesPutStreamNew')).toBe(true);
+    const def = REGISTRY[K.ORG_OVERRIDES];
+    expect(configValidationError(def, { org_a: { filesPutStreamNew: true } })).toBeNull();
+    expect(configValidationError(def, { org_a: { filesPutStreamNew: 'yes' } })).toContain('filesPutStreamNew must be a boolean');
+  } finally {
+    __setConfigValueForTest(K.FILES_PUT_STREAM_NEW, undefined);
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  }
 });

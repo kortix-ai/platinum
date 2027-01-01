@@ -13,7 +13,7 @@ test('dispatch once synchronously, reuse once on the same request only', async (
 });
 test('only bounded, unconfined, read-authorized first paginated pages speculate', () => {
   let n = 0; const s = createListOpeningStore(async () => { n++; return []; }, () => 0, () => true);
-  for (const q of ['', '?paginated=false', '?paginated=true&limit=201', '?paginated=true&limit=2x', '?paginated=true&limit=0', '?paginated=true&offset=0', '?paginated=true&state=running', '?paginated=true&parent_id=none', '?paginated=true&regions=all', '?paginated=true&org_id=other', '?paginated=true&limit=2&limit=3']) s.prefetch(req(q), org, scopes);
+  for (const q of ['', '?paginated=false', '?paginated=true&limit=201', '?paginated=true&limit=2x', '?paginated=true&limit=0', '?paginated=true&offset=0', '?paginated=true&state=running', '?paginated=true&name=web', '?paginated=true&parent_id=none', '?paginated=true&regions=all', '?paginated=true&org_id=other', '?paginated=true&limit=2&limit=3']) s.prefetch(req(q), org, scopes);
   for (const sc of [[], ['volumes:read'], ['sandbox:sbx_root'], ['*', 'sandbox:sbx_root']]) s.prefetch(req(), org, sc);
   s.prefetch(req(undefined, 'POST'), org, scopes); s.prefetch(req(undefined, 'GET', '/v1/sandboxes/'), org, scopes);
   s.prefetch(req(), '', scopes); s.prefetch(req(), 'org_pool_warm_internal', scopes);
