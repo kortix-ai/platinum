@@ -36,7 +36,7 @@ import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipeP
 import { forgetPacks } from './chunks';
 import { reapRecipeBundles, volBundleReapIO } from './bundles';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
-import { headKey, mountKey, notifyVol, subimageKey } from './events';
+import { headKey as headEvent, mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, parkArchivedSandboxMounts, subimageDerives, syncSubimageServed } from './mounts';
 import type { AskHost } from './rootVolume';
 import { optionalMountStats } from './optionalMounts';
@@ -2483,7 +2483,7 @@ async function settleStuckMountCommands(): Promise<void> {
   `) as Array<{ id: string; volumeId: string | null }>;
   for (const r of rows) {
     notifyVol(mountKey(r.id));
-    if (r.volumeId) notifyVol(headKey(r.volumeId));
+    if (r.volumeId) notifyVol(headEvent(r.volumeId));
   }
 }
 

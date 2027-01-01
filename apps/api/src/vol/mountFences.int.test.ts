@@ -213,6 +213,7 @@ dbTest('a save that lands during a detach leaves the mount to the detach', async
 
 dbTest('a mount still unmounting two minutes after its own detach was done is ended, not given back', async () => {
   const { runReapers } = await import('./gc');
+  const { headKey, waitUntil } = await import('./events');
   const { onVolCommandComplete } = await import('./hostApi');
   const stuck = async (op: string, o: { state?: string; status?: string; host?: string } = {}) => {
     const cmd = await makeHostCommand(pg, { hostId: o.host ?? hostA }, { op, status: o.status ?? 'done' });
@@ -224,7 +225,12 @@ dbTest('a mount still unmounting two minutes after its own detach was done is en
   const disk = await stuck('volume.unmount'), drive = await stuck('volume.share.detach');
   // A detach that failed, one on a host the mount has left, and a pull beside an old detach took nothing out.
   const kept = [await stuck('volume.unmount', { status: 'failed' }), await stuck('volume.unmount', { host: hostB }), await stuck('volume.unmount', { state: 'pulling' })];
+  // Who waits for the volume to be free looks again at once.
+  let woken = false;
+  void waitUntil(headKey(disk.volId), 60_000, async () => (await row(disk.id)).state === 'unmounted' || null, 60_000).then(() => { woken = true; });
   await runReapers();
+  await Bun.sleep(200);
+  expect(woken).toBe(true);
   for (const m of [disk, drive]) {
     const r = await row(m.id);
     expect(r).toMatchObject({ state: 'unmounted', dirty_bytes: 0, error: null });
