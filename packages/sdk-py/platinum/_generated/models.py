@@ -10,6 +10,25 @@ from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
                       conint, constr)
 
 
+class KortixRelayIdentity(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    v: Literal[1]
+    agent_instance_id: constr(pattern=r'^[A-Za-z0-9_-]{1,128}$')
+    generation: constr(pattern=r'^[1-9][0-9]{0,19}$') = Field(..., description='Exact decimal uint64 host listener generation, never a JS number.')
+
+
+class KortixRelayBinding(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    v: Literal[1]
+    sandbox_id: constr(pattern=r'^[A-Za-z0-9_-]{1,128}$')
+    agent_instance_id: constr(pattern=r'^[A-Za-z0-9_-]{1,128}$')
+    generation: constr(pattern=r'^[1-9][0-9]{0,19}$')
+
+
 class Kind(Enum):
     app_down = 'app_down'
     deploy_failed = 'deploy_failed'

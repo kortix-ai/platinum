@@ -78,6 +78,7 @@ import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
 import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute } from './api/hosts';
+import { kortixRelay } from './kortixRelayControlPlane';
 import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
@@ -3728,6 +3729,8 @@ app.post('/internal/wake/:hostId', async (c) => {
   return c.json({ woken: wakeLocal(c.req.param('hostId')) });
 });
 app.route('/internal/regional-creates', createRegionalCreateClosureRoute());
+app.post('/internal/hosts/:hostId/kortix-relay/:sandboxId/:op', (c) =>
+  kortixRelay.relay(c.req.raw, c.get('auth'), c.req.param('hostId'), c.req.param('sandboxId'), c.req.param('op'), c.env));
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
 app.route('/internal/admin', adminRoute);

@@ -1086,6 +1086,9 @@ func guestWedged(sandboxID string) (bool, error) {
 }
 
 func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
+	// Callers fence command ownership at dispatch or hotSpillOf. This stop may
+	// be a restore's prerequisite hot spill, so only retire authorization here.
+	kortixRelayRevoke(sandboxID)
 	// Where a stop's time goes, one event per stop (resume_timing.go).
 	timing := newStopPhaseRecorder(sandboxID, "upload_lock")
 	defer func() { timing.emit(retErr) }()

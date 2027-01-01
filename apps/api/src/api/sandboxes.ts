@@ -2,6 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
+import { kortixRelay } from '../kortixRelayControlPlane';
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
@@ -5687,6 +5688,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
     return c.json(refusal.body, refusal.status);
   })
+
+  // Provider-owned live binding only. Neither endpoint activates a listener or
+  // accepts identity asserted by the guest; the host read is fenced by placement.
+  .get('/:id/kortix-relay/binding', (c) => kortixRelay.binding(c.req.raw, c.get('auth'), c.req.param('id')))
+  .post('/:id/kortix-relay/verify', (c) => kortixRelay.verify(c.req.raw, c.get('auth'), c.req.param('id')))
 
   // A `runner` body is the wrapper's (runners/apiRunner.ts): it becomes an ordinary create body, and the create below is unchanged.
   .post('/', (c) => withFencedNativeCreate(c, () => withRunnerCreate(c, async () => {

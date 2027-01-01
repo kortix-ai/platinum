@@ -92,6 +92,7 @@ const POLICIES: Record<string, OpPolicy> = {
   // GET /:id/network/blocked: a read of the host's in-memory denial buffer.
   // The caller waits ~5 s; a lost delivery is the caller's retry, never ours.
   'sandbox.egress_blocked':       { visibilityTimeoutS: 30,  maxAttempts: 1 },
+  'sandbox.kortix_relay_binding': { visibilityTimeoutS: 5, maxAttempts: 1 },
   // liveResize.ts. The user IS waiting (LIVE_RESIZE_WAIT_MS), but the op is not
   // idempotent from the control plane's side, so it is never redelivered: a
   // retry is the caller's, with a fresh claim. 300 s clears the host's own
@@ -802,6 +803,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   // sandbox. Splicing a stored copy into it would fight the payload.
   'sandbox.egress_policy':        'no-tap',
   'sandbox.egress_blocked':       'no-tap',   // reads the denial buffer; changes nothing
+  'sandbox.kortix_relay_binding': 'no-tap',   // reads an existing host-owned listener; never activates
   'sandbox.exec':                 'no-tap',
   'sandbox.run-code':             'no-tap',
   'sandbox.files.read':           'no-tap',

@@ -240,6 +240,19 @@ describe('auditSafetyNet', () => {
     expect(rows[0].resourceId).toBe('POST /v1/sandboxes/sbx_1/resize');
   });
 
+  test('successful read-only relay verification is not a mutation; denials and other verbs remain audited', async () => {
+    const app = makeApp(org({ apiKeyId: 'key_1' }));
+    const path = '/v1/sandboxes/sbx_1/kortix-relay/verify';
+    app.post(path, (c) => c.body(null, c.req.header('x-deny') ? 403 : 200));
+    app.delete(path, (c) => c.body(null, 200));
+    await app.request(path, { method: 'POST' });
+    expect(_test.drain()).toEqual([]);
+    await app.request(path, { method: 'POST', headers: { 'x-deny': '1' } });
+    expect(_test.drain().map(r => r.status)).toEqual(['denied']);
+    await app.request(path, { method: 'DELETE' });
+    expect(_test.drain()).toHaveLength(1);
+  });
+
   test('stamps impersonated_by on safety-net rows', async () => {
     const app = makeApp(org({ userId: 'u1', sessionId: 's1', impersonatedBy: 'admin_9' }));
     app.post('/v1/thing', (c) => c.json({ ok: true }));

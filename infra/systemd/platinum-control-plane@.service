@@ -50,7 +50,7 @@ EnvironmentFile=-/etc/platinum/cp-%i.env
 Environment=BUN_JSC_optimizedCodeAgingQuietSeconds=86400
 Environment=BUN_JSC_codeBlockAgingLeaseMultiplier=17280
 WorkingDirectory=/opt/platinum/apps/api
-ExecStart=/root/.bun/bin/bun run src/server.ts
+ExecStart=/root/.bun/bin/bun --max-http-header-size=131072 run src/server.ts
 # ── Plaintext-never-hits-disk ───────────────────────────────────────────────
 # This process decrypts stored secrets to seal them for a host, so plaintext
 # exists transiently in its memory. Both spill-to-disk paths are closed:

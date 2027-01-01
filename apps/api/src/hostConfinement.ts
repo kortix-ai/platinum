@@ -101,6 +101,11 @@ const ALLOWED: Route[] = [
   // (dev 2026-09-05: resume → 200, VM resumed in 778 ms, edge 404 at 30 s).
   'GET /v1/sandboxes/:id',
   'POST /internal/hosts/:hostId/secrets/lease',
+  // Fixed Kortix integration only; the handler rechecks host-self, placement,
+  // opt-in org and live listener generation before any outbound request.
+  'POST /internal/hosts/:hostId/kortix-relay/:sandboxId/broker',
+  'POST /internal/hosts/:hostId/kortix-relay/:sandboxId/relay',
+  'POST /internal/hosts/:hostId/kortix-relay/:sandboxId/probe',
   // Restart recovery: the canonical egress policy for the sandboxes this host
   // just recovered from disk. Omitting this line 403s the recovery call, which
   // does NOT fail loudly — the host leaves every recovered sandbox marked

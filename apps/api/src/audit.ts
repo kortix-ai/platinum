@@ -464,6 +464,9 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
     // disguised as not-found by org-scoping — which we DO want to capture.
     if (status === 404 && c.get('route_miss')) return;
     const path = new URL(c.req.url).pathname;
+    // POST carries the exact tuple, but verification reads only. Keep failures
+    // in the safety net, without one successful mutation row per relay call.
+    if (c.req.method === 'POST' && status === 200 && /^\/v1\/sandboxes\/[^/]+\/kortix-relay\/verify$/.test(path)) return;
     if (NET_SKIP.test(path)) return;
     const headers: Headers = c.req.raw.headers;
     const metadata: Record<string, unknown> = { method: c.req.method, path, http_status: status };

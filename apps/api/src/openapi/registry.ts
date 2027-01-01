@@ -61,6 +61,14 @@ const LOG_TARGET_HEADERS: JSON = { type: 'object', maxProperties: 5, additionalP
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  KortixRelayIdentity: {
+    type: 'object', additionalProperties: false, required: ['v', 'agent_instance_id', 'generation'],
+    properties: { v: { type: 'integer', const: 1 }, agent_instance_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' }, generation: { type: 'string', pattern: '^[1-9][0-9]{0,19}$', description: 'Exact decimal uint64 host listener generation, never a JS number.' } },
+  },
+  KortixRelayBinding: {
+    type: 'object', additionalProperties: false, required: ['v', 'sandbox_id', 'agent_instance_id', 'generation'],
+    properties: { v: { type: 'integer', const: 1 }, sandbox_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' }, agent_instance_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' }, generation: { type: 'string', pattern: '^[1-9][0-9]{0,19}$' } },
+  },
   AppAlert: {
     type: 'object',
     properties: {
@@ -2442,6 +2450,7 @@ const UPLOAD_BASE_ID_COMMIT = 'A commit id: land only with that commit as the pa
 const UPLOAD_PAIR = 'on_behalf_of and message are one pair: the commit call\'s pair when it names either one (the other is then null), else the plan\'s pair.';
 
 export const REQUEST_BODIES: Record<string, JSON> = {
+  'POST /v1/sandboxes/{id}/kortix-relay/verify': ref('KortixRelayIdentity'),
   'POST /v1/browsers': {
     type: 'object',
     properties: {
@@ -3555,6 +3564,8 @@ const APP_SPAN: JSON = { type: 'object', properties: {
 }, required: ['id', 'parent', 'name', 'kind', 'start_ms', 'ms', 'error', 'message', 'attributes', 'events', 'entry', 'vm', 'release'] };
 
 export const RESPONSES: Record<string, Record<string, JSON>> = {
+  'GET /v1/sandboxes/{id}/kortix-relay/binding': { '200': ref('KortixRelayBinding'), '409': ref('ApiError'), '503': ref('ApiError') },
+  'POST /v1/sandboxes/{id}/kortix-relay/verify': { '200': { description: 'Exact current provider binding verified; empty response body.' }, '409': ref('ApiError'), '503': ref('ApiError') },
   'POST /v1/browsers': {
     '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl'),
     '422': { ...ref('ApiError'), description: 'start_url_failed: the start tab could not open start_url (Chromium\'s net::ERR_ reason, or no commit within 30 s); the browser was cleaned up.' } as JSON,
@@ -4805,6 +4816,7 @@ export function documentedResponses(key: string): Record<string, unknown> {
   const registered = RESPONSES[key];
   if (!registered) return { '200': { description: 'OK' } };
   return Object.fromEntries(Object.entries(registered).map(([status, schema]) => {
+    if (key === 'POST /v1/sandboxes/{id}/kortix-relay/verify' && status === '200') return [status, { description: 'Exact current provider binding verified; empty response body.' }];
     const also = RESPONSE_ALSO[key]?.[status];
     const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
     return [status, { description: 'OK', ...(also ? { headers: also.headers } : {}), content: { [mediaType]: { schema }, ...also?.content } }];

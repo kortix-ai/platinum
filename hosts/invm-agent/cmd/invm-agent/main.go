@@ -310,6 +310,9 @@ type diskStats struct {
 }
 
 func main() {
+	// Explicit image-supervisor helper, including argument rejection, must run
+	// before platform/PID1 boot handling or any privileged agent setup.
+	maybeRunKortixRelay()
 	// The initramfs /init of a platform boot (platformboot.go). It never
 	// returns: it hands the boot to the root disk's own init.
 	maybeRunPlatformBoot()
