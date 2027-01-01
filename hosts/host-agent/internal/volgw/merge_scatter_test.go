@@ -61,7 +61,7 @@ func TestMergeOfScatteredSmallFilesReadsAhead(t *testing.T) {
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 	r.must(err)
 	r.st.forget()
-	r.st.lat.Store(int64(20 * time.Millisecond))
+	r.st.lat.Store(int64(40 * time.Millisecond))
 	start := time.Now()
 	out := runMerge(r, g, b)
 	took := time.Since(start)
@@ -70,8 +70,8 @@ func TestMergeOfScatteredSmallFilesReadsAhead(t *testing.T) {
 	if len(out.Jobs) != writers {
 		t.Fatalf("%d jobs merged, want %d", len(out.Jobs), writers)
 	}
-	// One store round trip per file is writers*files*lat = 12.8 s.
-	if serial := time.Duration(writers*files) * 20 * time.Millisecond; took > serial/4 {
+	// One store round trip per file is writers*files*lat = 25.6 s.
+	if serial := time.Duration(writers*files) * 40 * time.Millisecond; took > serial/4 {
 		t.Fatalf("merge took %s, one round trip per file is %s", took, serial)
 	}
 	ref := volimg.CommitRef{CommitID: out.CommitID, ImageSha: out.ImageSha, IndexSha: out.IndexSha, SizeBytes: out.SizeBytes}

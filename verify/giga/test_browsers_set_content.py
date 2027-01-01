@@ -34,6 +34,30 @@ class SetContentCheck(unittest.TestCase):
         self.assertEqual(seen["env"]["GIGA_CDP_URL"], "wss://h.example/devtools/browser/x?token=t")
         self.assertEqual(seen["env"]["GIGA_PW_DIR"], "/pw")
 
+    def test_node_gets_the_system_ca_store(self):
+        """A lane's TLS comes from its Caddy local CA in the system store, which node does not read by itself."""
+        with mock.patch.object(c.os.path, "isfile", lambda f: f == "/etc/ssl/certs/ca-certificates.crt"), \
+                mock.patch.object(c.ssl, "get_default_verify_paths", lambda: mock.Mock(cafile="/usr/lib/ssl/cert.pem")):
+            self.assertEqual(c._system_ca_env({}), {"NODE_EXTRA_CA_CERTS": "/etc/ssl/certs/ca-certificates.crt"})
+            # SSL_CERT_FILE is the bundle Python verifies with when set, so node gets the same one.
+            with mock.patch.object(c.os.path, "isfile", lambda f: True):
+                self.assertEqual(c._system_ca_env({"SSL_CERT_FILE": "/x/ca.pem"}), {"NODE_EXTRA_CA_CERTS": "/x/ca.pem"})
+        # A runner that already names extra CAs keeps its own; a runner with no bundle passes nothing.
+        self.assertEqual(c._system_ca_env({"NODE_EXTRA_CA_CERTS": "/own.pem"}), {})
+        with mock.patch.object(c.os.path, "isfile", lambda f: False):
+            self.assertEqual(c._system_ca_env({}), {})
+
+    def test_drive_passes_the_ca_store_to_node(self):
+        seen = {}
+
+        def run(args, env=None, **_):
+            seen.update(env=env)
+            return subprocess.CompletedProcess(args, 0, stdout='{"load":{"ms":1}}\n', stderr="")
+        with mock.patch.object(c, "_system_ca_env", lambda: {"NODE_EXTRA_CA_CERTS": "/sys.pem"}), \
+                mock.patch.object(c.subprocess, "run", run):
+            c._drive("node", "/pw", "wss://h.example/x")
+        self.assertEqual(seen["env"]["NODE_EXTRA_CA_CERTS"], "/sys.pem")
+
     def test_the_marker_is_the_proxys_own(self):
         """The grep names the value regex of this proxy's source, which the minifier keeps as written."""
         with open(PROXY) as f:

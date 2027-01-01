@@ -195,7 +195,7 @@ async function ask(app: AppRow, d: DeploymentRow, id: string): Promise<Answer> {
     const said = await on.inside(id, health);
     if (said.is === 'well') return { ok: true };
     if (said.is === 'unreachable') return { ok: null, detail: said.detail };
-    return { ok: false, wrong: said.is, detail: said.is === 'silent' ? NOTHING_ANSWERS : said.detail, sure: said.is === 'ended' };
+    return { ok: false, wrong: said.is === 'cmd_failed' && said.exit !== undefined ? { exit: said.exit } : said.is, detail: said.is === 'silent' ? NOTHING_ANSWERS : said.detail, sure: said.is === 'ended' };
   }
   const said = await on.probe(id, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
   if (said.kind === 'unreachable') return { ok: null, detail: said.detail };

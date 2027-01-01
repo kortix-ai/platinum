@@ -75,11 +75,19 @@ test('what a release is asked for: its command, else its path, else whether its 
   expect(healthOf({ health_path: null, health_cmd: null })).toEqual({ by: 'program' });
 });
 
+test('a health command that prints more than is read is judged by how it ended, as any other', () => {
+  // What the guest sends then (hosts/invm-agent execcap.go writeExecReply): the exit code, no output, and its own word in `error`.
+  const large = { ok: false, error: 'output_too_large', output_too_large: true };
+  expect(cmdSaid({ ...large, exit_code: 0 })).toEqual({ is: 'well' });
+  expect(cmdSaid({ ...large, exit_code: 3 })).toEqual({ is: 'cmd_failed', detail: 'the health command exited 3', exit: 3 });
+  expect(cmdSaid({ ...large, exit_code: -1, timed_out: true })).toEqual({ is: 'cmd_failed', detail: 'the health command was still running after 5 s' });
+  expect(cmdSaid(large)).toEqual({ is: 'cmd_failed', detail: 'the health command printed too much for its result to be read' });
+});
+
 test('a health command is well when it exits 0, and otherwise says its last line', () => {
   expect(cmdSaid({ ok: true, exit_code: 0, stderr: 'a warning' })).toEqual({ is: 'well' });
-  expect(cmdSaid({ ok: true, exit_code: 2, stdout: 'one\nno response\n' })).toEqual({ is: 'cmd_failed', detail: 'the health command exited 2: no response' });
+  expect(cmdSaid({ ok: true, exit_code: 2, stdout: 'one\nno response\n' })).toEqual({ is: 'cmd_failed', detail: 'the health command exited 2: no response', exit: 2, printed: { stdout: 'one\nno response\n', stderr: '' } });
   expect(cmdSaid({ ok: false, exit_code: 127, error: 'no such file' })).toMatchObject({ detail: 'the health command exited 127: no such file' });
   expect(cmdSaid({ ok: false, exit_code: -1, error: 'timeout' })).toMatchObject({ detail: 'the health command was still running after 5 s' });
-  expect(cmdSaid({ ok: true, output_too_large: true })).toMatchObject({ is: 'cmd_failed' });
   expect(cmdSaid({ ok: false, error: 'fork failed' })).toBeNull();
 });

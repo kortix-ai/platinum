@@ -187,6 +187,7 @@ import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { startDbWaitSampler, stopDbWaitSampler } from './dbWaitRuntime';
 import { isHomeRegion, PT_REGION } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
@@ -202,6 +203,7 @@ import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { joinMetricsText } from './metricsText';
+import { reliabilityMetricsLines, operationMetrics } from './reliabilityMetrics';
 import { readBillingHealth } from './billingHealth';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
@@ -287,6 +289,7 @@ setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) con
 // The answer to a request ingress found a planted session cookie on
 // (auth/plantedSessionCookie.ts) expires every copy it could have come from.
 // Outermost, so a refusal from any later middleware carries it too.
+app.use('*', operationMetrics);
 app.use('*', plantedSessionExpiry(() => process.env.PT_COOKIE_DOMAIN || undefined));
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
@@ -3625,6 +3628,7 @@ app.get('/metrics', async (c) => {
     ...egressMetricsLines(),
     // The acquire deadline's refusals and the stall overflow (db/acquireDeadline.ts, db.stall_overflow).
     ...stallOverflowMetricsLines(),
+    ...reliabilityMetricsLines(),
     ...userAgentMetricsLines(),
     ...metricsQueryDurationLines(),
     ...hostLines,
@@ -4037,6 +4041,7 @@ startUsageStatementLoops(() => regionLeader.isLeader(), () => globalLeader.isLea
 // loop has to keep its own leadership check so a lost lease stops the scans
 // rather than leaving two processes asking the same question.
 startBoundarySentinel(() => globalLeader.isLeader());
+startDbWaitSampler(() => regionLeader.isLeader());
 // Metering that resumed into 'dual' (segment writers not seen recently) moves
 // on to 'accumulators' as soon as the readiness gate accepts it. Leader-only;
 // a no-op without a read of the database unless the mode is 'dual'.
@@ -5002,6 +5007,7 @@ async function gracefulShutdown(signal: string) {
   try { stopTcpIngress(); } catch {}
   // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
   stopStatusSampler();
+  stopDbWaitSampler();
   // No follower resolve pass from here on: the pools close at the end of the drain.
   stopSnapshotResolveFollower('shutdown');
   shuttingDown = true;
