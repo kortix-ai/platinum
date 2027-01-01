@@ -190,3 +190,80 @@ func TestDriveRemovedCopyOfADatabaseWithANewRow(t *testing.T) {
 		})
 	}
 }
+
+// makePlain writes argv[1]/x.db, a closed SQLite database without a log, and
+// argv[1]/new-wal, the -wal that a program makes beside it with one more row.
+const makePlain = `
+import os, shutil, sqlite3, sys
+os.chdir(sys.argv[1])
+def connect():
+    c = sqlite3.connect("live.db", isolation_level=None)
+    c.execute("pragma journal_mode=wal")
+    c.execute("pragma wal_autocheckpoint=0")
+    return c
+c = connect(); c.execute("create table t(v integer)"); c.execute("insert into t values(1)"); c.close()
+assert not os.path.exists("live.db-wal")
+shutil.copyfile("live.db", "x.db")
+c = connect(); c.execute("insert into t values(7)")
+assert open("live.db", "rb").read() == open("x.db", "rb").read()
+shutil.copyfile("live.db-wal", "new-wal")
+`
+
+// A sync gives a mount a database, the mount's program deletes it, and its next
+// save names the version that the sync recorded (volimg.SQLiteCanonVid). That is
+// the database file's own id when it had no log. A row that another mount has
+// added since is in a new -wal, and the database file is still the same one:
+// both stay. Without a new row the database goes.
+func TestDriveRemovedCopyOfAPlainDatabase(t *testing.T) {
+	dir := t.TempDir()
+	if err := exec.Command("python3", "-c", "import sqlite3").Run(); err != nil {
+		t.Skip("needs python3 with sqlite3")
+	}
+	if out, err := exec.Command("python3", "-c", makePlain, dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for _, newRow := range []bool{true, false} {
+		t.Run(fmt.Sprintf("newRow=%v", newRow), func(t *testing.T) {
+			r := newMergeRig(t, 0)
+			read := func(name string) []byte {
+				data, err := os.ReadFile(filepath.Join(dir, name))
+				r.must(err)
+				return data
+			}
+			empty := foldHead(r)
+			g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
+			r.must(err)
+			t.Cleanup(g.WaitAudits)
+			placed := r.side(empty, func(fs *volimg.Volfs, img *volimg.Layered) { writeBench(r, fs, img, "a/x.db", read("x.db")) })
+			idx, err := volimg.LoadIndex(r.ctx, r.st, r.org, r.vol, placed)
+			r.must(err)
+			e, ok, err := idx.Lookup(r.ctx, "a/x.db")
+			if r.must(err); !ok {
+				t.Fatal("no a/x.db")
+			}
+			head := placed
+			if newRow {
+				head = r.side(placed, func(fs *volimg.Volfs, img *volimg.Layered) { writeBench(r, fs, img, "a/x.db-wal", read("new-wal")) })
+			}
+			job := driveJob("rm", "mB", r.side(empty, func(fs *volimg.Volfs, img *volimg.Layered) { writeBench(r, fs, img, "b/own", benchBytes(5, 500)) }), empty, false)
+			job.Removed = []RemovedCopyJSON{{Path: "a/x.db", Vid: volimg.VidString(volimg.SQLiteCanonVid([3]*volimg.Entry{e}))}}
+			out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(), Jobs: []MergeJob{job}})
+			r.must(err)
+			tree := headTree(r, out)
+			if !hasLine(tree, "b/own") {
+				t.Errorf("b/own is gone:\n%s", tree)
+			}
+			if !newRow {
+				if hasLine(tree, "a/x.db") {
+					t.Errorf("a/x.db is still there:\n%s", tree)
+				}
+				return
+			}
+			for p, want := range map[string]string{"a/x.db": "x.db", "a/x.db-wal": "new-wal"} {
+				if !strings.HasSuffix(lineOf(tree, p), sumOf(read(want))) {
+					t.Errorf("%s is not the version with the row:\n%s", p, tree)
+				}
+			}
+		})
+	}
+}
