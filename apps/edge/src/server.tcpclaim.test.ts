@@ -13,8 +13,8 @@
 // except in the last two tests, which need a machine with a guest address.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { networkInterfaces } from 'node:os';
+import { EDGE_BOOT_LIMIT_MS, freePort, startEdge, stopEdges, type Edge } from './edgeProcess.fixture';
 import { acceptFor } from './guestWebSocket';
 import { signTcpClaim } from './tcpTunnel';
 
@@ -26,7 +26,6 @@ const CLIENT = '203.0.113.7 51234', DST = '198.51.100.1 20001';
 // A guest is dialled only at a guest address (upstreamPin.ts: 10.42.x); a Platinum box has one.
 const GUEST_IP = Object.values(networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && /^10\.42\.(?!0\.1$)\d+\.\d+$/.test(a.address))?.address;
 
-type Edge = { port: number; proc: ReturnType<typeof Bun.spawn>; logs: () => string };
 let strict: Edge, lenient: Edge;
 let cp: ReturnType<typeof Bun.serve>;
 const resumes: string[] = [];
@@ -35,34 +34,13 @@ let wake: { resumed: () => Promise<void>; row: object } | undefined;
 /** The direct ports of this host. */
 let bindings: object[] = [];
 
-/** Free on every address, as the edge wants it: a guest can have the port on its own. */
-async function freePort(): Promise<number> {
-  const l = Bun.listen({ hostname: '0.0.0.0', port: 0, socket: { data() {} } });
-  const p = l.port; l.stop(true); return p;
-}
-
-async function spawnEdge(extra: Record<string, string>): Promise<Edge> {
-  const port = await freePort();
-  const proc = Bun.spawn([process.execPath, join(import.meta.dir, 'server.ts')], {
-    env: {
-      PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp',
-      EDGE_PORT: String(port),
-      DATABASE_URL: `postgres://edge:edge@127.0.0.1:${await freePort()}/none`,
-      EDGE_HINT_SECRET: HINT_KEY, EDGE_HMAC_SECRET: HMAC_KEY,
-      CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'tcpclaim-test-admin',
-      PT_DIRECT_TCP: '0', AUTO_RESUME_MS: '1000',
-      ...extra,
-    },
-    stdout: 'pipe', stderr: 'pipe',
-  });
-  let out = '';
-  for (const stream of [proc.stdout, proc.stderr] as ReadableStream<Uint8Array>[]) {
-    void (async () => { const d = new TextDecoder(); for await (const c of stream) out += d.decode(c); })();
-  }
-  for (let i = 0; i < 200 && !out.includes('[edge-proxy] listening on'); i++) await Bun.sleep(25);
-  if (!out.includes('[edge-proxy] listening on')) throw new Error(`edge did not start:\n${out}`);
-  return { port, proc, logs: () => out };
-}
+const spawnEdge = (name: string, extra: Record<string, string>) => startEdge(name, {
+  DATABASE_URL: 'postgres://edge:edge@127.0.0.1:9/none',   // nobody listens there
+  EDGE_HINT_SECRET: HINT_KEY, EDGE_HMAC_SECRET: HMAC_KEY,
+  CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'tcpclaim-test-admin',
+  AUTO_RESUME_MS: '1000',
+  ...extra,
+});
 
 /** The edge logs a line before it answers, but the line comes through a pipe of its own, and can come later. */
 async function expectLogged(edge: Edge, line: string): Promise<void> {
@@ -77,10 +55,9 @@ beforeAll(async () => {
     if (p.endsWith('/tcp-bindings')) return Response.json({ bindings });
     return wake ? Response.json(wake.row) : new Response('no', { status: 403 });
   } });
-  strict = await spawnEdge({ EDGE_TCP_REQUIRE_CLAIM: '1' });
-  lenient = await spawnEdge({});
-});
-afterAll(() => { strict?.proc.kill(); lenient?.proc.kill(); cp?.stop(true); });
+  [strict, lenient] = await Promise.all([spawnEdge('strict', { EDGE_TCP_REQUIRE_CLAIM: '1' }), spawnEdge('lenient', {})]);
+}, EDGE_BOOT_LIMIT_MS);
+afterAll(() => { stopEdges(); cp?.stop(true); });
 
 const toB64u = (u: Uint8Array) => {
   let s = ''; for (const b of u) s += String.fromCharCode(b);
@@ -208,9 +185,9 @@ test.skipIf(!GUEST_IP)('the edge is replaced: a program or a client whose stream
     return Object.assign(me, { port: l.port });
   };
   const long = program(), preview = program({ preview: true }), short = [program({ says: '' }), program({ preview: true, says: '' })] as const, open = program();
-  const direct = program(), player = side(), publicPort = await freePort();
+  const direct = program(), player = side(), publicPort = freePort();
   bindings = [{ sbx_id: `sbx_${SHORT.toUpperCase()}`, port: direct.port, public_port: publicPort, internal_ip: GUEST_IP, state: 'running', auto_resume: false, proxy_protocol: false }];
-  const edge = await spawnEdge({ PT_DIRECT_TCP: '1' });
+  const edge = await spawnEdge('direct ports', { PT_DIRECT_TCP: '1' });
   stops.push(() => edge.proc.kill(9));
   try {
     const dial = async (port: number, tcp: boolean) => {

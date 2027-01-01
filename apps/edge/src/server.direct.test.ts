@@ -19,9 +19,9 @@
 // it arrives from it, which the edge cannot tell from any outside peer. No
 // guest is dialled: the verdicts asserted are all the edge's own.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { join } from 'node:path';
 import { networkInterfaces } from 'node:os';
 import { startFakePostgres, TEXT, JSONB, BOOL } from './fakePostgres.fixture';
+import { EDGE_BOOT_LIMIT_MS, startEdge, stopEdges, type Edge } from './edgeProcess.fixture';
 
 const HOST_A = 'host_64C819JXWMPWYE3FKG4AESPMMQ';   // the edge under test
 const HOST_B = 'host_12592VNS37J85Q1PYZ4SWQCDK1';   // another host in the region
@@ -46,38 +46,13 @@ let cp: ReturnType<typeof Bun.serve>;
 const resumes: string[] = [];
 const sandboxQueries = () => pg.queries.filter((q) => /FROM sandboxes/.test(q.sql)).length;
 
-type Edge = { port: number; proc: ReturnType<typeof Bun.spawn>; logs: () => string };
-const edges: Edge[] = [];
-
-async function freePort(): Promise<number> {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const p = l.port; l.stop(true); return p;
-}
-
-async function spawnEdge(extra: Record<string, string>): Promise<Edge> {
-  const port = await freePort();
-  const proc = Bun.spawn([process.execPath, join(import.meta.dir, 'server.ts')], {
-    env: {
-      PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp',
-      EDGE_PORT: String(port),
-      DATABASE_URL: `postgres://edge:edge@127.0.0.1:${pg.port}/platinum`,
-      EDGE_HINT_SECRET: HINT_KEY, EDGE_HMAC_SECRET: HMAC_KEY,
-      CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'direct-test-admin',
-      PT_DIRECT_TCP: '0', AUTO_RESUME_MS: '1000',
-      ...extra,
-    },
-    stdout: 'pipe', stderr: 'pipe',
-  });
-  let out = '';
-  for (const stream of [proc.stdout, proc.stderr] as ReadableStream<Uint8Array>[]) {
-    void (async () => { const d = new TextDecoder(); for await (const c of stream) out += d.decode(c); })();
-  }
-  for (let i = 0; i < 800 && !out.includes('[edge-proxy] listening on'); i++) await Bun.sleep(25);
-  if (!out.includes('[edge-proxy] listening on')) throw new Error(`edge did not start:\n${out}`);
-  const e = { port, proc, logs: () => out };
-  edges.push(e);
-  return e;
-}
+const spawnEdge = (name: string, extra: Record<string, string>) => startEdge(name, {
+  DATABASE_URL: `postgres://edge:edge@127.0.0.1:${pg.port}/platinum`,
+  EDGE_HINT_SECRET: HINT_KEY, EDGE_HMAC_SECRET: HMAC_KEY,
+  CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'direct-test-admin',
+  AUTO_RESUME_MS: '1000',
+  ...extra,
+});
 
 let gated: Edge, lanTrusted: Edge, audit: Edge, legacy: Edge, hostLegacyId: Edge;
 
@@ -106,17 +81,17 @@ beforeAll(async () => {
   } });
   [gated, lanTrusted, audit, legacy, hostLegacyId] = await Promise.all([
     // The CP is somewhere else (TEST-NET-1); this machine's LAN address is "the internet".
-    spawnEdge({ EDGE_PEER_GATE: 'enforce', EDGE_TRUSTED_PEERS: '192.0.2.10', EDGE_HOST_ID: HOST_A }),
+    spawnEdge('gated', { EDGE_PEER_GATE: 'enforce', EDGE_TRUSTED_PEERS: '192.0.2.10', EDGE_HOST_ID: HOST_A }),
     // The LAN address IS the CP.
-    spawnEdge({ EDGE_PEER_GATE: 'enforce', EDGE_TRUSTED_PEERS: `192.0.2.10, ${LAN}`, EDGE_HOST_ID: HOST_A }),
-    spawnEdge({ EDGE_PEER_GATE: 'audit', EDGE_TRUSTED_PEERS: '192.0.2.10', EDGE_HOST_ID: HOST_A, EDGE_HOST_CHECK: 'audit' }),
+    spawnEdge('lanTrusted', { EDGE_PEER_GATE: 'enforce', EDGE_TRUSTED_PEERS: `192.0.2.10, ${LAN}`, EDGE_HOST_ID: HOST_A }),
+    spawnEdge('audit', { EDGE_PEER_GATE: 'audit', EDGE_TRUSTED_PEERS: '192.0.2.10', EDGE_HOST_ID: HOST_A, EDGE_HOST_CHECK: 'audit' }),
     // An edge env from before this change: no gate, no host id.
-    spawnEdge({}),
+    spawnEdge('legacy', {}),
     // A legacy host's env names it HOST_ID; enforce with nothing to trust runs as audit.
-    spawnEdge({ HOST_ID: HOST_A, EDGE_PEER_GATE: 'enforce' }),
+    spawnEdge('hostLegacyId', { HOST_ID: HOST_A, EDGE_PEER_GATE: 'enforce' }),
   ]);
-}, 30_000);  // five edges start here, and a busy machine needs more than the default 5 s
-afterAll(() => { for (const e of edges) e.proc.kill(); cp?.stop(true); pg?.stop(); });
+}, EDGE_BOOT_LIMIT_MS);
+afterAll(() => { stopEdges(); cp?.stop(true); pg?.stop(); });
 
 /** One raw request from `from` (an address of this machine); status and verdict. */
 function send(port: number, host: string, from: string = '127.0.0.1', extra: Record<string, string> = {}): Promise<{ status: number; verdict: string | null }> {
