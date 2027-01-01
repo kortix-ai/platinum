@@ -145,7 +145,7 @@ dbTest('an edit, a rollback, a restart and a start build an image again that doe
   await remove(app.id);
 });
 
-dbTest.each(['cmd', 'tag'])('with a release command, or an image\'s tag, it is refused instead, and nothing changes: %s', async (why) => {
+for (const why of ['cmd', 'tag']) dbTest(`with a release command, or from an image's tag, it is refused instead, and nothing changes: ${why}`, async () => {
   const app = why === 'cmd' ? await rig.createWithCmd('web:after-cmd', why, ['bin/migrate'], await onVolume()) : await rig.create('web:after-cmd', why, await onVolume());
   const one = await rig.ended(app.d);
   const two = await rig.ended(await rig.deploy(app.id, 'web:after-cmd2'));
