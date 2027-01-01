@@ -125,17 +125,10 @@ var evictableStopSnaps = func(olderThan time.Duration, limit int, steady bool) (
 }
 
 // stopSnapEvictable reports whether the id is safe to evict on THIS host right
-// now: nothing tracked as running, no live hypervisor on its socket, a memory
-// image actually present.
+// now: no VM of it here, a memory image actually present.
 func stopSnapEvictable(id string) (snapDir string, memBytes int64, ok bool) {
 	jail := filepath.Join(dataRoot, "vms", id)
-	vmsMu.Lock()
-	_, running := vms[id]
-	vmsMu.Unlock()
-	if running {
-		return "", 0, false
-	}
-	if findCHPidForSock(filepath.Join(jail, "api.sock")) > 0 {
+	if !vmGone(id) {
 		return "", 0, false
 	}
 	snapDir = filepath.Join(jail, "stop-snap")
