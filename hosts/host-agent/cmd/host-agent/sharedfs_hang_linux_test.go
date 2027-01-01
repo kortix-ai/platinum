@@ -141,6 +141,29 @@ func hangRig(t *testing.T) {
 	t.Cleanup(func() { dataRoot, sharedfsBin, sharedfsMetad = root, bin, metad })
 }
 
+// isReportedHung: the heartbeat says after a minute that vol does not answer, and
+// not before.
+func isReportedHung(t *testing.T, vol string) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	sharedfsMetad = l.Addr().String()
+	for want := range 2 {
+		if want > 0 {
+			sharedfsQuestionsMu.Lock()
+			sharedfsQuestions[sharedfsMountAt(sharedfsRoot(vol)).id].since = time.Now().Add(-sharedfsDownGrace)
+			sharedfsQuestionsMu.Unlock()
+		}
+		sharedfsMeasure(map[string]bool{vol: true})
+		if n := sharedfsHealthBeat()["hung"]; n != want {
+			t.Fatalf("hung = %v, want %d", n, want)
+		}
+	}
+}
+
 // A client that lives and does not answer: every look finds the one question
 // open and waits for that, so no look leaves another thread behind; after a
 // minute the heartbeat says so.
@@ -156,26 +179,10 @@ func TestSharedfsAsksASilentMountOnce(t *testing.T) {
 	if n := asked.Load(); n != 1 {
 		t.Fatalf("the mount was asked %d times, want 1", n)
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	hung := func(metad string) any {
-		sharedfsMetad = metad
-		sharedfsMeasure(map[string]bool{"vol_silent": true})
-		return sharedfsHealthBeat()["hung"]
-	}
-	if n := hung(l.Addr().String()); n != 0 {
-		t.Fatalf("hung = %v after some seconds, want 0", n)
-	}
-	sharedfsQuestionsMu.Lock()
-	sharedfsQuestions[sharedfsMountAt(root).id].since = time.Now().Add(-sharedfsDownGrace)
-	sharedfsQuestionsMu.Unlock()
-	if n := hung(l.Addr().String()); n != 1 {
-		t.Fatalf("hung = %v after a minute, want 1", n)
-	}
-	if n := hung("127.0.0.1:1"); n != 0 {
+	isReportedHung(t, "vol_silent")
+	sharedfsMetad = "127.0.0.1:1"
+	sharedfsMeasure(map[string]bool{"vol_silent": true})
+	if n := sharedfsHealthBeat()["hung"]; n != 0 {
 		t.Fatalf("hung = %v with no metad to reach, want 0: that has an alarm of its own", n)
 	}
 	if n := asked.Load(); n != 1 {
@@ -359,6 +366,9 @@ func TestSharedfsLeavesANewerMountAlone(t *testing.T) {
 			}
 			if sharedfsMountAt(root).id == "" || !waits(root) {
 				t.Error("ended a mount that the dead client did not serve")
+			}
+			if !c.gone { // and it stays so: somebody has to look
+				isReportedHung(t, vol)
 			}
 		})
 	}

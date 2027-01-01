@@ -228,7 +228,10 @@ func (h *sharedfsHeld) detach() error {
 // number. The kernel gives neither twice, so what is written there proves later,
 // when the client is dead and another may have mounted at the same path, that a
 // mount is the dead one's. Without that proof its connection is not aborted,
-// and it is only detached if it says itself that nobody serves it.
+// and it is only detached if it says itself that nobody serves it. So a client
+// that was dying already when the first agent to write it down came stays as it
+// is, and the alarm for a mount that does not answer (sharedfs_health.go) has a
+// person look.
 
 func sharedfsServedFile(volumeID, slot string) string {
 	return filepath.Join(sharedfsSlotDir(volumeID, slot), "client.mount")
@@ -370,7 +373,7 @@ func sharedfsAbort(volumeID, slot string, pid int) error {
 	}
 	defer m.close()
 	if !m.servedBy(volumeID, slot, pid) {
-		return fmt.Errorf("nothing shows that it served mount %s, which is there now", m.id)
+		return fmt.Errorf("nothing shows that it served mount %s, connection %s, which is there now", m.id, m.conn)
 	}
 	if sharedfsDying(volumeID, slot) != pid {
 		return fmt.Errorf("it is gone, or another client has the slot")

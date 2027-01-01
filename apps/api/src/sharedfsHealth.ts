@@ -122,7 +122,8 @@ export function sharedfsHostAlerts(rows: SharedfsHostRow[], nowS: number): Share
     if ((h.hung ?? 0) > 0) {
       out.push({ key: `sharedfs_mount_hung:${r.id}`, severity: 'critical', count: h.hung!,
         message: `host ${r.id}: the client of ${h.hung} shared volume(s) is mounted and has not answered for over a minute, though metad can be reached; `
-          + 'every program that touches such a volume there waits. Read <dataRoot>/sharedfs/<volume>/client.log; the host agent starts a client again once its process is killed.' });
+          + 'every program that touches such a volume there waits. Read <dataRoot>/sharedfs/<volume>/client.log; the host agent starts a client again once its process is killed. '
+          + 'If its log says that nothing shows whose mount it is, it does not end that one: look who serves it, then write 1 to /sys/fs/fuse/connections/<connection>/abort.' });
     }
   }
   const down = fresh.filter((r) => !r.health!.metadUp);
