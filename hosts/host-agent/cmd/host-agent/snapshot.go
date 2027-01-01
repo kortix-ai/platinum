@@ -262,7 +262,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			return "", err
 		}
 	}
-	stopVM(sandboxID) // safe even if not running
+	if err := endVMForRestart(sandboxID, false, "restore"); err != nil { // safe even if not running
+		return "", fmt.Errorf("restore: %w", err)
+	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {

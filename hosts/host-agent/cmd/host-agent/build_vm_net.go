@@ -67,18 +67,6 @@ func refuseBuildVMAddress(sandboxID, snapshotID string) error {
 	return nil
 }
 
-// giveBackHeldIP frees the address of a build VM that outlived its teardown, which holds
-// it (holdGuestIPForSurvivingCH) and does not come back to it. One that the teardown did
-// free may be another's by now.
-func giveBackHeldIP(idx int) {
-	ipMu.Lock()
-	defer ipMu.Unlock()
-	if _, held := liveHeldIP[idx]; held {
-		delete(liveHeldIP, idx)
-		delete(usedIPs, idx)
-	}
-}
-
 func buildVMEgress() *egresspolicy.Wire {
 	return &egresspolicy.Wire{V: 2, Deny: []string{
 		"10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",

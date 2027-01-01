@@ -67,7 +67,7 @@ var guestChoresVMAt = func(sandboxID string, epoch uint64) bool {
 func deferGuestChores(sandboxID string, epoch uint64, delay time.Duration, run func()) {
 	p := &pendingGuestChores{since: time.Now()}
 	// Torn down (or replaced) during the clock sync that runs before this:
-	// nothing to defer, and teardownVM's drop has already run.
+	// nothing to defer, and endVM's drop has already run.
 	if !guestChoresVMAt(sandboxID, epoch) {
 		log.Printf("[perf] %s guest-chores dropped after=0ms (vm gone)", sandboxID)
 		return
@@ -99,7 +99,7 @@ func deferGuestChores(sandboxID string, epoch uint64, delay time.Duration, run f
 }
 
 // dropGuestChores forgets the sandbox's deferred chores that have not started:
-// the VM is going away (teardownVM).
+// the VM is going away (endVM).
 func dropGuestChores(sandboxID string) {
 	guestChoresMu.Lock()
 	p := guestChoresPending[sandboxID]

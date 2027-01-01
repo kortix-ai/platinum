@@ -81,11 +81,11 @@ func contextOf(files map[string]string) []byte {
 }
 
 // noDiskHolds has every build VM's disks searched for the secrets when the VM is dead.
-func noDiskHolds(t *testing.T, secrets ...string) func(id string, p buildVMProc) bool {
+func noDiskHolds(t *testing.T, secrets ...string) func(id string) bool {
 	kill := buildVMOps.kill
 	t.Cleanup(func() { buildVMOps.kill = kill })
-	buildVMOps.kill = func(id string, p buildVMProc) bool {
-		gone := kill(id, p)
+	buildVMOps.kill = func(id string) bool {
+		gone := kill(id)
 		disks, _ := filepath.Glob(filepath.Join(dataRoot, "vms", id, "*.*"))
 		for _, secret := range secrets {
 			if out, _ := exec.Command("grep", append([]string{"-lF", "--", secret}, disks...)...).Output(); len(disks) < 3 || len(out) > 0 {
@@ -101,8 +101,8 @@ func TestBuildVME2EBuild(t *testing.T) {
 	build, said := buildVMBuilds(t)
 	secret := fmt.Sprintf("s3cret-%08d", os.Getpid()) // not in this binary, which is on the tools disk
 	kill := noDiskHolds(t, secret)
-	buildVMOps.kill = func(id string, p buildVMProc) bool {
-		gone := kill(id, p)
+	buildVMOps.kill = func(id string) bool {
+		gone := kill(id)
 		if out, _ := exec.Command("grep", "-lF", "--", fmt.Sprint("length ", len(secret)), filepath.Join(dataRoot, "vms", id, "rootfs.ext4")).Output(); len(out) == 0 {
 			t.Error("the check above finds nothing, whatever is there")
 		}

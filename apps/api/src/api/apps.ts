@@ -21,9 +21,9 @@ import { createHmac, timingSafeEqual } from 'crypto';
 import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections, isSite } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
-import { appAuthority, appScheme, appsDomain } from '../appDomain';
+import { appUrl } from '../appDomain';
 import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sameSource, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
-import { keepLogin } from '../apps/imageLogin';
+import { LoginRefused, keepLogin, loginFields, removeLogin, sealLogin } from '../apps/imageLogin';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
@@ -52,13 +52,13 @@ import { answersRefusal, appTemplates, fillIn, templateView } from '../apps/temp
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
-import { spendRefusal } from '../apps/spend';
+import { forget } from '../apps/autoscale';
+import { moreVmsRefusal, spendRefusal } from '../apps/spend';
 import { WatchPathsZ, skips } from '../apps/watchPaths';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
-import { olderRuns, vmsOf } from '../apps/vms';
-import { orgPoolViolation, poolExceededBody } from '../orgPool';
+import { vmsOf } from '../apps/vms';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
@@ -96,7 +96,8 @@ import { appTelemetry } from './observe/usage';
 /** Days a deleted app's slug stays with the org that deleted it (see the create route). */
 export const SLUG_HOLD_DAYS = 30;
 const SourceZ = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: imageRefZ }),
+  // username and token: the login of its registry, when it asks for one (apps/imageLogin.ts). The token is write-only.
+  z.object({ kind: z.literal('image'), image: imageRefZ, ...loginFields }),
   // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
@@ -121,17 +122,24 @@ const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('static'), bundle_s3_key: uploadKeyField(), spa: z.boolean().optional() }),
 ]);
 
-type SourceIn = z.infer<typeof SourceZ>;
+const [ImageZ, ...OtherSourceZ] = SourceZ.options;
+/** An edit can also leave the image out, with `token: null`: the login goes, and the app keeps the image it has by then. */
+const SourceEditZ = z.discriminatedUnion('kind', [
+  ImageZ.partial({ image: true }).refine((s) => s.image !== undefined || s.token === null, { path: ['image'], message: 'Required' }),
+  ...OtherSourceZ,
+]);
+
+type SourceIn = z.infer<typeof SourceEditZ>;
 
 /**
  * A source as it is stored: its inline token encrypted, never in plaintext. The
  * token is write-only, so a client editing the branch cannot send it back; for
  * the same repository the stored one is kept (`token: null` removes it). For
  * another repository it is dropped: it was given for that one. An image's login is kept the
- * same way.
+ * same way, and one that cannot be used is refused.
  */
 export function sealSource(input: SourceIn, stored?: AppSource): AppSource {
-  if (input.kind === 'image') return keepLogin(input, stored);
+  if (input.kind === 'image') return input.image === undefined ? removeLogin(stored) : sealLogin({ ...input, image: input.image }, stored);
   if (input.kind !== 'git') return input;
   const { token, ...rest } = input;
   if (token) return { ...rest, token_enc: encrypt(token) };
@@ -246,9 +254,6 @@ export async function handleGithubCallback(c: any): Promise<Response> {
 const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
   source?.kind === 'image' && source.image !== undefined ? floatingImageRefusal(source.image) : null;
 
-const appUrl = (slug: string): string =>
-  appsDomain() ? `${appScheme()}://${appAuthority(slug)}/` : '';
-
 /** For an answer that ended these deploys: the release command of one had been sent, so what it changes may have changed. */
 const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { release_cmd_may_have_run: true } : {});
 
@@ -256,7 +261,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, watchPaths, skippedPush: _skipped, deployHook,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, autoscale: _autoscale, healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -278,6 +283,8 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     volumes: a.volumes ?? {},
     release_cmd: releaseCmd ?? null,
     start_cmd: startCmd ?? null,
+    // Asks whether the app is well, in place of its health path. With neither: well while its program runs.
+    health_cmd: healthCmd ?? null,
     ports: a.ports ?? {},
     // Where it answers on each of them; nowhere without an address.
     port_urls: a.accessMode === 'none' ? {} : portUrls(a),
@@ -688,27 +695,28 @@ const LONG_CMD = `at most ${CMD_MAX_BYTES} bytes in all; put a longer one in a s
 const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
   .refine(fitsCmd, LONG_CMD);
 /**
- * What starts the app in place of the image's own command, as an argv: in the image's folder, as its user. The image's
- * /bin/sh starts it and interprets nothing in it (apps/startCmd.ts); to have it read by a shell, name one. An argument
+ * What starts the app in place of the image's own command, or asks it whether it is well, as an argv: in the image's
+ * folder, as its user. The image's /bin/sh starts it and interprets nothing in it (apps/startCmd.ts, releaseCmd.ts); to have it read by a shell, name one. An argument
  * may be empty; the program may not, and one that starts with "-" would be an option to that shell.
  */
 const StartCmdZ = z.array(execWord(4096)).min(1).max(64)
   .refine((cmd) => !/^(-|$)/.test(cmd[0] ?? ''), 'the first word is the program to run; it must not be empty or start with "-"')
   .refine(fitsCmd, LONG_CMD);
-/** A deploy runs the commands the app has. One given here was ignored, and the old one ran. */
+/** What a deploy takes from the app as it is. Given here it was ignored, and the caller was not told. */
 const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; change that with PATCH /v1/apps/:id` }).optional();
 
 /** A control plane from before projects would take one and forget it. */
 const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
 
-/**
- * A release can be asked by a command whether it is well, but not every control plane does that yet, and one that does
- * not would ask over HTTP, and restart an app that is well. Null asks for none, so it is taken.
- */
-const NoHealthCmdYetZ = z.null({ message: 'not available yet; the app is asked for its health path' }).optional();
+/** How long a release may take, which a control plane from before does not know: it would keep to the usual time. */
+const NoLimitYetZ = z.null({ message: 'not available yet; an app has 3 minutes to start, and a release command 5' }).optional();
+/** Refused until every control plane keeps to it (apps/autoscale.ts): one from before this would drop it without a word. */
+const NoAutoscaleYetZ = z.null({ message: 'not available yet; set `replicas`' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
+/** What an app with neither an address nor a port is told as its PORT: one that any user may listen on. Nobody asks it. */
+const NO_PORT = 8080;
 /** Where an app from a repository answers when its owner gives no port and its Dockerfile exposes none (apps/expose.ts). */
 const GIT_PORT = 3000;
 /** Upload URLs for static sites, per org: well above any deploy pipeline. */
@@ -719,6 +727,14 @@ export const UPLOAD_GONE = { error: 'this upload has expired; upload the folder 
 
 /** How many VMs the app runs on, each of its whole size. No part of a release: a change of it deploys nothing. */
 const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
+const AUTOSCALE_ON = { error: 'the platform sets the number of VMs of this app; change the range in `autoscale`, or send `autoscale: null` with `replicas` to set it yourself', code: 'autoscale_on' } as const;
+type Several = Pick<AppRow, 'replicas' | 'autoscale'>;
+/** What an edit makes of the number of VMs and its range, or null: the number was sent, and the range decides. The same number again is no edit. */
+function severalEdit(had: Several, edit: Partial<Several>): Several | null {
+  const range = edit.autoscale === undefined ? had.autoscale : edit.autoscale, n = edit.replicas ?? had.replicas;
+  if (!range) return { replicas: n, autoscale: null };
+  return n === had.replicas ? { replicas: Math.min(range.max, Math.max(range.min, n)), autoscale: range } : null;
+}
 
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
@@ -728,15 +744,20 @@ const CreateBody = z.object({
     .refine((slug) => !slug.includes('--'), 'no two hyphens in a row: "--" is kept for the other ports of an app'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
-  // Required unless the source is static, or a repository: its Dockerfile can say it (apps/expose.ts).
+  // Required unless the source is static, or a repository: its Dockerfile can say it (apps/expose.ts). Nor does an app
+  // need one that has no address and is not asked over HTTP.
   port: z.number().int().min(1).max(65535).optional(),
-  health_path: z.string().min(1).max(512).default('/'),
+  // Null and no health_cmd: well while its program runs (apps/health.ts). Left out: '/', or null with neither an address nor a port.
+  health_path: z.string().min(1).max(512).nullable().optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
   project_id: NoProjectYetZ,
-  health_cmd: NoHealthCmdYetZ,
+  health_cmd: StartCmdZ.nullable().optional(),
+  start_timeout_minutes: NoLimitYetZ,
+  release_timeout_minutes: NoLimitYetZ,
+  autoscale: NoAutoscaleYetZ,
   auto_deploy: z.boolean().optional(),
   watch_paths: WatchPathsZ,
   build_env: EnvInZ.optional(),
@@ -753,7 +774,10 @@ const CreateBody = z.object({
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
   volumes: z.unknown().optional(),
 }).superRefine((b, ctx) => {
-  if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+  if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') {
+    if (b.access_mode !== 'none') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+    else if (typeof b.health_path === 'string') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required: health_path is asked on it' });
+  }
   if (b.watch_paths?.length && b.source?.kind !== 'git') ctx.addIssue({ code: 'custom', path: ['watch_paths'], message: 'only an app from a git repository is deployed by a push' });
 });
 
@@ -769,20 +793,23 @@ const TemplateDeployBody = z.strictObject({
 
 const PatchBody = z.object({
   name: z.string().max(128).nullable().optional(),
-  source: SourceZ.optional(),
+  source: SourceEditZ.optional(),
   port: z.number().int().min(1).max(65535).optional(),
   runtime_env: EnvEditZ.optional(),
   build_env: EnvEditZ.optional(),
   // replace (the default): a plain variable the edit does not name is removed.
   // merge: only the variables it names change (apps/env.ts patchEnv).
   env_mode: z.enum(['replace', 'merge']).optional(),
-  health_path: z.string().min(1).max(512).optional(),
+  health_path: z.string().min(1).max(512).nullable().optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
   project_id: NoProjectYetZ,
-  health_cmd: NoHealthCmdYetZ,
+  health_cmd: StartCmdZ.nullable().optional(),
+  start_timeout_minutes: NoLimitYetZ,
+  release_timeout_minutes: NoLimitYetZ,
+  autoscale: NoAutoscaleYetZ,
   auto_deploy: z.boolean().optional(),
   watch_paths: WatchPathsZ,
   cpu: z.number().int().max(16).nullable().optional(),
@@ -822,18 +849,7 @@ async function portNameTaken(slug: string, ports: Record<string, number> | null 
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
-
-/** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
-async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
-  if (more <= 0) return null;
-  const older = await olderRuns();
-  if (older) return { status: 409, body: { error: 'the platform is being updated, and part of it cannot run an app on several VMs yet; try again in a few minutes', code: 'update_in_progress' } };
-  if (older === null) return { status: 409, body: { error: 'this installation cannot run an app on several VMs: its control plane needs a direct connection to its database, not one through a pooler', code: 'several_vms_unsupported' } };
-  const size = vmSize({ cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb });
-  const full = await orgPoolViolation(db, a.orgId, more * size.cpu, more * size.ram_mb, more * size.disk_gb);
-  return full && { status: 429, body: poolExceededBody(full) };
-}
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews']);
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
@@ -895,7 +911,7 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
   try { return await work(); }
   catch (e) {
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
-    if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
+    if (e instanceof Refused || e instanceof LoginRefused) return c.json({ error: e.message, code: e instanceof LoginRefused ? e.code : 'bad_source', hint: e.hint }, 400);
     if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
@@ -961,7 +977,8 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
     return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
   }
   // The port it gets where none is said; from a repository its Dockerfile may name another one yet.
-  const git = body.source?.kind === 'git', port = body.port ?? (git ? GIT_PORT : STATIC_PORT);
+  const git = body.source?.kind === 'git', portless = body.port === undefined && body.access_mode === 'none' && body.source?.kind !== 'static';
+  const port = body.port ?? (git ? GIT_PORT : portless ? NO_PORT : STATIC_PORT);
   const noPort = portsRefusal({ slug: body.slug, source: body.source ?? { kind: 'image' }, port, ports: portsIn(body.ports) });
   if (noPort) return c.json(noPort, 400);
   const held = await portNameTaken(body.slug, body.ports, auth.orgId);
@@ -980,7 +997,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
       source: source ?? { kind: 'image', image: '' },
       buildEnv: sealEnv(body.build_env),
       runtimeEnv: sealEnv(body.runtime_env),
-      port, portTaken: body.port === undefined && git ? GIT_PORT : null, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+      port, portTaken: body.port === undefined && git ? GIT_PORT : null, healthPath: body.health_path !== undefined ? body.health_path : portless ? null : '/', healthCmd: body.health_cmd ?? null, healthAllowAuth: body.health_allow_auth ?? false,
       releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null, ports: portsIn(body.ports),
       autoDeploy: body.auto_deploy ?? true, watchPaths: body.watch_paths?.length ? body.watch_paths : null,
       cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
@@ -1217,6 +1234,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (bad) return c.json(bad, 400);
       if (body.watch_paths?.length && (source ?? app.source).kind !== 'git') return c.json({ error: 'watch_paths: only an app from a git repository is deployed by a push', code: 'bad_request' }, 400);
       const moved = !!source && !sameSource(source, app.source);
+      // At most another login for the image it has: no release has that, so it ships nothing, nor what else waits to be.
+      const onlyLogin = source?.kind === 'image' && !moved;
       if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const noPort = body.ports === undefined && body.port === undefined && !source ? null
         : portsRefusal({ slug: app.slug, source: source ?? app.source, port: body.port ?? app.port, ports: body.ports !== undefined ? portsIn(body.ports) : app.ports });
@@ -1224,7 +1243,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
       if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
-      const no = await moreVmsRefusal((body.replicas ?? app.replicas) - app.replicas, { ...app, ...size });
+      const several = severalEdit(app, body);
+      if (!several) return c.json(AUTOSCALE_ON, 409);
+      const no = await moreVmsRefusal(several.replicas - app.replicas, { ...app, ...size });
       if (no) return c.json(no.body, no.status);
       // A new source is checked before it is saved, as on create.
       if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
@@ -1236,6 +1257,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // What was left out was by the paths it had: the next push is looked at anew.
         ...(body.watch_paths && !sameAs(body.watch_paths, app.watchPaths ?? []) ? { watchPaths: body.watch_paths.length ? body.watch_paths : null, skippedPush: null } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
+        ...(body.health_cmd !== undefined ? { healthCmd: body.health_cmd } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),
         ...(body.start_cmd !== undefined ? { startCmd: body.start_cmd } : {}),
@@ -1244,7 +1266,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(volumes !== undefined ? { volumes } : {}),
         ...(previews !== undefined ? { previews } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
-        ...(body.replicas !== undefined ? { replicas: body.replicas } : {}),
+        ...several,
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
@@ -1258,6 +1280,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw new AccessRefused('previews_need_address', 'a preview is there to be looked at, so an app with previews needs an address: turn its previews off, or give it another access_mode');
       }
       if (x.app.replicas !== app.replicas && !x.app.stoppedAt && x.app.currentSandboxId) resized = x.app.currentDeploymentId;
+      if (app.autoscale && !x.app.autoscale) await forget(x.tx, app.id);
       const since = x.app.previews?.on_since ?? null;
       if (since !== (app.previews?.on_since ?? null)) turned = since ? 'on' : 'off';
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
@@ -1265,7 +1288,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
       // Who decides about its VMs is made sure of first: that is where it is written.
       if (slept && sleepMinutesOf(x.app) === 0) { await vmsOf(x.tx, x.app); await markRestarting(x.app.id, x.tx); }
-      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k))) return { d: null, access };
+      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k) && !(k === 'source' && onlyLogin))) return { d: null, access };
       const d = await shipEdit(x, auth, moved);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
       if (!d) await admitAppVolumes(app.orgId, auth, mountsOf(x.app.source, x.app), x.tx);
@@ -1303,7 +1326,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({
-      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: NoHealthCmdYetZ,
+      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'),
+      volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: notOnDeploy('asks the app as it is set to'),
+      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ,
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
@@ -1401,7 +1426,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const cfg = releaseConfig(target, app);
       await x.save({
         source: keepLogin(target.source, app.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
-        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, healthCmd: cfg.health_cmd ?? null, ports: cfg.ports ?? null,
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, healthCmd: cfg.health_cmd ?? null, ports: cfg.ports ?? null, startTimeoutMinutes: cfg.start_timeout_minutes ?? null, releaseTimeoutMinutes: cfg.release_timeout_minutes ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
       return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };

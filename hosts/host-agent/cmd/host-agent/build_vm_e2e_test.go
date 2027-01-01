@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -45,7 +46,8 @@ func buildVMHost(t *testing.T) {
 		<-buildVMPlaces
 		left, _ := filepath.Glob(filepath.Join(dataRoot, "vms", buildVMPrefix+"*"))
 		taps, _ := exec.Command("sh", "-c", "ip -o link | grep -o 'pt-tap-5[0-9]*'").Output()
-		vmms := liveCHPidsForJail(filepath.Join(dataRoot, "vms", buildVMPrefix))
+		vmms, _ := scanVMs()
+		maps.DeleteFunc(vmms, func(id string, _ []int) bool { return !isBuildVM(id) })
 		rules, _ := exec.Command("sh", "-c", "nft list ruleset 2>/dev/null | grep pt-tap-5").Output()
 		if len(left) > 0 || len(taps) > 0 || len(vmms) > 0 || len(rules) > 0 || usedIPCount() > 0 {
 			t.Errorf("left behind: jails %v, taps %q, processes %v, rules %q, %d addresses", left, taps, vmms, rules, usedIPCount())
@@ -211,7 +213,7 @@ func TestBuildVME2ELeftByAnEarlierAgent(t *testing.T) {
 	_ = earlier.Process.Kill()
 	_ = earlier.Wait()
 	jails, _ := filepath.Glob(filepath.Join(dataRoot, "vms", buildVMPrefix+"*"))
-	if len(jails) != 1 || len(liveCHPidsForJail(jails[0])) != 1 {
+	if len(jails) != 1 || vmPid(filepath.Base(jails[0])) == 0 {
 		t.Fatalf("the kill took the VM too, nothing to test: %v", jails)
 	}
 	sandbox := filepath.Join(dataRoot, "vms", "sbx_not_a_build")

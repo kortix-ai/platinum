@@ -243,7 +243,7 @@ func TestAHostSaysWhatItsLastCheckFound(t *testing.T) {
 				*a.Running = true
 				return a, err
 			}
-			_ = buildVMOps.kill("itself", buildVMProc{})
+			_ = buildVMOps.kill("itself")
 			return buildVMResp{}, errors.New("gone")
 		},
 	} {

@@ -34,15 +34,16 @@ never builds another way.
 ## Move a region
 
 A region is switched by its **first** such host: from then on all its builds wait for one, and none goes to
-another host. Have two before you start, so that one can be away.
+another host. Switch every host of the region in one go and do not stop at a few: each build pulls its base images
+anew, and a registry counts anonymous pulls by address.
 
 1. Roll the hosts, so that each has an agent that can do it, after the control plane of the same release: an
    older one does not read `vmBuildV` from a heartbeat. Nothing changes yet.
-2. On two hosts at least: put `PT_BUILD_VM=1` in `host.env`, then
+2. On every host of the region that takes builds: put `PT_BUILD_VM=1` in `host.env`, then
    `sudo bash /opt/platinum/infra/build-vm/build-image.sh`. The image is there before the agent asks for it.
 3. Restart the first agent, and wait until `metadata.vmBuildV` of its host is `1`. Until then a
    new build of the region is refused with `503` and `Retry-After`.
-4. Restart the second, and wait for its `1` too. Later restarts go one host at a time in the same way.
+4. Restart the others one at a time, each after the `1` of the one before. Later restarts go the same way.
 5. Run the live check: `giga.py run --target <target> --check template.build_in_vm`.
 
 ## A host that is away
@@ -56,5 +57,5 @@ another host. Have two before you start, so that one can be away.
 ## Not there yet
 
 - No layer is kept between builds. Each runs every step and pulls its base image from its registry, whose pull limit
-  then counts every build. Build VMs do not use the host's Docker mirror yet. Move no region before one of the two is there.
+  then counts every build. Move no region before layers are kept.
 - A static site's folder is not taken out of an image that was built in a VM.

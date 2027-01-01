@@ -1,0 +1,217 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-small-fixes",
+  "pr": 5610,
+  "commit": "ca128d6af989e227c6bc8f5da83db1a506e7a14d",
+  "claim": "A deploy says which port the app listens on when that is the wrong one, and nine smaller gaps in Apps are closed: in the API, the dashboard, the command line and the TypeScript SDK.",
+  "metrics": [
+    {
+      "name": "failed deploys of an app set to a wrong port whose message names the port it listens on",
+      "unit": "deploys",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5257 on the head it had then: the live check apps.wrong_port_named on a running control plane with a stand-in for the VM host. Before: the same check with a control plane of main 9b7b341c0"
+    },
+    {
+      "name": "live releases with a closed second port whose log says so",
+      "unit": "releases",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5453 on the head it had then: apps_closed_port_noted of apps.closed_port_noted on a whole installation in a virtual machine with nested KVM, the app in a VM of its own: one app with nginx on 80 alone and the port 9000; the next release, whose port is open, says nothing. Before: the same with #5433 and #5257 merged and without this change"
+    },
+    {
+      "name": "deploys of a folder whose platinum.toml has a second port after which the app answered on it",
+      "unit": "deploys",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5450 on the head it had then: apps_cli_config_port_deploys of apps.cli_config_port on a whole installation in a virtual machine with nested KVM, the app in a VM of its own: the first deploy and the same file again, which changes nothing. Before: the same check with the packages/cli of #5436, which refuses the file: unknown key"
+    },
+    {
+      "name": "ways the CLI has to say how many VMs run an app",
+      "unit": "ways",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "Measured in #5269 on the head it had then: packages/cli/test: --replicas on set, on create and on a folder's deploy, and replicas in platinum.toml. Before: main 9b7b341c0, where the flag and the key are unknown"
+    },
+    {
+      "name": "steps with a .env file on an app: a good file is set, a file with a broken line is refused and changes nothing",
+      "unit": "steps",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Measured in #5465 on the head it had then: apps.cli_env_file on a control plane of main 011ec326ce on a build machine, with Postgres and no VM host; before: the same check with main's packages/cli, which failed at the first step"
+    },
+    {
+      "name": "reasons of its unhealthy VMs that the Overview of an app shows",
+      "unit": "reasons",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Measured in #5329 on the head it had then: the new test in apps/web/test/apps-pages.test.tsx: two VMs with a reason each. Before: the pages of main 699567c22"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_listening.py::apps.wrong_port_named",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.wrong_port_named",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: failed with health_failed and the hint 'Nothing answered on port 3000.'"
+    },
+    {
+      "id": "apps/api/src/apps/listening.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/listening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the worker.ts of main f42f07d867: 1 pass, 3 fail; the failed deploy names no port, and the log has no note"
+    },
+    {
+      "id": "verify/giga/checks_apps_listening.py::apps.closed_port_noted",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.closed_port_noted",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with #5433 and #5257 and without this change: the log of the live release says nothing about port 9000 within 60 s"
+    },
+    {
+      "id": "verify/giga/checks_apps_ports_cli.py::apps.cli_config_port",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_config_port",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the packages/cli of #5436: the first deploy is refused, platinum.toml line 3: unknown key extra_port"
+    },
+    {
+      "id": "packages/cli/test/app-config.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-config.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the CLI of #5436 refuses the key as unknown, so the tests that deploy with it fail"
+    },
+    {
+      "id": "verify/giga/checks_apps_replicas_cli.py::apps.cli_set_replicas",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_replicas",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI: 'pt app set --replicas 1 exited 1', unknown flag --replicas"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts test/app-config.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 75 pass, 5 fail. The flag and the key are unknown"
+    },
+    {
+      "id": "verify/giga/checks_apps_env_file_cli.py::apps.cli_env_file",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_env_file",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI: pt app env --env-file good.env exited 1, want 0, and the app has only the variable it had"
+    },
+    {
+      "id": "packages/cli/test/app-env-file.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-env-file.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main has no appEnvFile.ts: the file does not load, and pt says that --env-file is an unknown flag"
+    },
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of main 699567c22: the dashboard lacks 'ap-why'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of main 699567c22: 45 pass, 1 fail"
+    },
+    {
+      "id": "apps/api/src/apps/volumes.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/volumes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/apps.ts of main f42f07d867: 38 pass, 1 fail; a deploy that names another volume is a 202"
+    },
+    {
+      "id": "apps/api/src/api/hosts.storable-text.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/api/hosts.storable-text.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/hosts.ts of main f42f07d867: 1 pass, 4 fail; the report that ends the build is answered with a 500"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-observe.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-observe.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with src/apps.ts of main f42f07d867: 5 pass, 1 fail; an empty vm is sent as none"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ca128d6af989e227c6bc8f5da83db1a506e7a14d",
+      "result": "pass",
+      "detail": "7 of 7 checks passed: on a control plane of this commit with a stand-in for the VM host, apps.wrong_port_named (231.9 s, mostly the health check waiting), apps.cli_set_replicas, apps.cli_env_file, apps.cli_set_port, apps.vm_health_detail and apps.all_deployments; and web.apps_pages on a production build of this commit's dashboard.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.wrong_port_named,apps.cli_set_replicas,apps.cli_env_file,apps.cli_set_port,apps.vm_health_detail,apps.all_deployments,web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "apps.closed_port_noted and apps.cli_config_port on this head",
+      "why": "both need an app on a real VM. They passed on a real VM on the heads of #5453 and #5450"
+    },
+    {
+      "what": "apps.wrong_port_named on a real VM",
+      "why": "a stand-in answered for the VM host. The same table of open ports was read on a real VM by apps.closed_port_noted on the head of #5453"
+    },
+    {
+      "what": "an app that runs on the VMs asked for with --replicas",
+      "why": "the build machine has no VM host. The request is the API's own, whose live check apps.several_vms runs such an app"
+    },
+    {
+      "what": "an app started on a VM with the variables of --env-file",
+      "why": "the request is the one that --secret and --set send, which apps.cli drives on real VMs"
+    },
+    {
+      "what": "the dashboard against a real API",
+      "why": "the browser had sample data; the unit tests cover what is shown for each answer"
+    },
+    {
+      "what": "a NUL byte from a real build on a real host",
+      "why": "the reports were sent to the real routes with a real Postgres, as a host sends them"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert the commit that is wrong; each is one of the old pull requests. #5459 goes before #5453, and that before #5257. No migration."
+}

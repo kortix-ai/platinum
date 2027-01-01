@@ -21,11 +21,13 @@ import { inGlobalHalf } from '../db/global';
 import { appDeployments, appVms, gitConnections, isSite } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
-import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
+import { agentInfo, isUnknownOpError, pingInvm, procList, procLogs, procStart } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
 import { LAST_START_KEY } from '../startRestore';
 import { ASK, programEnded } from './askToEnd';
+import { readListening } from './listening';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
+import type { KeepApart } from '../scheduler';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
 import { chargedTo } from './charges';
@@ -34,9 +36,11 @@ import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
 import { LOGIN_HINT, loginGone, loginOf } from './imageLogin';
 import { askInside, type Health, type Inside } from './health';
+import { releaseCmdMs } from './limits';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
+import { procEnd } from './procEnd';
 import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
@@ -92,10 +96,10 @@ const vmKey = (d: Pick<DeploymentRow, 'id'>, v: Pick<VmRow, 'id'>) => (v.id === 
 const releaseVmKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-cmd-${d.id}`;
 /**
  * The release VM's hard lifetime: past a boot (TUNING.bootMaxMs, 10 minutes)
- * and the command (TUNING.releaseCmdMaxMs, 5), so it never cuts either short.
+ * and the command, with some to spare, so it never cuts either short.
  * The worker deletes the VM itself; this only bounds one a bug left behind.
  */
-export const RELEASE_VM_TTL_S = 20 * 60;
+export const releaseVmTtlS = (cfg: ReleaseConfig): number => 15 * 60 + releaseCmdMs(cfg) / 1000;
 
 /**
  * What a volume is refused with while it is not free yet, each only when it says when to ask again (retry_after):
@@ -179,7 +183,7 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
   const own = vmCreateBody(app, d, cfg);
   return {
     ...own,
-    ttl_seconds: RELEASE_VM_TTL_S,
+    ttl_seconds: releaseVmTtlS(cfg),
     metadata: { app_id: app.id, app_release_cmd: true },
     // PT_APP_CMD is what /sbin/pt-app starts in place of the image's own command: the app
     // must not run beside its migration. Last, so the app's environment cannot set it.
@@ -216,7 +220,7 @@ export async function appOfVm(s: { id: string; orgId: string; templateId: string
  * that has ended or been given back, or where `record` says the VM is not wanted.
  */
 async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
-  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner;
+  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner;
 }): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
   const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
@@ -230,6 +234,7 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
       appMarks: chargedTo(app),
       // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
       noRoomAuditId: `aud_${vm.key}`,
+      keepApart: vm.keepApart,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);
@@ -252,6 +257,21 @@ const nowMs = sql<string>`floor(extract(epoch FROM clock_timestamp()) * 1000)::b
 
 /** An app's VM falls asleep after `minutes` idle (0 = never). Who wakes it is the app's to say, never auto_resume (apps/sleep.ts). */
 export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: false });
+
+/** The one run of a release command: since when, and its name in the VM once it has one, which `started` is told of. */
+export type ReleaseRun = {
+  /** What it is started under, so that it can be found in its VM by who has no `process`. */
+  name: string;
+  sentAt: Date;
+  /** Its name in the VM, once that is written down. */
+  process: string | null;
+  /** Sent before, by a process that is gone: it is never sent again, only looked for. */
+  before: boolean;
+  started(process: string): Promise<void>;
+};
+export type ReleaseCmdEnd = { exitCode: number | null; stdout: string; stderr: string; error: string | null };
+/** How often a command is asked for once it has run for some seconds, and how long after its time a VM may take to say that it stopped it. */
+export const CMD = { everyMs: 1_000, graceMs: 60_000, /** A command that was sent can still be on its way to its VM for this long (invmAgent.ts PROC_RPC_TIMEOUT_MS, and a little more). */ arrivesMs: 20_000 };
 
 export const platform = {
   /** Start this release's build, or find the one already started. Returns its template. */
@@ -400,8 +420,8 @@ export const platform = {
    * Boot the VM of row `v` for its release, or find the one already booted.
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
-  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow, keepApart?: KeepApart): Promise<string> {
+    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart, record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
@@ -425,23 +445,71 @@ export const platform = {
   },
 
   /**
-   * Run the release command as the app would be run; what it printed and how it
-   * ended. exitCode null: nobody can say, for the reason in `error`, and it may
-   * have run. With both, it could not be started.
+   * Start a command as the app would be run, and do not wait for it: the VM goes on with it whatever becomes of this
+   * process, and stops it after `timeoutMs`. Returns its name there. What it prints and its errors are one stream, in
+   * order. It is given nothing to read: one that asks a question fails, as it always did, and does not wait for an answer.
    */
-  async runReleaseCmd(sandboxId: string, cmd: string[], timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string; error: string | null; hint?: string }> {
-    let r: Awaited<ReturnType<typeof execInvm>>;
-    try { r = await execInvm(sandboxId, releaseArgv(cmd), timeoutMs); }
-    catch (e) {
-      if (!(e instanceof RpcReplyTooLarge)) throw e;
-      // It ended, but its exit status came with the output, and all of that was refused.
-      return { exitCode: null, stdout: '', stderr: '', error: `it printed more than ${Math.floor(e.maxBytes / 1024 ** 2)} MiB, and how it ended was lost with that`, hint: 'Have it print less, or write to a file.' };
+  async startCmd(sandboxId: string, cmd: string[], timeoutMs: number, name = 'pt-cmd'): Promise<string> {
+    const r = await procStart(sandboxId, { cmd: ['/bin/sh', '-c', 'exec "$@" 2>&1 < /dev/null', name, ...releaseArgv(cmd)], timeoutMs });
+    if (r.ok && r.handle) return r.handle;
+    if (isUnknownOpError(r)) throw new Refused('boot_failed', "the app's image is from before it could run a command in the background: deploy the app again");
+    throw new Refused('boot_failed', r.error ?? 'the VM did not say why');
+  },
+  /** The command that was started under `name`, by whoever sent it: running, or over for less than ten minutes. Null: none has come by `until`. */
+  async findCmd(sandboxId: string, name: string, until: number): Promise<string | null> {
+    for (;;) {
+      const all = await procList(sandboxId).catch(() => null);
+      const found = all?.procs?.find((p) => p.cmd?.[3] === name);
+      if (found || Date.now() >= until) return found?.handle ?? null;
+      await Bun.sleep(CMD.everyMs);
     }
-    const out = { stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
-    if (r.ok && typeof r.exit_code === 'number') return { ...out, exitCode: r.exit_code, error: null };
-    // The guest agent's answer for a program it could not start (invm-agent runExec).
-    if (r.exit_code === 127 && r.error) return { ...out, exitCode: 127, error: r.error };
-    return { ...out, exitCode: null, error: r.error === 'timeout' ? `it was still running after ${Math.round(timeoutMs / 1000)} s` : r.error || 'it reported no exit code' };
+  },
+  /** How a command started so is doing: null while it runs. `lost`: the VM knows nothing of it. */
+  async cmdEnd(sandboxId: string, process: string): Promise<null | { lost: string } | { exitCode: number; timedOut: boolean; output: string }> {
+    return procEnd((limit) => procLogs(sandboxId, process, { limit }));
+  },
+
+  /**
+   * Run the release command as the app would be run, or go on waiting for one
+   * that was `started` before; what it printed and how it ended. exitCode null:
+   * nobody can say, for the reason in `error`, and it may have run. With both,
+   * it could not be started.
+   *
+   * It is asked for again and again rather than waited for in one call: the host
+   * ends a call after five minutes (vsockrpc.go execVsockDeadline), and with it
+   * the only word of how the command went.
+   */
+  async runReleaseCmd(sandboxId: string, cmd: string[], timeoutMs: number, run: ReleaseRun): Promise<ReleaseCmdEnd> {
+    const unknown = (error: string, stdout = ''): ReleaseCmdEnd => ({ exitCode: null, stdout, stderr: '', error });
+    let process = run.process;
+    if (!process) {
+      // Whether it came, when nobody said so, only its VM can tell: under its name it is there, or it is not known.
+      let why = 'the deploy stopped as it was sent, and its VM does not say that it has it';
+      if (!run.before) {
+        try { process = await this.startCmd(sandboxId, cmd, timeoutMs, run.name); }
+        catch (e: any) { if (e instanceof Refused) return { exitCode: 127, stdout: '', stderr: '', error: e.message }; why = e?.message ?? String(e); }
+      }
+      process ??= await this.findCmd(sandboxId, run.name, run.sentAt.getTime() + CMD.arrivesMs);
+      if (!process) return unknown(why);
+      await run.started(process);
+    }
+    for (let waitMs = 100; ; waitMs = Math.min(waitMs * 1.5, CMD.everyMs)) {
+      const late = Date.now() > run.sentAt.getTime() + timeoutMs + CMD.graceMs;
+      let end: Awaited<ReturnType<typeof procEnd>> = null;
+      try { end = await this.cmdEnd(sandboxId, process); }
+      catch (e: any) {
+        // Its host's agent can be away for a moment: the command goes on meanwhile.
+        const vm = await this.vmState(sandboxId).catch(() => null);
+        if (vm && (vm.state !== 'running' || vm.hostLost)) return unknown('its VM was lost while it ran');
+        if (late) return unknown(`its VM stopped answering: ${e?.message ?? e}`);
+      }
+      const tooLong = `it was still running after ${Math.round(timeoutMs / 1000)} s`;
+      if (end && 'lost' in end) return unknown(`its VM started again while it ran: ${end.lost}`);
+      if (end?.timedOut) return unknown(tooLong, end.output);
+      if (end) return { exitCode: end.exitCode, stdout: end.output, stderr: '', error: null };
+      if (late) return unknown(tooLong);
+      await Bun.sleep(waitMs);
+    }
   },
 
   async vmState(sandboxId: string): Promise<VmState> {
@@ -499,6 +567,15 @@ export const platform = {
   async vmEnded(sandboxId: string): Promise<boolean> {
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     return !s || s.state === 'deleted';
+  },
+
+  /** Whether a deleted VM's host said that it deleted it, or it is on none. A delete that failed is no word of its host. */
+  async hostEndedVm(sandboxId: string): Promise<boolean> {
+    const [s] = await db.select({
+      host: sandboxes.hostId,
+      last: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !s?.host || s.last === 'done';
   },
 
   /** The VM a release made, when its id was never written down. */
@@ -594,5 +671,8 @@ export const platform = {
       return (await readAppLog(sandboxId, lines, 8000))?.text ?? '';
     } catch (e) { return e instanceof AppLogUnreadable ? `${e.message}\n` : ''; }
   },
+
+  /** The ports the programs in this VM listen on; null when it does not say. */
+  listening: readListening,
 };
 export type Platform = typeof platform;
