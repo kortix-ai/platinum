@@ -104,8 +104,8 @@ export const seesValues = ({ scopes }: Caller, id: string): boolean => {
  * that are refused, each with its reason. `volumes` only as they are already (apps/volumes.ts keepsVolumes).
  */
 export const EDITS: ReadonlySet<string> = new Set([
-  'name', 'source', 'port', 'runtime_env', 'build_env', 'env_mode', 'health_path', 'health_allow_auth', 'release_cmd', 'start_cmd', 'ports',
-  'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'replicas', 'volumes',
+  'name', 'source', 'port', 'runtime_env', 'build_env', 'env_mode', 'health_path', 'health_cmd', 'health_allow_auth', 'release_cmd', 'start_cmd', 'ports',
+  'auto_deploy', 'watch_paths', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'replicas', 'volumes',
 ]);
 /** Why such a key may not make this edit, or null. */
 export function editRefusal({ scopes }: Caller, edit: object) {

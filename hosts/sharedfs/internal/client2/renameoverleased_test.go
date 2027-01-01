@@ -27,12 +27,12 @@ func TestRenameOverDirEmptiedUnderLeaseWaitsForItsBatch(t *testing.T) {
 		if errno := a.flushFor(d); errno != 0 {
 			t.Fatal(errno)
 		}
+		sharedMkdir(t, a, 1, "S")
+		entered, release := holdBatches(t, d) // before the unlink: its batch leaves by itself soon
 		handled, errno := a.leasedUnlink(d, "x")
 		if !handled || errno != 0 {
 			t.Fatalf("leased unlink: handled=%v errno=%v", handled, errno)
 		}
-		sharedMkdir(t, a, 1, "S")
-		entered, release := holdBatches(t, d)
 		go a.flushFor(d)
 		waitClosed(t, entered, "batch parked")
 		go func() { time.Sleep(500 * time.Millisecond); release() }()

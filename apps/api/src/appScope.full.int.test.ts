@@ -157,6 +157,46 @@ dbTest('it sees its app and no other, and changes it only when it may', async ()
   }
 }, 60_000);
 
+/** The hosted tools, as a client that signs in with this key calls them. */
+const mcp = async (token: string, method: string, params: object = {}) => {
+  const r = await call(token, 'POST', '/mcp?toolsets=all&permissions=read,exec,write,manage', { jsonrpc: '2.0', id: 1, method, params }, { accept: 'application/json, text/event-stream' });
+  const text = await r.text(), line = text.split('\n').find((l) => l.startsWith('data:'));
+  return (JSON.parse(line ? line.slice(5) : text) as any).result;
+};
+/** An argument of every one that a tool must have, of the kind and the values that it takes. */
+const filledIn = (schema: any): any => {
+  if (schema.enum) return schema.enum[0];
+  if (schema.const !== undefined) return schema.const;
+  const one = schema.anyOf ?? schema.oneOf;
+  if (one) return filledIn(one[0]);
+  if (schema.type === 'object') return Object.fromEntries((schema.required ?? []).map((k: string) => [k, filledIn(schema.properties[k])]));
+  if (schema.type === 'array') return [filledIn(schema.items ?? { type: 'string' })];
+  return schema.type === 'number' || schema.type === 'integer' ? Math.max(1, schema.minimum ?? 1) : schema.type === 'boolean' ? true : 'x1';
+};
+
+dbTest('every tool of the MCP server is asked: none gives such a key more than its app', async () => {
+  const was = (await pg`SELECT id, name, cpu, deleted_at, stopped_at FROM apps WHERE id = ANY(${[A, B]}) ORDER BY id`).map((a) => ({ ...a }));
+  const { tools } = await mcp(write, 'tools/list'), got: Record<string, string> = {};
+  expect(tools.length).toBeGreaterThan(50);
+  // Each with what it must have, and with another app of the organization where it takes an app. The one tool that is answered lists its own app.
+  const todo = [...tools];
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    for (let t = todo.shift(); t; t = todo.shift()) {
+      const args = filledIn({ type: 'object', ...t.inputSchema });
+      if (t.name.startsWith('app_') && t.inputSchema.properties?.app_id) args.app_id = B;
+      const r = await mcp(write, 'tools/call', { name: t.name, arguments: args });
+      if (!r?.isError) got[t.name] = JSON.stringify(r);
+    }
+  }));
+  expect(Object.keys(got)).toEqual(['app_list']);
+  expect([got.app_list!.includes(A), got.app_list!.includes(B)]).toEqual([true, false]);
+  // Who may do everything is answered by more of them: it is the key that they fail for.
+  expect((await mcp(full, 'tools/call', { name: 'sandbox_list', arguments: {} })).isError).not.toBe(true);
+  const own = await mcp(read, 'tools/call', { name: 'app_get', arguments: { ...filledIn({ type: 'object', ...tools.find((t: any) => t.name === 'app_get').inputSchema }), app_id: A } });
+  expect([own.isError ?? false, JSON.stringify(own).includes(A)]).toEqual([false, true]);
+  expect((await pg`SELECT id, name, cpu, deleted_at, stopped_at FROM apps WHERE id = ANY(${[A, B]}) ORDER BY id`).map((a) => ({ ...a }))).toEqual(was);
+}, 180_000);
+
 const made = async (token: string, scopes: string[]) => {
   const r = await call(token, 'POST', '/v1/auth/api-keys', { name: 'ci', scopes });
   return { status: r.status, ...((await r.json()) as { id: string; token: string; scopes?: string[]; code?: string; error?: string }) };
@@ -288,9 +328,9 @@ dbTest('what it may change of its app, and what not', async () => {
   await pg`UPDATE apps SET source = ${pg.json({ kind: 'image', image: 'web:1' })} WHERE id = ${id}`;
   await refused('POST', '/rollback', { to_release: 1 });
 
-  const r = await call(token, 'PATCH', `/v1/apps/${id}`, { runtime_env: { MINE: { value: 'x' } }, env_mode: 'merge', cpu: 2, health_path: '/up' });
+  const r = await call(token, 'PATCH', `/v1/apps/${id}`, { runtime_env: { MINE: { value: 'x' } }, env_mode: 'merge', cpu: 2, health_path: '/up', watch_paths: ['web/**'] });
   expect(r.status).toBe(200);
-  expect(await row()).toMatchObject({ cpu: 2, health_path: '/up', runtime_env: { ...was.runtime_env, MINE: { value: 'x' } } });
+  expect(await row()).toMatchObject({ cpu: 2, health_path: '/up', watch_paths: ['web/**'], runtime_env: { ...was.runtime_env, MINE: { value: 'x' } } });
 }, 60_000);
 
 /** The fields of an edit that such a key is refused, and why. */
@@ -298,8 +338,7 @@ const NOT_ITS_EDITS: Record<string, string> = {
   access_mode: 'who may open the app is for a person', access_secret: 'the same',
   previews: 'they are apps of their own',
   project_id: 'a project is the organization\'s',
-  watch_paths: 'not decided: what a push deploys',
-  autoscale: 'not decided: the API takes none yet', health_cmd: 'the same', start_timeout_minutes: 'the same', release_timeout_minutes: 'the same',
+  autoscale: 'not decided: the API takes none yet', start_timeout_minutes: 'the same', release_timeout_minutes: 'the same',
 };
 test('every field of an edit is open to such a key or refused, on purpose', async () => {
   const { PatchBody } = await import('./api/apps'), fields = Object.keys(PatchBody.shape);

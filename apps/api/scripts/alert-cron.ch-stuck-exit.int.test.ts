@@ -64,12 +64,15 @@ describe('ch_stuck_exit on Postgres', () => {
       { sandboxId: 'sbx_nosince', pid: 4, wchan: 'submit_bio_wait', threadsInD: 1 },
       { sandboxId: 'sbx_badsince', pid: 7, since: 'not-a-timestamp', wchan: 'submit_bio_wait', threadsInD: 1 },
       { sandboxId: 'sbx_impossible', pid: 8, since: '2026-99-99T99:99:99Z', wchan: 'submit_bio_wait', threadsInD: 1 },
+      { sandboxId: 'sbx_badleap', pid: 9, since: '2025-02-29T00:00:00Z' },
+      { sandboxId: 'sbx_badmonthday', pid: 10, since: '2024-04-31T00:00:00Z' },
+      { sandboxId: 'sbx_future', pid: 11, since: new Date(now + 3600_000).toISOString() },
     ] });
     // A host that stopped heartbeating is host_silent's, and a gone host is not a live stuck exit.
     await host({ heartbeatMin: 10, stuck: [{ sandboxId: 'sbx_stale', pid: 5, since: new Date(now - 3600_000).toISOString() }] });
     await host({ state: 'gone', stuck: [{ sandboxId: 'sbx_gone', pid: 6, since: new Date(now - 3600_000).toISOString() }] });
     const after = await counts();
-    expect(after.all - before.all).toBe(5);
+    expect(after.all - before.all).toBe(8);
     expect(after.long - before.long).toBe(1);
     const a = evaluate(after.metrics, cfg).find((x) => x.key === 'ch_stuck_exit');
     expect(a?.severity).toBe('critical');
