@@ -90,7 +90,7 @@ func TestExplainBuildMemory(t *testing.T) {
 		// whatever the log says, and no page.
 		const want = "the build needed more memory than the 32 GiB a build may use"
 		logs := "error: something else\nKilled\n"
-		for _, got := range []error{podmanBuildError(err, logs), railpackBuildError(err, logs), railpackPlanError(err, "/none")} {
+		for _, got := range []error{podmanBuildError(err, logs), railpackBuildError(err, logs, ""), railpackPlanError(err, "/none")} {
 			if got.Error() != want {
 				t.Errorf("told %q", got)
 			}

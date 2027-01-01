@@ -29,7 +29,7 @@ import { authCacheKey, evict } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { clientIp, isInternalIp, isLoopbackIp } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
-import { cacheNodeDepoolDecision, regionalCacheConfigForHost } from '../cacheTopology';
+import { cacheNodeDepoolDecision, cacheNodeMetadataMerge, regionalCacheConfigForHost } from '../cacheTopology';
 import { livesetKey, storedLivesetHeader } from '../cacheLiveset';
 import { makeClient, s3Cfg } from '../s3';
 import { CACHE_NODE_STALE_AFTER_MS } from '../cacheNodeStaleWatch';
@@ -1998,7 +1998,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       usedBytes: body.used_bytes,
       lastHeartbeat: new Date(),
       ...(body.agent_version ? { agentVersion: body.agent_version } : {}),
-      metadata: sql`${cacheNodes.metadata} || ${JSON.stringify(metadata)}::jsonb`,
+      metadata: cacheNodeMetadataMerge(metadata),
       updatedAt: new Date(),
     }).where(eq(cacheNodes.id, id)).returning();
     if (!row) return c.json({ error: 'cache node is not registered' }, 404);

@@ -91,3 +91,12 @@ dbTest('one that is set while the app builds is the next release\'s, and an edit
   const mine = await rig.ended(set);
   expect(await ports(b.id, mine)).toEqual([5000, 5000, 5000]);
 });
+
+dbTest('a port it has beside the main one is not taken for the main one', async () => {
+  rig.builds.set(REPO, { log: step('8080', '9000') });
+  const a = await create({ ports: { admin: 9000 } }), d = await rig.ended(a.deployment.id);
+  const app = await rig.app(a.id);
+  const again = await rig.call('PATCH', `/${a.id}`, { source: { kind: 'git', repo: REPO, branch: 'next' } });
+  expect({ status: d.status, port: app.port, ports: app.ports, told: await ports(a.id, d), edit: [again.status, again.body.error ?? null] })
+    .toEqual({ status: 'live', port: 8080, ports: { admin: 9000 }, told: [8080, 8080, 8080], edit: [200, null] });
+});

@@ -216,6 +216,7 @@ func TestGPUReleaseResetsBeforeReuse(t *testing.T) {
 	// A launch that names the device but has not opened it yet counts as well.
 	g.must(os.MkdirAll(g.root+"/proc/77", 0o755))
 	g.must(os.WriteFile(g.root+"/proc/77/cmdline", []byte("setpriv\x00--api-socket\x00/d/vms/sbx_a/api.sock\x00--device\x00path="+gpuPath(gpuA)+"\x00"), 0o644))
+	time.Sleep(50 * time.Millisecond) // a look at /proc that began before it is over
 	g.hold("1", false)
 	time.Sleep(50 * time.Millisecond)
 	if g.wasReset(gpuA) {

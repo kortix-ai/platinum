@@ -445,13 +445,7 @@ func TestSwapFilesWithNoWatchLeft(t *testing.T) {
 					g.put(path, "guest")
 					close(wrote)
 				}()
-				d, err := beneathDir(g.dir, path, false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer d.close()
-				st, _ := d.lstat(path)
-				for end := time.Now().Add(10 * time.Second); !d.openForWriting(path, st); time.Sleep(time.Millisecond) {
+				for end := time.Now().Add(10 * time.Second); !leaseWaitedFor(t, path); time.Sleep(time.Millisecond) {
 					if time.Now().After(end) {
 						t.Fatal("the program does not wait")
 					}
@@ -859,6 +853,27 @@ func (g *gapGuest) put(p, s string) {
 }
 
 func (g *gapGuest) write(s string) { g.put(g.f, s) }
+
+// leaseWaitedFor: a program waits for a lease on the file at path to end. That
+// a lease is refused does not say so: a child that another test starts holds
+// what this process has open for writing until it runs its program.
+func leaseWaitedFor(t *testing.T, path string) bool {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	locks, err := os.ReadFile("/proc/locks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(locks), "\n") {
+		if strings.Contains(l, " BREAKING ") && strings.Contains(l, fmt.Sprintf(":%d ", st.Ino)) {
+			return true
+		}
+	}
+	return false
+}
 
 // writeNonblock is a program that would fail rather than wait for a lease.
 func (g *gapGuest) writeNonblock() {

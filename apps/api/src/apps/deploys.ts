@@ -16,7 +16,7 @@ import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
-import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms, isSite } from './schema';
+import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
@@ -81,15 +81,18 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
   ...(a.startCmd?.length ? { start_cmd: a.startCmd } : {}),
   ...(a.healthCmd?.length ? { health_cmd: a.healthCmd } : {}),
   ...(a.ports && Object.keys(a.ports).length ? { ports: a.ports } : {}),
+  ...(a.startTimeoutMinutes ? { start_timeout_minutes: a.startTimeoutMinutes } : {}),
+  ...(a.releaseTimeoutMinutes ? { release_timeout_minutes: a.releaseTimeoutMinutes } : {}),
 });
 
 /**
  * A release's shape without its sleep policy: what a VM must be rebuilt or
  * booted again for. The policy is set on the live VM in place (apps/monitor.ts),
- * and where its traces go and what its address was are no edit of its owner's.
+ * where its traces go and what its address was are no edit of its owner's, and how long a start may take changes
+ * nothing that runs: the next release has it.
  */
-const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url'> => {
-  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, ...shape } = c;
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url' | 'start_timeout_minutes' | 'release_timeout_minutes'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, start_timeout_minutes: _start, release_timeout_minutes: _release, ...shape } = c;
   return shape;
 };
 
@@ -194,6 +197,8 @@ export type Acting = {
   unmake(): Promise<void>;
   /** Take the app's custom domains from it, and return them: they are written where its row is. */
   dropDomains(): Promise<string[]>;
+  /** Take away the places where the logs of this app alone are sent. Those of all apps of its organization stay. */
+  dropLogTargets(): Promise<void>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;
   /**
@@ -247,6 +252,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
             },
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
             dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
+            dropLogTargets: async () => { await g.delete(appLogTargets).where(eq(appLogTargets.appId, appId)); },
             commitOf: async (source) => {
               if (source.kind !== 'git') return null;
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
@@ -407,7 +413,7 @@ async function supersedeQueued(tx: Tx, appId: string): Promise<void> {
   const waiting = await tx.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), eq(appDeployments.status, 'queued')));
   // run_at stays due: the worker gives back whatever the row holds.
   for (const d of waiting) {
-    await tx.update(appDeployments).set({ status: 'superseded', ...finish(d, 'skipped'), runAt: sql`now()` })
+    await tx.update(appDeployments).set({ status: 'superseded', ...finish(d, 'skipped'), errorMessage: null, runAt: sql`now()` })
       .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'queued')));
   }
 }

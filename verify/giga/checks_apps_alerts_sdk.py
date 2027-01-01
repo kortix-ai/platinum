@@ -2,6 +2,7 @@
 import json
 
 from checks_apps import _name, _named, _sdk, apps_on
+from checks_apps_alerts import alert_kinds
 from checks_cli_volume_labels import _cli
 from core import Fail, check
 
@@ -25,14 +26,14 @@ await pt.apps.delete(a.id);
 
 @check("apps.sdk_ts_alerts", "lifecycle", kind="correctness", cost="light", serial=True)
 def sdk_ts_alerts(ctx):
-    """This revision's TypeScript SDK lists an app's alerts, changes one a field at a time, turns it off and puts it back to
-    its default, and is told about a field or an alert that is not there."""
-    slug = _name(ctx)
+    """This revision's TypeScript SDK lists an app's alerts, one of each kind the API names, changes one a field at a time,
+    turns it off and puts it back to its default, and is told about a field or an alert that is not there."""
+    slug, kinds = _name(ctx), alert_kinds()
     with _cli() as cli, apps_on(ctx) as apps:
         code, saw, err = _sdk(cli, ctx, SDK_ALERTS, slug)
         _named(apps, slug)  # still there only if the flow stopped half way
     ctx.metric("apps_sdk_ts_alerts_steps", len(saw))
-    if code or saw != {"list": {"kinds": ["app_down", "cpu", "deploy_failed", "disk"], "changed": 0},
+    if code or saw != {"list": {"kinds": kinds, "changed": 0},
                        "set": {"on": True, "threshold": 80, "for_minutes": 5, "is_default": False},
                        "off": {"on": False, "threshold": 80, "for_minutes": 5, "is_default": False},
                        "reset": {"as_before": True}, "no such field": {"status": 400}, "no such alert": {"status": 404}}:

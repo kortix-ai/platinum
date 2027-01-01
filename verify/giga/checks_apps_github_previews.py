@@ -112,16 +112,16 @@ def tells(step, words):
     seen['told'][step] = [len(said or []), bool(said) and words in said[0]]
 seen['listed'] = {}
 def lists(step, preview=None):
-    # What the app has of pull requests: each with its newest commit, whether this is its preview, and the commit that was deployed there last. Without a preview, whether it is held.
+    # What the app has of pull requests: each with its newest commit, whether this is its preview, the commit that was deployed there last, and whether the address of its second port is given. Without a preview, whether it is held.
     code, its = call('GET', '/v1/apps/%s/previews' % app)
     seen['listed'][step] = code
     if code != 200: return
-    seen['listed'][step] = [[p['number'], p['sha'][0]] + ([p['preview']['id'] == preview, p['preview']['deployment']['commit']['sha'][0]] if p['preview'] else [p['held']]) for p in its['pull_requests']]
+    seen['listed'][step] = [[p['number'], p['sha'][0]] + ([p['preview']['id'] == preview, p['preview']['deployment']['commit']['sha'][0], p['preview'].get('port_urls') == {'admin': p['preview']['url'].replace(p['preview']['slug'], p['preview']['slug'] + '--admin')}] if p['preview'] else [p['held']]) for p in its['pull_requests']]
     seen['said'] = [its[k] for k in ('enabled', 'runtime_env', 'missing', 'estimate')]
 try:
     seen['app'] = call('GET', '/v1/apps/connections')[1]['github_app']['slug'] == token
     if seen['app']:
-        code, made = call('POST', '/v1/apps', {'slug': slug, 'port': 80, 'runtime_env': {'OWN': {'value': 'production'}}})
+        code, made = call('POST', '/v1/apps', {'slug': slug, 'port': 80, 'ports': {'admin': 9000}, 'runtime_env': {'OWN': {'value': 'production'}}})
         if code not in (200, 201, 202): end('create answered %s %s' % (code, word(made)))
         app = made['id']
         says(a, can=False)
@@ -188,7 +188,7 @@ finally:
 
 @check("apps.github_previews", "lifecycle", kind="correctness", cost="light", serial=True)
 def github_previews(ctx):
-    """The owner of an app turns its previews on through the API, which says no while nobody can. From then on a pull request that is opened gets an app of its own, which says what it is a preview of, with the variables chosen for previews and none of the app's own; its next commit takes the place of the first there; and once it is closed the app is gone. One that a person deletes comes back when somebody has the pull request deployed by hand. Turned off, there is none left, and the variables are kept. One comment on it says which commit is there, from first to last, and the app lists it with that commit, with what its previews are given, lack and cost. While GitHub answers nothing, the preview is opened by whoever may open the app it is of, and goes with that one."""
+    """The owner of an app turns its previews on through the API, which says no while nobody can. From then on a pull request that is opened gets an app of its own, which says what it is a preview of, with the variables chosen for previews and none of the app's own; its next commit takes the place of the first there; and once it is closed the app is gone. One that a person deletes comes back when somebody has the pull request deployed by hand. Turned off, there is none left, and the variables are kept. One comment on it says which commit is there, from first to last, and the app lists it with that commit and the address of its second port, with what its previews are given, lack and cost. While GitHub answers nothing, the preview is opened by whoever may open the app it is of, and goes with that one."""
     refuse_production(ctx)
     with apps_on(ctx):
         org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
@@ -221,10 +221,10 @@ def github_previews(ctx):
     ctx.metrics["comments"] = max(n for n, _ in seen["told"].values())
     if any(t != [1, True] for t in seen["told"].values()):
         raise Fail(f"at each step, how many comments there are on the pull request, and whether the first says what is so: {seen['told']}")
-    listed = {"opened": [[7, "a", True, "a"]], "pushed": [[7, "b", True, "b"]], "closed": [], "reopened": [[7, "b", True, "b"]], "deleted": [[7, "b", True]], "by hand": [[7, "b", True, "b"]]}
+    listed = {"opened": [[7, "a", True, "a", True]], "pushed": [[7, "b", True, "b", True]], "closed": [], "reopened": [[7, "b", True, "b", True]], "deleted": [[7, "b", True]], "by hand": [[7, "b", True, "b", True]]}
     ctx.metrics["steps_listed"] = sum(seen["listed"].get(step) == its for step, its in listed.items())
     if seen["listed"] != listed:
-        raise Fail(f"at each step, the pull requests that the app lists, each with its newest commit, whether its preview is the one there is, and the commit deployed there last: {seen['listed']}")
+        raise Fail(f"at each step, the pull requests that the app lists, each with its newest commit, whether its preview is the one there is, the commit deployed there last, and whether the address of the preview's second port is given: {seen['listed']}")
     enabled, given, missing, cost = seen["said"]
     if [enabled, given, missing] != [True, {"STAGE": {"secret": False, "value": "preview"}, "KEY": {"secret": True}}, {"runtime_env": ["OWN"], "build_env": []}]:
         raise Fail(f"of its previews the app says whether they are on, what they are given and what they lack: {[enabled, given, missing]}")

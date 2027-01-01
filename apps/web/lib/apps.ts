@@ -18,6 +18,7 @@ export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
+export type SkippedPush = { sha: string; message?: string | null; author?: string | null; files: number; at: string };
 export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null;
   /** The port the app listens on in place of its own, when that failed the health check. */
   listens_on?: number };
@@ -36,13 +37,21 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
   port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  /** How many VMs it is to run on, each of that size. */
+  replicas?: number;
   /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
   size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
+  /** The folders and files a push has to touch to be deployed; none: every push is. An older API leaves it out. */
+  watch_paths?: string[];
+  /** The last push since the newest release that touched none of them. */
+  skipped_push?: SkippedPush | null;
   /** via_github_app: the GitHub App is set up to send the pushes; whether they arrive is not known. An older API leaves it out. */
   git_webhook?: { path: string; secret: string | null; via_github_app?: boolean } | null;
+  /** Whether it has a secret address that deploys it; the address is only in the answer to making it. An API without them leaves it out. */
+  deploy_hook?: { created_at: string } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
   volumes?: Record<string, AppVolumeMount> | null;
@@ -52,8 +61,10 @@ export type App = {
   release_cmd?: string[] | null;
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
-  /** The VMs that serve it now. An older API leaves it out. */
-  vms?: Array<{ id: string; state: string }>;
+  /** Its ports beside `port`, by name, at most one, and the address of each. An API that cannot set one leaves them out. */
+  ports?: Record<string, number>; port_urls?: Record<string, string>;
+  /** The VMs that serve it now. `detail`: why one is unhealthy, which can be what the app printed. An older API leaves either out. */
+  vms?: Array<{ id: string; state: string; health?: string; detail?: string | null }>;
   /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
   github_access?: { pull_requests: 'yes' | 'no' | 'unknown'; approve_url: string | null };
   /** The app and the pull request that it is a preview of; absent when it is none. It follows both, and takes no change by itself. */
@@ -143,9 +154,20 @@ export function withAnswer(app: App | undefined, answer: any): App | undefined {
   return { ...app, ...now };
 }
 
+/** On how many VMs an app runs, for one that is to run on several, and how many of them are well when not all are. While
+ *  nothing is known of any, as when it is asleep, the number alone. */
+export function vmsText(a: Pick<App, 'replicas' | 'vms'>): string | null {
+  const n = a.replicas ?? 1, vms = a.vms ?? [], well = vms.filter((v) => v.state === 'running' && v.health === 'healthy').length;
+  return n < 2 ? null : well < n && vms.some((v) => v.health === 'healthy' || v.health === 'unhealthy') ? `${well} of ${n} healthy` : String(n);
+}
+
+/** Its VM is on its way up, and has not been asked for its health yet: just started, woken, or replaced. */
+export const isStarting = (a: Pick<App, 'state' | 'health'>) => a.state === 'degraded' && a.health === 'unknown';
+
 /** An app's one state word. Unhealthy wins over running: the API may report either first. */
 export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
   if (isAsleep(a)) return { label: 'Sleeping', tone: 'neutral' };
+  if (isStarting(a)) return { label: 'Starting', tone: 'info' };
   if (a.state === 'degraded' || (a.state === 'running' && a.health === 'unhealthy')) return { label: 'Unhealthy', tone: 'warn' };
   const known: Record<string, { label: string; tone: Tone }> = {
     running: { label: 'Running', tone: 'ok' }, deploying: { label: 'Deploying', tone: 'info' },
@@ -190,7 +212,7 @@ export function canCancel(d: Deployment): boolean {
 }
 
 export const TRIGGER_LABEL: Record<string, string> = {
-  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback',
+  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback', hook: 'Deploy hook',
 };
 
 /* ── steps ────────────────────────────────────────────────────────────────── */
@@ -354,6 +376,28 @@ export function hostnameProblem(v: string): string | null {
   const ours = OURS.find((d) => atOrUnder(h, d));
   return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
 }
+/* ── an app's extra port ───────────────────────────────────────────────────── */
+
+/** A port beside the main one, as it is typed. Both blank: none. */
+export type PortForm = { name: string; port: string };
+export const portForm = (ports?: Record<string, number>): PortForm => { const [name, port] = Object.entries(ports ?? {})[0] ?? ['', '']; return { name, port: String(port) }; };
+export const portsValue = (f: PortForm): Record<string, number> | null => (f.name ? { [f.name]: Number(f.port) } : null);
+/** Where the app answers on a port of this name: the API puts the name behind the app's own. */
+export const portUrl = (a: Pick<App, 'url'>, name: string): string => (a.url && name ? a.url.replace('.', `--${name}.`) : '');
+/** Where the app answers beside its own address, by the name of the port. A static site has one address, whatever port it kept. */
+export const extraUrls = (a: Pick<App, 'url' | 'source' | 'port_urls'>): Array<[name: string, url: string]> => (a.url && a.source?.kind !== 'static' ? Object.entries(a.port_urls ?? {}) : []);
+/** Why its name cannot be one, by the API's rules (apps/api/src/apps/ports.ts). */
+export function portNameProblem(name: string, slug: string): string | null {
+  if (name && !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) return 'Use lowercase letters, digits and single hyphens.';
+  const most = 63 - slug.length - 2;
+  return name.length > most ? (most > 0 ? `Use at most ${most} characters.` : 'This app’s name leaves no room for one.') : null;
+}
+export function extraPortProblem(f: PortForm, main: string, slug: string): string | null {
+  if (!f.name && !f.port) return null;
+  if (!f.name) return 'Name the extra port. The name is part of its address.';
+  return portNameProblem(f.name, slug) ?? (!(+f.port >= 1 && +f.port <= 65535) ? 'Enter the extra port, from 1 to 65535.' : +f.port === +main ? `${main} is the main port already.` : null);
+}
+
 /* ── an app's commands ─────────────────────────────────────────────────────── */
 
 const PLAIN_WORD = /^[\w@%+=:,./-]+$/;
@@ -444,6 +488,8 @@ export function commitUrl(s: AppSource | null | undefined, sha?: string | null):
   if (s?.kind !== 'git' || !sha || !/^https?:\/\/(www\.)?github\.com\//i.test(s.repo)) return null;
   return `https://github.com/${repoName(s.repo)}/commit/${encodeURIComponent(sha)}`;
 }
+/** Paths as they are typed, one on a line. */
+export const pathLines = (v: string): string[] => v.split('\n').map((l) => l.trim()).filter(Boolean);
 export const shortSha = (sha?: string | null) => (sha || '').slice(0, 7);
 
 /** What a release is, in one line: its commit message, else the image it runs, else the repo. */
@@ -558,6 +604,9 @@ export function logLines(text: string): string[] {
   if (lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
+/** Why an app is unhealthy, as lines: what each of its VMs that is says, and the same only once. */
+export const whyUnhealthy = (a: Pick<App, 'vms'>): string[] =>
+  [...new Set((a.vms ?? []).flatMap((v) => (v.health === 'unhealthy' && v.detail ? [v.detail] : [])))].flatMap(logLines).filter((l) => l.trim());
 export type LineTone = 'error' | 'warn' | 'step' | undefined;
 export function lineTone(line: string): LineTone {
   if (line.startsWith('[release] ')) return /^\[release\] (\$ |exited 0$)/.test(line) ? 'step' : 'error';
@@ -678,10 +727,12 @@ export function alertLasted(from: string, to: string): string {
 }
 
 /** An API failure in words: the field problems when there are any, else its message. */
+/** The app's name is another app's. Not so when it is the address of an extra port: that has a "--", and the API says it in its own words. */
+export const nameTaken = (e: any): boolean => e?.body?.code === 'slug_taken' && !String(e.body.error).includes('--');
 export function errText(e: any): string {
   const issues = Array.isArray(e?.body?.issues) ? e.body.issues : [];
   if (issues.length) return issues.map((i: any) => [Array.isArray(i?.path) ? i.path.join('.') : i?.path, i?.message].filter(Boolean).join(': ')).join('. ');
-  if (e?.body?.code === 'slug_taken') return 'That name is taken. Pick another one.';
+  if (nameTaken(e)) return 'That name is taken. Pick another one.';
   if (e?.body?.code === 'volume_not_shared') return 'A writable mount needs a shared volume. Mount the block volume read-only, or choose a shared one.';
   return String(e?.body?.error || e?.message || e || 'Something went wrong.');
 }

@@ -135,6 +135,10 @@ export interface AppInfo {
   release_cmd: string[] | null;
   /** What the app starts with in place of its image's command; null: the image's own. Absent: this API cannot set it yet. */
   start_cmd?: string[] | null;
+  /** Its port beside `port`, by name; empty: none. Absent: this API cannot set one yet. */
+  ports?: Record<string, number>;
+  /** The address of each of `ports`, by its name. A preview whose name is too long for one has none. Absent as `ports` is. */
+  port_urls?: Record<string, string>;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   /** The size its owner set; null: not set. What it then gets is in `size`. */
@@ -257,6 +261,10 @@ export interface AppCreateOptions {
   /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
    *  them. null: the image's own. An API that cannot set it yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** A port beside the main one, by name: `{ admin: 9000 }`. The app answers on it at an address of its own
+   *  (`port_urls`), to whom it lets in on the main one. At most one. null or {}: none.
+   *  An API that cannot set it yet refuses it (400, `not available yet`). */
+  ports?: Record<string, number> | null;
 }
 
 export interface AppUpdateOptions {
@@ -291,6 +299,10 @@ export interface AppUpdateOptions {
    *  them. Setting it deploys the image the app has, without a build. null: the image's own. An API that cannot set it
    *  yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** A port beside the main one, by name: `{ admin: 9000 }`. The app answers on it at an address of its own
+   *  (`port_urls`), to whom it lets in on the main one. At most one; setting it deploys the image the app has, without a
+   *  build. null or {}: none. An API that cannot set it yet refuses it (400, `not available yet`). */
+  ports?: Record<string, number> | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -535,6 +547,29 @@ export interface AppAlerts { alerts: AppAlert[]; events: AppAlertEvent[]; channe
 /** What to change of an alert; what is left out stays as it is. */
 export type AppAlertOptions = NonNullable<operations['putV1AppsIdAlertsKind']['requestBody']>['content']['application/json'];
 
+/** A place the log lines of apps are sent to, and how that goes. Its address and the values of its headers never come back. */
+export type AppLogTarget = components['schemas']['AppLogTarget'];
+export interface AppLogTargetCreateOptions {
+  /** `otlp`: OTLP over HTTP, as protobuf. `jsonl`: one JSON object a line. */
+  format: AppLogTarget['format'];
+  /** https, on port 443, and a service outside the platform: an app or a sandbox here cannot receive logs yet. */
+  url: string;
+  /** Sent with every request, `{ authorization: 'Bearer …' }` say; at most 5. Write-only. */
+  headers?: Record<string, string>;
+  /** Only the lines of this app. Without it: of every app of the organization, those to come too. */
+  app_id?: string | null;
+}
+export interface AppLogTargetUpdateOptions {
+  /** With a new address the headers have to be sent again, or `{}` for none (400 `headers_required`). */
+  url?: string;
+  /** All of them: they take the place of those it has. `{}`: none. */
+  headers?: Record<string, string>;
+  /** Try again now, also one that is `off` because it failed for days. Any other change does that too. */
+  resume?: true;
+}
+/** What a log target answered to a test line. `error` says why there was no answer. */
+export type AppLogTargetTest = { ok: boolean; http_status: number | null; error: AppLogTarget['error'] };
+
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
 /** Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time. */
@@ -615,6 +650,17 @@ export function appBody(opts: AppCreateOptions | AppUpdateOptions, what: string)
   return body;
 }
 
+/** The create or edit body of a log target. What is refused is not repeated: it can be a token. */
+function logTargetBody(opts: AppLogTargetCreateOptions | AppLogTargetUpdateOptions, what: string): Record<string, unknown> {
+  if (!isPlainObject(opts)) throw refuse('options', `${what} needs a plain options object`);
+  const { headers } = opts;
+  // A Map or a Headers would arrive as {}, which removes every header.
+  if (headers !== undefined && (!isPlainObject(headers) || Object.values(headers).some((v) => typeof v !== 'string'))) {
+    throw refuse('headers', 'headers must be a plain object of name: string');
+  }
+  return { ...opts };
+}
+
 /**
  * A waited answer, refused unless its release went live. Only an answer that
  * names no release and queued none (an edit that changed nothing, a create
@@ -633,8 +679,11 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd',
+  'volumes', 'release_cmd', 'start_cmd', 'ports',
 ]);
+
+const LOG_TARGETS = '/v1/apps/log-targets';
+const logTargetPath = (id: string) => `${LOG_TARGETS}/${resourceIdSegment(id, 'log target id')}`;
 
 export class AppsClient {
   constructor(private readonly client: Platinum) {}
@@ -806,7 +855,7 @@ export class AppsClient {
    * An installation that keeps no telemetry has only `1h` and `24h`, and no `vm`.
    */
   async metrics(id: string, opts?: { range?: '1h' | '6h' | '24h' | '7d' | '30d'; vm?: string }): Promise<AppMetrics> {
-    return this.read(`${this.base(id)}/metrics`, { range: opts?.range, vm: opts?.vm });
+    return this.read(`${this.base(id)}/metrics`, asked(opts, 'apps.metrics'));
   }
 
   /**
@@ -897,6 +946,24 @@ export class AppsClient {
     },
     /** DELETE /v1/apps/:id/alerts/:kind — put one alert back to its default; answers it as it is now. */
     reset: async (id: string, kind: AppAlertKind): Promise<AppAlert> => this.change('DELETE', this.alert(id, kind)),
+  };
+
+  /** Where the log lines of the organization's apps are sent, outside the platform. Changes are for owners and admins. */
+  readonly logTargets = {
+    /** GET /v1/apps/log-targets — each with how it does: `ok`, `failing`, `off` or `no_data`. `limit`: how many there can be. */
+    list: async (): Promise<{ log_targets: AppLogTarget[]; limit: number }> => this.read(LOG_TARGETS),
+    /** POST /v1/apps/log-targets — lines go there from now on. An address that nothing can be sent to is a 400 `bad_url`. */
+    create: async (opts: AppLogTargetCreateOptions): Promise<AppLogTarget> => this.change('POST', LOG_TARGETS, logTargetBody(opts, 'logTargets.create')),
+    /** PATCH /v1/apps/log-targets/:id — what waits goes to where it is then. */
+    update: async (id: string, opts: AppLogTargetUpdateOptions): Promise<AppLogTarget> => {
+      const path = logTargetPath(id), body = logTargetBody(opts, 'logTargets.update');
+      if (body.url === undefined && body.headers === undefined && !body.resume) throw refuse('options', 'logTargets.update needs url, headers or resume: true');
+      return this.change('PATCH', path, body);
+    },
+    /** DELETE /v1/apps/log-targets/:id — lines that still wait for it are not sent. */
+    delete: async (id: string): Promise<{ ok: true }> => this.change('DELETE', logTargetPath(id)),
+    /** POST /v1/apps/log-targets/:id/test — send it one line now. A target that does not take it is an answer with `ok: false`, not an error. */
+    test: async (id: string): Promise<AppLogTargetTest> => this.change('POST', `${logTargetPath(id)}/test`, {}),
   };
 
   /** Saved git credentials a git source names by `connection_id`. */
