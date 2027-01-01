@@ -678,3 +678,43 @@ describe('cache copies bound before the create answers', () => {
     }
   });
 });
+
+// A runner create forks its cache copies before the sandbox create runs (planRunner). A database failure
+// after that is never answered retryable (createCommit.ts): the SDK's re-send would fork another set, and
+// withRunnerCreate's cleanup of the first is best effort.
+dbTest('caches: a database drop once the cache copies exist answers 503 unmarked; the SDK sends once, one set of copies', async () => {
+  const { apiOnError } = await import('../apiOnError');
+  const { trackCreatesFromTheStart } = await import('../createCommit');
+  const sdk = '../../../../packages/sdk-ts/src';
+  const { Platinum } = await import(`${sdk}/index`);
+  const { retryRuntime } = await import(`${sdk}/retry`);
+  const tracked = new Hono<{ Variables: { auth: any } }>();
+  tracked.use('*', trackCreatesFromTheStart);
+  tracked.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, orgRole: 'owner', apiKeyId: null, scopes: ['*'] }); await next(); });
+  tracked.route('/v1/sandboxes', sandboxesRoute);
+  tracked.onError(apiOnError);
+  let sets = 0;
+  planDeps.volumesRefusal = () => null;
+  planDeps.lease = async (orgId, reqs, group) => {
+    sets++;
+    await fakeLease(orgId, reqs, group);                       // the copies are made
+    throw Object.assign(new Error('write CONNECTION_CLOSED eu-central-1.pg.psdb.cloud:6432'), { code: 'CONNECTION_CLOSED' });
+  };
+  const sleep = retryRuntime.sleep;
+  retryRuntime.sleep = async () => true;
+  let posts = 0;
+  const fetch = (async (url: any, init?: any) => {
+    const u = new URL(String(url));
+    if ((init?.method ?? 'GET') === 'POST') posts++;
+    return tracked.request(u.pathname + u.search, init);
+  }) as typeof globalThis.fetch;
+  let out: any;
+  try {
+    out = await new Platinum({ token: 'pt_live_test', apiUrl: 'http://local.test', fetch })
+      .runners.create({ size: '2vcpu', caches: [{ tag: 'deps', path: '/cache/deps' }] }).then((r: any) => r, (e: any) => e);
+  } finally { retryRuntime.sleep = sleep; Object.assign(planDeps, realDeps); }
+  expect(out?.status).toBe(503);
+  expect(out?.body?.retryable).toBeUndefined();
+  expect(posts).toBe(1);
+  expect(sets).toBe(1);
+});

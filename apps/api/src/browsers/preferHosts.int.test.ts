@@ -169,6 +169,12 @@ dbTest('a warm-pool fill keeping its bucket\'s floor ranks the other hosts first
   expect(s.metadata.pool).toBe(true);
   await flip();
   expect((await browserCreate({ pool: true })).host).toBe(P);
+  // The floor ranks hosts, it never adds room: with the other host full, a floor fill lands on the preferred one.
+  await resetHosts();
+  await pg`UPDATE hosts SET ram_allocated_mb = ${RAM} WHERE id = ${R}`;
+  const noRoom = await browserCreate({ pool: true, hostFloor: true });
+  expect(noRoom.status, JSON.stringify(noRoom.body)).toBe(201);
+  expect(noRoom.host).toBe(P);
 }, 30_000);
 
 /** A pooled browser of the bucket on `host` (as warmPool.int.test.ts makes them). */
@@ -210,6 +216,92 @@ dbTest('the floor: a fill keeps it until the bucket has that many pooled browser
 
 const fields = () => ({ name: 'mine', metadata: null, idleTimeoutMinutes: 7, idempotencyKey: null, actorKey: null, createdBy: 'user_x',
   sandboxMetadata: {}, createdAt: new Date() });
+
+/** A fill (its own row, as filling() makes it) placed on `host` and ready: what the fill leaves once it is done. */
+async function placeFill(id: string, host: string): Promise<void> {
+  const sandboxId = await makeSandbox(pg, { orgId: org, templateId, hostId: host }, { state: 'running' });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ pool: true, browser_id: id })}, auto_stop_minutes = 0 WHERE id = ${sandboxId}`;
+  await pg`UPDATE browsers SET sandbox_id = ${sandboxId}, ready_at = clock_timestamp(), chromium_answered_at = clock_timestamp() WHERE id = ${id}`;
+}
+/** `n` fills one after another, each placed where wantsFloorFill sends it (the other host R, else P): the decisions. */
+async function fills(n: number): Promise<boolean[]> {
+  const out: boolean[] = [];
+  for (let i = 0; i < n; i++) {
+    const me = await filling();
+    const floor = await wantsFloorFill(org, me);
+    await placeFill(me, floor ? R : P);
+    out.push(floor);
+  }
+  return out;
+}
+/** The pooled browsers of the bucket on each host now: [on P, on R]. */
+async function split(): Promise<[number, number]> {
+  const rows = await pg`SELECT s.host_id AS host, count(*)::int AS n FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+                         WHERE b.org_id = ${org} AND b.pool_key = ${KEY} AND b.deleted_at IS NULL GROUP BY 1`;
+  const on = (h: string) => Number(rows.find((r: any) => r.host === h)?.n ?? 0);
+  return [on(P), on(R)];
+}
+
+dbTest('an org\'s own floor (browserWarmPoolFallbackFloor) in place of the global one: a share of the bucket waits off the preferred hosts', async () => {
+  await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
+  __setConfigValueForTest('browsers.prefer_hosts', [P]);
+  overrides({ browserWarmPoolFallbackFloor: 3 });
+  // A bucket of 6 filled one at a time: the floor's 3 go to the other host first, then the preferred one takes the rest.
+  expect(await fills(6)).toEqual([true, true, true, false, false, false]);
+  expect(await split()).toEqual([3, 3]);
+  // A claim still hands out a preferred-host browser first; the refill after it goes back to the preferred host.
+  for (let i = 0; i < 2; i++) expect((await claimPooled(org, KEY, fields()))?.sandboxId).toBeTruthy();
+  expect(await split()).toEqual([1, 3]);
+  expect(await fills(2)).toEqual([false, false]);
+  expect(await split()).toEqual([3, 3]);
+  // A burst past the preferred host's (3 there, then 2 of the floor's): the refill tops the floor up to 3, then the
+  // preferred host takes the rest. No fill moves between hosts more than the claims took.
+  const hosts: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const c = await claimPooled(org, KEY, fields());
+    const [row] = await pg`SELECT host_id FROM sandboxes WHERE id = ${c!.sandboxId}`;
+    hosts.push(row.host_id);
+  }
+  expect(hosts).toEqual([P, P, P, R, R]);
+  expect(await split()).toEqual([0, 1]);
+  expect(await fills(5)).toEqual([true, true, false, false, false]);
+  expect(await split()).toEqual([3, 3]);
+  // The org's own 0 is no floor for it, whatever the global key says; unset, the global key again.
+  __setConfigValueForTest('browsers.warm_pool_fallback_floor', 5);
+  overrides({ browserWarmPoolFallbackFloor: 0 });
+  const me = await filling();
+  expect(await wantsFloorFill(org, me)).toBe(false);
+  overrides();
+  expect(await wantsFloorFill(org, me)).toBe(true);
+  // A floor at or above the bucket's size keeps every fill off the preferred host.
+  overrides({ browserWarmPoolFallbackFloor: 64 });
+  expect(await wantsFloorFill(org, me)).toBe(true);
+}, 60_000);
+
+dbTest('fills started together see each other: the floor holds whatever the fills at once', async () => {
+  await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
+  __setConfigValueForTest('browsers.prefer_hosts', [P]);
+  overrides({ browserWarmPoolFallbackFloor: 2 });
+  // Six fills at once (browsers.warm_pool_fills goes to 8), none placed yet: the floor's 2 keep it, the other 4 go to P.
+  const ids = await Promise.all(Array.from({ length: 6 }, () => filling()));
+  const got = await Promise.all(ids.map((id) => wantsFloorFill(org, id)));
+  expect(got.filter(Boolean).length).toBe(2);
+  // One of them failed before it was placed: it counts no more, so the next fill keeps the floor in its place.
+  const kept = ids.filter((_, i) => got[i]);
+  await pg`UPDATE browsers SET failed_at = now() WHERE id = ${kept[0]!}`;
+  const next = await filling();
+  expect(await wantsFloorFill(org, next)).toBe(true);
+  // The other landed on the preferred host after all (no room on the others): it is not off them, so the next keeps it.
+  await placeFill(kept[1]!, P);
+  expect(await wantsFloorFill(org, await filling())).toBe(true);
+  // Both floor fills placed off the preferred host: the floor is kept, the next fill goes to the preferred one.
+  await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
+  __resetPreferHostsForTests();
+  const pair = await Promise.all([filling(), filling()]);
+  expect(await Promise.all(pair.map((id) => wantsFloorFill(org, id)))).toEqual([true, true]);
+  for (const id of pair) await placeFill(id, R);
+  expect(await wantsFloorFill(org, await filling())).toBe(false);
+}, 30_000);
 
 dbTest('a claim hands out a pooled browser on a preferred host first; the floor on the other host waits for a fallback', async () => {
   await pg`UPDATE browsers SET deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;

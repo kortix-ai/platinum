@@ -61,15 +61,21 @@ Deleting the name of a download still in progress cancels it. The answer is then
 Put a file into the browser, then set its `path` on the page's file input. The page sees the file as if a person had chosen it.
 
 ```ts
+import { readFile } from "node:fs/promises";
+
 const up = await client.browsers.uploads.create(browser.id, "resume.pdf", await readFile("resume.pdf"));
 // up.path: "/var/lib/pt-browser-files/uploads/resume.pdf"
 const cdp = await page.context().newCDPSession(page); // Playwright
 await client.browsers.setFileInput(cdp, "input[type=file]", up.path);
 ```
 ```python
-up = client.browsers.uploads.create(browser["id"], "resume.pdf", open("resume.pdf", "rb").read())
+with open("resume.pdf", "rb") as f:
+    up = client.browsers.uploads.create(browser["id"], "resume.pdf", f.read())
 cdp = page.context.new_cdp_session(page)  # Playwright
 client.browsers.set_file_input(cdp, "input[type=file]", up["path"])
+```
+```bash
+# pt api sends JSON bodies only. Upload the file with curl (see the curl tab).
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/uploads?name=resume.pdf" -H "Authorization: Bearer $PT_TOKEN" \

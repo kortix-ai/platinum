@@ -299,3 +299,29 @@ test('a comma list of tokens (rotation) sends only the first as the bearer, on f
     srv.stop(true);
   }
 });
+
+test('each call is counted for alerting: ok, busy, failed, unreachable', async () => {
+  const { __resetVolApiStatsForTests, volApiBuckets } = await import('./volApiStats');
+  __resetVolApiStatsForTests();
+  const answers = [
+    () => Response.json({ stamp: null }),
+    () => Response.json({ code: 'path_not_found', error: 'no such path' }, { status: 404 }),
+    () => Response.json({ code: 'volume_busy', error: 'busy', retry_after: 1 }, { status: 503 }),
+    () => Response.json({ error: 'boom' }, { status: 500 }),
+  ];
+  let i = 0;
+  const srv = Bun.serve({ port: 0, fetch: () => answers[i++]!() });
+  const port = srv.port;
+  __setSharedfsFilesForTests({ url: `http://127.0.0.1:${port}`, token: 't' });
+  try {
+    for (let k = 0; k < answers.length; k++) await sfsFiles.head('vol_count').catch(() => {});
+    srv.stop(true);
+    await sfsFiles.head('vol_count').catch(() => {}); // nothing listens: unreachable
+    const [b] = volApiBuckets();
+    expect([b!.sfs, b!.sfsFail, b!.sfsBusy]).toEqual([5, 2, 1]);
+  } finally {
+    __setSharedfsFilesForTests(null);
+    srv.stop(true);
+    __resetVolApiStatsForTests();
+  }
+});

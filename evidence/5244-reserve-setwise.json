@@ -1,0 +1,105 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "reserve-setwise",
+ "pr": 5244,
+ "commit": "d5add06423fabdf54546e53e362dbeac75cb0960",
+ "claim": "With flags.create_reserve_setwise an opted-in org's host batch of reservations is one statement: 16 reservations 11.98 -> 1.78 ms locally; equal answers on 280 random batches.",
+ "metrics": [
+  {
+   "name": "Prod us-east c100 board bench through the Ashburn CP, set-wise admission on: reservation leg resv~",
+   "unit": "ms p50",
+   "before": 195,
+   "n": 200,
+   "where": "prod",
+   "window": "2026-12-28T00:40Z/PT5M",
+   "source": "two c100 runs (d16a 00:40Z, d16b 00:43Z, release eb6360af0, 100/100 each): journalctl -u 'platinum-control-plane@*' on the Ashburn CP (read-only), [create-timing] of the burst: resv~ p50 220 and 170 ms (mean 195) against admit~ 83 and 90; 11-16 reservation batches per burst on 2 hosts"
+  },
+  {
+   "name": "Server time of one host's batch of 16 reservations after its pick: 16 applies vs one set-wise statement",
+   "unit": "ms p50",
+   "before": 11.98,
+   "after": 1.78,
+   "n": 40,
+   "where": "local",
+   "source": "apps/api local probe (BEGIN, the pick, then the statements one at a time on one prepared connection, ROLLBACK; 45 runs, first 5 dropped), PG16 in Docker; 16 x SELECT 1 alone 2.07 ms; 8 reservations 6.40 -> 1.69 ms; 2 reservations 1.70 -> 1.62 ms"
+  },
+  {
+   "name": "100 creates at once, 2 hosts, 3.9 ms RTT, pool 12: resv~ (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 56,
+   "after": 51,
+   "n": 10,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh CPB_TRACE=1 CPB_RTT_MS=3.9 PT_DB_POOL_MAX=12 PT_DB_POOL_MIN=12 CPB_N=100, two series (w,off,on x4 and w,on,off x6) with placement.reserve_pick_once on and flags.create_gate_batch, flags.create_admit_setwise on in both arms, the first burst dropped; per burst 47-132 off, 47-147 on"
+  },
+  {
+   "name": "The same bursts: control-plane time of a create (cp total, median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 120,
+   "after": 122.5,
+   "n": 10,
+   "where": "local",
+   "source": "the same runs: per-burst cp total p50 102-213 off, 106-214 on, the same spread; each set-wise burst sent 6-8 set-wise batches carrying 94-95 of its 100 reservations (reservation-tx statements per batch p50 4 vs 10-18 off)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/scheduler.reserveSetwise.int.test.ts: 160 random batches (capacity edges, ratios, RAM factors, GPU hosts, failed gates, facts), 120 mixed-size batches, two batches at once, cordoned and gate-failing hosts, end to end, a refused statement",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test src/scheduler.reserveSetwise.int.test.ts (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "mutants of the statement each fail it: the walk ignoring earlier reservations (random and two-batch cases), stopping at the first refusal and one factor for all (mixed-batch case), no host gates (gate-failing case); with scheduler.ts reverted the file does not load (reservationSetwise missing)"
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.gateBatch.int.test.ts: reservation set-wise through the create route: 24 creates at once all placed set-wise, hosts with room for 10 take 10 of 16, an opted-out org and a non-batching org never set-wise",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test src/api/sandboxes.gateBatch.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the create route not passing the opt-in: the two set-wise route cases fail (set-wise batches Expected > 0, Received 0); the org override ignored: the opted-out case fails"
+  },
+  {
+   "id": "apps/api/src/createReserveSetwiseFlag.test.ts: off by default; the flag reaches only orgs with createGateBatch; the override opts one org in or out; patchable and boolean",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/createReserveSetwiseFlag.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the org override ignored in createReserveSetwiseEnabled the override case fails; with config.ts reverted the import fails"
+  },
+  {
+   "id": "verify/giga/checks_create_reserve_setwise.py::create.reserve_setwise_burst",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check create.reserve_setwise_burst --cost heavy",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "d5add06423fabdf54546e53e362dbeac75cb0960",
+   "result": "pass",
+   "detail": "create.reserve_setwise_burst on Development main, as-is mode (Dev has no such flag before this merges; the Dev target has no operator key): 18 creates at once each placed once, all ran and each answered one exec; run 20261228T013114-8a4da4",
+   "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check create.reserve_setwise_burst --cost heavy"
+  },
+  {
+   "kind": "load",
+   "commit": "dfbf82b17e68a6c4ba47fbc413e6b86709a619a9",
+   "result": "pass",
+   "detail": "cp-burst.sh as in metrics: 2,200 creates over 22 bursts (two series, warm-ups included), every create 201 in both arms, set-wise batches in every set-wise burst, no [gate-batch] failure line",
+   "source": "apps/api/scripts/cp-burst.sh, Postgres 16 behind netem 3.9 ms, the us-east create-path config"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the flag is off by default, so the gate's lane runs the unchanged path; the giga check turns the path on there for its own org"
+  },
+  {
+   "what": "prod effect on the c100 board bench",
+   "why": "off by default; after release the operator opts in bench-lab and runs at least 2 c100 runs per arm outside the client's windows"
+  }
+ ],
+ "rollback": "Unset the org's override (PATCH /internal/admin/org-overrides/{org id} with unset createReserveSetwise) or keep flags.create_reserve_setwise off, live within a config refresh; or revert the PR. No migration."
+}

@@ -664,7 +664,7 @@ func layerFork(s *vside, p *Volume, child string) (*vh, error) {
 	r, err := s.read(func(tx Tx) (any, error) {
 		l = &forkLayer{w: map[string][]byte{}, gone: map[string]bool{}} // a re-run starts over
 		o := &layerTx{Tx: tx, l: l}
-		res, err := p.forkTx(o, child, nil)
+		res, err := p.forkTx(o, child, nil, nil)
 		if err != nil {
 			return nil, err
 		}

@@ -28,6 +28,10 @@ export type CaptchaSettings = {
   /** The auto ladder drags DataDome's "slide right" CAPTCHA itself (guest/captcha-agent.cjs, the slide rung):
    *  set at create from captchaSlideEnabled, never from a request, and never shown in a read. */
   slide?: boolean;
+  /** The agent carries a solve whose page went away to the same widget on the tab's next page of the same host
+   *  (guest/captcha-agent.cjs CARRY_TYPES): set at create from captchaCarryEnabled, never from a request, and never
+   *  shown in a read. */
+  carry?: boolean;
   /** The platform rung (guest/captcha-agent.cjs, browsers/platformAuto.ts): set at create from
    *  browserPlatformAutoEnabled for a browser with a fingerprint, no saved profile and no saved logins, never from a
    *  request, and never shown in a read. */

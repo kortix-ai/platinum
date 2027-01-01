@@ -283,10 +283,11 @@ export async function resizeSandbox(auth: AuthCtx, id: string, spec: { cpu?: num
   return lifecycle(auth, id, 'resize', { cpu: spec.cpu, ram_mb: spec.ramMb, disk_gb: spec.diskGb });
 }
 
-// Set the idle-stop / archive / delete timers. The native PATCH /:id only
-// accepts `name`, and there is no native route to change auto_* after create —
+// Set the idle-stop / archive / delete timers. The native PATCH /:id changes
+// only auto_stop_minutes of these (no archive or delete timer after create),
 // so this writes the columns directly, org-scoped and only for a live (not
 // deleted) sandbox. Additive, idempotent; no other side effects on these fields.
+// Both write the audit action sandbox.lifecycle_timers.update.
 export async function setLifecycleTimers(
   auth: AuthCtx, id: string,
   timers: { autoStopMinutes?: number; autoArchiveDays?: number; autoDeleteDays?: number },

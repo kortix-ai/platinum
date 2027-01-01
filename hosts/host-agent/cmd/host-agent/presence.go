@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,6 +76,11 @@ func walkSize(root string) (int64, int) {
 			return nil
 		}
 		if !info.Mode().IsRegular() {
+			return nil
+		}
+		// A template's per-org image (restore_mmap.go) is a reflink of its memory-ranges: the same
+		// blocks, counted once.
+		if strings.HasPrefix(info.Name(), orgImagePrefix) {
 			return nil
 		}
 		bytes += info.Size()
@@ -184,6 +190,9 @@ type snapshotTemplateEntry struct {
 	Name string `json:"name"`
 	// PageCacheKept: baked with the guest page cache kept (pageCacheKeptFile).
 	PageCacheKept bool `json:"pageCacheKept,omitempty"`
+	// GuestSRSO: "microcode" when captured from a guest booted with
+	// spec_rstack_overflow=microcode (guestSRSOMarkFile, guest_srso.go).
+	GuestSRSO string `json:"guestSrso,omitempty"`
 }
 
 func scanSnapshotTemplates() []snapshotTemplateEntry {
@@ -211,7 +220,11 @@ func scanSnapshotTemplates() []snapshotTemplateEntry {
 			continue
 		}
 		_, kerr := os.Stat(filepath.Join(dir, e.Name(), pageCacheKeptFile))
-		out = append(out, snapshotTemplateEntry{Name: e.Name(), PageCacheKept: kerr == nil})
+		entry := snapshotTemplateEntry{Name: e.Name(), PageCacheKept: kerr == nil}
+		if _, serr := os.Stat(filepath.Join(dir, e.Name(), guestSRSOMarkFile)); serr == nil {
+			entry.GuestSRSO = "microcode"
+		}
+		out = append(out, entry)
 	}
 	return out
 }

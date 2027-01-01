@@ -536,6 +536,60 @@ describe('run-job.sh: the caches beside actions/cache', () => {
     expect(existsSync(join(old.root, 'etc/docker/daemon.json'))).toBe(false);
   });
 
+  test.skipIf(!Bun.which('jq'))('with CI_DOCKER_MIRROR_ALL a builder of buildx\'s own has the mirror too: written where the template has no file, corrected where it has', async () => {
+    const TOML = 'home/runner/.docker/buildx/buildkitd.default.toml';
+    const ALL = 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000/\nCI_DOCKER_MIRROR_ALL=1';
+    const run = async (before: string | null, jit = ALL, v = vm()) => {
+      if (before !== null) { mkdirSync(join(v.root, 'home/runner/.docker/buildx'), { recursive: true }); writeFileSync(join(v.root, TOML), before); }
+      expect((await runJob(v.root, '', { jit })).code).toBe(0);
+      return { v, text: existsSync(join(v.root, TOML)) ? read(v.root, TOML) : null };
+    };
+    const parse = (t: string | null) => Bun.TOML.parse(t!) as any;
+    const MIRROR = { registry: { 'docker.io': { mirrors: ['10.42.0.1:5000'] }, '10.42.0.1:5000': { http: true } } };
+
+    const fresh = await run(null);
+    expect(parse(fresh.text)).toEqual(MIRROR);
+    // The same again; another mirror, over https; then none: the file goes, as it was not the template's.
+    expect((await run(null, ALL, fresh.v)).text).toBe(fresh.text);
+    expect(parse((await run(null, 'ENCODED-JIT\nCI_DOCKER_MIRROR=https://mirror.example.com\nCI_DOCKER_MIRROR_ALL=1')).text)).toEqual({ registry: { 'docker.io': { mirrors: ['mirror.example.com'] } } });
+    expect((await run(null, 'ENCODED-JIT', fresh.v)).text).toBeNull();
+
+    // A template's file: only docker.io's mirror changes, however it was written.
+    const own = `# ours
+debug = true
+
+[worker.oci]
+  max-parallelism = 4
+
+[registry."docker.io"] # the Hub
+  mirrors = [
+    "old.example.com",
+    "older.example.com",
+  ]
+  ca = ["/etc/ca.crt"]
+
+[registry."ghcr.io"]
+  mirrors = ["ghcr.example.com"]
+`;
+    const kept = await run(own);
+    expect(kept.text).toStartWith('# ours\ndebug = true\n');
+    expect(parse(kept.text)).toEqual({
+      debug: true, worker: { oci: { 'max-parallelism': 4 } },
+      registry: { ...MIRROR.registry, 'docker.io': { mirrors: ['10.42.0.1:5000'], ca: ['/etc/ca.crt'] }, 'ghcr.io': { mirrors: ['ghcr.example.com'] } },
+    });
+    expect((await run(null, ALL, kept.v)).text).toBe(kept.text);
+    // Off: docker.io's mirror comes out, another registry's stays.
+    const off = parse((await run(own, 'ENCODED-JIT')).text).registry;
+    expect([off['docker.io'], off['ghcr.io']]).toEqual([{ ca: ['/etc/ca.crt'] }, { mirrors: ['ghcr.example.com'] }]);
+    // One that has the host already, over https, gets plain http for it once.
+    expect(parse((await run('[registry."10.42.0.1:5000"]\n  http = false\n')).text)).toEqual(MIRROR);
+
+    // Without CI_DOCKER_MIRROR_ALL nothing is written, and a template's is as it was built.
+    const alone = 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000';
+    expect((await run(null, alone)).text).toBeNull();
+    expect((await run(own, alone)).text).toBe(own);
+  });
+
   const APT_CONF = 'etc/apt/apt.conf.d/00platinum-apt-proxy';
   const aptVm = () => { const v = vm(); mkdirSync(join(v.root, 'etc/apt/apt.conf.d'), { recursive: true }); return v; };
 

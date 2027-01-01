@@ -252,8 +252,11 @@ describe('the keeper', () => {
       // One org's fills never wait on the all-orgs cap below its own.
       __setConfigValueForTest('browsers.warm_pool_fills', 8);
       expect(fillLimits()).toEqual({ perOrg: 8, all: 8 });
-      // The registry refuses what the admin route refuses: 0, fractions, past 8.
-      for (const bad of [0, 2.5, 9]) expect(() => __setConfigValueForTest('browsers.warm_pool_fills', bad)).toThrow();
+      // Up to 16: a 64-browser bucket refills twice as many at once.
+      __setConfigValueForTest('browsers.warm_pool_fills', 16);
+      expect(fillLimits()).toEqual({ perOrg: 16, all: 16 });
+      // The registry refuses what the admin route refuses: 0, fractions, past 16.
+      for (const bad of [0, 2.5, 17]) expect(() => __setConfigValueForTest('browsers.warm_pool_fills', bad)).toThrow();
     } finally { __setConfigValueForTest('browsers.warm_pool_fills', undefined); }
   });
 });

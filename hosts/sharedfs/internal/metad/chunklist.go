@@ -91,7 +91,14 @@ func (c *txc) putBlocks(bs []clist.Block) error {
 		fs[i] = c.tx.SnapGet(s.lbKey(b.H))
 	}
 	for i, b := range bs {
+		// every block this version names is claimed, so a sweep keeps it
+		// (blobgc.go); one found present may be garbage a sweep is about
+		// to delete: its read conflicts with that delete
+		c.claim(b.H[:])
 		if must(fs[i]) != nil {
+			if s.claims {
+				c.tx.AddReadConflictKey(s.lbKey(b.H))
+			}
 			continue
 		}
 		n += len(b.B)

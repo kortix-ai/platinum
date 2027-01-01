@@ -13,6 +13,7 @@ import { ulid } from 'ulid';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
+let otherOrgId = '';
 let hostId = '';
 let templateId = '';
 let sandboxId = '';
@@ -22,6 +23,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(12);
   orgId = await makeOrg(pg);
+  otherOrgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   templateId = await makeTemplate(pg, { hostId });
   sandboxId = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'running' });
@@ -35,6 +37,7 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${templateId}`;
   await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, orgId);
+  await cleanupOrg(pg, otherOrgId);
   await pg.end();
 });
 
@@ -144,8 +147,8 @@ dbTest("the stop command carries the sandbox's runtime — a host whose memory o
 });
 
 /** A running sandbox; `browser` tags it as the browsers service does (metadata browser_id). */
-async function runningBox(browser: boolean): Promise<string> {
-  const id = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+async function runningBox(browser: boolean, org = orgId): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId: org, templateId, hostId }, { state: 'running' });
   sandboxIds.push(id);
   if (browser) await pg!`UPDATE sandboxes SET metadata = ${pg!.json({ browser_id: `brw_${ulid()}` })} WHERE id = ${id}`;
   return id;
@@ -167,7 +170,8 @@ dbTest('a browser keeps its memory only when asked or when the flag says so, and
   expect(await claimAndEnqueueSandboxStop(db, { sandboxId: hung, hostId, hints: { keepForkMemory: true, guestHung: true } })).toBeTruthy();
   // flags.fork_stop_keeps_memory is off by default: a plain stop asks nothing.
   expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
-  // Asked, but not a browser: other warm forks (Kortix pool forks) keep disk-only stops for now.
+  // Asked, but not a browser: other warm forks (Kortix pool forks) keep disk-only stops unless
+  // their org has stopKeepsForkMemory (off here), which the caller's word does not replace.
   expect(await claimAndEnqueueSandboxStop(db, { sandboxId: notBrowser, hostId, hints: { keepForkMemory: true } })).toBeTruthy();
   const byId = await stopPayloads([keep, both, hung, plain, notBrowser]);
   expect(byId[keep]).toMatchObject({ sandboxId: keep, keepForkMemory: true });
@@ -199,6 +203,77 @@ dbTest('with flags.fork_stop_keeps_memory on, a browser\'s stop carries keepFork
   }
 });
 
+dbTest('with stopKeepsForkMemory for its org, any sandbox\'s stop carries keepForkMemory, never with discard, a hung guest or keepForkMemory false; browsers and other orgs are as they were', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { stopKeepsForkMemory: true } });
+  try {
+    const plain = await runningBox(false);
+    const discard = await runningBox(false);
+    const hung = await runningBox(false);
+    const withheld = await runningBox(false);
+    // flags.fork_stop_keeps_memory is off: the org setting does not reach a browser.
+    const browser = await runningBox(true);
+    const otherOrg = await runningBox(false, otherOrgId);
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: discard, hostId, hints: { discardMemory: true } })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: hung, hostId, hints: { guestHung: true } })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: withheld, hostId, hints: { keepForkMemory: false } })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: browser, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: otherOrg, hostId })).toBeTruthy();
+    const byId = await stopPayloads([plain, discard, hung, withheld, browser, otherOrg]);
+    expect(byId[plain]).toMatchObject({ sandboxId: plain, keepForkMemory: true });
+    expect(byId[discard]).toMatchObject({ discardMemory: true });
+    expect(byId[hung]).toMatchObject({ guestHung: true });
+    for (const id of [discard, hung, withheld, browser, otherOrg]) {
+      expect(byId[id]).toMatchObject({ sandboxId: id });
+      expect(byId[id]).not.toHaveProperty('keepForkMemory');
+    }
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  }
+});
+
+dbTest('flags.sandbox_fork_stop_keeps_memory turns it on for every org but one whose override is false; a browser still follows flags.fork_stop_keeps_memory', async () => {
+  __setConfigValueForTest(K.SANDBOX_FORK_STOP_KEEPS_MEMORY, true);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { stopKeepsForkMemory: false } });
+  try {
+    const optedOut = await runningBox(false);
+    const plain = await runningBox(false, otherOrgId);
+    const browser = await runningBox(true, otherOrgId);
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: optedOut, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: browser, hostId })).toBeTruthy();
+    const byId = await stopPayloads([optedOut, plain, browser]);
+    expect(byId[plain]).toMatchObject({ sandboxId: plain, keepForkMemory: true });
+    expect(byId[optedOut]).not.toHaveProperty('keepForkMemory');
+    expect(byId[browser]).not.toHaveProperty('keepForkMemory');
+
+    // Both on: the browser keeps it (as before), and the org that opted out still does not.
+    __setConfigValueForTest(K.FORK_STOP_KEEPS_MEMORY, true);
+    const browser2 = await runningBox(true, otherOrgId);
+    const optedOut2 = await runningBox(false);
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: browser2, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: optedOut2, hostId })).toBeTruthy();
+    const byId2 = await stopPayloads([browser2, optedOut2]);
+    expect(byId2[browser2]).toMatchObject({ sandboxId: browser2, keepForkMemory: true });
+    expect(byId2[optedOut2]).not.toHaveProperty('keepForkMemory');
+
+    // Overrides both ways under the flag (the statement's granted-or-not-opted-out branch).
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { stopKeepsForkMemory: true }, [otherOrgId]: { stopKeepsForkMemory: false } });
+    const granted = await runningBox(false);
+    const optedOut3 = await runningBox(false, otherOrgId);
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: granted, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: optedOut3, hostId })).toBeTruthy();
+    const byId3 = await stopPayloads([granted, optedOut3]);
+    expect(byId3[granted]).toMatchObject({ sandboxId: granted, keepForkMemory: true });
+    expect(byId3[optedOut3]).toMatchObject({ sandboxId: optedOut3 });
+    expect(byId3[optedOut3]).not.toHaveProperty('keepForkMemory');
+  } finally {
+    __setConfigValueForTest(K.SANDBOX_FORK_STOP_KEEPS_MEMORY, undefined);
+    __setConfigValueForTest(K.FORK_STOP_KEEPS_MEMORY, undefined);
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  }
+});
+
 dbTest('a stop asked to discard memory tells the host so; a plain stop does not', async () => {
   const plain = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
   const discard = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
@@ -214,6 +289,24 @@ dbTest('a stop asked to discard memory tells the host so; a plain stop does not'
   expect(byId[discard]).toMatchObject({ sandboxId: discard, discardMemory: true });
   expect(byId[plain]).toMatchObject({ sandboxId: plain });
   expect(byId[plain]).not.toHaveProperty('discardMemory');
+});
+
+// Burst RAM (sandboxes.burst_ram_mb): the host writes and prefaults the guest's whole memory, so the stop's deadline
+// is sized from the guest's RAM, never the smaller ram_mb it was billed at.
+dbTest("a burst RAM sandbox's stop deadline is sized from its guest RAM", async () => {
+  const plain = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  const burst = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  sandboxIds.push(plain, burst);
+  await pg!`UPDATE sandboxes SET ram_mb = 1024, burst_ram_mb = NULL WHERE id = ${plain}`;
+  await pg!`UPDATE sandboxes SET ram_mb = 1024, burst_ram_mb = 16384 WHERE id = ${burst}`;
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: burst, hostId })).toBeTruthy();
+  const rows = await pg!`SELECT sandbox_id, visibility_timeout_s FROM host_commands
+                          WHERE op='sandbox.stop' AND sandbox_id IN ${pg!([plain, burst])}`;
+  const s = Object.fromEntries(rows.map((r) => [r.sandbox_id, Number(r.visibility_timeout_s)]));
+  const { stopVisibilityTimeoutS } = await import('../hostCommandPolicy');
+  expect([s[plain], s[burst]]).toEqual([stopVisibilityTimeoutS(1024), stopVisibilityTimeoutS(16384)]);
+  expect(s[burst]).toBeGreaterThan(s[plain]);
 });
 
 dbTest("a browser sandbox's stop leaves its CDP exposure as it is: a URL a client holds keeps working", async () => {

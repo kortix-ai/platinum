@@ -1,0 +1,182 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "restore-prelaunch",
+ "pr": 4467,
+ "commit": "249f226f1153ddc3069d63a19e5fd41d92e0eb37",
+ "claim": "With PT_RESTORE_PRELAUNCH=1 a template restore's CH scope is made natively during the clone; 50 at once: 766 -> 132 ms p95, spawn 7.8 ms p99.",
+ "metrics": [
+  {
+   "name": "Prod us-east 100-browser burst: VM scope Started to CH exec'd, p99",
+   "unit": "ms",
+   "before": 879,
+   "n_before": 238,
+   "where": "prod",
+   "source": "us-node1 (23.29.127.142) journal 2026-12-11 12:52-13:00 UTC, read only: each restore's op=sandbox.restore_clone receipt, its restoreClone TOTAL ch= line and systemd's Started pt-vm-ID-NANOS.scope line joined on the sandbox id; tCh = receipt + ch=; max 1,238 ms"
+  },
+  {
+   "name": "Classic launch, 50 scopes at once: systemd-run start to exec, p99",
+   "unit": "ms",
+   "before": 628,
+   "n_before": 50,
+   "where": "dev",
+   "source": "exp.sh (PR body) as root on Dev host 62.210.94.136, 8 cores, 2026-12-11 19:26 UTC: N VM-shaped scopes (pt-vms.slice, CPUWeight=100 CPUQuota=100%) launched at once by systemd-run --scope; the exec'd bash prints $EPOCHREALTIME and its runqueue wait (/proc/self/schedstat); nearest-rank; N=50, idle host; p50 582 ms"
+  },
+  {
+   "name": "Classic launch, 50 scopes at once: the launcher's own runqueue wait, p99",
+   "unit": "ms",
+   "before": 31.6,
+   "n_before": 50,
+   "where": "dev",
+   "source": "exp.sh (PR body) as root on Dev host 62.210.94.136, 8 cores, 2026-12-11 19:26 UTC: N VM-shaped scopes (pt-vms.slice, CPUWeight=100 CPUQuota=100%) launched at once by systemd-run --scope; the exec'd bash prints $EPOCHREALTIME and its runqueue wait (/proc/self/schedstat); nearest-rank; N=50, idle host; p50 14.4 ms, so CPU wait is under 6% of the launch"
+  },
+  {
+   "name": "Classic launch under CPU load (12 busy 1-CPU scopes, 8 cores), 30 at once: start to exec, p95",
+   "unit": "ms",
+   "before": 493,
+   "n_before": 30,
+   "where": "dev",
+   "source": "exp.sh (PR body) as root on Dev host 62.210.94.136, 8 cores, 2026-12-11 19:26 UTC: N VM-shaped scopes (pt-vms.slice, CPUWeight=100 CPUQuota=100%) launched at once by systemd-run --scope; the exec'd bash prints $EPOCHREALTIME and its runqueue wait (/proc/self/schedstat); nearest-rank; N=30 LOAD=12; p50 453 ms; the launcher's runqueue wait p50 57 / p95 94 ms"
+  },
+  {
+   "name": "50 gates at once, request to parked in its scope, p95 (systemd-run each before, one native PID 1 connection after)",
+   "unit": "ms",
+   "before": 766,
+   "after": 132,
+   "n_before": 50,
+   "n_after": 50,
+   "where": "dev",
+   "source": "Go program (PR body) on Dev host 62.210.94.136, 2026-12-11 19:33 UTC, 2 runs per mode: N sh gates launched by systemd-run --scope (parked = exe is sh), or started directly and admitted via ONE /run/systemd/private connection (StartTransientUnit + JobRemoved, one job at a time, as nativeCreateScope); request to parked; two runs each: systemd-run p95 761 / 766 ms (p50 747 / 749), native p95 128 / 132 ms (p50 83 / 74); the worse run of each is the number"
+  },
+  {
+   "name": "Parked gates released at once: go-ahead to exec, p99 (the spawn's remaining cost with the flag)",
+   "unit": "ms",
+   "after": 7.8,
+   "n_after": 50,
+   "where": "dev",
+   "source": "exp.sh (PR body) as root on Dev host 62.210.94.136, 8 cores, 2026-12-11 19:26 UTC: N VM-shaped scopes (pt-vms.slice, CPUWeight=100 CPUQuota=100%) launched at once by systemd-run --scope; the exec'd bash prints $EPOCHREALTIME and its runqueue wait (/proc/self/schedstat); nearest-rank; part B: N=50 gates parked in their scopes, each released by one pipe write, time = write to the exec'd stamp; p50 3.5 ms; under CPU load (N=30, LOAD=12) p50 12 / p95 36 ms, all of it runqueue wait"
+  },
+  {
+   "name": "Dev 40-browser burst on main: restoreClone launch=, p95",
+   "unit": "ms",
+   "before": 54,
+   "n_before": 40,
+   "where": "dev",
+   "source": "40 concurrent POST /v1/browsers on Dev (2026-12-11 19:29 UTC, main 4c7d1ed5a), then `journalctl -u platinum-host-agent --since -15min -o cat | grep 'restoreClone TOTAL'` on 62.210.94.136, 51.159.221.6 and 51.159.110.159; 40 of 40 were template restores (39 on 51.159.110.159); nearest-rank percentiles of launch=; p50 37 ms, p99 59 ms; systemd's request-to-Started for the same 40 scopes p50 30 / p95 46 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_prelaunch_test.go::TestRestoreClonePrelaunchesBeforeTheCloneAndReleasesAtTheSpawn",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=5 -run TestRestoreClonePrelaunchesBeforeTheCloneAndReleasesAtTheSpawn",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's snapshot.go (restoreCloneFrom launching only through startCH at the spawn) it failed: \"if restorePrelaunchEnabled() {\" not found in restoreCloneFrom."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_prelaunch_test.go::TestRestorePrelaunchAdmitsTheGateNativelyAndItWaitsForTheGoAhead",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=5 -run TestRestorePrelaunchAdmitsTheGateNativelyAndItWaitsForTheGoAhead",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the restore's prelaunch taking the resume's admission (native=false: the gate behind systemd-run) it failed: the restore's gate went through systemd-run, not the native admit; admitted [] (gate pid 1079595), systemd-run launches 1, via systemd-run: want the gate admitted natively."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_prelaunch_test.go::TestRestorePrelaunchOffByDefaultKeepsTheClassicLaunch",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=5 -run TestRestorePrelaunchOffByDefaultKeepsTheClassicLaunch",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With restorePrelaunchEnabled reading the flag as on unless \"0\" (the PT_CH_PRELAUNCH convention) it failed: PT_RESTORE_PRELAUNCH=\"\" started a prelaunch: it is off by default."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_prelaunch_test.go::TestRestorePrelaunchStaysOffWithAUidPerVM",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=5 -run TestRestorePrelaunchStaysOffWithAUidPerVM",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With prelaunchRestoreCH not excluding PT_CH_UID_PER_VM (a working allocator in the test) it failed: PT_CH_UID_PER_VM=1: the restore must launch classic, its uid allocated at the spawn."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_prelaunch_test.go::TestRestorePrelaunchDeadGateLetsTheClassicLaunchTakeOver",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=5 -run TestRestorePrelaunchDeadGateLetsTheClassicLaunchTakeOver",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With release not marking a write to a dead gate (EPIPE) as errPrelaunchGone it failed: release onto a dead gate = CH gate: write |1: broken pipe, want errPrelaunchGone."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_prelaunch_test.go::TestRestorePrelaunchAbortBeforeTheGoAheadEndsTheGate",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=5 -run TestRestorePrelaunchAbortBeforeTheGoAheadEndsTheGate",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_prelaunch_test.go::TestRestorePrelaunchFallsBackToSystemdRunWhenTheNativeAdmitFails",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=5 -run TestRestorePrelaunchFallsBackToSystemdRunWhenTheNativeAdmitFails",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_prelaunch_test.go::TestResumePrelaunchStaysOnSystemdRun",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=5 -run TestResumePrelaunchStaysOnSystemdRun",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/test_browsers_restore_launch.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_browsers_restore_launch.py",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "shell",
+   "command": "bash infra/test/host-install-hardening-carry.test.sh",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without PT_RESTORE_PRELAUNCH in host-install.sh's carry list it failed: PT_RESTORE_PRELAUNCH lost on reinstall: HOST<<>> (20 passed, 1 failed)."
+  },
+  {
+   "id": "verify/giga/checks_browsers_restore_launch.py::browsers.restore_launch_burst",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check browsers.restore_launch_burst: PASS 7.7 s, 12/12 running (main, flag off, no host key here). HOST_READ by hand on 2 Dev hosts through parse_host/judge: 48 restores, flag off, launch= p50 33 / p95 54 ms",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "4c7d1ed5a065d8d1dad9413e844d6f781772af9d",
+   "result": "pass",
+   "detail": "The cause, measured on Dev host 62.210.94.136 against main's systemd and slice: classic vs gated launch and systemd-run vs native admission (metrics above); the giga check passed on Dev on main.",
+   "source": "exp.sh and the native-admission program in this PR's body; giga run 20261211T194253-6fade0"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "restoreClone launch= and TOTAL on a host running this code with the flag on (Dev, lane or Prod)",
+   "why": "Unmerged code does not run on Dev hosts, and the flag needs the merge, a host roll and the flag set in a host's host.env; the before numbers above are the baseline and browsers.restore_launch_burst asserts the after"
+  },
+  {
+   "what": "dynamic test browsers.restore_launch_burst with the flag on",
+   "why": "No host runs this code yet; once a lane or Dev host has PT_RESTORE_PRELAUNCH=1 the check asserts scope= and the launch bound there, and the result is added in a follow-up commit"
+  },
+  {
+   "what": "the pre-prod gate run on this head",
+   "why": "The lane runs it after ready-for-test; with the flag off everywhere it exercises the classic path, unchanged"
+  }
+ ],
+ "rollback": "Unset PT_RESTORE_PRELAUNCH in /etc/platinum/host.env (or set PT_CH_PRELAUNCH=0) and restart platinum-host-agent: restores launch through systemd-run at the spawn again. Otherwise revert; no schema, API, guest or CH change.",
+ "links": [
+  "hosts/host-agent/cmd/host-agent/chprelaunch.go",
+  "hosts/host-agent/cmd/host-agent/chscope_native.go",
+  "hosts/host-agent/cmd/host-agent/snapshot.go",
+  "verify/giga/checks_browsers_restore_launch.py"
+ ]
+}

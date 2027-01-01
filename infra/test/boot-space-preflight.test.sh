@@ -60,6 +60,7 @@ printf '#!/bin/sh\necho "Filesystem 1M-blocks Used Available Capacity Mounted"\n
 printf '#!/bin/sh\ncat %s/running\n' "$S" > "$B/uname"
 printf '#!/bin/sh\necho 0\n' > "$B/id"
 printf '#!/bin/sh\ncat %s/grubenv 2>/dev/null\n' "$S" > "$B/grub-editenv"
+printf '#!/bin/sh\necho "apt-get $*" >> %s/apt.log\ncase "$*" in *--fix-broken*) [ -f %s/aptfixes ] && : > %s/conferr ;; esac\nexit 0\n' "$S" "$S" "$S" > "$B/apt-get"
 chmod +x "$B"/*
 
 # The rig: 6.8.0-139 running + GRUB-pinned, three spare 7.0.0 kernels (held), /boot
@@ -220,5 +221,12 @@ setup; echo 300 > "$S/need"; run; rc=$?
 [ "$rc" = 0 ] && grep -q "ran out of space — removing the remaining candidates" "$S/out" && grep -q "purging linux-image-7.0.0-38-generic" "$S/out" \
   && ! grep -q "purging .*6.8.0-139" "$S/out" \
   && pass "configure fails with ENOSPC → remaining candidates purged, retry succeeds" || fail "rc=$rc: $(cat "$S/out")"
+
+# a package whose dependency was never installed: apt adds it, nothing is removed.
+broken() { setup; echo 300 > "$S/free"; echo "dpkg: dependency problems prevent configuration of linux-modules-extra-6.8.0-88-generic: depends on wireless-regdb" > "$S/conferr"; }
+broken; : > "$S/aptfixes"; run; rc=$?
+[ $rc = 0 ] && grep -q -- "--fix-broken --ignore-hold --no-remove" "$S/apt.log" && [ "$(purged)" = 0 ] && pass "a missing dependency is installed, no kernel is purged" || fail "missing dependency: rc=$rc $(cat "$S/out")"
+broken; run; rc=$?
+[ $rc = 21 ] && [ "$(purged)" = 0 ] && pass "a dependency apt cannot add still stops the install" || fail "unfixable dependency: rc=$rc"
 
 echo; echo "  boot-space preflight: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

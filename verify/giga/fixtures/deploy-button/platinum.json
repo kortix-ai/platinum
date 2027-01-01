@@ -1,0 +1,22 @@
+{
+  "name": "deploy-check",
+  "description": "What the giga check deploy.button_runs_repo deploys: a page that shows the variables its process started with.",
+  "image": "python:3.13-alpine",
+  "port": 8080,
+  "command": "mkdir -p /srv && echo check=$DEPLOY_CHECK key=$DEPLOY_CHECK_KEY > /srv/env.txt && exec python3 -m http.server 8080 -d /srv",
+  "ram_mb": 512,
+  "disk_gb": 2,
+  "sleep_after_minutes": 5,
+  "env": {
+    "DEPLOY_CHECK": "yes"
+  },
+  "secrets": [
+    {
+      "env": "DEPLOY_CHECK_KEY",
+      "hosts": [
+        "httpbin.org"
+      ],
+      "description": "Any value. The check proves it never enters the sandbox."
+    }
+  ]
+}

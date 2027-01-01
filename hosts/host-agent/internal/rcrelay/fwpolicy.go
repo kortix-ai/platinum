@@ -49,27 +49,47 @@ type Probe struct {
 // and input hooks, and netdev and inet chains on the ingress hook of p.Iface. When it does not, why names a chain
 // that can drop it. An unreadable ruleset is an error (callers deny).
 func FirewallAdmits(ruleset []byte, p Probe) (ok bool, why string, err error) {
+	pol, err := Compile(ruleset)
+	if err != nil {
+		return false, "", err
+	}
+	ok, why = pol.Admits(p)
+	return ok, why, nil
+}
+
+// Policy is a ruleset read once (Compile), for any number of probes. Admits
+// reads it and never changes it, so one Policy serves concurrent probes: a
+// host's VM starts no longer parse the whole `nft -j list ruleset` each.
+type Policy struct {
+	// Every chain of the ruleset in the packet's order (ingress, prerouting,
+	// input, each by priority; document order among equals). Admits keeps the
+	// base chains its probe's interface crosses.
+	ordered []fwChain
+	rules   map[chainKey][][]json.RawMessage
+	chains  map[chainKey]bool
+}
+
+// Compile reads ruleset (nft -j list ruleset) for Admits. An unreadable
+// ruleset is an error (callers deny).
+func Compile(ruleset []byte) (*Policy, error) {
 	var doc struct {
 		Nftables []map[string]json.RawMessage `json:"nftables"`
 	}
 	if err := json.Unmarshal(ruleset, &doc); err != nil {
-		return false, "", fmt.Errorf("nft ruleset: %w", err)
+		return nil, fmt.Errorf("nft ruleset: %w", err)
 	}
 	if doc.Nftables == nil {
-		return false, "", fmt.Errorf("nft ruleset: no nftables array")
+		return nil, fmt.Errorf("nft ruleset: no nftables array")
 	}
-	ev := &fwEval{p: p, rules: map[chainKey][][]json.RawMessage{}, chains: map[chainKey]bool{}}
-	var bases []fwChain
+	pol := &Policy{rules: map[chainKey][][]json.RawMessage{}, chains: map[chainKey]bool{}}
 	for _, o := range doc.Nftables {
 		if raw, ok := o["chain"]; ok {
 			var c fwChain
 			if err := json.Unmarshal(raw, &c); err != nil {
-				return false, "", fmt.Errorf("nft chain: %w", err)
+				return nil, fmt.Errorf("nft chain: %w", err)
 			}
-			ev.chains[c.key()] = true
-			if c.sees(p.Iface) {
-				bases = append(bases, c)
-			}
+			pol.chains[c.key()] = true
+			pol.ordered = append(pol.ordered, c)
 		}
 		if raw, ok := o["rule"]; ok {
 			var r struct {
@@ -79,21 +99,33 @@ func FirewallAdmits(ruleset []byte, p Probe) (ok bool, why string, err error) {
 				Expr   []json.RawMessage `json:"expr"`
 			}
 			if err := json.Unmarshal(raw, &r); err != nil {
-				return false, "", fmt.Errorf("nft rule: %w", err)
+				return nil, fmt.Errorf("nft rule: %w", err)
 			}
 			k := chainKey{r.Family, r.Table, r.Chain}
-			ev.rules[k] = append(ev.rules[k], r.Expr)
+			pol.rules[k] = append(pol.rules[k], r.Expr)
 		}
 	}
-	// The packet's order: ingress, prerouting, input, each by priority. Marks
-	// set on the way are then unknown to the chains after.
-	sort.SliceStable(bases, func(i, j int) bool {
-		if a, b := hookRank[bases[i].Hook], hookRank[bases[j].Hook]; a != b {
+	// The packet's order: ingress, prerouting, input, each by priority. A
+	// stable sort of every chain, then the filter in Admits, keeps the same
+	// order as sorting only the chains the probe crosses.
+	sort.SliceStable(pol.ordered, func(i, j int) bool {
+		if a, b := hookRank[pol.ordered[i].Hook], hookRank[pol.ordered[j].Hook]; a != b {
 			return a < b
 		}
-		return bases[i].Prio < bases[j].Prio
+		return pol.ordered[i].Prio < pol.ordered[j].Prio
 	})
-	for _, c := range bases {
+	return pol, nil
+}
+
+// Admits reports whether every IPv4 base chain p crosses admits it (see
+// FirewallAdmits); when it does not, why names a chain that can drop it.
+func (pol *Policy) Admits(p Probe) (ok bool, why string) {
+	ev := &fwEval{p: p, rules: pol.rules, chains: pol.chains}
+	for _, c := range pol.ordered {
+		if !c.sees(p.Iface) {
+			continue
+		}
+		// Marks set on the way are unknown to the chains after (ev carries them).
 		out := ev.chain(c.key(), 0)
 		if out&outReturn != 0 {
 			// Off the end of a base chain: its policy decides.
@@ -104,10 +136,10 @@ func FirewallAdmits(ruleset []byte, p Probe) (ok bool, why string, err error) {
 			}
 		}
 		if out&outDrop != 0 {
-			return false, fmt.Sprintf("%s %s %s (hook %s, priority %d) can drop it", c.Family, c.Table, c.Name, c.Hook, c.Prio), nil
+			return false, fmt.Sprintf("%s %s %s (hook %s, priority %d) can drop it", c.Family, c.Table, c.Name, c.Hook, c.Prio)
 		}
 	}
-	return true, "", nil
+	return true, ""
 }
 
 type chainKey struct{ family, table, name string }

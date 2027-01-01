@@ -33,6 +33,17 @@ describe('computer tools', () => {
     await close();
   });
 
+  it('a done action with a failed screenshot tells the agent not to repeat it', async () => {
+    const m = routeMock([{ method: 'POST', path: '/v1/sandboxes/sbx_d/computer/action', respond: () => ({
+      json: { action: 'left_click', cursor: { x: 5, y: 6 }, screenshot_error: 'scrot: no memory', duration_ms: 3 } }) }]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
+    const res = await callTool(client, 'computer_action', { sandbox_id: 'sbx_d', action: 'left_click' });
+    expect(res.isError).toBeFalsy();
+    expect(res.text).toContain('do not repeat the action');
+    expect(m.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    await close();
+  });
+
   it('a sandbox with no desktop is a tool error naming the template', async () => {
     const m = routeMock([{ method: 'POST', path: '/v1/sandboxes/sbx_b/computer/action', respond: () => ({
       status: 409, json: { error: 'this sandbox has no desktop to drive (no X display :1). Create it from the pt-desktop template', code: 'desktop_unavailable' } }) }]);

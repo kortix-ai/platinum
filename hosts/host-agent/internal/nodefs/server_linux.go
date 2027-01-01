@@ -100,6 +100,17 @@ type Config struct {
 	// MaxInFlight; past it the server stops reading that guest. Zero means
 	// 8 MiB.
 	MaxQueued int
+	// MaxRetained bounds the bytes of replies a session keeps for its
+	// guest to acknowledge (the buffers they hold, which a resume
+	// resends). A correct relay acknowledges within a millisecond; a guest
+	// that does not would grow the server's memory, which every volume on
+	// the host shares, so past it the session ends. Zero means 256 MiB.
+	MaxRetained int
+	// MaxRetainedPerPeer bounds the bytes of unacknowledged replies one
+	// peer's sessions keep together: MaxRetained alone lets a guest hold
+	// MaxSessionsPerPeer times it. Past it, the peer's session keeping the
+	// most ends; its other sessions and other guests go on. Zero means 1 GiB.
+	MaxRetainedPerPeer int
 	// HandshakeTimeout bounds the wait for HELLO and for INIT. Zero means
 	// 10 seconds.
 	HandshakeTimeout time.Duration
@@ -142,6 +153,9 @@ type Hub struct {
 	// handles: peer -> *atomic.Int64, the files and directory streams its
 	// sessions hold (Config.MaxHandlesPerPeer)
 	handles sync.Map
+	// retained: peer -> *peerRetained, the reply bytes its sessions keep
+	// unacknowledged (Config.MaxRetainedPerPeer)
+	retained sync.Map
 
 	// Directory leases (lease_linux.go): the table of each root, lease
 	// ids, and the keeper that watches the host client's leases.
@@ -160,6 +174,59 @@ func (h *Hub) peerHandles(peer string) *atomic.Int64 {
 	return v.(*atomic.Int64)
 }
 
+// peerRetained is what one peer's sessions keep unacknowledged together.
+type peerRetained struct {
+	bytes  atomic.Int64
+	ending atomic.Bool // a session is being ended for MaxRetainedPerPeer
+}
+
+// add moves the account by n bytes and returns it (0 with none: a session
+// made without a hub).
+func (p *peerRetained) add(n int) int64 {
+	if p == nil {
+		return 0
+	}
+	return p.bytes.Add(int64(n))
+}
+
+// peerRetainedOf is peer's retained-reply account.
+func (h *Hub) peerRetainedOf(peer string) *peerRetained {
+	if v, ok := h.retained.Load(peer); ok {
+		return v.(*peerRetained)
+	}
+	v, _ := h.retained.LoadOrStore(peer, new(peerRetained))
+	return v.(*peerRetained)
+}
+
+// endBiggestRetainer ends the session of peer that keeps the most reply
+// bytes unacknowledged: the peer is over Config.MaxRetainedPerPeer.
+func (h *Hub) endBiggestRetainer(peer string) {
+	if h.peerRetainedOf(peer).bytes.Load() <= int64(h.cfg.MaxRetainedPerPeer) {
+		return // a session ended meanwhile
+	}
+	h.mu.Lock()
+	var victim *Session
+	most := 0
+	for _, s := range h.sessions {
+		if s.peer != peer {
+			continue
+		}
+		s.ch.rmu.Lock()
+		n := s.ch.retainedBytes
+		s.ch.rmu.Unlock()
+		if n > most {
+			victim, most = s, n
+		}
+	}
+	h.mu.Unlock()
+	if victim == nil {
+		return
+	}
+	victim.ch.overRetained.Store(true)
+	victim.opts.Logger.Printf("nodefs: session %x: its guest's sessions left more than %d bytes of replies unacknowledged (%d in this one); ending the session", victim.id, h.cfg.MaxRetainedPerPeer, most)
+	victim.end(nodefswire.RejectClosed, "too many unacknowledged replies")
+}
+
 // NewHub returns an empty Hub.
 func NewHub(cfg Config) *Hub {
 	if cfg.Linger <= 0 {
@@ -173,6 +240,12 @@ func NewHub(cfg Config) *Hub {
 	}
 	if cfg.MaxQueued <= 0 {
 		cfg.MaxQueued = 8 << 20
+	}
+	if cfg.MaxRetained <= 0 {
+		cfg.MaxRetained = 256 << 20
+	}
+	if cfg.MaxRetainedPerPeer <= 0 {
+		cfg.MaxRetainedPerPeer = 1 << 30
 	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
@@ -292,7 +365,8 @@ type Session struct {
 	leaseTimeouts   atomic.Uint64
 	leaseListed     atomic.Uint64
 	behindPublishes atomic.Uint64
-	noGrant         atomic.Int64 // no lease before then (unix ns): an answered close failed (behindFailed)
+	noGrant         atomic.Int64  // no lease before then (unix ns): an answered close failed (behindFailed)
+	renewSlots      chan struct{} // NoteRenews being answered (maxRenews)
 
 	torn     sync.Once
 	done     chan struct{}
@@ -499,7 +573,9 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 
 		leases:      map[uint64]*dirLease{},
 		leaseByNode: map[uint64]*dirLease{},
+		renewSlots:  make(chan struct{}, maxRenews),
 	}
+	s.ch.peerRetained = h.peerRetainedOf(peer)
 	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
 	// The transfer size is fixed for the session's life (INIT is answered
@@ -586,6 +662,8 @@ func (s *Session) start() {
 
 func (s *Session) rawFS() fuse.RawFileSystem {
 	return &rawFS{s: s, RawFileSystem: fs.NewNodeFS(s.root, &fs.Options{
+		// Mode 000 is explicit. The bridge otherwise replaces it with 0644/0755.
+		NullPermissions: true,
 		// Timeouts are set per reply (files 0, directories DirAttrTimeout),
 		// so the bridge's global defaults stay nil: it only fills in a
 		// timeout a reply left at zero, which is exactly the file case.
@@ -665,6 +743,40 @@ func (r *rawFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 		}
 	}
 	return r.RawFileSystem.Flush(cancel, in)
+}
+
+// Read leaves go-fuse an empty reply to send, which pump swaps for the one
+// with the bytes. They must not go through go-fuse's socket: the kernel
+// wants most of a seqpacket message in one contiguous piece, and a host
+// short of those refuses it (ENOBUFS). go-fuse only logs a reply it could
+// not write, and the guest then waits for it forever, the page locked.
+//
+// The file is read into buf, which is page aligned as a host fd opened
+// O_DIRECT needs, and copied behind the reply's header.
+func (r *rawFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.ReadResult, fuse.Status) {
+	res, st := r.RawFileSystem.Read(cancel, in, buf)
+	if st != fuse.OK {
+		return nil, st
+	}
+	defer res.Done()
+	b, st := res.Bytes(buf)
+	if st != fuse.OK {
+		return nil, st
+	}
+	const hdr = nodefswire.FuseOutHeaderLen
+	msg := getBuf(hdr + len(b))[:hdr+len(b)]
+	copy(msg[hdr:], b)
+	r.s.ch.putRead(in.Unique, msg)
+	return fuse.ReadResultData(nil), fuse.OK
+}
+
+// Write gets the bytes from the channel, which kept them (channel.toFuse).
+func (r *rawFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
+	if b, ok := r.s.ch.takeWrite(in.Unique); ok {
+		defer putBuf(b)
+		data = b
+	}
+	return r.RawFileSystem.Write(cancel, in, data)
 }
 
 func (r *rawFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
@@ -850,6 +962,10 @@ func (s *Session) Dropped() uint64 { return s.dropped.Load() }
 // whichever of end or the end of Serve comes first.
 func (s *Session) tearDown() {
 	s.torn.Do(func() {
+		// its replies' bytes leave the peer's account before it leaves the
+		// hub: endBiggestRetainer never sees the account over for a
+		// session it can no longer find
+		s.ch.releaseRetained()
 		s.hub.leave(s)
 		close(s.teardown)
 		s.endLeases()

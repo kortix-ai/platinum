@@ -51,7 +51,7 @@ func TestRestoreCloneWarmsTheTemplateImageBeforeTheRestore(t *testing.T) {
 	if end := strings.Index(body[1:], "\nfunc "); end > 0 {
 		body = body[:end+1]
 	}
-	warm := strings.Index(body, "warmStopSnapMemorySyncUntil(sandboxID, snapDir, templateRestoreWarmBudget(), nil)")
+	warm := strings.Index(body, "warmSync(sandboxID, snapDir, templateRestoreWarmBudget())")
 	spawn := strings.Index(body, `"--restore", "source_url=file://"`)
 	if warm < 0 || spawn < 0 || warm > spawn {
 		t.Fatalf("the template warm must come before the --restore spawn (warm at %d, spawn at %d)", warm, spawn)

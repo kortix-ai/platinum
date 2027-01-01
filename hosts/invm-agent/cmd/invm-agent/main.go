@@ -9,6 +9,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -58,6 +59,14 @@ type req struct {
 	IP6      string `json:"ip6,omitempty"`       // cidr, e.g. fd11:17ec:184c::a2a:105/64
 	Gateway6 string `json:"gateway6,omitempty"`  // on-link next hop
 	ClearIP6 bool   `json:"clear_ip6,omitempty"` // drop any global IPv6 (a clone the host gives none)
+	// LiveMAC: change the MAC on the running link, no bounce (netmove.go).
+	// Sent by a host with flags.restore_one_trip only; absent, the move is
+	// netconfApply's, as before.
+	LiveMAC bool `json:"live_mac,omitempty"`
+	// restore_init (restoreinit.go): the /etc/pt-env body to land, and the
+	// guest guard's kind ("browser") to record beside it.
+	EnvFile   []byte `json:"env_file,omitempty"`
+	GuardKind string `json:"guard_kind,omitempty"`
 	// file ops
 	Path    string `json:"path,omitempty"`
 	Size    int64  `json:"size,omitempty"`
@@ -135,6 +144,12 @@ type req struct {
 	Ops  []volApplyOp `json:"ops,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []stagedCopy `json:"files,omitempty"`
+	// swap_files: the files to put in place or remove under Root, and the
+	// label of a conflict copy.
+	Swaps []fileSwap `json:"swaps,omitempty"`
+	Label string     `json:"label,omitempty"`
+	// swap_sqlite (swapsqlite.go): the databases to change under Root.
+	Sets []sqliteSet `json:"sets,omitempty"`
 	// run_env (runenv.go): Env is the whole run env when RunEnvSet; the CA
 	// is installed from CACert or withdrawn by ClearCA.
 	RunEnvSet bool   `json:"run_env_set,omitempty"`
@@ -248,6 +263,8 @@ type resp struct {
 	// vol_mount in view mode: the private writable path behind the mount.
 	ViewPath string `json:"view_path,omitempty"`
 	// vol_apply: one entry per op, "" for done, else why it failed.
+	// swap_files: one entry per file (swapfiles.go). swap_sqlite: one per
+	// act (swapsqlite.go).
 	Results []string `json:"results,omitempty"`
 	// clock_set (clock.go): the guest's wall clock before and after, in ns.
 	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
@@ -255,6 +272,12 @@ type resp struct {
 	ClockStepped  *bool `json:"clock_stepped,omitempty"`
 	// reseed (identity.go): what the reseed and the identity step did.
 	Reseed *reseedResult `json:"reseed,omitempty"`
+	// reconfigure_net with live_mac: this agent moves without a link bounce.
+	LiveMAC bool `json:"live_mac,omitempty"`
+	// restore_init (restoreinit.go): the network move as the kernel now has it
+	// (the first reply), and the env and guard writes (the second).
+	Move *moveReport `json:"move,omitempty"`
+	Init *initReport `json:"init,omitempty"`
 	// run_env: the keys refused because they are not POSIX names.
 	Rejected []string `json:"rejected,omitempty"`
 
@@ -307,6 +330,9 @@ func main() {
 	// Every child inherits these from the agent (childenv.go). Only the agent
 	// itself: the helpers above are short-lived commands a user may ^C.
 	handleJobControlSignals()
+	// The last process the kernel's OOM killer takes; what it starts for the
+	// user is not protected with it.
+	protectAgentFromOOM() // control.go
 	// A root freeze the agent this one replaced was holding (an execve, a
 	// respawn) gets its watchdog back before anything else runs.
 	adoptRootFreeze()
@@ -344,6 +370,7 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	initVolumeBootCheck()
 	// Preparation may overlap faulting in the control pages, but no request
 	// can run until the same best-effort lock as before has finished. This
 	// also covers the inherited-listener path during an agent upgrade.
@@ -537,6 +564,12 @@ func handle(c net.Conn) {
 			}
 			return
 		}
+		// Before the streaming verbs take over the connection. Close after
+		// refusal so any trailing payload cannot be parsed as another request.
+		if userVolumeOp(r.Op) && bootVolumes.pending() {
+			_ = writeJSON(c, resp{Error: volErrVolumeBusy + ": an attached volume is not mounted after boot; restart the sandbox from the control plane"})
+			return
+		}
 		// pty + file modes hijack the connection — after handshake reply, raw bytes flow.
 		if r.Op == "pty" {
 			handlePTY(c, r)
@@ -586,6 +619,16 @@ func handle(c net.Conn) {
 			}
 			continue
 		}
+		// restore_init answers twice on this connection: once the guest is
+		// reseeded and moved, then once its env and identity are in place
+		// (restoreinit.go).
+		if r.Op == "restore_init" {
+			if err := handleRestoreInit(c, r); err != nil {
+				log.Printf("[invm-agent] restore_init write: %v", err)
+				return
+			}
+			continue
+		}
 		// exec with a reply cap writes its own frame, streamed from the capture
 		// (execcap.go). Without one, exec answers below as it always has.
 		if r.Op == "exec" && r.MaxOutputBytes > 0 {
@@ -603,7 +646,10 @@ func handle(c net.Conn) {
 			// is NOT the same as the in-VM runtime being ready — so we also
 			// attach the runtime's own readiness (best-effort, loopback HTTP).
 			out = resp{OK: true}
-			if ready, reason := probeRuntimeReady(); ready != nil {
+			if bootVolumes.pending() {
+				out.RuntimeReady = new(bool)
+				out.RuntimeReason = "volume_not_mounted"
+			} else if ready, reason := probeRuntimeReady(); ready != nil {
 				out.RuntimeReady = ready
 				out.RuntimeReason = reason
 			}
@@ -682,6 +728,10 @@ func handle(c net.Conn) {
 			out = doVolThaw(r)
 		case "vol_apply":
 			out = doVolApply(r)
+		case "swap_files":
+			out = doSwapFiles(r)
+		case "swap_sqlite":
+			out = doSwapSQLite(r)
 		// Node shares: a volume's host replica over nodefs, no disk. See volshare.go.
 		case "vol_share_mount":
 			out = doVolShareMount(r)
@@ -706,12 +756,12 @@ func handlePTY(c net.Conn, r req) {
 		cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	} // caller-specified command overrides the default shell
 	cmd.Env = append(childEnv(os.Environ()), "TERM=xterm-256color")
-	ptmx, err := pty.Start(cmd)
-	if err != nil {
+	var ptmx *os.File
+	var err error
+	if cmd, err = startWork(cmd, func(cmd *exec.Cmd) (err error) { ptmx, err = pty.Start(cmd); return err }); err != nil { // control.go
 		writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
-	toWorkCgroup(cmd.Process.Pid) // control.go
 	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
 	// Initial 80x24 — caller can resend later if desired (out of v1 scope).
 	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 80})
@@ -873,14 +923,14 @@ func runExec(args []string, timeoutMs int, capture *execCapture) execDone {
 	// Shell convention: 127 = command not found. Without this, "bad-binary"
 	// returned {ok:false, exit_code:0} — callers that check exit_code instead
 	// of ok would think the command succeeded.
-	if err := cmd.Start(); err != nil {
+	var err error
+	if cmd, err = startWork(cmd, (*exec.Cmd).Start); err != nil { // control.go
 		outR.Close()
 		outW.Close()
 		errR.Close()
 		errW.Close()
 		return early(resp{OK: false, Error: err.Error(), ExitCode: 127})
 	}
-	toWorkCgroup(cmd.Process.Pid) // control.go
 	// Parent drops its write ends; only the child tree holds them now, so the
 	// read ends EOF exactly when the group's last fd-holder is gone.
 	outW.Close()
@@ -1050,36 +1100,53 @@ func binPath(name string) string {
 	return name
 }
 
-func doReconfigureNet(r req) resp {
-	iface := r.Iface
+// reconfigureNetMu serialises reconfigure_net's network changes (see its goroutine).
+var reconfigureNetMu sync.Mutex
+
+// netReqValid checks reconfigure_net's (and restore_init's) network fields and
+// answers the interface and prefix length to apply, or what is wrong.
+func netReqValid(r req) (iface string, mask int, bad string) {
+	iface = r.Iface
 	if iface == "" {
 		iface = "eth0"
 	}
 	if !ifaceRe.MatchString(iface) {
-		return resp{OK: false, Error: "invalid iface"}
+		return "", 0, "invalid iface"
 	}
-	mask := r.Mask
+	mask = r.Mask
 	if mask == 0 {
 		mask = 24
 	}
 	if mask < 0 || mask > 32 {
-		return resp{OK: false, Error: "invalid mask"}
+		return "", 0, "invalid mask"
 	}
 	if r.IP == "" {
-		return resp{OK: false, Error: "ip required"}
+		return "", 0, "ip required"
 	}
 	if ip := net.ParseIP(r.IP); ip == nil || ip.To4() == nil {
-		return resp{OK: false, Error: "invalid ip"}
+		return "", 0, "invalid ip"
 	}
 	if r.Gateway != "" {
 		if gw := net.ParseIP(r.Gateway); gw == nil || gw.To4() == nil {
-			return resp{OK: false, Error: "invalid gateway"}
+			return "", 0, "invalid gateway"
 		}
 	}
 	if r.Mac != "" {
 		if _, err := net.ParseMAC(r.Mac); err != nil {
-			return resp{OK: false, Error: "invalid mac"}
+			return "", 0, "invalid mac"
 		}
+	}
+	return iface, mask, ""
+}
+
+func doReconfigureNet(r req) resp {
+	iface, mask, bad := netReqValid(r)
+	if bad != "" {
+		return resp{OK: false, Error: bad}
+	}
+	if r.LiveMAC {
+		go reconfigureNetLive(iface, mask, r)
+		return resp{OK: true, LiveMAC: true}
 	}
 
 	steps := [][]string{}
@@ -1104,25 +1171,108 @@ func doReconfigureNet(r req) resp {
 	go func() {
 		// brief delay so the OK response makes it back over the now-doomed connection
 		time.Sleep(20 * time.Millisecond)
+		// One at a time: the host re-sends reconfigure_net every ~50 ms until it
+		// sees the guest, and a copy that finds the MAC already stamped must not
+		// put IPv4 on while the first is still waiting for the bounced link.
+		reconfigureNetMu.Lock()
+		// IPv6 before IPv4 (netconfApply's beforeIPv4): the host's verify reads
+		// IPv4, so once it passes the guest's whole network is final.
+		v6 := false
 		// Native netlink first — works in EVERY image (no iproute2/python
 		// dependency; slim images ship neither and used to silently end up
 		// with no network at all). The `ip` command chain stays as fallback.
-		if nerr := netconfApply(iface, r.IP, mask, r.Gateway, r.Mac); nerr != nil {
+		if nerr := netconfApply(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6Reconfigure(iface, r); v6 = true }); nerr != nil {
 			log.Printf("[reconfigure_net] native netconf failed (%v) — falling back to ip(8)", nerr)
 			for _, s := range steps {
-				out, err := exec.Command(binPath(s[0]), s[1:]...).CombinedOutput()
+				// Bounded: the lock is held, and a hung command would hold every
+				// later reconfigure_net behind it.
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				out, err := exec.CommandContext(ctx, binPath(s[0]), s[1:]...).CombinedOutput()
+				cancel()
 				if err != nil {
 					log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
 				}
 			}
+			// `ip addr flush` drops every family and a MAC step takes the link down,
+			// so whatever IPv6 the hook put on is gone: apply it again.
+			v6 = false
 		}
-		// IPv6 after IPv4, never instead of it: the host's verify gate and every
-		// ingress path are IPv4.
-		netconf6Reconfigure(iface, r)
+		// The ip(8) fallback, or a native failure before the hook: IPv6 still
+		// follows IPv4, never instead of it (the host's verify gate and every
+		// ingress path are IPv4).
+		if !v6 {
+			netconf6Reconfigure(iface, r)
+		}
+		reconfigureNetMu.Unlock()
 		// Provoke a gratuitous ARP so the host bridge learns the new IP→MAC binding immediately.
 		_ = exec.Command(binPath("arping"), "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
 	}()
 	return resp{OK: true}
+}
+
+// reconfigureNetLive is reconfigure_net with live_mac (netmove.go): the move
+// without a link bounce, at once (the reply travels over vsock, which the move
+// does not touch), with its gratuitous ARP sent by the agent itself. The host
+// sends it only as a verify's re-send after restore_init, to a guest that has
+// usually moved already, so every step is one the guest still needs: the
+// ip(8) fallback bounces only a MAC that is still wrong (with DAD off, and the
+// link settled before IPv4), and touches IPv4 only when the address is not
+// there. The address the host verifies stays the last change.
+func reconfigureNetLive(iface string, mask int, r req) {
+	reconfigureNetMu.Lock()
+	defer reconfigureNetMu.Unlock()
+	v6 := false
+	rep, err := netconfApplyLive(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6ReconfigureLive(iface, r); v6 = true })
+	if err == nil {
+		log.Printf("[reconfigure_net] live move: mac %s live=%t bounced=%t settled=%t link-local=%s garp=%t %dus", rep.MAC, rep.Live, rep.Bounced, rep.Settled, rep.LinkLocal, rep.GARP, rep.TookUs)
+		return
+	}
+	log.Printf("[reconfigure_net] native live move failed (%v) — falling back to ip(8)", err)
+	run := func(s ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctx, binPath(s[0]), s[1:]...).CombinedOutput()
+		cancel()
+		if err != nil {
+			log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
+		}
+	}
+	bounce := false
+	if r.Mac != "" {
+		if ifi, ierr := net.InterfaceByName(iface); ierr != nil || !strings.EqualFold(ifi.HardwareAddr.String(), r.Mac) {
+			bounce = true
+			dadOff(iface)
+			run("ip", "link", "set", iface, "down")
+			run("ip", "link", "set", iface, "address", r.Mac)
+		}
+	}
+	has := hasIPv4(iface, r.IP)
+	if !has {
+		run("ip", "-4", "addr", "flush", "dev", iface)
+	}
+	var a6 *ip6Announce
+	if ifi, ierr := net.InterfaceByName(iface); ierr == nil {
+		a6 = startIP6Announce(ifi.Index)
+		defer a6.close()
+	}
+	run("ip", "link", "set", iface, "up")
+	if bounce {
+		waitLinkSettled(iface)
+	}
+	if !v6 || bounce {
+		netconf6ReconfigureLive(iface, r)
+	}
+	if a6 != nil {
+		a6.wait()
+	}
+	if !has {
+		run("ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface)
+	}
+	if r.Gateway != "" {
+		run("ip", "route", "replace", "default", "via", r.Gateway, "dev", iface)
+	}
+	if ifi, ierr := net.InterfaceByName(iface); ierr == nil {
+		_ = nlSendGARP(ifi.Index, net.ParseIP(r.IP), ifi.HardwareAddr)
+	}
 }
 
 func writeJSON(c net.Conn, v any) error {

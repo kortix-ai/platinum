@@ -814,12 +814,13 @@ is done when its benchmark passes on prod, not when its code merges.
 | **F** | **CSI, export, S3 gateway** | CSI driver + Helm chart; export and mirror; per-volume S3 API | csi-sanity; export diff test; s3-tests subset | C (export needs only commits: it can ship after B1) |
 | **G** | **Instant versions and merge on shared volumes** | MVCC snapshot and fork; whole-computer checkpoints with M1; merge with M2 | §17.5 | D, M1, M2 |
 
-### Status (2026-11-04)
+### Status (2026-11-04; B1+ 2026-12-06)
 
 | Milestone | State | Evidence |
 |---|---|---|
 | A | owned here by agreement with M0's owner; starts after #2670 merges (shared `VolPolicy` and vold files) | – |
 | B1 | built, PR #2699: `clients/ptfs`, plus listings carrying mode, owner and symlink target | prod, volume `e2e-shvol-a5f476dd` (6,082 files, deleted afterwards): every file byte-identical on macOS (NFS loopback, no root) and Linux (FUSE); writes refused; mount 0.2–0.5 s; re-mount from disk cache 0 requests, full read 3.5 s against 2.3 s local on macOS; warm `git status` 0.14–0.22 s against 0.02–0.07 s local |
+| B1+ (read-write on shared volumes) | built, branch `feat/ptfs-mount-anywhere`: ptfs 0.2 mounts a **shared** volume read-write and live over the public files API (no new public endpoint: the control plane still proxies to the shared volume service on the private network). Close-to-open: a file is uploaded whole on close/fsync (FUSE) or after 1 s idle (NFS); a mount polls the head (one stat of `/`) every 2 s and applies a new listing when it moved; listings carry each file's `version` so cached bytes stay valid while it does. New server surface: `POST /files/symlink`, `PATCH /files` (mode, mtime; the file API's `attr` op). Block volumes stay read-only (B2 not built: block writes are commits through a host gateway and the block listing has no per-file version) | local stack only (real volume routes + real `sharedfs metad`, `clients/ptfs/e2e`): POSIX checks pass across two mounts on macOS (NFS) and Linux (FUSE, in a container); a write+close on one mount visible on the other in 1.8–2.0 s (p50 1.84 s, n=10) |
 
 What B1 taught, for B2 and C:
 - **The cold read is request-bound:** one files-API call per file, through

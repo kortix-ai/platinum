@@ -160,6 +160,13 @@ export async function generateMetadata(props: {
       alternates: { canonical: '/docs' },
     };
   }
+  if (slug.length === 1 && slug[0] === 'api') {
+    return {
+      title: 'API reference',   // layout.tsx template: "API reference — Platinum"
+      description: 'Every endpoint of the Platinum REST API, generated from the OpenAPI spec with an interactive playground.',
+      alternates: { canonical: '/docs/api' },
+    };
+  }
   const page = source.getPage(slug);
   if (!page) return { title: 'Page not found' };
   const image = getPageImage(page);

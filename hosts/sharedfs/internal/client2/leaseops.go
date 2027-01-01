@@ -75,6 +75,9 @@ func (c *Client) leasedNew(kind string, parent uint64, name string, mode, uid, g
 		t := nowNs()
 		n := &wire2.Inode{Ino: ino, Mode: mode & 0o7777, Uid: uid, Gid: gid, Nlink: 1, Mtime: t, Ctime: t}
 		req := wire2.Req{Op: kind, Parent: parent, Name: name, Mode: mode & 0o7777, NewIno: ino, Uid: uid, Gid: gid}
+		if req.Mode == 0 && (kind == wire2.OCreate || kind == wire2.OMkdir) {
+			req.Set |= wire2.SetMode
+		}
 		switch kind {
 		case wire2.OCreate:
 			n.Type = "f"

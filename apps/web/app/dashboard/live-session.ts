@@ -45,7 +45,7 @@ export const REREAD_MS = [1500, 5000];
  *  the ones that open, close or move a page (apps/api liveScope.ts), so a link holder cannot navigate, and
  *  after its first refusal they go over the owner's own CDP URL (SessionDeps.owner, ownerChannel). Reload
  *  and the history read are in a control link's scope and stay on the view's socket. A live page (app/live)
- *  calls none of them. */
+ *  sends those of a drive link only. */
 export const OWNER_METHODS = ['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload', 'Target.closeTarget', 'Page.stopLoading'] as const;
 
 /** `empty`: connected, and the browser has no page to show (no tab open, or only Chromium's own pages). */

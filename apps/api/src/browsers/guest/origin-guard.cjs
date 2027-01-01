@@ -136,7 +136,10 @@ function rulesOf(path) {
 const untouched = (pg) => (!pg.url || pg.url === 'about:blank') && (!pg.title || pg.title === 'about:blank');
 const bare = (url) => { try { const u = new URL(url); u.search = ''; u.hash = ''; return u.toString(); } catch { return ''; } };
 const norm = (url) => { try { const u = new URL(url); u.hash = ''; return u.toString(); } catch { return null; } };
-const NAV = /"(?:Page\.navigate|Page\.navigateToHistoryEntry|Page\.reload|Target\.createTarget)"/;
+/** The commands that navigate, read from every connection the proxy relays (command): the proxy hands the
+ *  guard only these from a connection it does not limit, when it has read the command's method. */
+const NAV_METHODS = new Set(['Page.navigate', 'Page.navigateToHistoryEntry', 'Page.reload', 'Target.createTarget']);
+const NAV = new RegExp(`"(?:${[...NAV_METHODS].map((x) => x.replace('.', '\\.')).join('|')})"`);
 
 /**
  * The guard (the top of this file). `browserPath()` names Chromium's browser target, `port` is its
@@ -413,4 +416,4 @@ function createGuard({ browserPath, port, log = () => {}, privateContext = () =>
   return { open, command, active: () => links.size > 0 };
 }
 
-module.exports = { parseRule, parseRules, allows, shows, opens, rulesOf, createGuard, MAX_RULES, PARAM, TICKET_MS };
+module.exports = { parseRule, parseRules, allows, shows, opens, rulesOf, createGuard, MAX_RULES, PARAM, TICKET_MS, NAV_METHODS };

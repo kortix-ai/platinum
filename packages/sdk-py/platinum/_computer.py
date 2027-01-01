@@ -64,7 +64,8 @@ class SandboxComputer:
     def action(self, input: Optional[Dict[str, Any]] = None, **fields: Any) -> Dict[str, Any]:
         """Run one action: ``action({"action": "left_click", "coordinate": [10, 20]})``
         or ``action(action="key", text="ctrl+l")``. Raises 409 ``desktop_unavailable``
-        when the sandbox has no desktop."""
+        when the sandbox has no desktop. ``screenshot_error`` in the answer means the action
+        was done and only its screenshot failed: call ``screenshot()``, do not repeat the action."""
         body = _drop_none({**(input or {}), **fields})
         return self._c.request("POST", _path(self._id, "action"), json=body, timeout=_ACTION_TIMEOUT_S)
 

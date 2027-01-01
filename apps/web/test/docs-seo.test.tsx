@@ -226,8 +226,8 @@ const frontTitle = (file: string) => {
 test('a compare page title fits 60 characters and keeps the page\'s own title first', () => {
   const e2b = frontTitle('compare/e2b-alternative.md');
   const daytona = frontTitle('compare/daytona-alternative.md');
-  // Before: "<title> — Platinum Docs", 63 and 77 characters.
-  assert.equal(`${e2b} — Platinum Docs`.length, 63);
+  // Before: "<title> — Platinum Docs", 61 and 77 characters.
+  assert.equal(`${e2b} — Platinum Docs`.length, 61);
   assert.equal(`${daytona} — Platinum Docs`.length, 77);
   // The suffix shortens to fit: the page's words untouched, then the brand.
   assert.equal(docsTitle(e2b), `${e2b} — Platinum`);

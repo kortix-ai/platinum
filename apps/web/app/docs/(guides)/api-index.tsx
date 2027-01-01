@@ -9,10 +9,21 @@ const METHOD_ORDER = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 const GROUP_TITLES: Record<string, string> = {
   sandboxes: 'Sandboxes',
   files: 'Files',
+  volumes: 'Volumes',
+  browsers: 'Browsers',
   templates: 'Templates',
+  runners: 'Runners',
+  inference: 'AI Gateway',
+  secrets: 'Secrets',
   webhooks: 'Webhooks',
-  inference: 'Inference',
+  billing: 'Billing',
+  audit: 'Audit',
   platform: 'Platform',
+};
+const GROUP_ORDER = Object.keys(GROUP_TITLES);
+const groupRank = (key: string) => {
+  const idx = GROUP_ORDER.indexOf(key);
+  return idx === -1 ? GROUP_ORDER.length : idx;
 };
 /** A group's heading: its title, or its key with a capital. */
 const groupTitle = (key: string) => GROUP_TITLES[key] ?? key.charAt(0).toUpperCase() + key.slice(1);
@@ -40,9 +51,7 @@ export function ApiIndex() {
     );
   }
   const ordered = [...groups.entries()].sort(
-    ([a], [b]) =>
-      (Object.keys(GROUP_TITLES).indexOf(a) + 99) - (Object.keys(GROUP_TITLES).indexOf(b) + 99) ||
-      a.localeCompare(b),
+    ([a], [b]) => groupRank(a) - groupRank(b) || a.localeCompare(b),
   );
 
   return (

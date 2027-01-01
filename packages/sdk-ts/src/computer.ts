@@ -49,6 +49,8 @@ export interface ComputerResult {
   display?: { width: number; height: number };
   /** The screen after the action: a PNG, base64. */
   screenshot?: { type: 'image/png'; data: string; bytes: number };
+  /** The action was done, but its screenshot failed: call screenshot() again, do not repeat the action. */
+  screenshot_error?: string;
   duration_ms: number;
 }
 

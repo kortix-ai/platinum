@@ -985,13 +985,15 @@ func doProcStart(r req) resp {
 		// leader fails with EPERM, which would kill every PTY start. The
 		// session gives it its own process group anyway (pgid == pid), so
 		// group signalling works identically.
-		ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
-		if err != nil {
+		var ptmx *os.File
+		if cmd, err = startWork(cmd, func(cmd *exec.Cmd) (err error) { // control.go
+			ptmx, err = pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+			return err
+		}); err != nil {
 			return resp{OK: false, Error: err.Error(), ExitCode: 127}
 		}
 		p.cmd = cmd
 		p.pid = cmd.Process.Pid
-		toWorkCgroup(p.pid) // control.go
 		p.cols, p.rows = cols, rows
 		// One fd plays three roles in PTY mode: the master IS stdin, IS the
 		// output source, and IS the resize target. stderr stays empty by
@@ -1013,14 +1015,13 @@ func doProcStart(r req) resp {
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
 		// Own process group so proc_signal/proc_kill can reach the whole tree.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
+		if cmd, err = startWork(cmd, (*exec.Cmd).Start); err != nil { // control.go
 			for _, f := range []*os.File{inR, inW, outR, outW, errR, errW} {
 				_ = f.Close()
 			}
 			// Shell convention: 127 = command not found, matching doExec.
 			return resp{OK: false, Error: err.Error(), ExitCode: 127}
 		}
-		toWorkCgroup(cmd.Process.Pid) // control.go
 		// Drop the ends the child owns. If the parent kept the write ends, the
 		// read ends would never EOF and the pumps would run forever.
 		_ = inR.Close()

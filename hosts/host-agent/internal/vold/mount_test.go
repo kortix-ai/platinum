@@ -50,10 +50,7 @@ func (s *memStore) Has(_ context.Context, org, sha string) (bool, error) {
 func newTestMount(t testing.TB, size int64) *Mount {
 	t.Helper()
 	dir := t.TempDir()
-	l1, err := NewL1(filepath.Join(dir, "l1"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openScanned(t, filepath.Join(dir, "l1"))
 	d := &Daemon{cfg: Config{Store: &memStore{m: map[string][]byte{}}, Parallelism: 4, DataDir: dir}, l1: l1,
 		mounts: map[string]*Mount{}, raSem: make(chan struct{}, 8), l2: newL2Tier(context.Background(), nil), s3Queue: make(chan fastAckPut, 8)}
 	d.ctx, d.cancel = context.WithCancel(context.Background())

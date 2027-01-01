@@ -4,6 +4,7 @@ import { db } from './db/client';
 import { templates } from './db/schema';
 import type { AuthCtx } from './auth';
 import { isCrossOrgActor } from './api/_helpers';
+import { GPU_DRIVER_TEMPLATE, GPU_TEMPLATE, GPU_TEMPLATE_VERSION, GPU_VERSION_NAME } from './gpuTemplate';
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
 // ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
@@ -53,6 +54,20 @@ export async function lookupGlobalReadyTemplate(name: string) {
   const [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
     .where(sqlExpr`LOWER(name) = LOWER(${n}) AND state = 'ready' AND org_id IS NULL`)
     .orderBy(sqlExpr`created_at DESC`)
+    .limit(1);
+  return row ?? null;
+}
+
+/**
+ * What a create with GPUs that names no template boots: a READY `cuda-pytorch`, else a ready `cuda`, else null. In each
+ * the org's own comes first; of the published versions this release's, then the newest. Uncached: such a create is rare,
+ * and a version still building or gone must not be answered from memory.
+ */
+export async function lookupReadyGpuTemplate(orgId: string) {
+  const [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
+    .where(sqlExpr`state = 'ready' AND (org_id = ${orgId} OR org_id IS NULL)
+      AND (LOWER(name) IN (${GPU_TEMPLATE}, ${GPU_DRIVER_TEMPLATE}) OR (org_id IS NULL AND name ~* ${GPU_VERSION_NAME.source}))`)
+    .orderBy(sqlExpr`(LOWER(name) = ${GPU_DRIVER_TEMPLATE}), (org_id IS NULL), (LOWER(name) <> ${GPU_TEMPLATE_VERSION}), created_at DESC`)
     .limit(1);
   return row ?? null;
 }
@@ -134,7 +149,11 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean,
     .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
     .limit(1);
   let row = direct;
-  if (!row) {
+  // Only a template id can name a deprecated row: every id is `tpl_` + a ULID
+  // (api/templates.ts, since the first template). A name the direct read missed
+  // (`pt-base` where no such template is registered, the default create's
+  // fallback) used to pay a second round trip to look itself up as an id.
+  if (!row && k.startsWith('tpl_')) {
     // Fallback: maybe the caller pinned an id that's now deprecated. Pull
     // that row (respecting org scope), find a ready sibling under the same name.
     const [deprecated] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
@@ -146,6 +165,13 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean,
         .limit(1);
       row = sibling;
     }
+  }
+  // `cuda-pytorch` is the published version of it, unless the caller's org has a template of that very name.
+  if (!row && k.toLowerCase() === GPU_TEMPLATE) {
+    [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
+      .where(sqlExpr`org_id IS NULL AND name ~* ${GPU_VERSION_NAME.source} AND state IN ('ready', 'building')`)
+      .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END, CASE WHEN LOWER(name) = ${GPU_TEMPLATE_VERSION} THEN 0 ELSE 1 END, created_at DESC`)
+      .limit(1);
   }
   if (freshCaps) {
     if (row) freshRows.set(row, asked);

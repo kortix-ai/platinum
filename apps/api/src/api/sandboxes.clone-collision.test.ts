@@ -146,7 +146,8 @@ test('every sandbox row insert names its region', () => {
   const viaBuilder = (src.match(/insert\(sandboxes\)\.values\((cloneRow\(cid\)|forkRow\(cid\)|values as typeof sandboxes\.\$inferInsert)\)/g) ?? []).length;
   expect(all).toBe(inserts.length + viaBuilder);
   expect(viaBuilder).toBe(3);
-  expect(src).toContain('copyInsertPipelined(sbx, cloneRow, clonePayload)');
-  expect(src).toContain('copyInsertPipelined(sbx, forkRow, forkPayload)');
+  // `src`: the source as the copy counts it (diskCopyRam).
+  expect(src).toContain('copyInsertPipelined(src, cloneRow, clonePayload)');
+  expect(src).toContain('copyInsertPipelined(src, forkRow, forkPayload)');
 });
 

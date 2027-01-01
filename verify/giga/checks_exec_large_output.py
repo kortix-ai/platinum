@@ -1,4 +1,4 @@
-"""/exec past 16 MiB for an org with its own execOutputMaxMiB (apps/api/src/config.ts
+"""/exec at its output cap (exec.output_over_cap), and past 16 MiB for an org with its own execOutputMaxMiB (apps/api/src/config.ts
 orgExecOutputMaxBytes, docs/exec.md "More output for one organization").
 
 A benchmark client reads a file with one exec, `base64 < file`: a 64 MB file is ~85 MiB of stdout, and
@@ -8,8 +8,8 @@ reply out without parsing it.
 
 The check sets the run's org to 256 with the operator key (meta.admin_key_file), waits for every control
 plane to load it, writes 64 MiB of random bytes in one sandbox, reads them back with `base64 < /tmp/f`,
-and holds the decoded bytes to the guest's own sha256sum. The org's previous value is put back. Other
-checks of the org are not affected: its small commands reserve nothing. Skips without the key, and when
+and holds the decoded bytes to the guest's own sha256sum. The org's previous value is put back. It
+runs alone, as that cap holds for every command of the org meanwhile. Skips without the key, and when
 the sandbox's host agent predates the per-call cap (it answers the usual 413 at 16 MiB).
 """
 from __future__ import annotations
@@ -45,7 +45,8 @@ def _patch(ctx, admin, org, body):
     return b
 
 
-@check("exec.large_output_per_org", "exec", kind="correctness", cost="light", needs=("fleet",))
+# Alone: while it runs, exec.output_over_cap on the same org would get its 64 MiB instead of the 413.
+@check("exec.large_output_per_org", "exec", kind="correctness", cost="light", needs=("fleet",), serial=True)
 def large_output_per_org(ctx):
     """With execOutputMaxMiB 256 on the org, `base64 < /tmp/f` of a 64 MiB file comes back whole in one exec
     (~85 MiB of stdout) and decodes to the guest's bytes: same length, same sha256."""
@@ -91,3 +92,30 @@ def large_output_per_org(ctx):
         if sid:
             ctx.delete(sid)
         _patch(ctx, admin, org, {"set": {FIELD: old}} if isinstance(old, int) else {"unset": [FIELD]})
+
+
+@check("exec.output_over_cap", "exec", kind="correctness", cost="light")
+def output_over_cap(ctx):
+    """In a 512 MB sandbox, commands that print 64 MiB run to their end and answer 413 output_too_large, one after
+    the other: the sandbox's agent lives through all of them. The most output one call returns still comes back whole."""
+    # A command's parent is the agent: its pid and start time say whether it is the same process.
+    agent = ["sh", "-c", "echo $PPID $(cut -d' ' -f22 /proc/$PPID/stat)"]
+    sid, _ = ctx.create(shape=(1, 512, ctx.t.shape[2]))
+    try:
+        before = ctx.exec(sid, agent)[0]
+        for i in range(3):
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": ["sh", "-c", f"head -c {64 * MiB} /dev/zero | tr '\\0' a; echo {i} >> /tmp/ended"],
+                                                                       "timeout_ms": 60000}, timeout=90, retry_503=False)
+            if (code, (b or {}).get("code"), (b or {}).get("max_bytes")) != (413, "output_too_large", 16 * MiB):
+                raise Fail(f"64 MiB of output, call {i + 1} -> HTTP {code}: {str(b)[:300]}")
+        ended = ctx.exec(sid, "cat /tmp/ended")[0].split()
+        if ended != ["0", "1", "2"]:
+            raise Fail(f"the commands that printed too much ran to their end as {ended}, wanted each once")
+        after = ctx.exec(sid, agent)[0]
+        if after != before:
+            raise Fail(f"the sandbox's agent was restarted: pid and start {before.strip()!r}, then {after.strip()!r}")
+        out, _, _ = ctx.exec(sid, f"head -c {15 * MiB} /dev/zero | tr '\\0' a")
+        if len(out) != 15 * MiB:
+            raise Fail(f"15 MiB of output came back as {len(out)} bytes")
+    finally:
+        ctx.delete(sid)

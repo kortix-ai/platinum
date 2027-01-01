@@ -223,6 +223,9 @@ func startVsockRPCProxy(addr string) {
 		gate := guestGateFor(sandboxID)
 		gate.enter()
 		defer gate.leave()
+		// A guest restored seconds ago with exec priority: its scope outranks the
+		// host's background work while this RPC runs (exec_priority.go).
+		defer holdExecPriority(sandboxID)()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
@@ -312,6 +315,16 @@ func startVsockRPCProxy(addr string) {
 		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
+			return
+		}
+		// The control plane asked for a gzip-encoded payload (vsockrpc_gzip.go).
+		if wantsPayloadGzip(r.Header) {
+			if err := relayReadFileGzip(w, conn, sandboxID, maxReadFileBytes); err != nil {
+				// Cut, never ended cleanly: the control plane and the client must
+				// read a short body, not a complete-looking gzip member.
+				log.Printf("[vsock-rpc-stream] %s: %v", sandboxID, err)
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")

@@ -299,6 +299,17 @@ const LOOPBACK = blockList(['127.0.0.0/8'], ['::1/128']);
 /** 127/8 or ::1 (IPv4-mapped forms included): a proxy on this same box. */
 export function isLoopbackIp(ip: string): boolean { return inList(LOOPBACK, ip); }
 
+const FORWARDED_HEADERS = ['x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip', 'true-client-ip'];
+/**
+ * The TCP peer (x-pt-peer-ip, stamped by server.ts) of a request nobody
+ * forwarded; '' when a proxy sent it on for someone else, or the peer is not
+ * known. For what only this machine may do: a proxy on this
+ * box passes the whole internet on from loopback, with the client in a header.
+ */
+export function directPeer(headers: Headers): string {
+  return FORWARDED_HEADERS.some((h) => headers.has(h)) ? '' : hopAddr(headers.get('x-pt-peer-ip'));
+}
+
 /**
  * The client's IP address (see the block above), or 'unknown'. Never throws.
  * A request built in-process carries no x-pt-peer-ip and is read like one

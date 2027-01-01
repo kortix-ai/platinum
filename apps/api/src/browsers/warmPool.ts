@@ -22,29 +22,32 @@
 // nothing crosses orgs. A shared pool would have to move a running sandbox between orgs; not done.
 
 import { createHash } from 'node:crypto';
-import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
-  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
+  K, cfgNumber, cfgString, browserActionSpeedEnabled, browserReducedMotionEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
+  browserBurstVcpusFor, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
-import { creditGateBlockReason } from '../billingGate';
+import { browserBackForwardCacheEnabled } from '../config';
+import { creditGateBlockReason, creditGateRefusal } from '../billingGate';
 import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
-import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { residentialBudgetRefusal, residentialOverride, residentialPaidRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
+import { browserFastReadyEnabled, browserLeanLaunchEnabled } from '../config';
 import { ulid } from 'ulid';
 import { spawnFewerRoundTripsEnabled } from '../config';
 import { creditGateCached } from '../creditGateCache';
 import { BROWSER_PORT } from './image';
 import type { RawBrowserEvent } from './events';
 import { placeOf, type Place } from './poolPlace';
-import { inOrder } from '../db/pipeline';
+import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
 import { PT_REGION } from '../cpRegion';
-import { fillBudget, maxRegionShare, minFreeVcpu, regionRoom } from './poolCapacity';
+import { fillBudget, fillPlaceable, maxRegionShare, minFreeVcpu, regionRoom } from './poolCapacity';
 import { preferredHostIds } from './preferHosts';
+import { GENERAL_POOL } from '../hostPools';
 import { pgTextArray } from '../scheduler';
 
 /** The keeper's region in its log lines: each region's leader keeps its own region's pools. */
@@ -158,12 +161,27 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
     // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
     vcpu: browserVcpuFor(orgId),
+    // The org's browser burst vCPUs (config.ts browserBurstVcpusFor): a fill restores the burst capture under
+    // the grant (api/sandboxes.ts reads it), so a grant or a revoke retires what was filled before it. A key of its
+    // own only where granted, so every other org's keys stay as they were. It keys the grant, not what a fill got: a
+    // fill before its host has the burst capture, or in a create storm, is a plain browser under this key.
+    ...(browserBurstVcpusFor(orgId) ? { burst: browserBurstVcpusFor(orgId) } : {}),
+    // Chromium's back/forward cache (image.ts BFCACHE_ENV): a pooled browser started with it or without it.
+    ...(browserBackForwardCacheEnabled(orgId) ? { bf: 1 } : {}),
+    // Reduced motion is in the guest's env (REDUCED_MOTION_ENV): a key of its own only where it is on, so the
+    // keys of every other org stay as they were.
+    ...(browserReducedMotionEnabled(orgId) ? { rm: 1 } : {}),
     // A managed bucket's exit was checked at the fill with the org's exit quality filter as it was then
     // (exitQuality.ts): turning it on retires the pooled browsers whose exits it never judged.
     ...(b.country !== null && exitHostingFilterEnabled(orgId) ? { exitq: 1 } : {}),
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
+    // The lean launch picks Chromium's switch list at each start, from the env the fill was made with.
+    ...(browserLeanLaunchEnabled(orgId) ? { lean: 1 } : {}),
+    // Fast ready is in the guest's env (FAST_READY_ENV), read again at each Chromium start: a key of its own only
+    // where it is on, so the keys of every other org stay as they were.
+    ...(browserFastReadyEnabled(orgId) ? { fr: 1 } : {}),
     // The place its fingerprints are drawn for, with no proxy (poolPlace.ts): another place, another browser.
     ...(b.place ? { place: [b.place.country ?? '', b.place.locale ?? '', b.place.timezone ?? ''] } : {}),
     // The release: what the create path applies at a create (the fingerprint's drawing, the launch
@@ -206,7 +224,22 @@ export type ClaimFields = {
   /** The region the create asked for (browsers.region, null for none), as its create inserts it: the
    *  fill named its own region (service.ts poolRegion), which is not the caller's ask. */
   region?: string | null;
+  /** flags.browser_fast_claim (config.ts browserFastClaimEnabled): the claim in one round trip, its COMMIT
+   *  sent with it (db/pipeline.ts pipelinedTransaction). Every reason not to claim (the sandbox no longer
+   *  pooled, no room, the credit gate, the residential pay check) is a statement that fails (refuseWhen),
+   *  so the COMMIT rolls back and nothing is claimed, as when the separate checks threw. */
+  fast?: boolean;
+  /** With `fast`, a managed-proxy bucket's claim: the org's residential pay check (residentialGrants.ts
+   *  residentialPaidRefusal) goes in the claim's round trip instead of a read before it (poolAdmits). */
+  residentialCheck?: boolean;
+  /** With `fast`, reads of the claimed browser sent behind the claim in the same round trip, before its
+   *  COMMIT (the claimed id is the transaction's `pt.claimed_browser` setting, CLAIMED_BROWSER): their
+   *  answers come back as `readBack`, in order. */
+  readBack?: (tx: any) => ReadonlyArray<unknown>;
 };
+
+/** SQL for the browser a fast claim took, in the claim's own transaction (claimPooled sets it, transaction-local). */
+export const CLAIMED_BROWSER = sql`current_setting('pt.claimed_browser', true)`;
 
 /**
  * Whether the org may have a browser of this bucket now, by the same checks a cold create meets at its
@@ -216,7 +249,7 @@ export type ClaimFields = {
  * does not count against it until its claim). False: no claim (the create takes the regular path,
  * which refuses with its own code), no fill, and the keeper retires that bucket's pooled browsers.
  */
-export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false, claim = false): Promise<boolean> {
+export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false, claim = false, fast = false): Promise<boolean> {
   if (region && !orgMayUseRegion(orgId, region)) return false;
   if (b.country && !residentialProxyEnabled()) return false;
   // The org's browser size (config.ts browserVcpuFor), as its sandbox create will ask.
@@ -227,7 +260,9 @@ export async function poolAdmits(orgId: string, b: PoolBucket, region: string | 
   // checked against that here, as its create would be.
   const [gate, paid, budget, room] = await Promise.all([
     isAdmin ? null : claim ? (spawnFewerRoundTripsEnabled(orgId) ? creditGateCached(orgId) : null) : creditGateBlockReason(orgId),
-    b.country ? residentialProxyPaidFor(orgId) : true,
+    // A fast claim (ClaimFields.residentialCheck) checks the pay in its own round trip; only an override
+    // that decides is read here, from the config.
+    b.country ? (claim && fast ? residentialOverride(orgId) ?? true : residentialProxyPaidFor(orgId)) : true,
     b.country ? residentialBudgetRefusal() : null,
     claim ? null : orgPoolViolation(db, orgId, size.cpu, size.ram_mb, size.disk_gb),
   ]);
@@ -243,12 +278,22 @@ export async function poolAdmits(orgId: string, b: PoolBucket, region: string | 
  * waits for the other. Null when none is ready. A unique-key conflict (another create with the same
  * Idempotency-Key) throws, and nothing is claimed.
  */
-export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string; captchaToken?: string; events: RawBrowserEvent[] } | null> {
-  const caps = effectiveOrgPool(orgId, await regionSupply());
-  // The org's preferred hosts (browsers.prefer_hosts, preferHosts.ts): a pooled browser on one is handed
-  // out first, so the bucket's floor on the other hosts waits for a create that would fall back there.
-  // A read that fails orders as without them.
-  const preferred = await preferredHostIds(orgId).catch(() => [] as string[]);
+export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<ClaimResult | null> {
+  let caps: ReturnType<typeof effectiveOrgPool>;
+  let preferred: string[];
+  if (f.fast) {
+    // Both together, and the region's supply read again in the background once its 30 s entry is half way
+    // (orgPool.ts regionSupply `ahead`), so steady claims never wait for it.
+    const [supply, hosts] = await Promise.all([regionSupply(db, Date.now(), true), preferredHostIds(orgId).catch(() => [] as string[])]);
+    caps = effectiveOrgPool(orgId, supply);
+    preferred = hosts;
+  } else {
+    caps = effectiveOrgPool(orgId, await regionSupply());
+    // The org's preferred hosts (browsers.prefer_hosts, preferHosts.ts): a pooled browser on one is handed
+    // out first, so the bucket's floor on the other hosts waits for a create that would fall back there.
+    // A read that fails orders as without them.
+    preferred = await preferredHostIds(orgId).catch(() => [] as string[]);
+  }
   if (f.ids && !f.ids.length) return null;
   const now = new Date();
   const nowIso = now.toISOString();
@@ -268,15 +313,17 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
   const evs = f.viewport ? sql`(SELECT NULL::text, 0, NULL::text, NULL::text WHERE false)`
     : handOut && !f.readyEventLater ? sql`(VALUES (${`bev_${ulid()}`}, 1, 'browser.created', 'starting'), (${`bev_${ulid()}`}, 2, 'browser.ready', 'running'))`
     : sql`(VALUES (${`bev_${ulid()}`}, 1, 'browser.created', 'starting'))`;
-  return db.transaction(async (tx) => {
-    // One statement does the claim (each step needs the one before it, so separate statements were one
-    // round trip each: Prod EU 16 ms, US 8.4 ms): the oldest ready row of the pool `key` (SKIP LOCKED: two
-    // creates never take the same browser, and neither waits for the other) becomes the caller's; its
-    // sandbox leaves the pool (the pool mark off, the caller's idle timeout and run-time limit on) with its
-    // CDP port exposed as a create's expose writes it (api/sandboxes.ts exposePorts: private, a token's
-    // generation), so the claim's URL is only minted; its billing watermark moves to the claim (held while
-    // an agent or a viewport goes in first); its events are recorded.
-    const claim = sql`
+  // One statement does the claim (each step needs the one before it, so separate statements were one
+  // round trip each: Prod EU 16 ms, US 8.4 ms): the oldest ready row of the pool `key` (SKIP LOCKED: two
+  // creates never take the same browser, and neither waits for the other) becomes the caller's; its
+  // sandbox leaves the pool (the pool mark off, the caller's idle timeout and run-time limit on) with its
+  // CDP port exposed as a create's expose writes it (api/sandboxes.ts exposePorts: private, a token's
+  // generation), so the claim's URL is only minted; its billing watermark moves to the claim (held while
+  // an agent or a viewport goes in first); its events are recorded.
+  // A fast claim also names the browser it took for the reads behind it (CLAIMED_BROWSER), and fails when
+  // its sandbox did not leave the pool (lost the mark, deleted or stopped meanwhile): the check the
+  // transaction below makes in JS, made in SQL so the COMMIT can go with it.
+  const claim = sql`
       WITH pick AS (
         SELECT p.id FROM ${browsers} p JOIN ${sandboxes} s ON s.id = p.sandbox_id
          WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
@@ -318,22 +365,44 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
         RETURNING id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at
       )
       SELECT b.id, b.sandbox_id, (SELECT count(*) FROM s)::int AS moved,
-             COALESCE((SELECT json_agg(ev ORDER BY ev.seq) FROM ev), '[]'::json) AS events
+             COALESCE((SELECT json_agg(ev ORDER BY ev.seq) FROM ev), '[]'::json) AS events${f.fast ? sql`,
+             set_config('pt.claimed_browser', b.id, true) AS claimed,
+             ${refuseWhen(sql`NOT EXISTS (SELECT 1 FROM s)`, sql`'unmoved ' || b.id`)} AS unmoved` : sql``}
         FROM b`;
-    // The claimed sandbox now counts against the org's resource pool (it lost the mark): with it, and with
-    // every create admitted and in flight, the pool must still be within its caps, as a create's admission
-    // would require; else nothing is claimed and the create takes the regular path, which refuses (429).
-    // Its own statement, after the claim's (it reads what the claim wrote), sent with it.
-    const room = sql`
-      SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
+  // The claimed sandbox now counts against the org's resource pool (it lost the mark): with it, and with
+  // every create admitted and in flight, the pool must still be within its caps, as a create's admission
+  // would require; else nothing is claimed and the create takes the regular path, which refuses (429).
+  // Its own statement, after the claim's (it reads what the claim wrote), sent with it. A fast claim's
+  // fails when not admitted (always one row: an answer missing or null is no room, as below).
+  const roomCheck = sql`sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
         ${caps.maxTotalCpu}::bigint, ${caps.maxTotalRamMb}::bigint, ${caps.maxTotalDiskGb}::bigint)`;
-    // The org's admission lock, the one a cold create's admission takes (sandbox_spawn_check_pool):
-    // claims and creates of one org go one at a time, so the room checked is the room there is. The three
-    // go in one round trip, in this order on the wire (db/pipeline.ts inOrder); the credit gate, a read
-    // the claim does not change, beside them.
-    const [lockP, claimP, roomP] = inOrder(tx, [sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`, claim, room]);
+  const room = f.fast
+    ? sql`SELECT ${refuseWhen(sql`r.admitted IS NOT TRUE`, sql`'no_room ' || coalesce(r.admitted::text, 'none')`)} AS refused
+            FROM (SELECT (SELECT admitted FROM ${roomCheck} LIMIT 1) AS admitted) r`
+    : sql`
+      SELECT admitted FROM ${roomCheck}`;
+  // THE ORG'S ADMISSION LOCK (the one a cold create's admission takes) IS TAKEN BY THE ROOM CHECK, after the
+  // claim: sandbox_spawn_check_pool takes it, so it is held for the check and the COMMIT, never across the
+  // claim's writes (the browser, its sandbox, its watermark, its events). Taken first, it made every admission
+  // and claim of the org wait out each claim's writes, one claim after another (sandboxPool.ts claimPooledSandbox:
+  // 4 claims at 347-503 ms held every admission of a 30-create burst past ~450 ms, prod 2026-12-10). The room
+  // checked is still the room there is: the check counts, under the lock, every admission and claim committed
+  // before it plus this claim's own. Two claims never take the same browser (FOR UPDATE OF p SKIP LOCKED).
+  //
+  // A KEYED claim still takes the lock first. Its Idempotency-Key goes into browsers_org_actor_idem_uniq with its
+  // UPDATE, and a create of the same key that holds the lock would wait on that entry while this claim waited for
+  // the lock: a cycle (sandboxPool.ts: the same for a named claim, reproduced as 40P01 after ~1 s). An unkeyed
+  // claim writes no key; nothing else that holds the lock waits on a claim's rows.
+  const lock = sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`;
+  const first: SQL[] = f.idempotencyKey ? [lock] : [];
+  if (f.fast) return claimInOneTrip(orgId, f, first, claim, room);
+  return db.transaction(async (tx) => {
+    // In one round trip, in this order on the wire (db/pipeline.ts inOrder); the credit gate, a read the claim
+    // does not change, beside them.
+    const sent = inOrder(tx, [...first, claim, room]);
+    const [claimP, roomP] = sent.slice(first.length);
     const [, [row], [checked], refused] = await Promise.all([
-      lockP, claimP as Promise<Array<{ id: string; sandbox_id: string; moved: number; events: RawBrowserEvent[] }>>,
+      Promise.all(sent.slice(0, first.length)), claimP as Promise<ClaimRow[]>,
       roomP as Promise<Array<{ admitted: boolean }>>,
       f.creditGate ? creditGateBlockReason(orgId, tx as never) : null]);
     if (refused) throw new PoolClaimRace();
@@ -350,6 +419,45 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
     }
     return { id: row.id, sandboxId: row.sandbox_id, events: row.events };
   }).catch((e) => { if (e instanceof PoolClaimRace) return null; throw e; });
+}
+
+type ClaimRow = { id: string; sandbox_id: string; moved: number; events: RawBrowserEvent[] };
+/** What a claim took: the browser, its sandbox, the token of its CAPTCHA agent (when it asked for one), its
+ *  events (written, to announce), and a fast claim's reads (ClaimFields.readBack) answered in its transaction. */
+export type ClaimResult = { id: string; sandboxId: string; captchaToken?: string; events: RawBrowserEvent[]; readBack?: unknown[] };
+
+/**
+ * claimPooled with flags.browser_fast_claim: everything in one round trip. A keyed claim's admission lock
+ * (`first`), the credit gate and the residential pay check (each a statement that fails when it refuses), the
+ * claim, the room check (failing when there is none; it takes the org's admission lock), the caller's reads,
+ * and the COMMIT, sent together in this order
+ * (db/pipeline.ts pipelinedTransaction: BEGIN rides with the first, COMMIT with the last). Any refusal fails
+ * its statement, so the transaction aborts, its COMMIT rolls back, nothing is claimed and the answer is
+ * null, as when claimPooled throws PoolClaimRace. A unique-key conflict (an Idempotency-Key another create
+ * took) and any other failure are thrown, as there. A claim with CAPTCHA solving writes the agent's token
+ * hash once it knows the browser: a second round trip, which carries the COMMIT.
+ */
+async function claimInOneTrip(orgId: string, f: ClaimFields, first: SQL[], claim: SQL, room: SQL): Promise<ClaimResult | null> {
+  const gate = f.creditGate ? creditGateRefusal(orgId) : null;
+  const pay = f.residentialCheck ? residentialPaidRefusal(orgId) : null;
+  const checks: SQL[] = [...first, ...(gate ? [gate] : []), ...(pay ? [pay] : [])];
+  try {
+    return await pipelinedTransaction(db, async (tx) => {
+      const reads = f.captcha ? [] : (f.readBack?.(tx) ?? []);
+      const answers = await tx.send([...checks, claim, room, ...reads as never[]], { commit: !f.captcha });
+      const [row] = answers[checks.length] as ClaimRow[];
+      if (!row?.sandbox_id) return null;
+      if (f.captcha) {
+        const cap = f.captcha.mint(row.id);
+        await tx.send([tx.update(browsers).set({ captcha: f.captcha.settings as never, captchaTokenHash: cap.hash }).where(eq(browsers.id, row.id))], { commit: true });
+        return { id: row.id, sandboxId: row.sandbox_id, captchaToken: cap.token, events: row.events };
+      }
+      return { id: row.id, sandboxId: row.sandbox_id, events: row.events, readBack: answers.slice(checks.length + 2) };
+    });
+  } catch (e) {
+    if (refusalDetail(e) !== null) return null;
+    throw e;
+  }
 }
 class PoolClaimRace extends Error {}
 
@@ -550,12 +658,14 @@ let kicked = false;
 type KeeperDeps = {
   keyFor: (orgId: string, b: PoolBucket) => Promise<string | null>;
   admits: (orgId: string, b: PoolBucket) => Promise<boolean>;
+  /** Where a fill would be placed (service.ts poolFillTarget); read only in a region with a GPU host. */
+  target?: (orgId: string, b: PoolBucket) => Promise<{ region: string | null; hostId: string | null }>;
   fill: (orgId: string, b: PoolBucket) => Promise<string>;
   retire: (orgId: string, id: string, why: string) => Promise<boolean>;
 };
 async function serviceDeps(): Promise<KeeperDeps> {
   const s = await import('./service');
-  return { keyFor: s.poolKeyFor, admits: s.poolBucketAdmits, fill: s.fillPoolBrowser, retire: s.retirePoolBrowser };
+  return { keyFor: s.poolKeyFor, admits: s.poolBucketAdmits, target: s.poolFillTarget, fill: s.fillPoolBrowser, retire: s.retirePoolBrowser };
 }
 
 /** One pass: retire what must go, start the fills each granted org's pools need. The fills run on. */
@@ -660,11 +770,15 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
     const orgInflight = [...inflight.entries()].filter(([k]) => k.startsWith(`${need.orgId} `)).reduce((a, [, n]) => a + n, 0);
     const cpu = cpuOf(need.orgId, need.key);
     const wanted = Math.min(need.n, limits.perOrg - orgInflight, limits.all - total);
-    const n = Math.min(wanted, Math.floor(roomCpu / cpu));
+    // A browser names no pool: its fill goes to the general fleet, whatever its org's default pool.
+    const placeable = !room?.rm.fleet || wanted <= 0 || fillPlaceable(room.rm, {
+      pools: [GENERAL_POOL], ...(await d.target?.(need.orgId, b).catch(() => null) ?? { region: null, hostId: null }) });
+    const n = placeable ? Math.min(wanted, Math.floor(roomCpu / cpu)) : 0;
     if (n > 0) { roomCpu -= n * cpu; lastPass.started += n; }
     if (wanted > n && room) {
       lastPass.held += wanted - n;
-      lastPass.why = room.by === 'share'
+      lastPass.why = !placeable || room.by === 'gpu' ? 'no host without a GPU takes them, and a fill never takes a GPU host'
+        : room.by === 'share'
         ? `pooled browsers hold the region's share (browsers.warm_pool_max_region_share ${maxRegionShare()} of ${room.rm.allocatable} allocatable vCPU)`
         : `a fill would leave the region less than browsers.warm_pool_min_free_vcpu ${minFreeVcpu()} free (${room.rm.free} of ${room.rm.allocatable} vCPU free)`;
     }

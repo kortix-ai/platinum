@@ -173,6 +173,39 @@ dbTest('a fast-acked commit holds durable_seq and merges back until its blocks a
   await pg`UPDATE volume_merge_jobs SET state = 'failed', superseded_at = now() WHERE volume_id = ${v.id}`;
 });
 
+dbTest('a gateway without the L2 waits for a side commit\'s blocks to reach S3, past the cap', async () => {
+  const { submitCommit } = await import('./commits');
+  const { blocksFlushed, hostReadsL2, mergeWaitUntil, pendingBlockWaits } = await import('./fastack');
+  const v = await volume();
+  const common = { volumeId: v.id, sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
+  const c2 = newCommitId();
+  await submitCommit({ ...common, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7') });
+  // A stale writer's side commit, its block still only on the writer and L2.
+  const side = newCommitId();
+  const q = await submitCommit({ ...common, commitId: side, baseCommitId: v.head, imageSha: fakeSha('8'), indexSha: fakeSha('9'),
+    hostId, pendingBlocks: [fakeSha('1')], l2Node: 'l2-1' });
+  expect(q.outcome).toBe('queued');
+  const later = Date.now() + 60_000; // well past the wait cap
+
+  // Through the L2, the merge goes ahead once the cap is up.
+  expect(await mergeWaitUntil(v.id, later, true)).toBeNull();
+  expect((await pendingBlockWaits(v.id, later, undefined, true)).size).toBe(0);
+  // Without it the gateway could read the block nowhere: the job keeps waiting.
+  expect(await mergeWaitUntil(v.id, later, false)).toBeGreaterThan(later);
+  expect((await pendingBlockWaits(v.id, later, undefined, false)).size).toBe(1);
+
+  // The flag a host reads the L2 by is its row's.
+  await pg`UPDATE hosts SET regional_cache_enabled = false WHERE id = ${otherHost}`;
+  expect(await hostReadsL2(otherHost)).toBe(false);
+  await pg`UPDATE hosts SET regional_cache_enabled = true WHERE id = ${otherHost}`;
+  expect(await hostReadsL2(otherHost)).toBe(true);
+
+  // Once its blocks are in S3 nothing holds it.
+  await blocksFlushed(hostId, [fakeSha('1')]);
+  expect(await mergeWaitUntil(v.id, later, false)).toBeNull();
+  await pg`UPDATE volume_merge_jobs SET state = 'failed', superseded_at = now() WHERE volume_id = ${v.id}`;
+});
+
 dbTest('a fast ack lost with both copies rewinds the head to the last durable commit and marks the writer lost', async () => {
   const { submitCommit } = await import('./commits');
   const { fastAckLost } = await import('./fastack');
@@ -312,6 +345,9 @@ dbTest('a job whose blocks are still in flight ends the batch; the jobs before i
     const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id} AND status = 'pending'`;
     return rows.flatMap((r: any) => r.payload.jobs.map((j: any) => j.jobId));
   };
+  // Whichever host the gateway lands on reads the L2.
+  const l2 = (on: boolean) => pg`UPDATE hosts SET regional_cache_enabled = ${on} WHERE id IN (${hostId}, ${otherHost})`;
+  await l2(true);
   // The job ahead of it does not wait for it: it goes alone, at once.
   expect(await dispatchMerge(v.id)).toBeTruthy();
   expect(await sent()).toEqual([jobs[0]]);
@@ -326,6 +362,11 @@ dbTest('a job whose blocks are still in flight ends the batch; the jobs before i
   // Its wait over (or its blocks reported), it and everything behind it go together.
   await pg`UPDATE volume_commits SET created_at = now() - interval '6 seconds' WHERE id = (SELECT side_commit_id FROM volume_merge_jobs WHERE id = ${jobs[1]!})`;
   expect(await mergeWaitUntil(v.id)).toBeNull();
+  // A gateway without the L2 could read its block nowhere: past the cap it still waits.
+  await l2(false);
+  expect(await dispatchMerge(v.id)).toBeNull();
+  expect(await sent()).toEqual([]);
+  await l2(true);
   expect(await dispatchMerge(v.id)).toBeTruthy();
   expect(await sent()).toEqual([jobs[1], jobs[2]]);
   await pg`UPDATE volume_merge_jobs SET state = 'failed', superseded_at = now() WHERE volume_id = ${v.id} AND state <> 'done'`;

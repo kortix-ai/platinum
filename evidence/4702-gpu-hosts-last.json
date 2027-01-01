@@ -1,0 +1,112 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-hosts-last",
+  "pr": 4702,
+  "commit": "590f192657b42417f61401a43225655dc8011aa9",
+  "claim": "With a CPU host free, 0 of 40 plain creates landed on a GPU host (20 of 40 before), and at RAM ratio 1.3 a 102,400 MB GPU host booked 98,304 MB instead of 131,072.",
+  "metrics": [
+    {
+      "name": "plain creates placed on the GPU host while a host without a GPU had room",
+      "unit": "creates",
+      "before": 20,
+      "after": 0,
+      "n": 40,
+      "where": "local",
+      "source": "40 x POST /v1/sandboxes {cpu 1, ram_mb 1024, disk_gb 4, skipWarmPool true}, counting host_id in the answers; the control plane of f57d6423f (before) and 590f19265 (after), each on a fresh Postgres 16 with two simulated hosts of 128 vCPU and 102,400 MB, one with gpuTotal 2, that register and heartbeat over /internal/hosts and run no VM"
+    },
+    {
+      "name": "RAM booked on a full 102,400 MB GPU host, overcommit.ram_alloc_ratio 1.3",
+      "unit": "MB",
+      "before": 131072,
+      "after": 98304,
+      "n": 1,
+      "where": "local",
+      "source": "PUT /internal/admin/config/overcommit.ram_alloc_ratio {value 1.3}, POST /v1/sandboxes {cpu 1, ram_mb 8192, disk_gb 4} until 503 capacity ram (16 placed before, 12 after), then ram_allocated_mb in GET /v1/admin/hosts; same control planes, a fleet of one simulated GPU host"
+    },
+    {
+      "name": "warm-pool browser fills started on a fleet whose only host has a GPU",
+      "unit": "fills",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "started in keepWarmPoolsOnce's answer: cd apps/api && bun test src/sandboxPool.int.test.ts -t 'neither keeper starts a fill' (Postgres 16); before: the same test file on f57d6423f's code, Expected 0, Received 2"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/scheduler.gpuProtect.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/scheduler.gpuProtect.int.test.ts (Postgres 16, both migration lanes applied): 9 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on f57d6423f's code 7 of 9 fail: the create lands on the GPU host, 8,193 MB is placed on an 8,192 MB GPU host, and a fill takes the GPU host"
+    },
+    {
+      "id": "apps/api/src/sandboxPool.int.test.ts: on a fleet whose only host has a GPU neither keeper starts a fill or records a denial, and creates still place",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/sandboxPool.int.test.ts -t 'neither keeper starts a fill' (Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on f57d6423f's code the browser keeper starts 2 fills: Expected 0, Received 2"
+    },
+    {
+      "id": "apps/api/src/sandboxPool.int.test.ts: a warm-pool fill never lands on a GPU host, pinned template or not; a real create does",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/sandboxPool.int.test.ts -t 'never lands on a GPU host' (Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on f57d6423f's code the fill is placed on the GPU host: HTTP 201 where 503 is expected"
+    },
+    {
+      "id": "apps/api/src/capacitySampler.int.test.ts: the stored plan and the admin capacity view hold a GPU host to its raw RAM",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/capacitySampler.int.test.ts -t 'admin capacity view hold' (Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on f57d6423f's code both read 502,193 MB for a GPU host with 386,303 MB"
+    },
+    {
+      "id": "verify/giga/checks_gpu_hosts_last.py::placement.gpu_hosts_last",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target mix5 --cost light,heavy --match placement.gpu_hosts_last",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against f57d6423f's control plane (run 20261221T021910-314b28): 2 of 5 plain creates landed on the GPU host, whose RAM limit read 133,120 MB of a real 102,400"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "590f192657b42417f61401a43225655dc8011aa9",
+      "result": "pass",
+      "detail": "Run 20261221T021909-736ddb against a private control plane at this commit, RAM ratio 1.3, one simulated host without a GPU and one with 2: 0 of 5 creates on the GPU host, 0 GPU hosts with a RAM limit above their raw RAM. The hosts register and heartbeat over the real host API and run no VM.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target mix5 --cost light,heavy --match placement.gpu_hosts_last"
+    },
+    {
+      "kind": "ci",
+      "commit": "590f192657b42417f61401a43225655dc8011aa9",
+      "result": "pass",
+      "detail": "Every suite job that ran passed: api-unit 1-3, api-int 1-2, infra-sh, test-guards, edge, runner-cache, native-runtime. The run's gate job is red because the PR had no feature label or evidence file yet.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/50710681884"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real GPU host, and a sandbox booted by these placements",
+      "why": "the hosts in the measurements are simulated: they register and heartbeat and run no VM, so the numbers prove placement and booking, not a boot"
+    },
+    {
+      "what": "Dev, staging and the pre-prod gate",
+      "why": "Dev runs main, not this branch, and no lane has a GPU host; there placement.gpu_hosts_last proves only that plain creates are placed, and says so in a note"
+    },
+    {
+      "what": "the whole sandboxPool.int.test.ts on the machine used for the numbers above",
+      "why": "21 of 22 tests passed there; the one that failed compares claim times of 100 creates at once (p95 2,260 ms against 692 ms) on a machine shared with other test runs. The file's CI job, api-int, passed at this commit"
+    }
+  ],
+  "rollback": "Revert the PR. It adds no flag, table or column, and a fleet without GPU hosts places as before.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4702"
+  ]
+}

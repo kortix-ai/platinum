@@ -13,9 +13,11 @@
 // - the org has it on (config.ts browserLiveImageOn);
 // - every ready host is Intel with RDRAND (hostQualifies): BoringSSL mixes RDRAND into every draw of
 //   the browser process's random state there, which the image otherwise hands every clone alike
-//   (image.ts LIVE_SH). Any other CPU is refused outright: no test can show a clone of it safe, only
-//   miss a repeat. Prod's hosts are AMD EPYC, so it never takes effect there. The guest checks its
-//   own CPU the same way, for a host that joins between;
+//   (image.ts LIVE_SH). Any other CPU is refused (no test can show a clone of it safe, only miss a
+//   repeat; Prod's hosts are AMD EPYC), unless the org is granted any CPU (config.ts
+//   browserLiveImageAnyCpuOn): then any ready host serves, and the create's env asks the guest to
+//   reseed that state itself (LIVE_ANY_CPU_ENV, image.ts LIVE_RESEED), which it must do before the
+//   live Chromium serves. The guest checks its own CPU the same way, for a host that joins between;
 // - a live template of the class's current recipe is ready, at most browsers.live_image_max_age_hours
 //   old, and its image is on a ready host (the seed baker captures it on each; placement puts a
 //   create on a host that holds it first, scheduler.ts): never one only a cold boot serves. Of
@@ -32,11 +34,11 @@ import { Hono } from 'hono';
 import { and, desc, eq, inArray, isNull, like, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, templates } from '../db/schema';
-import { K, browserLiveImageAnywhere, browserLiveImageOn, cfgNumber } from '../config';
+import { K, browserLiveImageAnyCpuAnywhere, browserLiveImageAnyCpuOn, browserLiveImageAnywhere, browserLiveImageOn, cfgNumber } from '../config';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { isHomeRegion } from '../cpRegion';
 import {
-  BROWSER_TEMPLATE, LAUNCH_FLAGS_ENV, LIVE_CLASS_ENV, LIVE_ENV, LIVE_MAX_AGE_ENV, LIVE_NOW_ENV, type BrowserKind,
+  BROWSER_TEMPLATE, LAUNCH_FLAGS_ENV, LIVE_ANY_CPU_ENV, LIVE_CLASS_ENV, LIVE_ENV, LIVE_MAX_AGE_ENV, LIVE_NOW_ENV, type BrowserKind,
 } from './image';
 import { cpuFeaturesOf } from '../cpuFeatures';
 import { fingerprintEnv, fingerprintFor } from './fingerprint';
@@ -164,8 +166,9 @@ async function fleetQualifies(): Promise<boolean[]> {
   fleet = { at: Date.now(), qualify: rows.map((r) => hostQualifies({ cpuModel: r.cpuModel, cpuFeatures: { '0x1.0.ecx': r.ecx } })) };
   return fleet.qualify;
 }
-/** Every ready host qualifies, and there is one: live images can serve here at all. */
-const fleetServes = async () => { const q = await fleetQualifies(); return q.length > 0 && q.every(Boolean); };
+/** There is a ready host, and every one qualifies or `anyCpu` (the any-CPU grant, whose guests reseed
+ *  the image's random state themselves): live images can serve here at all. */
+const fleetServes = async (anyCpu = false) => { const q = await fleetQualifies(); return q.length > 0 && (anyCpu || q.every(Boolean)); };
 /** Tests: whether each ready host qualifies; null reads them again. */
 export function __setFleetForTest(q: boolean[] | null): void { fleet = q ? { at: Number.MAX_SAFE_INTEGER / 2, qualify: q } : null; }
 
@@ -179,8 +182,9 @@ export async function liveTemplateFor(orgId: string, env: Record<string, string>
   if (!eligible || !browserLiveImageOn(orgId)) return null;
   const cls = liveClassOf(env);
   if (!cls) return null;
+  const anyCpu = browserLiveImageAnyCpuOn(orgId);
   try {
-    if (!await fleetServes()) return null;
+    if (!await fleetServes(anyCpu)) return null;
     const age = maxAgeMs();
     // How many ready hosts hold the template's image: their heartbeat lists the snapshot the seed
     // baker captured (seedBaker.ts stateful-<id>). The column is named with its table: in a select
@@ -195,6 +199,7 @@ export async function liveTemplateFor(orgId: string, env: Record<string, string>
     if (!t) return null;
     return { id: t.id, name: t.name, env: {
       [LIVE_ENV]: '1', [LIVE_MAX_AGE_ENV]: String(Math.floor(age / 1000)), [LIVE_NOW_ENV]: String(Math.floor(Date.now() / 1000)),
+      ...(anyCpu ? { [LIVE_ANY_CPU_ENV]: '1' } : {}),
     } };
   } catch (e) {
     console.warn(`[browsers] live image lookup failed; the regular template: ${(e as Error).message}`);
@@ -255,8 +260,8 @@ export function __resetKeeperForTest(): void { refusedBakes.clear(); offCheckedA
 
 /**
  * One pass of the home region's keeper (service.ts ensureBrowserTemplates). While any org has live
- * images on and every ready host qualifies (no bake, and no capture on every host, where none could
- * serve: Prod's AMD hosts), each class has a live template of its current recipe that is young
+ * images on and every ready host qualifies, or some such org is granted any CPU (otherwise no bake,
+ * and no capture on every host, where none could serve: Prod's AMD hosts), each class has a live template of its current recipe that is young
  * enough, baked again LIVE_REBAKE_LEAD_MS (at most half the maximum age) before the newest ages out;
  * a refused bake waits bakeWaitMs before the next. Every live template that can no longer serve a
  * create and is LIVE_RETIRE_MIN_AGE_MS old is deleted, which the templates route refuses while a
@@ -276,7 +281,7 @@ export async function keepLiveTemplates(as?: AuthCtx): Promise<void> {
   const now = Date.now(), age = maxAgeMs(), lead = Math.min(LIVE_REBAKE_LEAD_MS, age / 2);
   const keep = new Set<string>();
   if (on) {
-    const serves = await fleetServes();
+    const serves = await fleetServes(browserLiveImageAnyCpuAnywhere());
     for (const cls of LIVE_CLASSES) {
       const mine = rows.filter((r) => r.name.startsWith(`${LIVE_TEMPLATE_PREFIX}${liveRecipeId(cls)}-`))
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());

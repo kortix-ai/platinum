@@ -40,7 +40,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { browsers, browserCaptchaSolves } from './schema';
 import {
-  billingSinks, browsersEnabled, captchaExitMoveEnabled, captchaSolvingEnabled, cfgJson, cfgNumber, configLoaded, K, orgCaptchaCaps,
+  billingSinks, browsersEnabled, captchaExitMoveEnabled, captchaHedgeTasks, captchaSolvingEnabled, cfgJson, cfgNumber, configLoaded, K, orgCaptchaCaps,
 } from '../config';
 import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
@@ -394,7 +394,7 @@ function solverDown(code: SolverCode): boolean {
 // ── a solve ─────────────────────────────────────────────────────────────────
 
 type SolveRow = typeof browserCaptchaSolves.$inferSelect;
-const solutionAad = (orgId: string, id: string) => Buffer.from(`browser-captcha:${orgId}:${id}`);
+export const solutionAad = (orgId: string, id: string) => Buffer.from(`browser-captcha:${orgId}:${id}`);
 
 export type SolveOutcome =
   | { id: string; status: 'solved'; type: CaptchaType; solution: Solution; price_usd: number }
@@ -423,7 +423,7 @@ export function __setCaptchaSleepForTests(f: ((ms: number) => Promise<void>) | n
 }
 
 /** The caps, then the pending row, in one transaction under the org's lock. */
-async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price: { price: number; provider: number }, viaExit: boolean):
+async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price: { price: number; provider: number }, viaExit: boolean, tasks = 1):
   Promise<{ id: string } | { scope: 'browser' | 'org'; what: 'solves' | 'spend' | 'attempts'; limit: number }> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`browser-captcha:${b.orgId}`}, 0))`);
@@ -450,7 +450,7 @@ async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price:
     const id = `cap_${ulid()}`;
     await tx.insert(browserCaptchaSolves).values({
       id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ch.type, host: hostOf(ch.url), mode, status: 'pending',
-      viaExit, priceMicros: price.price, providerMicros: price.provider,
+      viaExit, priceMicros: price.price, providerMicros: price.provider * tasks,
     });
     return { id };
   });
@@ -506,6 +506,8 @@ export async function settleSolved(id: string, solution: Solution, now: Date = n
  * followed waits a delay first, as before, so the asks stay within the solver's 120 per task.
  */
 async function follow(row: SolveRow, untilMs: number, askNow = false): Promise<SolveOutcome> {
+  const ids = taskIdsOf(row.taskId);
+  if (ids.length > 1) return followHedged(row, ids, untilMs, askNow);
   const type = row.type as CaptchaType;
   const born = new Date(row.createdAt).getTime();
   let next = askNow ? Date.now() : Date.now() + pollDelayMs(Date.now() - born);
@@ -528,6 +530,66 @@ async function follow(row: SolveRow, untilMs: number, askNow = false): Promise<S
       await fail(row, st.code, st.error);
       return { id: row.id, status: 'failed', type, code: st.code, error: st.error };
     }
+  }
+  return { id: row.id, status: 'pending', type };
+}
+
+/**
+ * A hedged solve's row holds the ids of all its tasks, comma-joined (the solver's ids are UUIDs): one id is a solve as
+ * before. Whitespace and empty parts are dropped.
+ */
+export const taskIdsOf = (taskId: string | null | undefined): string[] =>
+  (taskId ?? '').split(',').map((t) => t.trim()).filter(Boolean);
+
+/** The first of `ps` to resolve non-null, or null once all resolved null; the first rejection rejects. */
+function firstOf<T>(ps: Promise<T | null>[]): Promise<T | null> {
+  return new Promise((resolve, reject) => {
+    let left = ps.length;
+    if (!left) resolve(null);
+    for (const p of ps) p.then((v) => { if (v !== null) resolve(v); else if (--left === 0) resolve(null); }, reject);
+  });
+}
+
+/**
+ * follow for a hedged solve (browsers.captcha_hedge): each task is asked about on its own, paced as follow paces one
+ * (so each stays within the solver's 120 asks), and the first that is ready is the solve's answer, settled (and billed)
+ * once. A task the solver failed drops out; the row fails only when every task failed (with the last one's code).
+ * Past `untilMs` with none ready and some still working: pending, as for one task.
+ */
+async function followHedged(row: SolveRow, ids: string[], untilMs: number, askNow: boolean): Promise<SolveOutcome> {
+  const type = row.type as CaptchaType;
+  const born = new Date(row.createdAt).getTime();
+  let over = false;
+  const failures: Array<{ code: SolverCode; error: string }> = [];
+  const one = async (taskId: string): Promise<{ solution: Solution } | null> => {
+    let next = askNow ? Date.now() : Date.now() + pollDelayMs(Date.now() - born);
+    while (!over && Date.now() < untilMs) {
+      if (next > Date.now()) await sleep(next - Date.now());
+      if (over) return null;
+      const sent = Date.now();
+      next = sent + pollDelayMs(sent - born);
+      let st;
+      try { st = await taskResult(type, taskId); }
+      catch (e) {
+        if (e instanceof SolverError) continue;
+        throw e;
+      }
+      if (st.status === 'ready') return { solution: st.solution };
+      if (st.status === 'failed') { failures.push({ code: st.code, error: st.error }); return null; }
+    }
+    return null;
+  };
+  let won: { solution: Solution } | null;
+  try { won = await firstOf(ids.map(one)); }
+  finally { over = true; }
+  if (won) {
+    await settleSolved(row.id, won.solution);
+    return outcomeOf(row.id);
+  }
+  if (failures.length === ids.length) {
+    const last = failures[failures.length - 1];
+    await fail(row, last.code, last.error);
+    return { id: row.id, status: 'failed', type, code: last.code, error: last.error };
   }
   return { id: row.id, status: 'pending', type };
 }
@@ -566,7 +628,9 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
       return refuse('needs_own_exit', `${ch.type} is bound to the browser's IP: it is solved only through a proxy of your own with captcha.share_custom_proxy (a managed exit is never given to the solver)`);
     }
   }
-  const r = await reserve(b, ch, mode, price, !!proxy);
+  // Hedged (browsers.captcha_hedge, the org's captchaHedge): this many tasks for the one CAPTCHA, the first answer taken.
+  const tasks = captchaHedgeTasks(b.orgId, ch.type);
+  const r = await reserve(b, ch, mode, price, !!proxy, tasks);
   if (!('id' in r)) {
     const error = `the ${r.scope}'s CAPTCHA ${r.what === 'solves' ? 'solve' : r.what === 'attempts' ? 'attempt' : 'spend'} limit (${r.what === 'spend' ? `$${(r.limit / 1e6).toFixed(4)}` : r.limit}${r.scope === 'org' ? ' per day' : ''}) is reached`;
     emit(b, 'browser.captcha_limit_reached', { type: ch.type, host: hostOf(ch.url), scope: r.scope, limit: r.what, value: r.what === 'spend' ? r.limit / 1e6 : r.limit });
@@ -574,7 +638,19 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
   }
   const base = { id: r.id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ch.type, host: hostOf(ch.url) };
   let task: Awaited<ReturnType<typeof createTask>>;
-  try { task = await createTask(ch, proxy); }
+  let others: Array<Awaited<ReturnType<typeof createTask>>> = [];
+  try {
+    if (tasks <= 1) task = await createTask(ch, proxy);
+    else {
+      // Every task asked at once; the solve goes on with those the solver took, and fails only when it took none.
+      const made = await Promise.allSettled(Array.from({ length: tasks }, () => createTask(ch, proxy)));
+      const took = made.flatMap((m) => (m.status === 'fulfilled' ? [m.value] : []));
+      if (!took.length) throw (made[0] as PromiseRejectedResult).reason;
+      // A task the solver refused beside one it took still says why (out of balance, rate-limited, key refused).
+      for (const m of made) if (m.status === 'rejected') solverDown(m.reason instanceof SolverError ? m.reason.code : 'solver_unavailable');
+      [task, ...others] = took;
+    }
+  }
   catch (e) {
     const code = e instanceof SolverError ? e.code : 'solver_unavailable';
     const error = e instanceof SolverError ? e.message : 'the solver is unavailable';
@@ -582,8 +658,12 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
     await fail(base, code, error);
     return { id: r.id, status: 'failed', type: ch.type, code, error };
   }
-  await db.update(browserCaptchaSolves).set({ taskId: task.taskId || null, updatedAt: new Date() }).where(eq(browserCaptchaSolves.id, r.id));
-  if (task.solution) { await settleSolved(r.id, task.solution); return outcomeOf(r.id); }
+  const ids = [task, ...others].map((t) => t.taskId).filter(Boolean);
+  // The most the provider can charge: one solve per task it took (reserve wrote it for every task asked).
+  const charged = others.length + 1 < tasks ? { providerMicros: price.provider * (others.length + 1) } : {};
+  await db.update(browserCaptchaSolves).set({ taskId: ids.join(',') || null, ...charged, updatedAt: new Date() }).where(eq(browserCaptchaSolves.id, r.id));
+  const atOnce = [task, ...others].find((t) => t.solution);
+  if (atOnce) { await settleSolved(r.id, atOnce.solution!); return outcomeOf(r.id); }
   const [row] = await db.select().from(browserCaptchaSolves).where(eq(browserCaptchaSolves.id, r.id)).limit(1);
   return follow(row, Date.now() + HOLD_MS, true);
 }
@@ -595,6 +675,19 @@ export async function pollSolve(b: TokenBrowser, id: string): Promise<SolveOutco
   if (!row) return null;
   if (row.status !== 'pending' || !row.taskId) return outcomeOf(id);
   return follow(row, Date.now() + HOLD_MS);
+}
+
+/** Where a hedged solve's tasks are, for the sweep: ready when one is, failed when every one is (the last code),
+ *  processing otherwise; a task the solver did not answer about throws, as one task's ask does (asked again next pass). */
+async function hedgedState(type: CaptchaType, ids: string[]): Promise<Awaited<ReturnType<typeof taskResult>>> {
+  const sts = await Promise.allSettled(ids.map((id) => taskResult(type, id)));
+  const ready = sts.find((x) => x.status === 'fulfilled' && x.value.status === 'ready');
+  if (ready) return (ready as PromiseFulfilledResult<Awaited<ReturnType<typeof taskResult>>>).value;
+  const unanswered = sts.find((x) => x.status === 'rejected');
+  if (unanswered) throw (unanswered as PromiseRejectedResult).reason;
+  const failed = sts.filter((x) => x.status === 'fulfilled' && x.value.status === 'failed');
+  if (failed.length === ids.length) return (failed[failed.length - 1] as PromiseFulfilledResult<Awaited<ReturnType<typeof taskResult>>>).value;
+  return { status: 'processing' };
 }
 
 /**
@@ -617,7 +710,8 @@ export async function sweepCaptchaSolves(now = Date.now()): Promise<{ settled: n
     }
     if (age > PENDING_MAX_MS) { if (await fail(row, 'solver_timeout', 'the solver took too long')) out.failed++; continue; }
     try {
-      const st = await taskResult(row.type as CaptchaType, row.taskId);
+      const ids = taskIdsOf(row.taskId);
+      const st = ids.length > 1 ? await hedgedState(row.type as CaptchaType, ids) : await taskResult(row.type as CaptchaType, row.taskId);
       if (st.status === 'ready') { if (await settleSolved(row.id, st.solution)) out.settled++; }
       else if (st.status === 'failed') { if (await fail(row, st.code, st.error)) out.failed++; }
       else await db.update(browserCaptchaSolves).set({ updatedAt: new Date() }).where(and(eq(browserCaptchaSolves.id, row.id), eq(browserCaptchaSolves.status, 'pending')));
@@ -657,7 +751,8 @@ export const AgentEventBody = z.object({
   // The rung that earned a free pass (the agent's ladder): the slide's (DataDome's slider, dragged in the
   // browser) is said in the webhook; the wait's and the click's are as before (`clicks` says the click's).
   rung: z.enum(['wait', 'click', 'slide']).optional(),
-  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated', 'slide_rejected']).optional(),
+  // passed_meanwhile: a solve carried to a widget that passed by itself meanwhile (guest/captcha-agent.cjs land): not used.
+  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated', 'passed_meanwhile', 'slide_rejected']).optional(),
   solve_id: S(64).optional(),
   reason: S(300).optional(),
 });
@@ -688,13 +783,17 @@ async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>):
     return;
   }
   if (ev.event === 'captcha.failed' && ev.code) {
-    // A solve the agent dropped because its page went away (page_navigated): its row says so. It stays solved and
-    // billed (the solver charged for it); the code is what tells a paid solve that was used from one that was not.
-    if (ev.code === 'page_navigated' && ev.solve_id) {
-      await db.update(browserCaptchaSolves).set({ errorCode: 'page_navigated', updatedAt: new Date() })
+    // A solve the agent dropped because its page went away (page_navigated), or carried to a widget that had passed by
+    // itself meanwhile (passed_meanwhile): its row says so. It stays solved and billed (the solver charged for it); the
+    // code is what tells a paid solve that was used from one that was not.
+    if ((ev.code === 'page_navigated' || ev.code === 'passed_meanwhile') && ev.solve_id) {
+      await db.update(browserCaptchaSolves).set({ errorCode: ev.code, updatedAt: new Date() })
         .where(and(eq(browserCaptchaSolves.id, ev.solve_id), eq(browserCaptchaSolves.browserId, b.id), eq(browserCaptchaSolves.status, 'solved')));
     }
-    emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+    // The widget did pass (free, browser.captcha_solved): no captcha_failed for it, only the solve's row says it was unused.
+    if (ev.code !== 'passed_meanwhile') {
+      emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+    }
   }
 }
 
@@ -843,7 +942,7 @@ const AGENT_READY_WAIT_S = 20;
 
 /** The agent's config (guest/captcha-agent.cjs): where it asks, its token, how it solves; `nonce`, a
  *  warm-pool claim's, which the agent names in its start line (startPreinstalledCaptchaAgent). */
-function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; ladder?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
+function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; ladder?: boolean; cf?: boolean; px?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
   let wait: Record<string, unknown> = {};
   try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
   // A clicking browser's Turnstile wait is its click window (guest/captcha-agent.cjs waitFor), written out whole: an agent
@@ -858,14 +957,23 @@ function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState |
   // `recover`: first-page block recovery (blockRecovery.ts), never beside auto's own egress ladder.
   // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
   // `slide`: the auto ladder's slide rung on DataDome's "slide right" CAPTCHA (captchaSlideEnabled at create).
+  // `carry`: the agent's carry of a solve whose page went away (captchaCarryEnabled at create).
   const recover = !!opts.recover && !!s && !egress;
   // `recover_switches`, `recover_budget_ms`: recovery's exit ladder (browserBlockLadder, blockRecovery.ts); absent,
   // the agent takes one exit per site, as before.
   const ladder = recover && !!opts.ladder;
+  // `recover_cf`: recovery also switches the exit of a page Cloudflare's edge refused outright (browserBlockCloudflare,
+  // classifyBlock cloudflare_block); absent, such a page is left as it is, as before.
+  const cf = recover && !!opts.cf;
+  // `recover_px`: recovery also switches the exit once for a page PerimeterX answered with its press-and-hold challenge
+  // (browserBlockPerimeterX, classifyBlock perimeterx_block), without the ladder; absent, only the ladder does, as before.
+  const px = recover && !!opts.px;
   return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
     ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(s?.slide && s.solve === 'auto' ? { slide: true } : {}),
+    ...(s?.carry && s.solve === 'auto' ? { carry: true } : {}),
     ...(egress ? { egress, reset_sockets: true } : {}),
     ...(recover ? { recover: true } : {}), ...(ladder ? { recover_switches: RECOVER_LADDER.switches, recover_budget_ms: RECOVER_LADDER.budgetMs } : {}),
+    ...(cf ? { recover_cf: true } : {}), ...(px ? { recover_px: true } : {}),
     ...(opts.nonce ? { nonce: opts.nonce } : {}),
     // `platform_auto`: the platform rung (browsers/platformAuto.ts), for a browser created with it.
     ...(s?.platform_auto && opts.platformAuto ? { platform_auto: opts.platformAuto } : {}) });
@@ -903,11 +1011,11 @@ export async function preinstallCaptchaAgent(sandboxId: string): Promise<boolean
  * agent that does not start is the regular install's failure: browser_captcha_failed.
  */
 export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId: string, token: string, s: CaptchaSettings,
-  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
+  opts: { recover?: boolean; ladder?: boolean; cf?: boolean; px?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
   const nonce = browserId.slice(-12) + Date.now().toString(36);
   let code = -1;
   try {
-    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, ladder: opts.ladder, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, ladder: opts.ladder, cf: opts.cf, px: opts.px, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
     const r = await execInvm(sandboxId, captchaAgentClaimCmd(nonce, AGENT_CLAIM_WAIT_MS), AGENT_CLAIM_WAIT_MS + 15_000);
     code = r?.exit_code ?? -1;
   } catch { /* reported below */ }
@@ -922,8 +1030,8 @@ export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId
  * The agent goes first, so the supervisor's loop never starts the config without it.
  */
 export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null,
-  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
-  const config = agentConfig(token, s, auto, { recover: opts.recover, ladder: opts.ladder, platformAuto: opts.platformAuto });
+  opts: { recover?: boolean; ladder?: boolean; cf?: boolean; px?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
+  const config = agentConfig(token, s, auto, { recover: opts.recover, ladder: opts.ladder, cf: opts.cf, px: opts.px, platformAuto: opts.platformAuto });
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);

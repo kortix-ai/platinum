@@ -13,7 +13,7 @@
 
 import { useEffect, useRef } from 'react';
 import { NOVNC_RFB, RFB_SETTINGS, SCREEN_CONNECT_TIMEOUT_MS, nextScreenState, onPage, pageBox, type ScreenEvent, type ScreenState } from './screen';
-import { keyParams, mouseParams, wheelParams } from './live-session';
+import { isPasteKey, keyParams, mouseParams, wheelParams } from './live-session';
 
 type Rfb = EventTarget & {
   viewOnly: boolean; scaleViewport: boolean; resizeSession: boolean; qualityLevel: number; compressionLevel: number;
@@ -95,9 +95,10 @@ type LiveInput = {
  * click is not sent (Chromium's own menu would open over the page, out of a CDP client's reach).
  * The page's height is read again when driving starts, when the shown tab changes, and every 2 s.
  */
-export function ScreenInput({ live, boxRef, onEscape }: {
+export function ScreenInput({ live, boxRef, clipboardPaste, onEscape }: {
   live: LiveInput;
   boxRef: React.MutableRefObject<HTMLDivElement | null>;
+  clipboardPaste?: boolean;
   onEscape?: () => void;
 }) {
   const layer = useRef<HTMLDivElement | null>(null);
@@ -128,6 +129,7 @@ export function ScreenInput({ live, boxRef, onEscape }: {
   };
   const key = (type: 'keyDown' | 'keyUp') => (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'Escape') { if (type === 'keyDown') onEscape?.(); return; }
+    if (clipboardPaste && isPasteKey(e, { metaAsCtrl: true })) return;
     const p = keyParams(type, e);
     if (!p) return;
     e.preventDefault();
@@ -149,6 +151,10 @@ export function ScreenInput({ live, boxRef, onEscape }: {
     <div ref={layer} tabIndex={0} aria-label="drive the page" style={{ position: 'absolute', inset: 0, outline: 'none', cursor: 'crosshair' }}
       onMouseDown={mouse('mousePressed')} onMouseUp={mouse('mouseReleased')} onMouseMove={mouse('mouseMoved')}
       onContextMenu={(e) => e.preventDefault()} onKeyDown={key('keyDown')} onKeyUp={key('keyUp')}
-      onPaste={(e) => { const text = e.clipboardData.getData('text/plain'); if (text) { e.preventDefault(); liveRef.current.cmd('Input.insertText', { text }); } }} />
+      onPaste={(e) => {
+        if (!e.isTrusted) return;
+        const text = e.clipboardData.getData('text/plain');
+        if (text) { e.preventDefault(); liveRef.current.cmd('Input.insertText', { text }); }
+      }} />
   );
 }

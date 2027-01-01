@@ -69,10 +69,13 @@ test('the claim ranks each org\'s due rows and takes at most 5 per org, 100 in a
   // The lease is the only thing a claim writes.
   expect(s).toContain('UPDATE "webhook_deliveries" SET next_retry_at = now() + $1::interval WHERE id IN (');
   expect(q!.params).toEqual(['60 seconds']);
-  // The fair share: a per-org rank over the due rows, manual retries first, then oldest first.
+  // The fair share: a per-org rank over the due rows, manual retries first,
+  // then round robin across the org's hooks (each hook's oldest first), so one
+  // hook's backlog cannot take every slot of its org.
   expect(emitter.MANUAL_RETRY_TAG).toBe(' [manual retry]');
   const manualFirst = "(error_message LIKE '% [manual retry]') IS TRUE DESC";
-  expect(s).toContain(`row_number() OVER (PARTITION BY org_id ORDER BY ${manualFirst}, next_retry_at ASC, id ASC) AS org_rank`);
+  expect(s).toContain('row_number() OVER (PARTITION BY webhook_id ORDER BY next_retry_at ASC, id ASC) AS hook_rank');
+  expect(s).toContain(`row_number() OVER (PARTITION BY org_id ORDER BY ${manualFirst}, hook_rank ASC, next_retry_at ASC, id ASC) AS org_rank`);
   expect(s).toContain('WHERE ranked.org_rank <= 5 )');
   // Lock level: re-checks due, manual retries then oldest first, the cycle cap, skips other claimers' rows.
   expect(s).toContain(`) AND status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now() ORDER BY ${manualFirst}, next_retry_at ASC LIMIT 100 FOR UPDATE SKIP LOCKED )`);

@@ -3,11 +3,12 @@
 // provider, and which orgs may ask for it at all.
 
 import { createHash } from 'node:crypto';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { storedPolicy } from './api/network';
 import { creditGateBlockReason } from './billingGate';
+import { refuseWhen } from './db/pipeline';
 import { cfgBool, cfgJson, K } from './config';
 import { residentialHealth } from './residentialHealth';
 import { residentialBudget } from './residentialBudget';
@@ -122,6 +123,32 @@ function residentialProxyOverride(orgId: string): boolean | undefined {
 
 type Executor = { execute: (q: any) => Promise<any> };
 
+/** The row residentialPayAllows judges when no override decides: the org's internal and postpaid
+ *  marks and the cash it has paid (residentialProxyPaidFor, residentialPaidRefusal). */
+const paySignalsRow = (orgId: string): SQL => sql`
+    SELECT
+      COALESCE((SELECT metadata->>'internal' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS internal,
+      COALESCE((SELECT metadata->>'postpaid' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS postpaid,
+      COALESCE((SELECT SUM(cash_delta_cents) FROM credit_ledger
+                 WHERE org_id = ${orgId} AND cash_delta_cents IS NOT NULL), 0)::bigint AS cash
+  `;
+
+/**
+ * residentialProxyPaidFor as a statement that FAILS when it would answer false (db/pipeline.ts
+ * refuseWhen), for a transaction that sends its writes and COMMIT behind it in one round trip
+ * (warmPool.ts claimPooled with a fast claim): the same row (paySignalsRow), the same rule
+ * (residentialPayAllows). Null when the org's override decides: true needs no statement; false
+ * must be refused before (residentialOverride says it). A lookup that fails fails the statement,
+ * as residentialProxyPaidFor throws.
+ */
+export function residentialPaidRefusal(orgId: string): SQL | null {
+  if (residentialProxyOverride(orgId) !== undefined) return null;
+  return sql`SELECT ${refuseWhen(sql`NOT (r.internal = 'true' OR r.postpaid = 'true' OR r.cash > 0)`, sql`'residential_unpaid ' || r.cash::text`)} AS refused FROM (${paySignalsRow(orgId)}) r`;
+}
+
+/** The org's residentialProxy override (true, false), or undefined when the rule decides (residentialPayAllows). */
+export const residentialOverride = (orgId: string): boolean | undefined => residentialProxyOverride(orgId);
+
 /**
  * May this org use the residential proxy (see above)? One round trip, skipped
  * when an override decides.
@@ -136,13 +163,7 @@ type Executor = { execute: (q: any) => Promise<any> };
 export async function residentialProxyPaidFor(orgId: string, ex: Executor = db): Promise<boolean> {
   const override = residentialProxyOverride(orgId);
   if (override !== undefined) return override;
-  const rows = await ex.execute(sql`
-    SELECT
-      COALESCE((SELECT metadata->>'internal' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS internal,
-      COALESCE((SELECT metadata->>'postpaid' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS postpaid,
-      COALESCE((SELECT SUM(cash_delta_cents) FROM credit_ledger
-                 WHERE org_id = ${orgId} AND cash_delta_cents IS NOT NULL), 0)::bigint AS cash
-  `) as any[];
+  const rows = await ex.execute(paySignalsRow(orgId)) as any[];
   return residentialPayAllows({
     override,
     internal: rows[0]?.internal === 'true',

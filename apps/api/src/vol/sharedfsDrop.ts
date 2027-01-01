@@ -21,6 +21,7 @@ import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes } from '../db/schema';
 import { call, sharedfsFilesConfigured } from './sharedfsFiles';
+import { FORK_CREATING } from './service';
 
 export type SfsDropResult = {
   state: 'dropped' | 'retired' | 'dropping';
@@ -72,9 +73,21 @@ export function kickSharedfsDrop(id: string): void {
   void dropSharedfsVolume(id).catch((e) => console.warn(`[sharedfs] drop ${id}: ${e?.message ?? e} (the reapers retry)`));
 }
 
+/** A fork that was not finished is a deleted volume from here on: it can no longer go live. */
+const abandonFork = (id: string) => db.update(volumes).set({ deletionError: null })
+  .where(and(eq(volumes.id, id), eq(volumes.deletionError, FORK_CREATING), isNotNull(volumes.deletedAt)));
+
+/** Drop a fork whose creation failed (sharedfsHistory.ts sfsFork): now, or with the reapers' next pass. */
+export async function dropAbandonedFork(id: string): Promise<void> {
+  await abandonFork(id);
+  kickSharedfsDrop(id);
+}
+
 /**
  * Every deleted shared volume not yet dropped, oldest first: due at once
- * while dropping, a minute after a failure, ten minutes after 'retired'.
+ * while dropping, a minute after a failure, ten minutes after 'retired'. A
+ * fork still being created after ten minutes was abandoned (its control
+ * plane stopped).
  */
 export async function runSharedfsDrops(limit = 50, d: SfsDropper = impl): Promise<{ due: number; dropped: number; retired: number; dropping: number; failed: string[] }> {
   const out = { due: 0, dropped: 0, retired: 0, dropping: 0, failed: [] as string[] };
@@ -82,13 +95,14 @@ export async function runSharedfsDrops(limit = 50, d: SfsDropper = impl): Promis
   const rows = await db.select({ id: volumes.id }).from(volumes).where(and(
     eq(volumes.fsType, 'sharedfs'), isNotNull(volumes.deletedAt), isNull(volumes.deletionCompletedAt),
     sql`(${volumes.updatedAt} IS NULL OR ${volumes.updatedAt} < now() - CASE
-           WHEN ${volumes.deletionError} LIKE ${RETIRED + '%'} THEN interval '10 minutes'
+           WHEN ${volumes.deletionError} LIKE ${RETIRED + '%'} OR ${volumes.deletionError} = ${FORK_CREATING} THEN interval '10 minutes'
            WHEN ${volumes.deletionError} IS NOT NULL THEN interval '1 minute'
            ELSE interval '0 seconds' END)`,
   )).orderBy(volumes.deletedAt).limit(limit);
   out.due = rows.length;
   for (const r of rows) {
     try {
+      await abandonFork(r.id);
       const x = await dropSharedfsVolume(r.id, d);
       if (x?.state === 'dropped') out.dropped++;
       else if (x?.state === 'retired') out.retired++;

@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "db-zombie-evidence",
+  "pr": 4785,
+  "commit": "f916313e3db66c2acb643c6238422a43daa3acfb",
+  "claim": "With flags.db_zombie_evidence on, existing reaper events retain up to 20 query-free backend samples instead of 0; recovery and paging stay unchanged.",
+  "metrics": [
+    {
+      "name": "retained_backend_samples",
+      "unit": "samples",
+      "before": 0,
+      "after": 20,
+      "n": 21,
+      "where": "local",
+      "source": "Bun 1.4.2 test src/db/zombieBackends.test.ts: 21 synthetic backend rows, baseline backends absent; candidate backends length 20 and backendsOmitted 1."
+    },
+    {
+      "name": "unfixed_dev_pattern_baseline",
+      "unit": "occurrences",
+      "before": 1799,
+      "n": 1799,
+      "where": "dev",
+      "window": "2026-12-14T13:35:14Z to 2026-12-21T13:35:14Z",
+      "source": "GET https://errors.betterstack.com/api/v6/applications/2597178/errors?state=all&from=now-7d&environment=dev&query=stuck%20database%20backend&per_page=250; exact pattern 812408db"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/db/zombieBackends.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test src/db/zombieBackends.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At origin/main c056114fa: 1 pass, 3 fail; missing default-off registry and missing backends payload/cap. Candidate: 4 pass, 0 fail, 21 assertions."
+    },
+    {
+      "id": "apps/api/src/db/zombieBackends.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=local bun 1.4.2 test src/db/zombieBackends.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_db_zombie_evidence.py::db.zombie_evidence_candidate",
+      "kind": "giga",
+      "command": "PATH=Bun-1.4.2:$PATH python3 /workspace/out/run-live-zombie.py (core.run_check with Dev key from environment)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "f916313e3db66c2acb643c6238422a43daa3acfb",
+      "result": "pass",
+      "detail": "Candidate bundle in one owned 1 CPU/512 MB guest: 4 tests pass, 20 retained samples; deleted and GET returned 404. Synthetic DB rows and loopback Sentry; not shared CP rollout proof.",
+      "source": "Standalone giga copy with GIGA_REPO=candidate checkout, run pdev-zombie-1ed49145912a, db.zombie_evidence_candidate, wall 16692 ms; live-dev-staged.json"
+    },
+    {
+      "kind": "ci",
+      "commit": "f916313e3db66c2acb643c6238422a43daa3acfb",
+      "result": "pass",
+      "detail": "Local Postgres 15 through real drizzle executor and loopback Sentry: 6 tests pass, 31 assertions, stranded/idle/aborted/report-only recovery unchanged.",
+      "source": "DATABASE_URL=local Bun 1.4.2 test src/db/zombieBackends.int.test.ts; int-final.log"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Pre-prod gate and deployed changed-behavior enablement",
+      "why": "No deployment workflow dispatched or shared global flag changed. Dev candidate ran in an isolated guest; shared control-plane enablement remains off."
+    },
+    {
+      "what": "Underlying stuck-connection repair and 24-hour quiet acceptance",
+      "why": "Authorized diagnostic alternative only. No severity suppression. Remaining root-cause repair and quiet-window measurement are tracked separately in KRTX-5886."
+    },
+    {
+      "what": "Complete API suite green",
+      "why": "Final 1049-file run: 8 Chromium-dependent files failed (11345 pass, 21 fail); same 8 files fail on origin/main, one base-only timing failure. All changed-file and config tests pass."
+    },
+    {
+      "what": "Latency or throughput gain",
+      "why": "No performance claim; optional mapping runs only when a reaper event already exists."
+    }
+  ],
+  "rollback": "Set flags.db_zombie_evidence=false through the admin config API; revert this PR through main to remove the optional context. No schema or termination changes.",
+  "links": [
+    "apps/api/src/db/zombieBackends.ts",
+    "https://linear.app/kortix/issue/KRTX-5496",
+    "https://linear.app/kortix/issue/KRTX-5886"
+  ]
+}

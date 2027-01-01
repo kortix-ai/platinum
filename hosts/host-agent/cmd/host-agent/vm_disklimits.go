@@ -1,7 +1,8 @@
 package main
 
-// One sandbox's own disk limits, from its org (control plane: the org's
-// vmDiskMBps / vmDiskIOPS, orgDiskLimits in apps/api/src/config.ts).
+// One sandbox's own disk limits and NIC cap, from its org (control plane: the
+// org's vmDiskMBps / vmDiskIOPS, orgDiskLimits, and vmNetMbps, orgNetMbps, in
+// apps/api/src/config.ts).
 //
 // The host's PT_VM_DISK_MBPS / PT_VM_DISK_IOPS (vm_ratelimit.go) cap every
 // guest disk on the host the same: prod runs 200 MB/s and 10000 IOPS, so a
@@ -15,17 +16,41 @@ package main
 // Wire: every command that brings a VM up (vmLifecycleOps) may carry
 //
 //	"diskLimits": {"mbps": <MB/s>, "iops": <ops/s>}
+//	"netLimits":  {"mbps": <Mb/s each way>}
 //
 // in its payload, keyed by the payload's sandboxId (the VM being brought up:
 // for a clone, the new sandbox). A field that is absent, 0 or not a whole
 // number in range keeps the host's own value for that field, so 0 never means
-// unlimited through this path. A lifecycle command WITHOUT the field forgets
-// any override the sandbox had, so the VM it brings up gets the host flags
-// exactly as before this existed. The NIC is never touched: its bucket belongs
-// to fair sharing (vm_fairshare.go) and PT_VM_NET_MBPS.
+// unlimited through this path. A lifecycle command WITHOUT either object
+// forgets any override the sandbox had, so the VM it brings up gets the host
+// flags exactly as before this existed.
 //
-// Compatibility: a control plane that predates this sends no field (host
-// flags, as today); a host that predates it ignores the field (host flags).
+// The NIC (netLimits). The org's Mb/s replaces PT_VM_NET_MBPS as the size of
+// the guest NIC's CH token bucket (one per direction, vm_ratelimit.go), at cold
+// boot and in every restore rewrite, exactly where the host's own value goes.
+// It is clamped to orgNetMbpsMin..orgNetMbpsMax. It is the bucket of both
+// directions, as the host's is: raising it raises what the guest may send too,
+// on purpose (one number, like PT_VM_NET_MBPS; floodguard.go's packet guards
+// are per sandbox and unchanged). While fair sharing is active
+// (PT_NET_FAIR_LINK_MBPS, vm_fairshare.go) CH's bucket is the guest budget and
+// the host's tc classes set each guest's rate, and those already let one guest
+// download at the whole budget: an org cap there can only lower the bucket,
+// never raise it past the budget.
+//
+// Host-wide fairness without fair sharing. Each guest's bucket is its own, so
+// an org cap is a per-sandbox ceiling, not a share: k of the org's sandboxes
+// moving data at once can ask for k x its Mb/s, and past the uplink they
+// share it with every other guest and the host's own traffic through TCP, as
+// k guests at the host's cap already do. A host of link L Mb/s carries
+// floor(0.85 x L / cap) such sandboxes at full rate together before they
+// contend (0.85: the share fair sharing gives guests). Prod us-east 2026-12-27:
+// the OVH host's link is 1 Gb/s and its PT_VM_NET_MBPS 850, so a cap of 1000
+// lets one guest reach the link's goodput instead of 850 and a second one at
+// full rate already contends; a cap above the link buys nothing there.
+//
+// Compatibility: a control plane that predates this sends neither field (host
+// flags, as today); a host that predates it ignores both (host flags), and one
+// that predates the NIC field ignores netLimits (the host's NIC).
 //
 // The override is kept in memory and in a root-only store outside every jail,
 // <data>/disk-limits/<id>.json (dir 0700, file 0600, owned by the agent),
@@ -35,7 +60,8 @@ package main
 // Hypervisor user before each launch, and a file there could be planted. A
 // stored file not owned by the agent, writable by group or other, or not a
 // regular file is ignored, and every value is clamped to the control plane's
-// caps (1..orgDiskMBpsMax MB/s, 1..orgDiskIOPSMax IOPS) whatever its source.
+// caps (1..orgDiskMBpsMax MB/s, 1..orgDiskIOPSMax IOPS, orgNetMbpsMin..orgNetMbpsMax
+// Mb/s) whatever its source.
 // Only noteSandboxDiskLimits writes it, under the same lock that forget takes,
 // so a forgotten override is never written back.
 
@@ -57,14 +83,22 @@ const (
 	// the most an org's own disk limits may be, here as on the control plane.
 	orgDiskMBpsMax = 5000
 	orgDiskIOPSMax = 500_000
+	// ORG_VM_NET_MBPS_MIN / _MAX: an org's own NIC cap, Mb/s each way.
+	orgNetMbpsMin = 100
+	orgNetMbpsMax = 10_000
 )
 
-// diskLimitOverride is one sandbox's disk numbers. A zero field keeps the
-// host's value for that field.
+// diskLimitOverride is one sandbox's own numbers: its disks' and its NIC's.
+// A zero field keeps the host's value for that field.
 type diskLimitOverride struct {
 	MBps uint64 `json:"mbps"`
 	IOPS uint64 `json:"iops"`
+	// NetMbps is the org's NIC cap (the payload's netLimits.mbps), Mb/s each way.
+	NetMbps uint64 `json:"netMbps,omitempty"`
 }
+
+// hasDisk: the override sets a disk field (the guest guard and the burst follow the disk rates).
+func (o diskLimitOverride) hasDisk() bool { return o.MBps > 0 || o.IOPS > 0 }
 
 var (
 	// diskLimitsMu guards diskLimitsMem and every read and write of the store.
@@ -182,47 +216,93 @@ func sandboxDiskOverride(id string) (diskLimitOverride, bool) {
 	return o, ok
 }
 
-// parseDiskLimits reads a diskLimits object (a payload's, or a stored one).
-// A field that is absent, 0 or not a whole number keeps the host's value; one
-// above the control plane's cap is clamped to it. ok is false when it is
-// absent, null, malformed, or carries no usable field.
-func parseDiskLimits(raw json.RawMessage) (diskLimitOverride, bool) {
+// limitFields decodes a limits object into its raw fields; nil when it is
+// absent, null or not an object.
+func limitFields(raw json.RawMessage) map[string]json.RawMessage {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
-		return diskLimitOverride{}, false
+		return nil
 	}
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return diskLimitOverride{}, false
+		return nil
 	}
-	field := func(k string, max uint64) uint64 {
-		t := string(bytes.TrimSpace(m[k]))
-		if t == "" || t[0] == '-' {
-			return 0
-		}
-		v, err := strconv.ParseUint(t, 10, 64)
-		if err != nil {
-			if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
-				return max // a whole number past uint64
-			}
-			return 0
-		}
-		if v > max { // the package has an int min of its own
-			return max
-		}
-		return v
-	}
-	o := diskLimitOverride{MBps: field("mbps", orgDiskMBpsMax), IOPS: field("iops", orgDiskIOPSMax)}
-	return o, o.MBps > 0 || o.IOPS > 0
+	return m
 }
 
-// noteSandboxDiskLimits records (or forgets) the disk limits a lifecycle
-// command carries, before the command runs. fallbackID is the command's
-// sandbox_id, used when the payload names none.
+// limitField is one whole-number field of a limits object: 0 when it is
+// absent, 0, negative or not a whole number; clamped to max above it.
+func limitField(m map[string]json.RawMessage, k string, max uint64) uint64 {
+	t := string(bytes.TrimSpace(m[k]))
+	if t == "" || t[0] == '-' {
+		return 0
+	}
+	v, err := strconv.ParseUint(t, 10, 64)
+	if err != nil {
+		if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
+			return max // a whole number past uint64
+		}
+		return 0
+	}
+	if v > max { // the package has an int min of its own
+		return max
+	}
+	return v
+}
+
+// clampNetMbps holds an org NIC cap to the control plane's range; 0 stays 0
+// (the host's value).
+func clampNetMbps(v uint64) uint64 {
+	switch {
+	case v == 0:
+		return 0
+	case v < orgNetMbpsMin:
+		return orgNetMbpsMin
+	case v > orgNetMbpsMax:
+		return orgNetMbpsMax
+	}
+	return v
+}
+
+// parseDiskLimits reads a stored override: a diskLimits object plus the NIC's
+// netMbps. A field that is absent, 0 or not a whole number keeps the host's
+// value; one outside the control plane's range is clamped into it. ok is false
+// when it is absent, null, malformed, or carries no usable field.
+func parseDiskLimits(raw json.RawMessage) (diskLimitOverride, bool) {
+	m := limitFields(raw)
+	if m == nil {
+		return diskLimitOverride{}, false
+	}
+	o := diskLimitOverride{
+		MBps:    limitField(m, "mbps", orgDiskMBpsMax),
+		IOPS:    limitField(m, "iops", orgDiskIOPSMax),
+		NetMbps: clampNetMbps(limitField(m, "netMbps", orgNetMbpsMax)),
+	}
+	return o, o.hasDisk() || o.NetMbps > 0
+}
+
+// parseVMLimits reads a lifecycle payload's diskLimits and netLimits objects
+// into one override, each field as parseDiskLimits reads it.
+func parseVMLimits(disk, net json.RawMessage) (diskLimitOverride, bool) {
+	var o diskLimitOverride
+	if m := limitFields(disk); m != nil {
+		o.MBps = limitField(m, "mbps", orgDiskMBpsMax)
+		o.IOPS = limitField(m, "iops", orgDiskIOPSMax)
+	}
+	if m := limitFields(net); m != nil {
+		o.NetMbps = clampNetMbps(limitField(m, "mbps", orgNetMbpsMax))
+	}
+	return o, o.hasDisk() || o.NetMbps > 0
+}
+
+// noteSandboxDiskLimits records (or forgets) the disk limits and NIC cap a
+// lifecycle command carries, before the command runs. fallbackID is the
+// command's sandbox_id, used when the payload names none.
 func noteSandboxDiskLimits(op, fallbackID string, payload json.RawMessage) {
 	var p struct {
 		SandboxID  string          `json:"sandboxId"`
 		DiskLimits json.RawMessage `json:"diskLimits"`
+		NetLimits  json.RawMessage `json:"netLimits"`
 	}
 	_ = json.Unmarshal(payload, &p)
 	id := p.SandboxID
@@ -232,7 +312,7 @@ func noteSandboxDiskLimits(op, fallbackID string, payload json.RawMessage) {
 	if id == "" {
 		return
 	}
-	o, ok := parseDiskLimits(p.DiskLimits)
+	o, ok := parseVMLimits(p.DiskLimits, p.NetLimits)
 	if !ok {
 		forgetSandboxDiskLimits(id)
 		return
@@ -241,7 +321,7 @@ func noteSandboxDiskLimits(op, fallbackID string, payload json.RawMessage) {
 	diskLimitsMem[id] = o
 	writeDiskLimitsFileLocked(id, o)
 	diskLimitsMu.Unlock()
-	log.Printf("[host-agent] %s %s: org disk limits %d MB/s %d IOPS in place of the host's (0 = the host's value)", id, op, o.MBps, o.IOPS)
+	log.Printf("[host-agent] %s %s: org limits disk %d MB/s %d IOPS, net %d Mb/s in place of the host's (0 = the host's value)", id, op, o.MBps, o.IOPS, o.NetMbps)
 }
 
 // forgetSandboxDiskLimits drops a sandbox's override from memory, the store
@@ -255,8 +335,10 @@ func forgetSandboxDiskLimits(id string) {
 }
 
 // vmRateLimitsFor is this host's limits for one sandbox: the host flags, with
-// the sandbox's own disk numbers in place of the disk fields it sets, and the
-// host's PT_VM_DISK_BURST_S over those rates. The NIC field is always the host's.
+// the sandbox's own numbers in place of the fields it sets, and the host's
+// PT_VM_DISK_BURST_S over the disk rates. The NIC takes the sandbox's own cap
+// while fair sharing is off (fairShareCHNetMbps 0); with it on, CH's bucket is
+// the guest budget and the tc classes set the rate, so an org cap only lowers it.
 func vmRateLimitsFor(sandboxID string) vmRateLimits {
 	l := vmRateLimitsFromEnv()
 	if o, ok := sandboxDiskOverride(sandboxID); ok {
@@ -269,6 +351,9 @@ func vmRateLimitsFor(sandboxID string) vmRateLimits {
 		// The burst follows the disk rates in force: an org rate on a host
 		// with no disk rate of its own deepens its buckets too.
 		l.DiskBurstS = l.diskBurstFromEnv()
+		if o.NetMbps > 0 && (fairShareCHNetMbps() == 0 || o.NetMbps < l.NetMbps) {
+			l.NetMbps = o.NetMbps
+		}
 	}
 	return l
 }

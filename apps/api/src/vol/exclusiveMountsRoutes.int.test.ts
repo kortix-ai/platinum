@@ -110,6 +110,15 @@ const liveMounts = (sandbox: string) => pg`
   SELECT id, volume_id, mount_path, exclusive, generation, state, host_id, mounted_commit_id
     FROM volume_mounts WHERE sandbox_id = ${sandbox} AND unmounted_at IS NULL ORDER BY mount_path`;
 
+/** Until some backend waits for a lock that `pid` holds. */
+async function blockedBy(pid: number, ms = 5000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!(await pg`SELECT 1 FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))`).length) {
+    if (Date.now() > until) throw new Error(`nothing waited for backend ${pid}`);
+    await Bun.sleep(10);
+  }
+}
+
 const overrides = (o: Record<string, unknown>) => setConfig(K.ORG_OVERRIDES, { [ORG]: { rootVolume: true, ...o } }, 'int-test');
 
 beforeAll(async () => {
@@ -193,6 +202,52 @@ dbTest('a create mounts a volume exclusively only with the flag', async () => {
   }
 });
 
+dbTest('a create whose volume was restored since it read the head: its one writer is refused, retryable, and the next one opens the new head; a shared mount opens as prepared', async () => {
+  auth = keyAuth(null);
+  const { db } = await import('../db/client');
+  const { volumes, volumeCommits } = await import('../db/schema');
+  const { eq, sql } = await import('drizzle-orm');
+  const { submitCommit } = await import('./commits');
+  const work = await volume(false), root = await volume(true), shared = await volume(false);
+  for (const [v, mounts] of [
+    [work, { volumes: { '/work': { volume: work.name, exclusive: true } } }],
+    [root, { root_volume: { volume: root.id } }],
+    [shared, { volumes: { '/data': { volume: shared.name } } }],
+  ] as const) {
+    // A restore holds the volume's row while it moves the head: the create has read the old head
+    // when the insert of its mount waits for that row.
+    let create!: ReturnType<typeof post>;
+    const head = await db.transaction(async (tx: any) => {
+      const [locked] = await tx.select().from(volumes).where(eq(volumes.id, v.id)).for('update');
+      const [to] = await tx.select().from(volumeCommits).where(eq(volumeCommits.id, v.head));
+      const [{ pid }] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+      create = post('/v1/sandboxes', { template: TPL, ...mounts });
+      await blockedBy(Number(pid));
+      return (await actualService.appendRestore(tx, locked, to, newCommitId(), { kind: 'system', id: null })).id;
+    });
+    const r = await create;
+    if (v === shared) {
+      expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+      expect((await liveMounts(r.body.id))[0]!.mounted_commit_id).toBe(v.head);
+      continue;
+    }
+    expect([r.status, r.body?.code, r.body?.retryable, r.body?.retry_after], JSON.stringify(r.body)).toEqual([409, 'base_changed', true, 1]);
+    expect(await pg`SELECT 1 FROM volume_mounts WHERE volume_id = ${v.id}`).toHaveLength(0);
+
+    // Sent again: the host is told to open the new head, and the sandbox's first save lands on it.
+    const again = await post('/v1/sandboxes', { template: TPL, ...mounts });
+    expect(again.status, JSON.stringify(again.body)).toBeLessThan(300);
+    const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${again.body.id} AND op = 'sandbox.create'`;
+    expect((cmd!.payload.volMounts as any[])[0]).toMatchObject({ volumeId: v.id, commit: { commitId: head } });
+    const [m] = await liveMounts(again.body.id);
+    const save = newCommitId();
+    expect(await submitCommit({
+      volumeId: v.id, commitId: save, baseCommitId: m!.mounted_commit_id, mountId: m!.id, hostId: HOST, generation: Number(m!.generation),
+      imageSha: sha('7'), indexSha: sha('8'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox',
+    })).toMatchObject({ outcome: 'fast', headCommitId: save });
+  }
+});
+
 dbTest('a start re-points the work volume at head on the new boot, or waits for its last session\'s writes', async () => {
   auth = keyAuth(null);
   const { R, work, workMount } = await box();
@@ -218,6 +273,24 @@ dbTest('a start re-points the work volume at head on the new boot, or waits for 
   const vm = (cmd!.payload.volMounts as any[]).find((m) => m.mountPath === '/work');
   expect(vm).toMatchObject({ exclusive: true, generation: 2, commit: { commitId: work.head } });
 });
+
+// It is archived at once, without a word to or from its host: a close that got lost stays lost.
+dbTest('an archived sandbox whose disks read held although its host holds nothing starts', async () => {
+  auth = keyAuth(null);
+  const { R } = await box();
+  await pg`UPDATE sandboxes SET state = 'archived', archived_at = now() WHERE id = ${R}`;
+  await pg`UPDATE volume_mounts SET state = 'mounted', updated_at = now() - interval '10 minutes' WHERE sandbox_id = ${R} AND (mount_path = '/' OR exclusive)`;
+  const answers = setInterval(() => void pg`UPDATE host_commands SET status = 'done', finished_at = now(), result = '{"known": false, "onDisk": []}'
+    WHERE host_id = ${HOST} AND op = 'volume.status' AND status = 'pending'`.catch(() => {}), 50);
+  try {
+    const r = await post(`/v1/sandboxes/${R}/start`);
+    expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+    expect((await liveMounts(R)).filter((m: any) => m.mount_path !== '/home/dev').map((m: any) => [m.mount_path, m.generation, m.state]))
+      .toEqual([['/', 2, 'pending'], ['/work', 2, 'pending']]);
+  } finally {
+    clearInterval(answers);
+  }
+}, 30_000);
 
 dbTest('a fork mounts a copy of the work volume the copy owns; the source keeps its own', async () => {
   auth = keyAuth(null);

@@ -79,19 +79,25 @@ for (const kind of ['inflight', 'pool'] as const) for (const late of ['admission
       return kind === 'pool' ? { admitted: false, kind: 'pool', resource: 'cpu', used: 10, adding: 1, cap: 10 }
         : { admitted: false, kind: 'inflight', inflight: 10, cap: 10 };
     });
+    // The host reservation is its own one-round-trip transaction (scheduler.ts
+    // Reservation); what must not start before both gates settle is the spawn transaction.
+    const transaction = spyOn(db, 'transaction');
+    let reservationTx = 0;
+    const spawnTx = () => transaction.mock.calls.length - reservationTx;
     const res = spyOn(scheduler, 'reserveHost').mockImplementation(async (req, tx) => {
+      const before = transaction.mock.calls.length;
       const answer = await reserve({ ...req, family }, tx);
+      reservationTx += transaction.mock.calls.length - before;
       expect(answer?.id).toBe(host);
       enteredR.resolve(); await finishR.promise; return answer;
     });
-    const transaction = spyOn(db, 'transaction');
     let done = false;
     const pending = Promise.resolve(create()).then((r) => { done = true; return r; });
     try {
       await bounded(Promise.all([enteredA.promise, enteredR.promise]));
       (late === 'admission' ? finishR : finishA).resolve();
       await Bun.sleep(25);
-      expect(done).toBe(false); expect(transaction.mock.calls.length).toBe(0);
+      expect(done).toBe(false); expect(spawnTx()).toBe(0);
       (late === 'admission' ? finishA : finishR).resolve();
       const answer = await pending;
       expect(answer.status, await answer.clone().text()).toBe(429);
@@ -99,7 +105,7 @@ for (const kind of ['inflight', 'pool'] as const) for (const late of ['admission
       if (kind === 'pool') expect(body).toMatchObject({ code: 'pool_exceeded', resource: 'cpu', used: 10, adding: 1, cap: 10 });
       else expect(body).toMatchObject({ inflight: 10, cap: 10 });
       expect(await allocations()).toEqual(initial);
-      expect(transaction.mock.calls.length).toBe(0);
+      expect(spawnTx()).toBe(0);
       expect(res.mock.calls.length).toBe(1);
     } finally {
       finishA.resolve(); finishR.resolve(); await pending;
@@ -168,17 +174,22 @@ dbTest('supply failure returns a concurrently acquired real reservation', async 
 dbTest('successful keyed create waits for both, reserves once and consumes real slot; replay reserves nothing', async () => {
   const gate = deferred(), entered = deferred();
   const realReserve = scheduler.reserveHost, realAdmission = inflight.admitInflight;
+  // The reservation's own one-round-trip transaction is not the spawn transaction.
+  const transaction = spyOn(db, 'transaction');
+  let reservationTx = 0;
   const reserve = spyOn(scheduler, 'reserveHost').mockImplementation(async (req, tx) => {
-    const answer = await realReserve({ ...req, family }, tx); entered.resolve(); await gate.promise; return answer;
+    const n = transaction.mock.calls.length;
+    const answer = await realReserve({ ...req, family }, tx);
+    reservationTx += transaction.mock.calls.length - n;
+    entered.resolve(); await gate.promise; return answer;
   });
   const admit = spyOn(inflight, 'admitInflight').mockImplementation((...args) => realAdmission(...args));
-  const transaction = spyOn(db, 'transaction');
   const before = await allocations();
   const key = `wave-${Date.now()}`;
   const pending = create(key);
   try {
     await bounded(entered.promise); await Bun.sleep(25);
-    expect(admit.mock.calls.length).toBe(1); expect(transaction.mock.calls.length).toBe(0);
+    expect(admit.mock.calls.length).toBe(1); expect(transaction.mock.calls.length - reservationTx).toBe(0);
     gate.resolve(); const answer = await pending;
     expect(answer.status, await answer.clone().text()).toBe(201);
     const body = await answer.json() as any;

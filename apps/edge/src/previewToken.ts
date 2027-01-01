@@ -94,8 +94,27 @@ export async function verifyPreviewToken(
 export async function previewTokenSignedFor(
   token: string, secret: string, sandboxId: string, nowSec: number = Math.floor(Date.now() / 1000),
 ): Promise<boolean> {
+  const c = await previewTokenClaims(token, secret, nowSec);
+  return c !== null && c.s === sandboxId;
+}
+
+/** What a preview token this installation signed says (apps/api/src/hmac.ts). */
+export type PreviewTokenClaims = { s: string; p: number; g: number; x: number };
+
+/**
+ * The claims of a token the CP signed with `secret` that has not expired:
+ * canonical encoding, a valid HMAC, a string `s`, an integer `p`, a finite `x`
+ * no earlier than `nowSec`. Null for anything else. Port, sandbox and
+ * generation are the caller's to judge (verifyPreviewToken judges all three).
+ * The direct listener (directRouting.ts) reads `s` and `p` from here before it
+ * asks the control plane anything, so a junk or foreign token costs no
+ * round trip.
+ */
+export async function previewTokenClaims(
+  token: string, secret: string, nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<PreviewTokenClaims | null> {
   const parts = token.split('.');
-  if (parts.length !== 2 || !parts.every(isCanonicalB64u)) return false;
+  if (parts.length !== 2 || !parts.every(isCanonicalB64u)) return null;
   const fromB64u = (v: string) => {
     v = v.replace(/-/g, '+').replace(/_/g, '/'); while (v.length % 4) v += '=';
     const raw = atob(v); const u = new Uint8Array(raw.length);
@@ -105,10 +124,14 @@ export async function previewTokenSignedFor(
     const payloadBytes = fromB64u(parts[0]);
     const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
       { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-    if (!(await crypto.subtle.verify('HMAC', key, fromB64u(parts[1]), payloadBytes))) return false;
+    if (!(await crypto.subtle.verify('HMAC', key, fromB64u(parts[1]), payloadBytes))) return null;
     const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
-    return payload?.s === sandboxId && typeof payload.x === 'number' && Number.isFinite(payload.x) && payload.x >= nowSec;
-  } catch { return false; }
+    if (typeof payload?.s !== 'string' || !Number.isSafeInteger(payload.p)) return null;
+    if (typeof payload.x !== 'number' || !Number.isFinite(payload.x) || payload.x < nowSec) return null;
+    const g = payload.g ?? 0;
+    if (!Number.isSafeInteger(g)) return null;
+    return { s: payload.s, p: payload.p, g, x: payload.x };
+  } catch { return null; }
 }
 
 // ── the secret the EDGE verifies with ────────────────────────────────────────

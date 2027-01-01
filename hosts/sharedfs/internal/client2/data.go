@@ -93,7 +93,10 @@ type fileData struct {
 	spec      map[int]uint8 // chunks landed by speculation, not read yet (kind)
 	writers   int
 	opens     int
-	gone      bool // unlinked (last link) locally: publishes are no-ops
+	// pages: the kernel's cached pages of a small file open for writing,
+	// as it read them (pagebase.go)
+	pages map[int64][]byte
+	gone  bool // unlinked (last link) locally: publishes are no-ops
 	// sharedNew: created here in shared mode (not an O_EXCL lock file:
 	// createEntry) and not published since: metad holds the name with no
 	// content, so its first publish commits before it returns (publish),
@@ -378,6 +381,28 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 		in.Mtime, in.Ctime = l.Mtime, l.Ctime
 	}
 	fd.mu.Unlock()
+}
+
+// foldMtime: a utimes of the modification time alone on a file this mount
+// is writing (an open write handle, data not published yet) is kept here
+// and committed by that publish (close, fsync), not by a setattr of its
+// own: tar's write + futimens + close costs one commit, not two. It is
+// also the only way the time sticks: the publish carries the file's
+// mtime, which was the last write's clock, so a setattr committed before
+// it was overwritten at close. Other mounts see the time when they see
+// the data, at the close, as they see a write's mtime. Not taken (false,
+// a setattr as before) while a publish is out with fd.mu released (its
+// commit resets mtime), for O_APPEND data, and for a time <= 0 (a
+// publish's 0 means "now"; localAttr shows only times > 0). fd.mu taken.
+func (fd *fileData) foldMtime(mt int64) bool {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if mt <= 0 || fd.writers == 0 || !fd.have || !fd.isDirty() || fd.gone || fd.lost || fd.dropped ||
+		fd.appendOnly || fd.unk != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 {
+		return false
+	}
+	fd.mtime = mt
+	return true
 }
 
 // reopenIdle opens the cache file closeIdle closed, before anything reads
@@ -815,6 +840,7 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	fd.appendOnly, fd.appendBuf = false, nil
 	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
 	if err == nil {
+		fd.notePageWrite(off, data[:n])
 		fd.kickMerge()
 	}
 	return n, err
@@ -1025,6 +1051,7 @@ func (fd *fileData) truncateLocked(n int64) error {
 	if err := fd.fhFor(n).Truncate(n); err != nil {
 		return err
 	}
+	fd.notePageTruncate(n)
 	if n > fd.size && !fd.sizeDirty {
 		// only extends: zeros past our EOF, like a write past it. The
 		// chunks it zero-fills are holes (another mount's chunks there win

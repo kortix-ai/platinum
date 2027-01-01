@@ -197,6 +197,16 @@ dbTest('GET /:v/files/usage sums a folder across pages, against the folder cap',
 
   expect(await json(await a.request(`/v1/volumes/${volId}/files/usage?path=/nothing-here`))).toMatchObject({ type: null, bytes: 0, mountable: true });
   expect(await json(await a.request(`/v1/volumes/${volId}/files/usage?path=/docs/readme.md`))).toMatchObject({ type: 'file', bytes: 2000, mountable: false });
+  // files/stat?include=usage carries the same measurement, beside the stat (vol/publicApi.ts).
+  // (this file's stand-in gateway stats files only)
+  for (const path of ['/docs/readme.md']) {
+    const stat = await a.request(`/v1/volumes/${volId}/files/stat?path=${encodeURIComponent(path)}&include=usage`);
+    const body = await json(stat);
+    expect(stat.status).toBe(200);
+    expect(body.usage).toEqual(await json(await a.request(`/v1/volumes/${volId}/files/usage?path=${encodeURIComponent(path)}`)));
+    expect(body.path ?? body.name).toBeDefined();
+  }
+  expect((await a.request(`/v1/volumes/${volId}/files/stat?path=/media&include=size`)).status).toBe(400);
   // Over the cap (the setting, with no org override): still mountable.
   await patchOrgOverride(orgId, { unset: ['volSubPathMaxGiB'] }, ACTOR);
   await setConfig(K.VOL_SUBDIR_MAX_BYTES, 512 * MiB, ACTOR);

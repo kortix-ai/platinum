@@ -87,6 +87,8 @@ export interface ComputerPlan {
   /** The exec argv: `sh -c GUEST_SCRIPT pt-computer <mode> <settle s> <xdotool args...>`. */
   argv: string[];
   mode: ReplyMode;
+  /** True when the action moves, clicks, scrolls or types: repeating it is not harmless. */
+  input: boolean;
   /** The exec's timeout: the action's own time plus room for the screenshot. */
   timeoutMs: number;
 }
@@ -266,6 +268,7 @@ export function planAction(b: ComputerAction): ComputerPlan {
   return {
     argv: ['sh', '-c', GUEST_SCRIPT, 'pt-computer', mode, seconds(settleMs), ...x],
     mode,
+    input: x.length > 0,
     timeoutMs,
   };
 }
@@ -325,15 +328,25 @@ export interface ComputerReply {
   display?: { width: number; height: number };
   /** The screenshot after the action, a PNG as base64. */
   screenshot?: { type: 'image/png'; data: string; bytes: number };
+  /** The action was done, but its screenshot failed: take a new screenshot, do not repeat the action. */
+  screenshot_error?: string;
 }
 
 export type ComputerOutcome =
   | { ok: true; reply: ComputerReply }
   | { ok: false; status: 409 | 422 | 502; code: string; error: string };
 
-/** The exec's result read back. `r` is null when the exec never reached the guest. */
-export function parseReply(mode: ReplyMode, r: { ok?: boolean; exit_code?: number; stdout?: string; stderr?: string; error?: string } | null): ComputerOutcome {
-  if (!r) return { ok: false, status: 502, code: 'exec_failed', error: 'the sandbox did not answer the computer action' };
+/**
+ * The exec's result read back. `r` is null when the guest gave no answer.
+ *
+ * The guest prints the pointer only after the whole action is done, so an answer that
+ * has it and no image means the click or the text went in and only the screenshot
+ * failed. That is a success with `screenshot_error`: an error would make the caller
+ * repeat the click. Without that proof an input's failure says it may have been done.
+ */
+export function parseReply(mode: ReplyMode, input: boolean, r: { ok?: boolean; exit_code?: number; stdout?: string; stderr?: string; error?: string } | null): ComputerOutcome {
+  const unsure = input ? '. The action may have been done: take a screenshot before you repeat it' : '';
+  if (!r) return { ok: false, status: 502, code: 'exec_failed', error: `the sandbox did not answer the computer action${unsure}` };
   const exit = r.exit_code ?? (r.ok ? 0 : 1);
   const tail = (r.stderr ?? r.error ?? '').trim().slice(-300);
   if (exit === EXIT_NO_DISPLAY || exit === EXIT_NO_TOOLS) {
@@ -343,8 +356,7 @@ export function parseReply(mode: ReplyMode, r: { ok?: boolean; exit_code?: numbe
     };
   }
   if (exit === EXIT_ACTION_FAILED) return { ok: false, status: 422, code: 'computer_action_failed', error: `the action failed: ${tail || 'xdotool exited non-zero'}` };
-  if (exit === EXIT_SCREENSHOT_FAILED) return { ok: false, status: 502, code: 'screenshot_failed', error: `the screenshot failed: ${tail || 'scrot exited non-zero'}` };
-  if (exit !== 0) return { ok: false, status: 502, code: 'computer_action_failed', error: `the guest answered exit ${exit}: ${tail}` };
+  if (mode === 'none') return { ok: true, reply: { cursor: { x: 0, y: 0 } } };
 
   const lines = (r.stdout ?? '').split('\n');
   const num = (line: string | undefined, key: string) => {
@@ -352,16 +364,18 @@ export function parseReply(mode: ReplyMode, r: { ok?: boolean; exit_code?: numbe
     return m ? Number(m[1]) : NaN;
   };
   const cursor = { x: num(lines[0], 'X'), y: num(lines[1], 'Y') };
-  if (mode === 'none') return { ok: true, reply: { cursor: { x: 0, y: 0 } } };
-  if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) {
-    return { ok: false, status: 502, code: 'computer_action_failed', error: 'the guest\'s answer had no cursor position' };
-  }
-  if (mode === 'pos') return { ok: true, reply: { cursor } };
+  const done = Number.isFinite(cursor.x) && Number.isFinite(cursor.y);
   const geo = lines[2]?.match(/^(\d+) (\d+)$/);
   const data = (lines[3] ?? '').trim();
-  if (!geo || !/^[A-Za-z0-9+/]+=*$/.test(data)) {
-    return { ok: false, status: 502, code: 'screenshot_failed', error: 'the guest\'s answer had no screenshot' };
+  const image = exit === 0 && geo !== undefined && geo !== null && /^[A-Za-z0-9+/]+=*$/.test(data);
+  if (mode === 'shot' && !image && (done || exit === EXIT_SCREENSHOT_FAILED)) {
+    const error = exit === 0 ? 'the guest\'s answer had no screenshot' : `the screenshot failed: ${tail || `the guest answered exit ${exit}`}`;
+    if (input && done) return { ok: true, reply: { cursor, screenshot_error: error } };
+    return { ok: false, status: 502, code: 'screenshot_failed', error: error + unsure };
   }
+  if (exit !== 0) return { ok: false, status: 502, code: 'computer_action_failed', error: `the guest answered exit ${exit}: ${tail}${unsure}` };
+  if (!done) return { ok: false, status: 502, code: 'computer_action_failed', error: `the guest's answer had no cursor position${unsure}` };
+  if (mode === 'pos' || !geo) return { ok: true, reply: { cursor } };
   return {
     ok: true,
     reply: {

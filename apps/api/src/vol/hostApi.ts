@@ -640,13 +640,7 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
       UPDATE volume_mounts m SET unsaved_since = NULL, backpressure = false FROM l WHERE m.id = l.id`);
   }
   if (complete && whole) {
-    await db.execute(sql`
-      WITH l AS MATERIALIZED (
-        SELECT id FROM volume_mounts
-         WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
-           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
-         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
-      UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`);
+    await db.execute(clearUnlistedDirtySql(hostId, listed));
     await endGhosts(hostId, listed, opts.ghostGraceMs ?? GHOST_UNFLUSHED_GRACE_MS);
   } else {
     ghostMissingSince.delete(hostId);
@@ -706,6 +700,24 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
 }
 
 /**
+ * A complete volSave's dirty-bytes half: the live rows of this host with dirty
+ * bytes that it no longer lists have nothing unsaved here. It reads them along
+ * volume_mounts_dirty_host_idx (migrations/2026-12-10-volume-mounts-dirty-host-index.sql),
+ * a handful of rows fleet-wide, so keep its predicate (unmounted_at IS NULL AND
+ * dirty_bytes > 0) in step. Before it, every complete beat read every live
+ * mount of its host from the heap (prod EU 2026-12-10: 3,070 rows, 1,710
+ * buffers for one host, to find 1 of the fleet's 2 dirty rows; 1-3 s in
+ * IO/AioIoCompletion when those pages were cold).
+ */
+export const clearUnlistedDirtySql = (hostId: string, listed: string[]) => sql`
+      WITH l AS MATERIALIZED (
+        SELECT id FROM volume_mounts
+         WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
+           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
+         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
+      UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`;
+
+/**
  * The ghost half of a complete volSave: the unflushed rows of this host it
  * does not list. Each is timed from the first complete beat that missed it;
  * one missed for graceMs that no report touched for as long is ended. Only
@@ -752,7 +764,10 @@ export function startHostVolSave(hostId: string, raw: unknown[], complete = fals
     .finally(() => { volSaveRunning.delete(hostId); });
 }
 
-const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
+const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish(),
+  // What storing all of the commit's pending blocks uploaded (vold FlushedReport.StoredBytes). One that does not parse
+  // is dropped, never a reason to refuse the report.
+  storedBytes: z.number().int().nonnegative().optional().catch(undefined) });
 
 /** POST /vol/blocks/flushed: fast-acked blocks this host wrote are in S3 now. Only its own rows go. */
 export async function hostBlocksFlushed(hostId: string, raw: unknown, settle?: Set<string>): Promise<HostReply> {
@@ -760,7 +775,7 @@ export async function hostBlocksFlushed(hostId: string, raw: unknown, settle?: S
     const b = BlocksFlushedBody.parse(raw);
     // A report that names no commit does not say which org's copy it stored:
     // only the rows whose org's copy is in S3 go (blocksFlushedUnscoped).
-    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId, null, undefined, settle) : await blocksFlushedUnscoped(hostId, b.shas, undefined, settle) });
+    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId, null, undefined, settle, b.storedBytes) : await blocksFlushedUnscoped(hostId, b.shas, undefined, settle) });
   } catch (e) { return fail(e); }
 }
 
@@ -1480,9 +1495,9 @@ async function afterMountedByCompletion(mountId: string, got: typeof volumeMount
   void db.update(volumes).set({ tempHeartbeatAt: new Date() }).where(and(eq(volumes.id, got.volumeId), eq(volumes.temporary, true)))
     .catch((e: any) => console.warn(`[vol] heartbeat of ${got.volumeId} on mount ${mountId}: ${e?.message ?? e}`));
   void scheduleMountSync(mountId).catch((e: any) => console.warn(`[vol] sync of mount ${mountId}: ${e?.message ?? e}`));
-  // An optional mount the retry loop attached is announced
-  // (optionalMounts.ts retryHeld).
-  if (got.required === false) {
+  // A mount the retry loop attached is announced (optionalMounts.ts
+  // retryHeld): every optional one, and a required one that waited.
+  if (got.required === false || got.attempts) {
     const { emitMountState } = await import('./optionalMounts');
     emitMountState(got.orgId, got.sandboxId, got.id);
   }

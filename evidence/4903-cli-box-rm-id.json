@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "commit": "0d0144c421801b599841a140cd449e22eba3c0e4",
+  "rollback": "Revert the commit. It changes only the CLI.",
+  "feature": "cli-box-rm-id",
+  "pr": 4903,
+  "claim": "The question of pt box rm gives the id of the box beside its name: in 1 of 1 deletes asked about on Dev, and in none before.",
+  "metrics": [
+    {
+      "name": "questions of pt box rm that give the id of the box",
+      "unit": "questions",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.box_rm_asks_with_id, runs 20261223T130347-b4751b before and 20261223T130344-4c3889 after"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_box_rm.py::cli.box_rm_asks_with_id",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --match cli.box_rm_asks_with_id",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 0c0fa854c: the question had the name only"
+    },
+    {
+      "id": "packages/cli/test/box-rm.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/box-rm.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 0c0fa854c: 1 fail, 0 pass"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "0d0144c421801b599841a140cd449e22eba3c0e4",
+      "result": "pass",
+      "detail": "cli.box_rm_asks_with_id passed: for a sandbox of api-dev.platinum.dev with the labels of a box, the question gave its id, and it was still running after a no.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.box_rm_asks_with_id, run 20261223T130344-4c3889"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a delete on a deployed API after a yes",
+      "why": "the live check answers no; the unit test answers yes against a mock API"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ]
+}

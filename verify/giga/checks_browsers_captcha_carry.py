@@ -1,6 +1,7 @@
 """Browser CAPTCHA solving: a solve whose page loads itself again is not thrown away, nor paid for twice.
 
-A browser with captcha "auto" (click off) opens a sign-in form with Cloudflare's always-interactive Turnstile test
+The carry is off by default (browsers.captcha_carry); the check grants it to its org (limits.org_overrides[org].captchaCarry)
+with captchaSolving, the click off, and proves the create's agent config carries it. A browser with captcha "auto" opens a sign-in form with Cloudflare's always-interactive Turnstile test
 widget, served from inside its own guest on localhost; the page loads itself again once, 0.9 s after it loaded (a site's
 own reload, or a redirect back to its form), while the agent's solve is under way: the release lane's stub solver
 (127.0.0.1:18090) has a token 1.5 s after the task is made. The token is bound to the widget's sitekey and host, not to
@@ -15,7 +16,7 @@ import base64
 import time
 
 from checks_browsers import _Cdp, browsers_on, failure_metric
-from checks_browsers_captcha_click import _create_with_click, _granted, _report
+from checks_browsers_captcha_click import SETTLE_S, _create_with_click, _granted, _report
 from core import NO_PREVIEW_ROUTE, Fail, check, clock
 
 PORT = 18126
@@ -35,6 +36,22 @@ http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/htm
 TOKEN_JS = ("(performance.getEntriesByType('navigation')[0] || {}).type === 'reload'"
             " ? ((document.querySelector('input[name=\"cf-turnstile-response\"]') || {}).value || '') : ''")
 _CARRIED = "grep -ac 'a solve whose page went away put into the same widget on the next page' /var/log/pt-app.log || true"
+# The agent's config says whether the create turned the carry on (root's, 0600; only the count is read, never the token).
+_CARRY_ON = "grep -c '\"carry\":true' /var/lib/pt-browser-launch/captcha.json 2>/dev/null || true"
+
+
+def _create_with_carry(ctx, captcha):
+    """A running browser (click off) whose agent's config has the carry: the grant reaches every control-plane node within
+    a config refresh, so a create before it is deleted and made again. (id, sandbox, cdp url)."""
+    end = clock() + SETTLE_S
+    while True:
+        bid, sid, cdp = _create_with_click(ctx, False, captcha)
+        if ctx.exec(sid, _CARRY_ON)[0].strip() not in ("", "0"):
+            return bid, sid, cdp
+        ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        if clock() > end:
+            raise Fail(f"captchaCarry granted, but a create's agent config still has no carry after {SETTLE_S} s")
+        time.sleep(3)
 
 
 def _serve(ctx, sid):
@@ -50,8 +67,8 @@ def browsers_captcha_solve_survives_reload(ctx):
     """A page that loads itself again while its Turnstile is solved gets the one solve on its new document: one solve, not two, none dropped."""
     lane = ctx.t.name in NO_PREVIEW_ROUTE
     with browsers_on(ctx), failure_metric(ctx):
-        with _granted(ctx, {"captchaSolving": True, "captchaClick": False}):
-            bid, sid, cdp = _create_with_click(ctx, False, {"solve": "auto", "max_solves": 2})
+        with _granted(ctx, {"captchaSolving": True, "captchaClick": False, "captchaCarry": True}):
+            bid, sid, cdp = _create_with_carry(ctx, {"solve": "auto", "max_solves": 2})
             try:
                 _serve(ctx, sid)
                 c = _Cdp(cdp)

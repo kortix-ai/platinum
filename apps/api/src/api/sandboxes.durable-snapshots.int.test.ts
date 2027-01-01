@@ -25,6 +25,11 @@ const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'user', orgId: asOrg, orgRole: 'owner', apiKeyId: null, userId: null }); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
 
+// A create from a durable snapshot: its five independent checks (sealed, credit gate, pool, root volume,
+// host) are read together, not one after another (api/sandboxes.ts POST /from-snapshot).
+const ROUND_TRIPS_MAX = 13;
+const ROUND_TRIPS_FEWER_MAX = 6;
+
 async function setOrgOverride(orgId: string, entry: Record<string, unknown> | null): Promise<void> {
   await loadConfig();
   const current = { ...(cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {}) };
@@ -157,6 +162,55 @@ dbTest('a durable snapshot of a deleted sandbox boots a new sandbox on the host 
   const [cmd] = await pg!`SELECT host_id, op, payload FROM host_commands WHERE sandbox_id = ${body.id}`;
   expect({ host: cmd.host_id, op: cmd.op, source: cmd.payload.sourceSandboxId, snap: cmd.payload.snapshotId })
     .toEqual({ host: HOST2, op: 'sandbox.clone', source: src, snap });
+});
+
+for (const fewer of [false, true]) {
+  dbTest(`a create from a durable snapshot reads its checks together${fewer ? ' and writes its child in two flights (spawnFewerRoundTrips)' : ''}: at most ${fewer ? ROUND_TRIPS_FEWER_MAX : ROUND_TRIPS_MAX} sequential round trips (17 before)`, async () => {
+    const { roundTrips } = await import('../test/roundTrips');
+    asOrg = ORG;
+    const before = cfgJson<Record<string, any>>(K.ORG_OVERRIDES)?.[ORG] ?? null;
+    if (fewer) await setOrgOverride(ORG, { ...(before ?? {}), spawnFewerRoundTrips: true });
+    try {
+      // Warm the path once (statement preparation, config), then measure one create with every reply held back 10 ms.
+      for (const measure of [false, true]) {
+        const src = await runningSandbox(ORG, HOST);
+        const snap = await snapshotRow(src, { durable: true, host: HOST2 });
+        await deleteSandboxRow(src);
+        const r = await roundTrips(async (): Promise<{ status: number; body: any }> => { const res = await post('/from-snapshot', { snapshot_id: snap }); return { status: res.status, body: await res.json() }; }, 10);
+        expect(r.result.status, JSON.stringify(r.result.body)).toBe(201);
+        const [child] = await pg!`SELECT host_id, state FROM sandboxes WHERE id = ${r.result.body.id}`;
+        const [cmd] = await pg!`SELECT host_id, op, payload FROM host_commands WHERE sandbox_id = ${r.result.body.id}`;
+        expect({ host: child.host_id, cmdHost: cmd.host_id, op: cmd.op, snap: cmd.payload.snapshotId }).toEqual({ host: HOST2, cmdHost: HOST2, op: 'sandbox.clone', snap });
+        if (measure) {
+          console.log(`[from-snapshot${fewer ? ' fewer' : ''}] ${r.rt} round trips\n  ${r.stmts.map((x: any) => `d${x.depth} ${x.sql.slice(0, 90)}`).join('\n  ')}`);
+          expect(r.rt).toBeLessThanOrEqual(fewer ? ROUND_TRIPS_FEWER_MAX : ROUND_TRIPS_MAX);
+        }
+      }
+    } finally {
+      if (fewer) await setOrgOverride(ORG, before);
+    }
+  });
+}
+
+dbTest('with spawnFewerRoundTrips, a snapshot deleted before its child is written answers 404 and writes nothing', async () => {
+  asOrg = ORG;
+  const before = cfgJson<Record<string, any>>(K.ORG_OVERRIDES)?.[ORG] ?? null;
+  await setOrgOverride(ORG, { ...(before ?? {}), spawnFewerRoundTrips: true });
+  try {
+    const src = await runningSandbox(ORG, HOST);
+    const snap = await snapshotRow(src, { durable: true, host: HOST2 });
+    await deleteSandboxRow(src);
+    // Gone between the route's read and the child's write: the second flight's FOR SHARE check refuses it.
+    const { restoreSnapshotHook } = await import('./sandboxes');
+    restoreSnapshotHook.beforeWrite = async () => { await pg!`DELETE FROM snapshots WHERE id = ${snap}`; };
+    try {
+      const res = await post('/from-snapshot', { snapshot_id: snap });
+      expect(res.status).toBe(404);
+    } finally { restoreSnapshotHook.beforeWrite = null; }
+    expect(Number((await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE metadata->>'fromSnapshot' = ${snap}`)[0].n)).toBe(0);
+  } finally {
+    await setOrgOverride(ORG, before);
+  }
 });
 
 dbTest('a snapshot that went with its sandbox (not durable) answers 410, and nothing is created', async () => {

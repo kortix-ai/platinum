@@ -423,11 +423,19 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 	if _, lost := c.lockState(k); lost {
 		return syscall.EIO // a lost lock: until it is closed (see the top)
 	}
+	// an unlock of ino still waiting for the kernel's pages goes first
+	if errno := c.relWait(ctx, ino); errno != 0 {
+		return errno
+	}
 	served, derr, done := c.dsetlk(ctx, h, ino, owner, lk, flags, wait)
 	if served {
 		return derr // under the file's directory lease (dlocks.go)
 	}
-	defer done()
+	defer func() {
+		if done != nil {
+			done()
+		}
+	}()
 	if errno := c.flushFor(ino); errno != 0 { // an inode created under our lease must exist in metad first
 		return errno
 	}
@@ -439,24 +447,52 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 		// left in metad would outlive its owner (the mount's lease is
 		// renewed while it holds any lock), and every other holder would
 		// wait for it forever. The caller still gets the publish's error.
-		pubErr := c.lockRelease(ino)
-		if pubErr != 0 {
-			c.logf("unlock ino=%d: publish before the unlock: %v (unlocking anyway)", ino, pubErr)
+		unlock := func(pubErr syscall.Errno) syscall.Errno {
+			if pubErr != 0 {
+				c.logf("unlock ino=%d: publish before the unlock: %v (unlocking anyway)", ino, pubErr)
+			}
+			errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
+			if errno == 0 && start == 0 && ln == 0 {
+				c.forgetLock(k)
+			}
+			if errno == 0 {
+				return pubErr
+			}
+			c.logf("unlock ino=%d owner=%d [%d,+%d): failed after %d tries: %v; the lock is still held", ino, owner, start, ln, unlockTries, errno)
+			return errno
 		}
-		errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
-		if errno == 0 && start == 0 && ln == 0 {
-			c.forgetLock(k)
+		pubErr, pend := c.lockRelease(ino)
+		if pend == nil {
+			return unlock(pubErr)
 		}
-		if errno == 0 {
-			return pubErr
-		}
-		c.logf("unlock ino=%d owner=%d [%d,+%d): failed after %d tries: %v; the lock is still held", ino, owner, start, ln, unlockTries, errno)
-		return errno
+		// the kernel still holds pages written under the lock: metad
+		// keeps it until they are here and published (releaseLater)
+		d := done
+		done = nil
+		c.releaseLater(ino, pend, func(pubErr syscall.Errno) {
+			unlock(pubErr)
+			d()
+		})
+		return 0
 	}
 	if lk.Typ == fRdlck && c.holdsLock(ino, owner, space) {
 		// a write lock turned read lets readers on other mounts in: they
-		// must read what was written under it
-		if errno := c.lockRelease(ino); errno != 0 {
+		// must read what was written under it, the kernel's pages too
+		errno, pend := c.lockRelease(ino)
+		if pend != nil {
+			res := make(chan syscall.Errno, 1)
+			go func() {
+				<-pend
+				e, _ := c.lockReleaseBy(ino, syncBackground)
+				res <- e
+			}()
+			select {
+			case errno = <-res:
+			case <-ctx.Done():
+				return syscall.EINTR // still held for writing
+			}
+		}
+		if errno != 0 {
 			return errno
 		}
 	}
@@ -546,9 +582,42 @@ func (c *Client) lockScope(ino uint64) []*fileData {
 // lease is otherwise sent up to a batch interval later, after metad has
 // handed the lock to another mount, which then reads the bytes as they
 // were before and writes its change over them.
-func (c *Client) lockRelease(ino uint64) syscall.Errno {
-	var first syscall.Errno
-	for _, fd := range c.lockScope(ino) {
+//
+// pending non-nil: the kernel did not hand over the pages written through
+// a shared map in time (kernelsync.go), nothing was published, and the
+// lock must not go before pending closes and lockRelease runs again.
+func (c *Client) lockRelease(ino uint64) (first syscall.Errno, pending <-chan struct{}) {
+	return c.lockReleaseBy(ino, syncInLine)
+}
+
+// lockReleaseBy is lockRelease with its kernel syncs in mode: past
+// syncInLine it waits for the kernel's pages as long as they take (up to
+// kernelSyncCap) and has nothing pending.
+func (c *Client) lockReleaseBy(ino uint64, mode syncMode) (first syscall.Errno, pending <-chan struct{}) {
+	scope := c.lockScope(ino)
+	if len(scope) > 1 && scope[0].ino == ino {
+		// the locked file goes last: a shared lock on it can be granted on
+		// another mount while this one publishes, and what it indexes (an
+		// SQLite -shm the -wal's frames) must be there before it is
+		scope = append(scope[1:], scope[0])
+	}
+	var pend []<-chan struct{}
+	for _, fd := range scope {
+		if p := c.kernelSync(fd, mode); p != nil { // a write through a shared mmap
+			pend = append(pend, p)
+		}
+	}
+	if len(pend) > 0 {
+		all := make(chan struct{})
+		go func() {
+			for _, p := range pend {
+				<-p
+			}
+			close(all)
+		}()
+		return 0, all
+	}
+	for _, fd := range scope {
 		fd.mu.Lock()
 		dirty := fd.isDirty() || fd.unk != nil
 		fd.mu.Unlock()
@@ -562,7 +631,60 @@ func (c *Client) lockRelease(ino uint64) syscall.Errno {
 	if errno := c.flushFor(ino); errno != 0 && first == 0 {
 		first = errno
 	}
-	return first
+	return first, nil
+}
+
+// relLater counts the releases of an inode waiting for the kernel's pages;
+// done closes when the last has gone to metad.
+type relLater struct {
+	n    int
+	done chan struct{}
+}
+
+// releaseLater runs release (the metad side of a release) once the
+// kernel's pages of ino's lock scope are here and published: lockRelease
+// again after pending, waiting as long as the kernel takes. The caller
+// returns at once; its lock stays held at metad meanwhile, so no other
+// mount takes it before the pages are there, and every later lock call on
+// ino on this mount waits for it (relWait), so the late unlock cannot drop
+// a lock taken after it.
+func (c *Client) releaseLater(ino uint64, pending <-chan struct{}, release func(pubErr syscall.Errno)) {
+	c.selfMu.Lock()
+	r := c.relLater[ino]
+	if r == nil {
+		r = &relLater{done: make(chan struct{})}
+		c.relLater[ino] = r
+	}
+	r.n++
+	c.selfMu.Unlock()
+	go func() {
+		<-pending
+		errno, _ := c.lockReleaseBy(ino, syncBackground)
+		release(errno)
+		c.selfMu.Lock()
+		if r.n--; r.n == 0 {
+			delete(c.relLater, ino)
+			close(r.done)
+		}
+		c.selfMu.Unlock()
+	}()
+}
+
+// relWait waits for the releases of ino that wait for the kernel's pages.
+func (c *Client) relWait(ctx context.Context, ino uint64) syscall.Errno {
+	for {
+		c.selfMu.Lock()
+		r := c.relLater[ino]
+		c.selfMu.Unlock()
+		if r == nil {
+			return 0
+		}
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return syscall.EINTR
+		}
+	}
 }
 
 // lockBarrier makes a granted lock a cache barrier, as NFS revalidates a
@@ -576,8 +698,27 @@ func (c *Client) lockRelease(ino uint64) syscall.Errno {
 // (a read may have adopted it while the event's invalidation is still
 // queued) before the lock is returned.
 func (c *Client) lockBarrier(ino uint64) {
-	for _, fd := range c.lockScope(ino) {
-		in, errno := c.getattr(fd.ino, true) // observes it into fd
+	scope := c.lockScope(ino)
+	// every file's state is asked of metad after the grant, all at once:
+	// each answer is at least what the last holder committed before it
+	// unlocked, whichever is asked first
+	ins := make([]*wire2.Inode, len(scope))
+	errs := make([]syscall.Errno, len(scope))
+	if len(scope) == 1 {
+		ins[0], errs[0] = c.getattr(scope[0].ino, true)
+	} else {
+		var wg sync.WaitGroup
+		for k, fd := range scope {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ins[k], errs[k] = c.getattr(fd.ino, true) // observes it into fd
+			}()
+		}
+		wg.Wait()
+	}
+	for k, fd := range scope {
+		in, errno := ins[k], errs[k]
 		if errno != 0 {
 			continue
 		}
@@ -655,7 +796,7 @@ func (c *Client) dropLocks(ino, owner uint64, spaces ...string) {
 	if c.ddrop(ino, owner, spaces...) {
 		return // served under the file's directory lease (dlocks.go)
 	}
-	released := false
+	var drop []string
 	for _, sp := range spaces {
 		held, lost := c.lockState(lockKey{ino, owner, sp})
 		if lost {
@@ -664,29 +805,40 @@ func (c *Client) dropLocks(ino, owner uint64, spaces ...string) {
 			c.dropLost(lockKey{ino, owner, sp})
 			continue
 		}
-		if !held {
-			continue
+		if held {
+			drop = append(drop, sp)
 		}
-		if !released {
-			// a close drops its locks before its own publish runs (FLUSH
-			// and RELEASE come first): commit what was written under them
-			released = true
-			if errno := c.lockRelease(ino); errno != 0 {
-				c.logf("release ino=%d owner=%d: publish before the unlock: %v (unlocking anyway)", ino, owner, errno)
-			}
-		}
-		kind := wire2.LockPosix
-		if sp == "f" {
-			kind = wire2.LockFlock
-		}
-		if errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockOwner: owner}); errno != 0 {
-			// still held in metad: keep it noted, so a later close or the
-			// mount's end tries again
-			c.logf("release ino=%d owner=%d: unlock failed: %v; the lock is still held", ino, owner, errno)
-			continue
-		}
-		c.forgetLock(lockKey{ino, owner, sp})
 	}
+	if len(drop) == 0 {
+		return
+	}
+	unlock := func(pubErr syscall.Errno) {
+		if pubErr != 0 {
+			c.logf("release ino=%d owner=%d: publish before the unlock: %v (unlocking anyway)", ino, owner, pubErr)
+		}
+		for _, sp := range drop {
+			kind := wire2.LockPosix
+			if sp == "f" {
+				kind = wire2.LockFlock
+			}
+			if errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockOwner: owner}); errno != 0 {
+				// still held in metad: keep it noted, so a later close or the
+				// mount's end tries again
+				c.logf("release ino=%d owner=%d: unlock failed: %v; the lock is still held", ino, owner, errno)
+				continue
+			}
+			c.forgetLock(lockKey{ino, owner, sp})
+		}
+	}
+	// a close drops its locks before its own publish runs (FLUSH and
+	// RELEASE come first): commit what was written under them, the
+	// kernel's pages too (releaseLater when they are late)
+	errno, pend := c.lockRelease(ino)
+	if pend != nil {
+		c.releaseLater(ino, pend, unlock)
+		return
+	}
+	unlock(errno)
 }
 
 // unlockRetry sends an unlock until metad answers it: a failed unlock
@@ -755,7 +907,9 @@ func (r *lockRaw) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 
 // Flush (every close): the closing process's POSIX locks on the file go.
 func (r *lockRaw) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
-	if in.LockOwner != 0 {
+	// kernelSync's close drops no locks: the mount holds none, and one
+	// dropped here would publish, sync and close again (kernelsync.go)
+	if in.LockOwner != 0 && !r.c.selfCall(in.NodeId, in.Caller.Pid) {
 		r.c.dropLocks(in.NodeId, in.LockOwner, "p")
 	}
 	return r.RawFileSystem.Flush(cancel, in)

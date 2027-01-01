@@ -107,6 +107,16 @@ def _wait_path(base: str, mount_id: Optional[str]) -> str:
     return f"{base}/mounts/{_resource_id_segment(mount_id, 'mount id')}/wait" if mount_id else f"{base}/wait"
 
 
+def _s3_credential_body(volume: Optional[str], prefix: Optional[str], access: Optional[str], ttl_seconds: Optional[int],
+                        max_object_bytes: Optional[int], content_types: Optional[List[str]]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {}
+    for k, v in (("volume", volume), ("prefix", prefix), ("access", access), ("ttl_seconds", ttl_seconds),
+                 ("max_object_bytes", max_object_bytes), ("content_types", content_types)):
+        if v is not None:
+            body[k] = v
+    return body
+
+
 def _volume_segment(name_or_id: str) -> str:
     v = str(name_or_id or "")
     if not _VOLUME_ID.match(v) and not _VOLUME_NAME.match(v):
@@ -224,9 +234,9 @@ class VolumeMountSpec:
     def share(self, mode: str, fallback: Optional[str] = None) -> "VolumeMountSpec":
         """Name a share mode: ``"node"`` or ``"private"``. Accepted for
         compatibility and ignored, as is ``fallback`` (``"refuse"`` or
-        ``"private"``): a block volume mount is always private (its own disk)
+        ``"private"``): a Disk mount is always private (its own copy)
         and counts toward ``max_mounts_per_sandbox``, ``"node"`` included; a
-        sharedfs volume mount is always shared (see the mount's
+        Drive mount is always shared (see the mount's
         ``share_effective``)."""
         fb = self.share_fallback if fallback is None else _share_fallback(fallback)
         return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb, self.is_required)
@@ -675,17 +685,18 @@ class _VolumeBase:
 
     @property
     def sync_mode(self) -> str:
-        """``"drive"`` (syncs on its own, keeps both versions on a conflict) or ``"git"`` (commit and pull)."""
+        """How a Disk syncs; not its type. ``"drive"``: on its own, keeping both versions on a conflict
+        (every new volume). ``"git"``: an older volume that changes only on commit and pull, until it is converted."""
         return self._data.get("sync_mode") or "git"
 
     @property
     def type(self) -> str:
-        """``"sharedfs"`` or ``"block"``, fixed at create (an older control plane names none: block)."""
+        """``"sharedfs"`` (a Drive) or ``"block"`` (a Disk), fixed at create (an older control plane names none: block)."""
         return self._data.get("type") or "block"
 
     @property
     def retention(self) -> Optional[Dict[str, Any]]:
-        """The block volume's own history retention: ``{"mode": "never_expire"}`` (optionally with
+        """The Disk's own history retention: ``{"mode": "never_expire"}`` (optionally with
         ``max_stored_bytes``) or ``{"mode": "window", "days": D, "keep_last": K}``. ``None``: the
         default policy (also from an older control plane, which names none)."""
         return self._data.get("retention")
@@ -736,6 +747,14 @@ def _redact_body(commits: List[str], reason: str, dry_run: bool, confirm_data_lo
         body["dry_run"] = True
     if confirm_data_loss:
         body["confirm_data_loss"] = True
+    return body
+
+
+def _convert_body(to: str, dry_run: bool) -> Dict[str, Any]:
+    # `to` is not checked here: the API owns its names and answers 400 naming them.
+    body: Dict[str, Any] = {"to": to}
+    if dry_run:
+        body["dry_run"] = True
     return body
 
 
@@ -812,6 +831,29 @@ class Volume(_VolumeBase):
         c = self._c.request("POST", f"{self._base}/restore", json={"to": ref})
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
+
+    def convert(self, to: str, *, dry_run: bool = False) -> Dict[str, Any]:
+        """Convert this volume between a Disk and a Drive, live and in place: the
+        same id, name, size and mount paths; running sandboxes are switched
+        without a restart. ``"shared"`` makes a Disk a Drive;
+        ``"block"`` makes a Drive a Disk. Returns
+        the run (``state == "running"``): read it with ``conversion()``.
+        ``dry_run=True`` runs the checks and starts nothing. Refusals raise with
+        their code: 409 ``already_shared``, ``already_block``, ``not_drive_mode``
+        (an older Disk whose sync the platform has not updated yet: detach all mounts and wait), ``temporary_volume``,
+        ``own_retention`` (set ``retention=None`` first), ``root_disk``,
+        ``exclusive_mount``, ``guest_cannot_share``, ``host_cannot_share``,
+        ``too_large``, ``block_head_gone``, ``convert_in_progress``; 503
+        ``sharedfs_unavailable``, ``volume_not_ready``."""
+        return dict(self._c.request("POST", f"{self._base}/convert", json=_convert_body(to, dry_run)))
+
+    def conversion(self) -> Dict[str, Any]:
+        """The latest conversion of this volume (``state == "none"`` when never
+        asked), with the volume's ``type`` now."""
+        r = dict(self._c.request("GET", f"{self._base}/convert"))
+        if r.get("type"):
+            self._data["type"] = r["type"]
+        return r
 
     def redact(self, commits: List[str], *, reason: str, dry_run: bool = False,
                confirm_data_loss: bool = False) -> Dict[str, Any]:
@@ -1326,7 +1368,7 @@ class VolumeListing:
 
 
 def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
-    # The server validates the value (a bad one is a ValidationError, as in TS).
+    # Deprecated: the server accepts and ignores it (without a type it still asks for block).
     return {} if sync_mode is None else {"sync_mode": sync_mode}
 
 
@@ -1349,41 +1391,40 @@ class _Volumes:
     def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
         """The volume called ``name``, created if it does not exist.
 
-        A new volume is ``"sharedfs"`` unless ``type`` is ``"block"`` or ``sync_mode`` is ``"git"``
-        (``"drive"`` alone does not ask for block here); with no ``type`` and no host serving shared
-        volumes it is ``"block"``. ``type="sharedfs"`` where no host serves them is a 503
-        ``sharedfs_unavailable``, and with ``sync_mode="git"`` a 400.
+        A new volume is a Drive (``"sharedfs"``) unless ``type`` is ``"block"`` (a Disk); with no ``type`` and no host
+        serving Drives it is a Disk. ``type="sharedfs"`` where no host serves them is a 503
+        ``sharedfs_unavailable``.
 
         An existing volume opens as it is: ``type`` is ignored, so a volume of the other type comes
-        back without an error (check :attr:`Volume.type`). With ``sync_mode``, an existing volume in
-        the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where
-        the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored.
+        back without an error (check :attr:`Volume.type`).
 
-        ``retention`` is the new volume's history retention (see :meth:`create`), for a ``"block"``
-        volume: with no ``type`` it makes the new volume ``"block"``, and with ``type="sharedfs"`` it is a
+        ``sync_mode`` is deprecated and ignored by the API (``"git"`` still asks for a Disk
+        when no ``type`` is given).
+
+        ``retention`` is the new volume's history retention (see :meth:`create`), for a Disk:
+        with no ``type`` it makes the new volume a Disk, and with ``type="sharedfs"`` it is a
         400. An open never changes it: it compares the mode, a window's ``days`` and ``keep_last``, and
         ``max_stored_bytes`` only when you name it. Another setting is a 409 ``retention_mismatch``
-        (change it with :meth:`set_retention`); an existing shared volume is a 400."""
+        (change it with :meth:`set_retention`); an existing Drive is a 400."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
         return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={**_type_body(type, sync_mode), **_retention_body(retention)}))
 
     def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
-        """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
-        ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` (``"drive"``
-        or ``"git"``) asks for a block volume; a block volume without one is ``"drive"``. Where the
-        operator has turned on one sync mode for your organization, its value is ignored.
-        ``retention`` (a block volume's own history retention, see :meth:`set_retention`) asks for a
-        block volume. Raises :class:`VolumeExistsError` when the name is taken."""
+        """Create a volume: a Drive (``"sharedfs"``: one live file system every mount shares, no commits)
+        unless ``type`` is ``"block"``, a Disk (a private copy per mount, shared by commits).
+        ``sync_mode`` is deprecated and ignored (given without a ``type``, it still asks for a Disk).
+        ``retention`` (a Disk's own history retention, see :meth:`set_retention`) asks for a
+        Disk. Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
         return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
     def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
-        """Switch a volume between ``"drive"`` and ``"git"``. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing."""
+        """Deprecated: accepted and ignored; returns the volume unchanged."""
         return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
 
     def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> Volume:
-        """Change a block volume's history retention; ``None`` goes back to the default policy (the
+        """Change a Disk's history retention; ``None`` goes back to the default policy (the
         newest 50 commits and every commit of the last 7 days). ``{"mode": "never_expire"}`` keeps every
         commit (optional ``max_stored_bytes``); ``{"mode": "window", "days": D, "keep_last": K}`` keeps
         the newest ``K`` and every commit of the last ``D`` days. It applies at the next retention run
@@ -1424,6 +1465,25 @@ class _Volumes:
     def limits(self) -> Dict[str, Any]:
         """This org's volume limits and current usage."""
         return dict(self._c.request("GET", "/v1/volumes/limits"))
+
+    def s3_credentials(self, *, volume: Optional[str] = None, prefix: Optional[str] = None,
+                       access: Optional[str] = None, ttl_seconds: Optional[int] = None,
+                       max_object_bytes: Optional[int] = None, content_types: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Credentials for the volume S3 API (volumes are buckets, file paths are keys). With no
+        arguments: this API key's own credential. With ``volume``: a scoped credential for that one
+        bucket, keys under ``prefix``, ``access`` ``"read"`` (default) or ``"read-write"``, expiring
+        after ``ttl_seconds`` (default 3600, at most 604800), and optionally the largest object and
+        the Content-Types a write may have. It dies with this key, its expiry, or the volume."""
+        return dict(self._c.request("POST", "/v1/volumes/s3-credentials", json=_s3_credential_body(
+            volume, prefix, access, ttl_seconds, max_object_bytes, content_types)))
+
+    def s3_config(self, name_or_id: str) -> Dict[str, Any]:
+        """A volume's S3 bucket configuration: ``cors``, ``lifecycle`` and ``upload`` limits (``{}`` for none)."""
+        return dict(self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config"))
+
+    def set_s3_config(self, name_or_id: str, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Replace a volume's S3 bucket configuration; ``None`` or ``{}`` clears it."""
+        return dict(self._c.request("PUT", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config", json=config or {}))
 
 
 class SandboxVolume:
@@ -1633,6 +1693,15 @@ class AsyncVolume(_VolumeBase):
         c = await self._c.request("POST", f"{self._base}/restore", json={"to": ref})
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
+
+    async def convert(self, to: str, *, dry_run: bool = False) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", f"{self._base}/convert", json=_convert_body(to, dry_run)))
+
+    async def conversion(self) -> Dict[str, Any]:
+        r = dict(await self._c.request("GET", f"{self._base}/convert"))
+        if r.get("type"):
+            self._data["type"] = r["type"]
+        return r
 
     async def redact(self, commits: List[str], *, reason: str, dry_run: bool = False,
                      confirm_data_loss: bool = False) -> Dict[str, Any]:
@@ -2062,6 +2131,18 @@ class _AsyncVolumes:
 
     async def limits(self) -> Dict[str, Any]:
         return dict(await self._c.request("GET", "/v1/volumes/limits"))
+
+    async def s3_credentials(self, *, volume: Optional[str] = None, prefix: Optional[str] = None,
+                             access: Optional[str] = None, ttl_seconds: Optional[int] = None,
+                             max_object_bytes: Optional[int] = None, content_types: Optional[List[str]] = None) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", "/v1/volumes/s3-credentials", json=_s3_credential_body(
+            volume, prefix, access, ttl_seconds, max_object_bytes, content_types)))
+
+    async def s3_config(self, name_or_id: str) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config"))
+
+    async def set_s3_config(self, name_or_id: str, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return dict(await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config", json=config or {}))
 
 
 class AsyncSandboxVolume(SandboxVolume):

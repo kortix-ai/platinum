@@ -1,0 +1,136 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "cp-exec-create-cpu",
+ "pr": 4628,
+ "commit": "a8612c4f781bd4f36d752c079eb78829766d98b1",
+ "claim": "A create costs the control plane's main thread 8.5% less CPU (3.50 -> 3.20 ms) and its first exec 7.9% less (0.469 -> 0.432 ms) in a 100-client burst, statements unchanged.",
+ "metrics": [
+  {
+   "name": "Control-plane main-thread CPU per create, 100 creates at once (waited to running), idle rate taken off",
+   "unit": "ms per create",
+   "before": 3.5,
+   "after": 3.2,
+   "n_before": 1200,
+   "n_after": 1200,
+   "where": "local",
+   "source": "apps/api/scripts/cp-cpu-burst.ts via CPB_SCRIPT=scripts/cp-cpu-burst.ts CPU_BURSTS=5 CPU_IDLE_S=10 apps/api/scripts/cp-burst.sh (Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config plus Prod's exec flags exec_route_prime and exec_wait_coming_up), bun 1.4.2; arms alternated main/branch 3 times from two trees (main = git archive gh/main 279e54404 with this branch's harness copied in); /proc schedstat of the server's main thread minus its idle rate; mean of the 12 steady bursts per arm (bursts 2-5 of each run; all 15 bursts: 3.74 -> 3.47)"
+  },
+  {
+   "name": "Control-plane main-thread CPU per first exec, 100 execs at once right after their creates",
+   "unit": "ms per exec",
+   "before": 0.469,
+   "after": 0.432,
+   "n_before": 1200,
+   "n_after": 1200,
+   "where": "local",
+   "source": "apps/api/scripts/cp-cpu-burst.ts via CPB_SCRIPT=scripts/cp-cpu-burst.ts CPU_BURSTS=5 CPU_IDLE_S=10 apps/api/scripts/cp-burst.sh (Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config plus Prod's exec flags exec_route_prime and exec_wait_coming_up), bun 1.4.2; arms alternated main/branch 3 times from two trees (main = git archive gh/main 279e54404 with this branch's harness copied in); /proc schedstat of the server's main thread minus its idle rate; same runs, steady bursts (all 15 bursts: 0.512 -> 0.465)"
+  },
+  {
+   "name": "Create answer, 100 creates at once (150 ms fake host boot included)",
+   "unit": "ms p50",
+   "before": 383,
+   "after": 370,
+   "n_before": 1200,
+   "n_after": 1200,
+   "where": "local",
+   "source": "apps/api/scripts/cp-cpu-burst.ts via CPB_SCRIPT=scripts/cp-cpu-burst.ts CPU_BURSTS=5 CPU_IDLE_S=10 apps/api/scripts/cp-burst.sh (Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config plus Prod's exec flags exec_route_prime and exec_wait_coming_up), bun 1.4.2; arms alternated main/branch 3 times from two trees (main = git archive gh/main 279e54404 with this branch's harness copied in); /proc schedstat of the server's main thread minus its idle rate; mean over the steady bursts of each burst's p50; p95 437 -> 423"
+  },
+  {
+   "name": "Sampled main-thread CPU in drizzle building statements, per create",
+   "unit": "us per create",
+   "before": 834,
+   "after": 579,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "local",
+   "source": "apps/api/scripts/cp-cpu-burst.ts with CPU_PROF_DIR (bun --cpu-prof, 1 ms sampling), CPU_BURSTS=8 CPU_IDLE_S=4, samples inside bursts 2-8's create windows whose stack holds a drizzle-orm frame; ulid frames 81 -> 20 us per create, importModule 39 -> 21 us (before the follow-up commit that also routes the running report's webhook import through importOnce)"
+  },
+  {
+   "name": "Building the widest statements of a create (q._prepare())",
+   "unit": "us per build",
+   "before": 87.0,
+   "after": 55.3,
+   "n": 20000,
+   "where": "local",
+   "source": "a bun script building each statement shape with drizzle.mock({ schema }) 20,000 times after 2,000 warm-up, 3 runs each: the running-report UPDATE of sandboxes RETURNING 77 columns 87.0 -> 55.3 us, the sandbox INSERT 63.3 -> 41.6, the command finalize UPDATE 34.9 -> 24.6, the command INSERT 17.9 -> 13.4, the billing INSERT 13.2 -> 8.9"
+  },
+  {
+   "name": "One ulid()",
+   "unit": "us per ulid",
+   "before": 11.57,
+   "after": 0.74,
+   "n": 200000,
+   "where": "local",
+   "source": "bun 1.4.2, 200,000 ulid() after 20,000 warm-up: ulid's own factory with randomBytes(1) per character vs the patched pool"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/db/drizzleBuild.test.ts: revision 3 asks a Param chunk one prototype read, answers prepareTyping per encoder prototype, reuses a nested SQL's config; every table's statements, every chunk kind, every column's typing and escapeName held to 0.45.2's own algorithm",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/drizzleBuild.test.ts (bun 1.4.2): 15 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with drizzle revision 2 in node_modules (the revision 3 patch reversed, revision 2 applied): 3 fail, Param prototype reads Expected 1 Received 7, prepareTyping prototype reads Expected 1 Received 9, nested configs Expected 1 Received 3; the equality tests pass on both"
+  },
+  {
+   "id": "apps/api/src/ulidPrng.test.ts: 1,000 ulids make no randomBytes call and 4 randomFillSync calls; each draw is a random byte / 0xff; the format and alphabet are unchanged",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/ulidPrng.test.ts (bun 1.4.2): 3 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with ulid 2.4.0 unpatched in node_modules: 1 fail, randomBytes calls Expected 0 Received 16000"
+  },
+  {
+   "id": "apps/api/src/importOnce.test.ts: importOnce loads once and retries a failed load; hosts.ts, sandboxes.ts and creditGateCache.ts take ./sandboxes, ../webhookEmitter and ./billingGate from one importOnce each, and spawnThrottled imports ../rateLimit statically",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/importOnce.test.ts (bun 1.4.2): 6 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's hosts.ts, sandboxes.ts and creditGateCache.ts the source checks fail: no importOnce declaration (toContain), import('./sandboxes') 3 times in hosts.ts where 1 is expected, import('../rateLimit') once in sandboxes.ts where 0 is expected"
+  },
+  {
+   "id": "apps/api unit suite (scripts/test-files.sh, every *.test.ts but *.int.test.ts) and the integration files on the create, completion, exec-route and webhook paths; tsc",
+   "kind": "integration",
+   "command": "cd apps/api && find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | scripts/test-files.sh /tmp/api-unit 6; the int files one process each against a private migrated Postgres 16; bunx tsc --noEmit",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_create_burst_completion.py::create.burst_completion_audited",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=<dev target, key file ~/.config/pt-climb/dev.key> python3 verify/giga/giga.py run --target dev --check create.burst_completion_audited --out out.jsonl",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "a8612c4f781bd4f36d752c079eb78829766d98b1",
+   "result": "pass",
+   "detail": "3 runs of 5 bursts of 100 clients per arm (GET /v1/me, create waited to running, first exec), main and this branch alternating; every create 201 and running, every exec 200; create 3.50 -> 3.20, exec 0.469 -> 0.432, GET /v1/me 0.383 -> 0.367 ms main-thread CPU per request (steady bursts)",
+   "source": "apps/api/scripts/cp-cpu-burst.ts CPU_N=100 CPU_BURSTS=5 CPU_IDLE_S=10 against Postgres 16 behind netem 9.5 ms"
+  },
+  {
+   "kind": "giga",
+   "commit": "36ab4c63d194",
+   "result": "pass",
+   "detail": "create.burst_completion_audited on Dev (main, before this merges): 18 creates at once ran, each answered an exec, 18 completions audited once in the org; create p50 1830 ms; run 20261216T213531-df5778",
+   "source": "verify/giga/giga.py run --target dev --check create.burst_completion_audited"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Dev control-plane CPU per sandbox with this change, and Prod us-east",
+   "why": "Dev runs main, so its after side lands with the merge; the before side and the Dev c100 method are in the PR body (the Dev hosts take 18-38 s to bring 100 sandboxes up, so they set the window). Prod is not burst from here."
+  }
+ ],
+ "rollback": "Revert the PR: the drizzle patch returns to revision 2, the ulid patch and importOnce go away, and the next deploy's bun install --frozen-lockfile --force reapplies the patches left; no flag, no migration, no config.",
+ "links": [
+  "apps/api/patches/drizzle-orm@0.45.2.patch",
+  "apps/api/patches/ulid@2.4.0.patch",
+  "apps/api/src/importOnce.ts",
+  "apps/api/scripts/cp-cpu-burst.ts"
+ ]
+}

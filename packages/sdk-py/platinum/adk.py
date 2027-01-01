@@ -117,7 +117,7 @@ _STOP_GRACE_S = 10.0  # how long killing a timed-out or cancelled process may ta
 _MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
 # Request-size limits of the filesystem API. One PUT /files is capped by the host proxy (16 MiB less 4 KiB of
-# header room on Dev; prod allows 128 MiB less 4 KiB). A deployment with another cap answers 413 with its
+# header room before #4466 outside prod; prod allows 128 MiB less 4 KiB). A deployment with another cap answers 413 with its
 # `max_bytes`, and parts shrink to it.
 _MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024 - 4096
 _MAX_RANGE_READ_BYTES = 50 * 1024 * 1024  # GET /files?offset&limit cap per range

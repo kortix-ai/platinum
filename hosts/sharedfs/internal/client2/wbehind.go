@@ -34,6 +34,7 @@ type preChunk struct {
 	decided chan struct{}
 	putting bool
 	buf     []byte
+	claimed bool // wbMu protects the handoff to wbFinish
 }
 
 var (
@@ -111,11 +112,17 @@ func (fd *fileData) wbQueue(i int) {
 		defer func() {
 			wbMu.Lock()
 			wbBytes -= cs
-			wbMu.Unlock()
+			// fd.pre keeps the result until publish, possibly for a whole
+			// large file. Only an already named, failed PUT needs its copy.
+			// A later wbTake can reread a failed chunk from the file.
+			if !p.claimed || p.err == nil {
+				p.buf = nil
+			}
 			if !decided {
 				close(p.decided)
 			}
 			close(p.done)
+			wbMu.Unlock()
 		}()
 		defer track("c:wbehind").done()
 		p.sha = shaHexB(buf)
@@ -163,6 +170,10 @@ func (fd *fileData) wbOpen(i int) *preChunk {
 		return nil
 	}
 	<-p.decided
+	// Claim before completion releases the retry buffer, or let wbTake
+	// consume the completed result. Never wait on done with wbMu held.
+	wbMu.Lock()
+	defer wbMu.Unlock()
 	select {
 	case <-p.done:
 		return nil
@@ -171,6 +182,7 @@ func (fd *fileData) wbOpen(i int) *preChunk {
 	if !p.putting {
 		return nil
 	}
+	p.claimed = true
 	delete(fd.pre, i)
 	return p
 }

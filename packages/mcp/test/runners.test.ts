@@ -163,7 +163,7 @@ describe('runner tools', () => {
   });
 });
 
-describe('sandbox_create pool, ssh_keys, ttl_seconds', () => {
+describe('sandbox_create gpus, pool, ssh_keys, ttl_seconds', () => {
   it('passes them through and reports the deadline', async () => {
     const m = routeMock([
       { method: 'POST', path: '/v1/sandboxes', respond: () => ({ json: { id: 'sbx_t', state: 'running', host_id: 'h' } }) },
@@ -171,9 +171,9 @@ describe('sandbox_create pool, ssh_keys, ttl_seconds', () => {
       { method: 'GET', path: '/v1/sandboxes/sbx_t', respond: () => ({ json: { id: 'sbx_t', state: 'running', name: null, region: null, expires_at: '2026-12-04T00:00:00Z', placedPool: 'general' } }) },
     ]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
-    const r = await callTool(client, 'sandbox_create', { pool: 'fast', ssh_keys: ['ssh-ed25519 AAA'], ttl_seconds: 3600 });
+    const r = await callTool(client, 'sandbox_create', { gpus: 1, gpu_type: 'h100', pool: 'fast', ssh_keys: ['ssh-ed25519 AAA'], ttl_seconds: 3600 });
     expect(r.isError).toBeFalsy();
-    expect(m.calls[0].body).toMatchObject({ pool: 'fast', ssh_keys: ['ssh-ed25519 AAA'], ttl_seconds: 3600 });
+    expect(m.calls[0].body).toMatchObject({ gpus: 1, gpu_type: 'h100', pool: 'fast', ssh_keys: ['ssh-ed25519 AAA'], ttl_seconds: 3600 });
     expect(r.structuredContent?.expires_at).toBe('2026-12-04T00:00:00Z');
     expect(r.text).toContain('deleted at 2026-12-04T00:00:00Z');
     // A persistent sandbox with a ttl is deleted at it: the lifecycle line must not say it never is.
@@ -190,7 +190,7 @@ describe('sandbox_create pool, ssh_keys, ttl_seconds', () => {
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
     const r = await callTool(client, 'sandbox_create', {});
     const body = m.calls[0].body as Record<string, unknown>;
-    expect('pool' in body || 'ssh_keys' in body || 'ttl_seconds' in body).toBe(false);
+    expect('gpus' in body || 'pool' in body || 'ssh_keys' in body || 'ttl_seconds' in body).toBe(false);
     expect(r.structuredContent && 'expires_at' in r.structuredContent).toBe(false);
     await close();
   });

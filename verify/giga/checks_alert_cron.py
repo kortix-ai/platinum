@@ -171,3 +171,213 @@ def alert_cron_reuses_slow_checks(ctx):
     for k in EVERY_RUN:
         if not (isinstance(lg2[k].get("at"), (int, float)) and lg2[k]["at"] > lg1[k].get("at", 0)):
             raise Fail(f"run 2 did not measure {k} again: {lg1[k]} -> {lg2[k]}")
+
+
+# A cron has no public RPC. Drive its deployed DB adapter on a dedicated lane,
+# in a rolled-back transaction, with every delivery path replaced by a sink.
+def _systemd_literal(arg):
+    """systemd-run expands ${VAR} and $VAR in its command's arguments (unset ones become empty strings), so a script
+    passed as an argument keeps its own `$` only as `$$`. The 2026-12-14 gate on c4024c904 ran this probe with every
+    template literal (${flag}, ${sandboxId}, ${sql.json(value)}) emptied and failed it (exit 1); the lane journal said
+    'Referenced but unset environment variable evaluates to an empty string: flag, sandboxId'."""
+    return arg.replace("$", "$$")
+
+
+_GUEST_EVIDENCE_TS = r"""
+import postgres from 'postgres';
+import { run, readConfig } from './scripts/alert-cron';
+import { makeOrg, makeHost, makeTemplate, makeSandbox } from './src/test/factories';
+const pg = postgres(process.env.DATABASE_URL!, { max: 1 });
+const rollback = new Error('giga-guest-evidence-rollback');
+try {
+  await pg.begin(async (tx) => {
+    const sql = tx as any;
+    const orgId = await makeOrg(sql), hostId = await makeHost(sql), templateId = await makeTemplate(sql);
+    const sandboxId = await makeSandbox(sql, { orgId, hostId, templateId }, { state: 'running' });
+    await sql`UPDATE sandboxes SET started_at = now() - interval '1 hour',
+      metadata = ${sql.json({ agent: { ready: false, misses: 1000000, at: new Date().toISOString(), unreadySince: 'do-not-export' }, private: 'do-not-export' })}
+      WHERE id = ${sandboxId}`;
+    const flag = 'flags.guest_unreachable_evidence';
+    const delivered: any[] = [];
+    const one = async (value: boolean) => {
+      await sql`INSERT INTO app_config (key, value) VALUES (${flag}, ${sql.json(value)})
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+      await sql`DELETE FROM region_state WHERE key = 'alert.last_delivered'`;
+      await run(sql, readConfig({ PT_ENV: 'production' }), { post: async () => {}, raise: async (a) => { delivered.push(...a); return true; } });
+      const a = delivered.find((a) => a.key === 'guest_unreachable'); delivered.length = 0;
+      if (!a) throw new Error('no guest alert');
+      return a;
+    };
+    const off = await one(false), on = await one(true);
+    if (off.evidence !== undefined || !on.evidence?.length || on.evidence.length > 3)
+      throw new Error('evidence off/on or bound failed');
+    if (!on.evidence.some((e: any) => e.sandboxId === sandboxId && e.hostId === hostId && e.misses === 1000000))
+      throw new Error('synthetic guest missing');
+    if (JSON.stringify(on.evidence).includes('do-not-export') || on.message !== off.message || on.count !== off.count)
+      throw new Error('privacy or paging changed');
+    console.log('GUEST_EVIDENCE_PASS');
+    throw rollback;
+  });
+} catch (e) { if (e !== rollback) throw e; }
+finally { await pg.end(); }
+"""
+
+
+@check("ops.guest_unreachable_evidence", "ops", kind="correctness", cost="heavy")
+def guest_unreachable_evidence(ctx):
+    """The deployed cron's opt-in evidence survives its real DB and delivery adapters; all fixture/state writes roll back."""
+    from urllib.parse import urlparse
+    if (urlparse(ctx.t.api).hostname or "").endswith("platinum.dev") or not ctx.t.meta.get("lane"):
+        raise Skip("synthetic cron fixtures only on a dedicated lane, never a platinum.dev control plane")
+    code, _, _ = ctx.req("GET", "/health")
+    if code != 200:
+        raise Fail(f"lane health -> {code}")
+    unit = shlex.quote(ctx.t.meta.get("cp_unit") or "platinum-lane-cp")
+    script = r"""
+set -eu
+UNIT=__UNIT__
+WD=$(systemctl show -p WorkingDirectory --value "$UNIT")
+BUN=$(systemctl show -p ExecStart --value "$UNIT" | sed -n 's/^{ path=\([^ ;]*\).*/\1/p')
+ENVS=$(systemctl show -p EnvironmentFiles --value "$UNIT" | sed 's/ (ignore_errors=[a-z]*)$//')
+EP=""; for f in $ENVS; do EP="$EP -p EnvironmentFile=$f"; done
+systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
+  /usr/bin/env -u PT_ALERT_WEBHOOK_URL -u PT_SENTRY_DSN "$BUN" -e __TS__ 2>&1 \
+  | grep -E '^GUEST_EVIDENCE_PASS$'
+""".replace("__UNIT__", unit).replace("__TS__", shlex.quote(_systemd_literal(_GUEST_EVIDENCE_TS)))
+    code, out, _ = _cp_shell(ctx, script)
+    if code or out.strip() != "GUEST_EVIDENCE_PASS":
+        raise Fail(f"deployed cron evidence probe failed (exit {code}); inspect the lane journal")
+    ctx.metric("evidence_probe_pass", 1)
+
+
+_DENIAL_EVIDENCE_TS = r"""
+import postgres from 'postgres';
+import { run, readConfig, type Alert } from './scripts/alert-cron';
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error('DATABASE_URL is required');
+const pg = postgres(url, { max: 1 });
+const rollback = new Error('giga-denial-evidence-rollback');
+try {
+  await pg.begin(async (sql) => {
+    await sql`INSERT INTO audit_events (id, action, status, metadata)
+      VALUES (${crypto.randomUUID()}, 'sandbox.create.no_capacity', 'error',
+        '{"resource":"ram","pool":"private-do-not-export","pool_fallback":"any","reason":"private-do-not-export"}'::jsonb)`;
+    const delivered: Alert[] = [];
+    const one = async (value: boolean) => {
+      await sql`INSERT INTO app_config (key, value) VALUES ('flags.user_denied_evidence', ${sql.json(value)})
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+      await sql`DELETE FROM region_state WHERE key = 'alert.last_delivered'`;
+      await run(sql, readConfig({}), { post: async () => {}, raise: async (a) => { delivered.push(...a); return true; } });
+      const a = delivered.find((a) => a.key === 'user_denied'); delivered.length = 0;
+      if (!a) throw new Error('no denial alert');
+      return a;
+    };
+    const off = await one(false), on = await one(true);
+    if (off.denialEvidence !== undefined || !on.denialEvidence?.length || on.denialEvidence.length > 5)
+      throw new Error('denial evidence off/on or bound failed');
+    if (JSON.stringify(on.denialEvidence).includes('private-do-not-export') || on.message !== off.message || on.count !== off.count)
+      throw new Error('privacy or paging changed');
+    console.log('DENIAL_EVIDENCE_PASS');
+    throw rollback;
+  });
+} catch (e) { if (e !== rollback) throw e; }
+finally { await pg.end(); }
+"""
+
+
+@check("ops.user_denied_evidence", "ops", kind="correctness", cost="heavy")
+def user_denied_evidence(ctx):
+    """The deployed cron's opt-in refusal context survives SQL and delivery; every write rolls back."""
+    from urllib.parse import urlparse
+    if (urlparse(ctx.t.api).hostname or "").endswith("platinum.dev") or not ctx.t.meta.get("lane"):
+        raise Skip("synthetic cron fixtures only on a dedicated lane, never a platinum.dev control plane")
+    code, _, _ = ctx.req("GET", "/health")
+    if code != 200:
+        raise Fail(f"lane health -> {code}")
+    unit = shlex.quote(ctx.t.meta.get("cp_unit") or "platinum-lane-cp")
+    script = r"""
+set -eu
+UNIT=__UNIT__
+WD=$(systemctl show -p WorkingDirectory --value "$UNIT")
+BUN=$(systemctl show -p ExecStart --value "$UNIT" | sed -n 's/^{ path=\([^ ;]*\).*/\1/p')
+ENVS=$(systemctl show -p EnvironmentFiles --value "$UNIT" | sed 's/ (ignore_errors=[a-z]*)$//')
+EP=""; for f in $ENVS; do EP="$EP -p EnvironmentFile=$f"; done
+systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
+  /usr/bin/env -u PT_ALERT_WEBHOOK_URL -u PT_SENTRY_DSN "$BUN" -e __TS__ 2>&1 \
+  | grep -E '^DENIAL_EVIDENCE_PASS$'
+""".replace("__UNIT__", unit).replace("__TS__", shlex.quote(_systemd_literal(_DENIAL_EVIDENCE_TS)))
+    code, out, _ = _cp_shell(ctx, script)
+    if code or out.strip() != "DENIAL_EVIDENCE_PASS":
+        raise Fail(f"deployed cron denial evidence probe failed (exit {code}); inspect the lane journal")
+    ctx.metric("denial_evidence_probe_pass", 1)
+
+
+_DB_CAPACITY_TS = r"""
+import postgres from 'postgres';
+import { run, readConfig, type Alert } from './scripts/alert-cron';
+import { dbCapacityCheck, sampleDb, type DbSample } from './src/dbCapacityAlert';
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error('DATABASE_URL is required');
+const pg = postgres(url, { max: 1 });
+const rollback = new Error('giga-db-capacity-rollback');
+try {
+  await pg.begin(async (sql) => {
+    // The deployed sampler on the lane's own database: the server's slots, and a count that includes this connection.
+    const real = await sampleDb(sql as any, 2, 100);
+    const s = real[real.length - 1]!;
+    const usable = s.maxConn - s.reserved;
+    if (!(s.maxConn > 0 && usable > 0 && s.used >= 1 && s.used <= s.maxConn && s.onCpu >= 0)) throw new Error('sampler read ' + JSON.stringify(real));
+    // The whole run, with a sampler that reads 92% of those slots and 2 backends on CPU, after 14 min of the same.
+    const full: DbSample[] = Array.from({ length: 5 }, () => ({ ...s, used: Math.ceil(usable * 0.92), onCpu: 2 }));
+    const now = Date.now();
+    const window: Array<[number, number, number]> = [14, 12, 10, 8, 6, 4, 2].map((m) => [now - m * 60_000, 10, 5]);
+    await sql`DELETE FROM region_state WHERE key IN ('alert.last_delivered', 'alert.db_capacity')`;
+    const delivered: Alert[] = [];
+    await run(sql as any, readConfig({}), {
+      post: async () => {}, raise: async (a) => { delivered.push(...a); return true; },
+      dbCapacity: (q) => dbCapacityCheck(q, { label: 'lane', vcpus: { lane: 1 }, now: () => now, sample: async () => full,
+        load: async () => ({ connSince: null, busy: window }) }),
+    });
+    const conn = delivered.find((a) => a.key === 'db_connections_high:lane');
+    const busy = delivered.find((a) => a.key === 'db_busy:lane');
+    if (!conn || conn.severity !== 'critical' || !conn.message.includes('FROM pg_stat_activity GROUP BY 1, 2')) throw new Error('connections alert ' + JSON.stringify(conn ?? delivered.map((a) => a.key)));
+    if (!busy || busy.severity !== 'critical' || !busy.message.includes('200% of its 1 vCPU')) throw new Error('busy alert ' + JSON.stringify(busy ?? delivered.map((a) => a.key)));
+    const [row] = await sql`SELECT value FROM region_state WHERE key = 'alert.db_capacity'`;
+    if (!(row?.value?.lane?.busy?.length === 8 && row.value.lane.connSince === now)) throw new Error('state ' + JSON.stringify(row?.value));
+    console.log(`DB_CAPACITY_PASS used=${s.used} usable=${usable}`);
+    throw rollback;
+  });
+} catch (e) { if (e !== rollback) throw e; }
+finally { await pg.end(); }
+"""
+
+
+@check("ops.db_capacity_alerts", "ops", kind="correctness", cost="heavy")
+def db_capacity_alerts(ctx):
+    """The deployed cron samples the lane database's connection slots, and a database at 92% of them with 2 backends
+    on CPU for 14 min (a synthetic sampler) pages db_connections_high and db_busy through its real run() and state;
+    every write rolls back."""
+    from urllib.parse import urlparse
+    if (urlparse(ctx.t.api).hostname or "").endswith("platinum.dev") or not ctx.t.meta.get("lane"):
+        raise Skip("synthetic cron fixtures only on a dedicated lane, never a platinum.dev control plane")
+    code, _, _ = ctx.req("GET", "/health")
+    if code != 200:
+        raise Fail(f"lane health -> {code}")
+    unit = shlex.quote(ctx.t.meta.get("cp_unit") or "platinum-lane-cp")
+    script = r"""
+set -eu
+UNIT=__UNIT__
+WD=$(systemctl show -p WorkingDirectory --value "$UNIT")
+BUN=$(systemctl show -p ExecStart --value "$UNIT" | sed -n 's/^{ path=\([^ ;]*\).*/\1/p')
+ENVS=$(systemctl show -p EnvironmentFiles --value "$UNIT" | sed 's/ (ignore_errors=[a-z]*)$//')
+EP=""; for f in $ENVS; do EP="$EP -p EnvironmentFile=$f"; done
+OUT=$(systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
+  /usr/bin/env -u PT_ALERT_WEBHOOK_URL -u PT_SENTRY_DSN "$BUN" -e __TS__ 2>&1) || true
+printf '%s\n' "$OUT" | grep -E '^DB_CAPACITY_PASS ' || printf 'FAILED %s\n' "$(printf '%s' "$OUT" | tail -c 600)"
+""".replace("__UNIT__", unit).replace("__TS__", shlex.quote(_systemd_literal(_DB_CAPACITY_TS)))
+    code, out, _ = _cp_shell(ctx, script)
+    m = re.match(r"^DB_CAPACITY_PASS used=(\d+) usable=(\d+)$", out.strip())
+    if code or not m:
+        raise Fail(f"deployed cron db capacity probe failed (exit {code}): {out.strip()[-300:]!r}; inspect the lane journal")
+    ctx.metric("db_used_connections", int(m.group(1)))
+    ctx.metric("db_usable_connections", int(m.group(2)))

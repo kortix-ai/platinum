@@ -544,6 +544,8 @@ class Platinum:
         self.secrets = _Secrets(self)
         #: Runners: sandboxes sized, imaged and placed for CI work by the API.
         self.runners = _Runners(self)
+        #: Apps: a service from an image, a git repository or a folder, behind a stable URL. See :class:`_Apps`.
+        self.apps = _Apps(self)
         self.auth = _Auth(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
@@ -611,9 +613,10 @@ class Platinum:
                     headers: Optional[Dict[str, str]] = None,
                     raw: bool = False,
                     raw_response: bool = False,
-                    timeout: Optional[float] = None,
+                    timeout: Union[float, httpx.Timeout, None] = None,
                     anonymous: bool = False,
-                    single: bool = False) -> Any:
+                    single: bool = False,
+                    redirects: bool = True) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -632,6 +635,8 @@ class Platinum:
                 kwargs["params"] = params
         if timeout is not None:
             kwargs["timeout"] = timeout
+        if not redirects:
+            kwargs["follow_redirects"] = False
         # Retries (_retry.py): their waits stay inside the request's timeout.
         once = single or not resendable(content, files)
         if once:
@@ -656,6 +661,9 @@ class Platinum:
                         None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
                 except httpx.HTTPError as e:
                     raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+                if not redirects and r.is_redirect:
+                    raise PlatinumError(r.status_code, None, f"{method} {path} answered {r.status_code}, a redirect, which is not "
+                                        "followed: it would carry the request elsewhere", "redirect_refused")
                 if r.status_code >= 400:
                     try:
                         body: Any = r.json()
@@ -677,7 +685,7 @@ class Platinum:
                         if verdict.resend and not once and runtime.now() < deadline:
                             origin = routes.home
                             continue
-                if attempt < tries and should_retry(e, method):
+                if attempt < tries and should_retry(e, method, path):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
                         runtime.sleep(wait)
@@ -755,6 +763,7 @@ class _Sandboxes:
                ram_mb: Optional[int] = None,
                disk_gb: Optional[int] = None,
                gpus: Optional[int] = None,
+               gpu_type: Optional[str] = None,
                env: Optional[dict[str, Any]] = None,
                env_vars: Optional[dict[str, Any]] = None,
                ssh_keys: Optional[List[str]] = None,
@@ -815,6 +824,17 @@ class _Sandboxes:
         the pool has no room; ``"none"`` fails with the no-capacity 503
         instead. The sandbox's ``placedPool`` says where it actually landed.
 
+        ``gpus``: whole GPUs to attach. Only for organizations with GPU access
+        (403 ``gpu_not_enabled`` otherwise); not generally available. Such a
+        sandbox stops without its memory, and what needs a memory image
+        (snapshot, restore, fork, clone) answers 409 ``gpu_unsupported``. One
+        with a ``root_volume`` can be forked and cloned: the copy gets its own
+        GPUs.
+
+        ``gpu_type``: which model the ``gpus`` are, a name such as ``"h100"`` or
+        a PCI id such as ``"10de:2330"``; kept for every later start. Omitted =
+        any model.
+
         ``volumes``: volumes to mount before first boot, keyed by guest mount
         path (max 8). A value is a :class:`Volume`, a
         ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::
@@ -841,7 +861,7 @@ class _Sandboxes:
         for k, v in (
             ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("pool", pool), ("pool_fallback", pool_fallback),
-            ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
+            ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus), ("gpu_type", gpu_type),
             ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
@@ -1788,13 +1808,15 @@ class _BrowserHandoff:
         self._c = client
 
     def start(self, browser_id: str, instructions: Optional[str] = None,
-              timeout_seconds: Optional[int] = None, block: Optional[str] = None) -> dict[str, Any]:
-        """A control link for the person (``url``, ``cdp_url``) and the ``handoff``.
+              timeout_seconds: Optional[int] = None, block: Optional[str] = None,
+              mode: Optional[str] = None) -> dict[str, Any]:
+        """A live link for the person (``url``, ``cdp_url``) and the ``handoff``. ``mode`` is
+        ``"control"`` (default) or ``"drive"``: they can also go to an address, and open and close tabs.
         One at a time: a second answers 409 ``handoff_active``. It ends by
         ``complete``, by the person's Done on the page, or after ``timeout_seconds``."""
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff",
-            json=_compact({"instructions": instructions, "timeout_seconds": timeout_seconds, "block": block})))
+            json=_compact({"instructions": instructions, "timeout_seconds": timeout_seconds, "block": block, "mode": mode})))
 
     def get(self, browser_id: str) -> dict[str, Any]:
         """``{"handoff": ...}`` from the browser (``GET /v1/browsers/{id}``): the active handoff,
@@ -2473,6 +2495,8 @@ class Sandbox:
         #: The desktop of a sandbox made from the ``pt-desktop`` template:
         #: screenshot, mouse and keyboard (``sbx.computer.action({...})``).
         self.computer = SandboxComputer(self)
+        #: EXPERIMENTAL: coding agents working in this sandbox.
+        self.agents = _SandboxAgents(self)
         #: Volumes mounted on this sandbox. ``sbx.volumes.get("/data").commit()``
         #: is one request: the handle itself makes none.
         self.volumes = _SandboxVolumes(self)
@@ -4407,12 +4431,15 @@ from ._volumes import (  # noqa: E402
     _SandboxVolumes, _Volumes, serialize_volume_mounts,
 )
 
+from ._agent_runs import AgentRun, AsyncAgentRun, _SandboxAgents  # noqa: E402
+from ._apps import AppDeploymentNotLiveError, _Apps  # noqa: E402
+
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this
 # module is already in sys.modules and fully populated at this point).
 from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox  # noqa: E402
 
-__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
+__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AgentRun", "AsyncAgentRun", "AppDeploymentNotLiveError"]
 __all__ += ["SandboxComputer", "AsyncSandboxComputer"]
 
 # ── Workers: deploy a built module to the folder cells boot from ─────────────

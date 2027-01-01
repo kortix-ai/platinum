@@ -386,7 +386,17 @@ func (c *Client) endDeleg(l *lease, lost, recalled bool) {
 	t.mu.Unlock()
 	for _, x := range fs {
 		if !lost && x.f.touched {
-			if errno := c.lockRelease(x.ino); errno != 0 {
+			// the lease goes after this: the kernel's pages written under
+			// its locks must be here first. A late sync is waited for again
+			// by the inode's handle only (syncNoPath): a lookup of its path
+			// may wait for a directory lock the caller's caller holds (rmdir
+			// of a lease root). The first sync is not waited for: it may be
+			// walking that path.
+			errno, pend := c.lockRelease(x.ino)
+			if pend != nil {
+				errno, _ = c.lockReleaseBy(x.ino, syncNoPath)
+			}
+			if errno != 0 {
 				c.logf("lock ino=%d: publish before its locks leave lease dir=%d: %v", x.ino, l.dir, errno)
 			}
 		}

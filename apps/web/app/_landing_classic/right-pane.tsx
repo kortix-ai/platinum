@@ -15,10 +15,9 @@ import ScrollSpyTabs, { type Tab } from './scroll-spy-tabs';
 import { setProgress, setLenis } from './journey-store';
 
 const TABS: Tab[] = [
-  { id: 'readme',       label: 'README'       },
-  { id: 'usecases',     label: 'Use cases', short: 'Cases' },
-  { id: 'features',     label: 'Features'     },
-  { id: 'pricing',      label: 'Pricing'      },
+  { id: 'readme',       label: 'Overview', short: 'Top' },
+  { id: 'products',     label: 'Products'     },
+  { id: 'pricing',      label: 'Pricing', href: '/pricing' },
   { id: 'docs',         label: 'Docs', href: '/docs' },
 ];
 // Blog sits after Docs once a post is published (page.tsx passes lib/blog-source hasPosts), on a wide bar only:

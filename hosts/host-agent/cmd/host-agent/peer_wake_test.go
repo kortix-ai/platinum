@@ -91,7 +91,7 @@ func TestEveryBootPathWakesThePeerReconcile(t *testing.T) {
 		src := srcOf(t, f)
 		for _, loc := range assign.FindAllStringIndex(src, -1) {
 			fn := src[strings.LastIndex(src[:loc[0]], "\nfunc ")+1:]
-			if strings.HasPrefix(fn, "func trackVM(") {
+			if strings.HasPrefix(fn, "func trackVMLocked(") {
 				continue
 			}
 			rest := src[loc[0]:]
@@ -182,7 +182,7 @@ func TestACellCompletionIsDeliveredOnTheNextBeat(t *testing.T) {
 	}
 	h := src[strings.Index(src, "func handle("):]
 	h = h[:strings.Index(h, "\n}\n")]
-	retry := strings.Index(h, "if cerr = post(); cerr == nil {")
+	retry := strings.Index(h, "cerr := postCompleteWithRetry(post, time.Sleep)")
 	wake := strings.Index(h, "if cerr == nil {\n\t\tdelivered()\n")
 	if retry < 0 || wake < 0 || wake < retry {
 		t.Fatal("handle() must ask for the early beat once the completion POST has succeeded, not before")

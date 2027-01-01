@@ -575,7 +575,7 @@ async function failSpawn(vm: Vm, sandboxId: string | null, attempts: number, rea
     id: `rsf_${ulid()}`, orgId: vm.orgId, repo: vm.repo, repoId: vm.repoId, label: vm.label, sandboxId, attempts, reason,
   }).catch((e) => console.warn(`[runners] recording the spawn failure of ${vm.runnerName}: ${e?.message ?? e}`));
   await move(vm.sandboxId, 'reaping', { reason: `spawn failed: ${reason}`.slice(0, 500) });
-  const [row] = await db.select().from(runnerVms).where(eq(runnerVms.runnerName, vm.runnerName)).limit(1);
+  const [row] = await db.select().from(runnerVms).where(and(eq(runnerVms.orgId, vm.orgId), eq(runnerVms.runnerName, vm.runnerName))).limit(1);
   const repos = new Map([[repo.fullName, repo]]);
   if (row?.state === 'reaping') await finishReap(row, repos);
   // Closed by someone else first (a new leader): what this spawn made after that is still its own to remove.
@@ -661,16 +661,27 @@ async function recordRefusals(orgId: string, enabled: string[], refused: Map<str
   })));
 }
 
-/** Sandboxes carrying one of the org's runner names that are not the live sandbox of its row. */
-async function sweepOrphans(orgId: string): Promise<void> {
+/**
+ * sweepOrphans' read: the org's live sandboxes carrying a runner name of one of its rows, that are
+ * not the live sandbox of a row. The name check probes runner_vms_org_runner_name_idx
+ * (migrations/2026-12-10-runner-vms-runner-name-index.sql) once per sandbox. Before it, every pass
+ * hashed all of the org's runner_vms rows to answer it: prod EU 2026-12-10, 78.7k rows (every VM the
+ * org ever ran; 5 live), 3,021 buffers and 73 ms per pass, ~100 passes a minute.
+ */
+export function orphanSandboxesQuery(orgId: string, now = Date.now()) {
   const name = sql`${sandboxes.metadata} ->> ${RUNNER_NAME_KEY}`;
   const live = sql.join(LIVE_STATES.map((s) => sql`${s}`), sql`, `);
-  const rows = await db.select({ id: sandboxes.id, name: sql<string>`${name}` }).from(sandboxes).where(and(
+  return db.select({ id: sandboxes.id, name: sql<string>`${name}` }).from(sandboxes).where(and(
     eq(sandboxes.orgId, orgId), isNull(sandboxes.deletedAt), sql`${name} IS NOT NULL`,
-    sql`${sandboxes.createdAt} < ${new Date(Date.now() - START_GRACE_MS).toISOString()}::timestamptz`,
+    sql`${sandboxes.createdAt} < ${new Date(now - START_GRACE_MS).toISOString()}::timestamptz`,
     sql`EXISTS (SELECT 1 FROM ${runnerVms} v WHERE v.org_id = ${orgId} AND v.runner_name = ${name})`,
     sql`NOT EXISTS (SELECT 1 FROM ${runnerVms} v WHERE v.sandbox_id = ${sandboxes.id} AND v.state IN (${live}))`,
   )).limit(BATCH);
+}
+
+/** Sandboxes carrying one of the org's runner names that are not the live sandbox of its row. */
+async function sweepOrphans(orgId: string): Promise<void> {
+  const rows = await orphanSandboxesQuery(orgId);
   for (const r of rows) {
     if (spawning.has(r.name)) continue;
     if (await deleteSandboxes(orgId, [r.id])) console.log(`[runners] orphan sandbox ${r.id} (${r.name}) deleted`);

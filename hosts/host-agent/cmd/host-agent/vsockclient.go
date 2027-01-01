@@ -36,6 +36,9 @@ type guestReq struct {
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 	// Bytes: grow_rootfs_to's target size.
 	Bytes int64 `json:"bytes,omitempty"`
+	// MaxOutputBytes: the most output exec keeps (invm-agent execcap.go). An
+	// agent from before it ignores it.
+	MaxOutputBytes int64 `json:"max_output_bytes,omitempty"`
 }
 type guestResp struct {
 	OK            bool            `json:"ok"`
@@ -47,6 +50,8 @@ type guestResp struct {
 	FreedBytes    int64           `json:"freed_bytes,omitempty"`
 	RuntimeReady  *bool           `json:"runtime_ready,omitempty"`
 	RuntimeReason string          `json:"runtime_reason,omitempty"`
+	// OutputTooLarge: the command ran, and printed more than MaxOutputBytes.
+	OutputTooLarge bool `json:"output_too_large,omitempty"`
 }
 
 // guestDiskStats mirrors the diskStats type in invm-agent. Reported by the
@@ -297,7 +302,7 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			return false
 		}
 		dials++
-		conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, 2*time.Second, 5*time.Millisecond)
+		conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, 2*time.Second, guestReadyDialPause)
 		if err == nil {
 			if firstAnswer == 0 {
 				firstAnswer = time.Since(t0)
@@ -340,28 +345,45 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 	}
 }
 
+// guestReadyDialPause is the pause between vsock connects while a guest's agent
+// is not answering yet: waitForGuestReady's (cold boot, resume) and a warm
+// fork's post-restore wait (restoreCloneFrom). The default vsockRetryPause
+// (20 ms) is for callers whose guest already answered; on a readiness wait it
+// adds up to 20 ms, 10 on average, between the agent answering and the host
+// noticing. A connect refused with a full listen backlog still backs off on
+// vsockBackoff's schedule, whatever this pause is.
+const guestReadyDialPause = 5 * time.Millisecond
+
 // guestReadyRetryPause is waitForGuestReady's pause between dial+ping attempts.
 const guestReadyRetryPause = 25 * time.Millisecond
 
+// guestExec runs one command in the guest and waits for it. The guest keeps no
+// more output than one reply frame carries (readJSON's bound): without a cap it
+// kept all of it, several times over, only for the reply to be refused here.
+// Past it the result says output_too_large, for a command that did run.
 func guestExec(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: cmd, TimeoutMs: int(timeout.Milliseconds())}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: cmd, TimeoutMs: int(timeout.Milliseconds()), MaxOutputBytes: defaultReplyBytes}); err != nil {
 		return nil, err
 	}
 	var r guestResp
 	if err := readJSON(conn, &r, timeout+3*time.Second); err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"stdout":    r.Stdout,
 		"stderr":    r.Stderr,
 		"exit_code": r.ExitCode,
 		"error":     r.Error,
-	}, nil
+	}
+	if r.OutputTooLarge {
+		out["output_too_large"] = true
+	}
+	return out, nil
 }
 
 func writeJSON(c net.Conn, v any) error {

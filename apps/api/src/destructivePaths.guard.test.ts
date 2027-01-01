@@ -226,8 +226,9 @@ const PROOFS: Partial<Record<string, { token: string | string[]; what: string }>
   // The stale-start sweep's delete reads ready_at IS NULL itself; the stranded-start reaper's go through
   // failNeverReady()/failedNeverReady(), which require it.
   // A pooled browser (browsers/warmPool.ts) is handed out only by the claim that clears its pool_key: the
-  // retire's UPDATE requires the key still set.
-  'never-handed-out': { token: ['ready_at IS NULL', 'NeverReady(', 'isNotNull(browsers.poolKey)'], what: 'read the browser\'s ready_at IS NULL, or fail the browser through failNeverReady() or pick it through failedNeverReady() (both require ready_at IS NULL), or require a pooled browser\'s pool_key still set (isNotNull(browsers.poolKey))' },
+  // retire's UPDATE requires the key still set. A pooled sandbox (sandboxPool.ts) likewise only by the claim that
+  // clears metadata.pool: retirePooled() marks it retiring only while the mark is still set, and the claim skips it.
+  'never-handed-out': { token: ['ready_at IS NULL', 'NeverReady(', 'isNotNull(browsers.poolKey)', 'retirePooled('], what: 'read the browser\'s ready_at IS NULL, or fail the browser through failNeverReady() or pick it through failedNeverReady() (both require ready_at IS NULL), or require a pooled browser\'s pool_key still set (isNotNull(browsers.poolKey)), or a pooled sandbox still pooled (retirePooled())' },
 };
 
 test('a safe label is backed by the proof at that site, not merely in that file', () => {

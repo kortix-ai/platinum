@@ -478,6 +478,9 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		return errno
 	}
 	in := r.Inode
+	// chunk 0 as this mount caches it now: whole (read here, not only our
+	// ranges), for the one-chunk check below (c1Keep)
+	whole0 := len(fd.present) > 0 && fd.present[0] && !fd.unfilled[0]
 	names := map[int]string{}
 	for _, e := range ents {
 		if !e.M {
@@ -566,6 +569,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		fd.grown = 0
 	}
 	fd.growPresent()
+	fd.c1Keep(in, whole0)
 	// the stream reaching our commit (close-to-open) is waited for without
 	// the file's lock: a lagging stream held every reader and writer here
 	fd.mu.Unlock()
@@ -582,4 +586,35 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		}
 	}
 	return 0
+}
+
+// c1KeepMax: the largest one-chunk file whose cached bytes a merge publish
+// checks against the chunk metad named (a sha256 over it, fd.mu held).
+const c1KeepMax = 256 << 10
+
+// c1Keep: a merge publish of a one-chunk file answered with the version's
+// chunk name (Inode.C1): that is the version's whole list, so it is known
+// without asking metad (getchunks), and if the bytes cached here hash to
+// it they are the version's bytes: the chunk stays present instead of
+// being fetched again on the next read. A cache that does not hash to it
+// (another writer's bytes merged in, or ours not all there) is fetched as
+// before. fd.mu held.
+func (fd *fileData) c1Keep(in *wire2.Inode, whole0 bool) {
+	if in.Ver != fd.ver || in.NChunks != 1 || in.C1 == "" || fd.size > cs || fd.size <= wire2.InlineMax {
+		return
+	}
+	fd.shas, fd.leaves, fd.shasKnown = []string{in.C1}, nil, true
+	fd.oldShas, fd.oldLeaves, fd.known = nil, nil, nil
+	fd.c.stats.c1Known.Add(1)
+	if !whole0 || fd.dirty[0] || fd.size > c1KeepMax || len(fd.present) == 0 || fd.present[0] {
+		return
+	}
+	b := make([]byte, fd.size)
+	if _, err := fd.fh().ReadAt(b, 0); err != nil && err != io.EOF {
+		return
+	}
+	if shaHexB(b) == in.C1 {
+		fd.present[0] = true
+		fd.c.stats.c1Kept.Add(1)
+	}
 }

@@ -21,6 +21,7 @@ import { renderInviteEmail } from './invite';
 import { renderVerifyEmail } from './verify';
 import { renderResetPasswordEmail } from './reset';
 import { renderReferralPayoutEmail } from './referralPayout';
+import { renderAppAlertEmail, type AppAlertEmailProps } from './appAlert';
 
 const manageUrl = 'https://platinum.dev/dashboard?tab=billing';
 const recipientEmail = 'friend@example.com';
@@ -41,7 +42,19 @@ const HERO: Array<[string, string]> = ([
     ['balance low', { kind: 'balance_low', balanceUsd: 3.5, thresholdUsd: 5 }],
     ['balance exhausted', { kind: 'credits_exhausted', balanceUsd: -1.2, graceMinutes: 60, graceDeadlineIso: '2026-07-28T12:00:00.000Z' }],
   ] as Array<[string, any]>)
-    .map(([n, p]) => [n, renderBalanceEmail({ ...p, manageUrl, recipientEmail } as BalanceEmailProps).html] as [string, string]));
+    .map(([n, p]) => [n, renderBalanceEmail({ ...p, manageUrl, recipientEmail } as BalanceEmailProps).html] as [string, string]))
+  .concat(([
+    ['app down', { kind: 'app_down', step: 'fired', detail: '/ answered <500>', untold: 2 }],
+    ['app up again', { kind: 'app_down', step: 'resolved', detail: null, untold: 0 }],
+    ['deploy failed', { kind: 'deploy_failed', step: 'fired', detail: 'the build failed', untold: 0 }],
+    ['cpu high', { kind: 'cpu', step: 'fired', detail: null, value: 97.4, limit: 90, untold: 0 }],
+    ['cpu high at least', { kind: 'cpu', step: 'fired', detail: '1 of its 2 VMs said nothing, so it may be more', value: 50, limit: 40, untold: 0 }],
+    ['memory high', { kind: 'memory', step: 'fired', detail: null, value: 95, limit: 90, untold: 0 }],
+    ['disk fine again', { kind: 'disk', step: 'resolved', detail: null, value: 88, limit: 80, untold: 0 }],
+  ] as Array<[string, any]>)
+    .map(([n, p]) => [n, renderAppAlertEmail({
+      ...p, app: 'web', serves: true, firedAt: new Date('2026-12-26T10:05:00Z'), resolvedAt: new Date('2026-12-26T10:12:00Z'), url: manageUrl, recipientEmail,
+    } as AppAlertEmailProps).html] as [string, string]));
 
 const ALL: Array<[string, string]> = [
   ...HERO,
@@ -190,4 +203,13 @@ describe('every email renders in the one Refined frame', () => {
       expect(html).toContain('Platinum &middot; <a href="https://platinum.dev"');
     });
   }
+});
+
+test('usage with a VM that said nothing is told as the least it can be', () => {
+  const p = { kind: 'cpu', step: 'fired', app: 'web', value: 50, limit: 40, firedAt: new Date(), resolvedAt: null, untold: 0, serves: true, url: '', recipientEmail: 'a@example.test' } as const;
+  const some = renderAppAlertEmail({ ...p, detail: '1 of its 2 VMs said nothing, so it may be more' }), all = renderAppAlertEmail({ ...p, detail: null });
+  expect([some.subject, all.subject]).toEqual(['web uses at least 50% of its CPU', 'web uses 50% of its CPU']);
+  expect(some.text).toContain('web uses at least 50% of its CPU, on average over its VMs, and its limit is 40%.');
+  expect(some.html).toContain('≥ 50%');
+  expect(all.text + all.html).not.toContain('at least');
 });

@@ -1,0 +1,10 @@
+# OnFailure alert for platinum-edge-direct.service: its restarts are exhausted (StartLimitBurst).
+# No-op unless PT_ONFAILURE_URL or PT_SENTRY_DSN is in host.env (infra/scripts/onfailure-alert.sh).
+[Unit]
+Description=Platinum edge direct listener failure alert
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/platinum/host.env
+EnvironmentFile=-/etc/platinum/edge-proxy.env
+ExecStart=/bin/sh /opt/platinum/infra/scripts/onfailure-alert.sh platinum-edge-direct

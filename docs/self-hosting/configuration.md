@@ -11,7 +11,7 @@ The control plane reads its settings from `infra/compose/.env`. `setup.sh` write
 Edit `.env`, or run `setup.sh` again with the flag. Then recreate the containers:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose up -d
 ```
 
@@ -48,6 +48,7 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `COMPOSE_PROFILES` | `s3` | Optional services: `s3` for the bundled store, `console` |
 | `PT_POSTGRES_PORT` | `5432` | The host port Postgres is published on |
 | `PT_HTTP_PORT`, `PT_HTTPS_PORT` | `80`, `443` | The host ports Caddy publishes |
+| `PT_TCP_PORT_RANGE` | `20000-20049` | The public ports for [raw TCP exposures](../networking.md), one per exposure. Open them in the control plane's firewall. Without `PT_SBX_DOMAIN`, connect to the control plane's own address with the returned port: the returned hostname resolves only on the control plane. |
 | `PT_DEFAULT_IMAGE` | `python:3.12-slim` | The image a create with no template builds, while no `pt-base` template exists |
 
 ## Keep the secrets
@@ -104,6 +105,8 @@ Without a provider, the server logs the subject and recipient of each message an
 | `PT_S3_PREFIX` | empty | A key prefix inside the bucket |
 | `PT_S3_ACCESS_KEY`, `PT_S3_SECRET_KEY` | generated for the bundled store | The store's keys |
 | `PT_S3_PORT` | `9000` | The port the bundled store is published on |
+| `PT_SHAREDFS_FILES_TOKEN` | generated with object storage | Turns [Drives](object-storage.md#run-drives) on, and signs each host's access to them |
+| `PT_SHAREDFS_CACHE_MAX` | `20G` | The Drive service's local cache on the control plane's disk |
 | `PT_CAS_GC_IN_PROCESS` | `1` | Runs the nightly storage garbage collection inside the server |
 
 The installer copies the `PT_S3_*` values to each host. Volumes are on whenever these are set.
@@ -168,15 +171,25 @@ curl -s -X PATCH https://api.example.com/internal/admin/org-overrides/org_123 \
   -d '{"set":{"browserLiveImage":true}}'
 ```
 
+On hosts that are not Intel, such as AMD EPYC or Ryzen, also grant the organization any CPU:
+
+```bash
+curl -s -X PATCH https://api.example.com/internal/admin/org-overrides/org_123 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"set":{"browserLiveImage":true,"browserLiveImageAnyCpu":true}}'
+```
+
 | Key | Default | Meaning |
 |---|---|---|
 | `browsers.live_image` | `false` | Start in-class browsers from live images |
 | `browsers.live_image_max_age_hours` | `24` | The oldest a live image may be and still serve a create |
 | `limits.org_overrides[org].browserLiveImage` | none | `true` or `false` for one organization, whatever the flag |
+| `browsers.live_image_any_cpu` | `false` | Let live images serve on any CPU, each copy reseeding its random state |
+| `limits.org_overrides[org].browserLiveImageAnyCpu` | none | `true` or `false` for one organization, whatever the flag |
 
 Live images only take effect when every condition here holds:
 
-- **Every ready host is Intel with RDRAND.** On other CPUs, the browser process's random state would be the same in every copy of the image, so any other CPU, AMD included, is refused. The browser's own guest checks its CPU again.
+- **Every ready host is Intel with RDRAND, or the organization is granted any CPU.** Chromium's crypto library (BoringSSL) keeps a random generator per thread and mixes the CPU's RDRAND into every draw only on Intel. Elsewhere, every copy of the image would draw the same bytes from the browser process: three copies of one Chromium on AMD (CRIU restores of one process) made the same 17 of 17 browser-process ids. So without the grant any other CPU, AMD included, is refused, and the browser's own guest checks its CPU again. With `browserLiveImageAnyCpu`, each restore sets BoringSSL's fork-detection flag to 0 in every Chromium process it keeps, as a fork would. Each thread's generator then reseeds from the copy's own kernel pool before its next draw (the same three copies: 0 of 17 alike; measured with CRIU process restores on one machine). A guest that finds no flag in the browser process, or cannot read or write another kept process's memory, starts a fresh Chromium. The renderers and the network service, which the restore replaces a moment later, are reseeded as far as they can be. Values the image's processes drew between the restore and the reseed (the host's restore steps, the wait for the browser's settings, and the reseed itself, about 60-65 ms on an EPYC 7452), before any client connects, stay the same in every copy.
 - **The create is in a class.** It is headless, with the default fingerprint's user agent and languages (Linux, US English), and either the managed proxy or no proxy. It has no saved profile, restricted CDP, Web Bot Auth, console events or extensions. Every other create starts from the regular image, as before.
 - **A host holds a young enough image.** The image is no older than `browsers.live_image_max_age_hours`, and a host has captured it. The home region bakes a new image an hour before the current one ages out, and deletes old ones once no browser uses them.
 
@@ -191,6 +204,6 @@ Know what copies of one image share:
 
 Before capture, the builder clears its cookies and HTTP cache and restarts its network service. An image that still holds a cookie, a cache entry, or a NEL or Reporting row is never used live.
 
-The giga check `browsers.live_image_randomness` compares 64 browser-process ids, page values and TLS hellos across three copies of one image. It fails on any value they share.
+The giga check `browsers.live_image_randomness` compares 64 browser-process ids, page values and TLS hellos across three copies of one image. It fails on any value they share. Where the API has the any-CPU grant, it runs with the grant on, so it compares copies on AMD hosts too, and each copy must report that it reseeded.
 
 A fresh install with no `STRIPE_SECRET_KEY` starts with billing off.

@@ -121,3 +121,13 @@ test('server.ts wakes ONLY through the gate', () => {
   expect(calls[0]).toContain('wake: (r) => wakeIfNeeded(parsed.shortId, r)');
   expect(src).toContain('gatePreviewRequest({');
 });
+
+test('a woken app keeps the public hostname its signed hint named', async () => {
+  // The control plane's answer to the wake knows nothing of the app's hostname.
+  const fromCp = running({ exposures: { '8000': { public: true, has_token: false } } });
+  type AppRoute = ResumeRoute & { publicHost?: string };
+  const app: AppRoute = { ...fromCp, state: 'stopped', publicHost: 'shop.apps.example.com' };
+  const r = await gatePreviewRequest<AppRoute>({ route: app, port: 8000, token: null, verifyToken: async () => false, wake: async () => fromCp });
+  expect(r.ok).toBe(true);
+  if (r.ok) expect([r.justWoke, r.route.state, r.route.publicHost]).toEqual([true, 'running', 'shop.apps.example.com']);
+});

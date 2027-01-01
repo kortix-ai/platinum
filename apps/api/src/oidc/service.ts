@@ -17,6 +17,7 @@ import { bauthMember, bauthUser } from '../auth/schema';
 import { oidcTrusts } from './schema';
 import { sha256Hex, b32 } from '../crypto';
 import { normalizeScopes } from '../scopes';
+import { resolveVolumeScopes } from '../volumeScope';
 import { auditRaw } from '../audit';
 import { evict, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
@@ -132,6 +133,9 @@ export function trustMaker(auth: Pick<AuthCtx, 'apiKeyId' | 'userId'>): string |
 
 export async function createTrust(auth: AuthCtx, input: TrustInput): Promise<Trust> {
   const t = canonicalTrust(input);
+  // A volume:<name> scope is stored as the volume's id (volumeScope.ts).
+  try { t.scopes = await resolveVolumeScopes(auth.orgId, t.scopes); }
+  catch (e: any) { throw new TrustInputError(400, 'bad_scope', String(e?.message ?? e)); }
   const id = `oidct_${ulid()}`;
   const created = await dbGlobal.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'oidc-trust:' + auth.orgId}))`);

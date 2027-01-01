@@ -17,7 +17,7 @@ const PRODUCTS: { href: string; title: string; desc: string; icon: Icon }[] = [
   { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent, versioned disks you mount into any sandbox.', icon: HardDrive },
   { href: '/docs/browsers', title: 'Browsers', desc: 'Headless Chromium you drive with Playwright over CDP.', icon: Browser },
   { href: '/docs/runners', title: 'Runners', desc: 'GitHub Actions jobs, each in its own fresh sandbox.', icon: GithubLogo },
-  { href: '/docs/inference', title: 'Inference', desc: 'OpenAI-compatible models behind one API key.', icon: Sparkle },
+  { href: '/docs/inference', title: 'AI Gateway', desc: 'OpenAI-compatible models behind one API key.', icon: Sparkle },
 ];
 
 const GROUP_ICON: Record<string, Icon> = {

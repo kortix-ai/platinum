@@ -43,6 +43,7 @@ import (
 // (orgstore.go).
 
 const (
+	kBlocks  = "blocks"
 	kRecipes = "recipes"
 	kPacks   = "packs"
 	kLoose   = "chunks"
@@ -61,7 +62,10 @@ const packTarget = volfmt.PackTarget
 // 256 MiB, as with 8 workers of 32 MiB.
 const batchBytes = 8 << 20
 
-var zeroChunk = func() string { return shaHex(make([]byte, 1<<20)) }()
+// zeroChunk: the name of a 1 MiB chunk of zeros (shaHex), a constant: not
+// hashed at package init, which every pt-sharedfs command (a mount
+// included) would pay at start (TestZeroChunkName checks it).
+const zeroChunk = "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58"
 
 func (s *S3) objKey(kind, sha string) string   { return s.Prefix + kind + "/" + sha[:2] + "/" + sha }
 func (s *S3) trashKey(kind, sha string) string { return s.Prefix + "trash/" + kind + "/" + sha }
@@ -225,6 +229,44 @@ func (s *ChunkStore) packRange(pk string, off, n int64) ([]byte, error) {
 	return b, err
 }
 
+// driveBlock resolves an aligned whole block in this org only. Verify
+// the decoded bytes before serving them or extracting a file tail.
+func (s *ChunkStore) driveBlock(sha string) ([]byte, error) {
+	key := s.s3.objKey(kBlocks, sha)
+	var blob []byte
+	var err error
+	for i := 0; i < 5; i++ {
+		blob, err = s.s3.getObject(key, 2*volfmt.BlockSize)
+		if err == nil || !retryable(err) {
+			break
+		}
+		time.Sleep(backoff(i))
+	}
+	if errors.Is(err, ErrNotFound) {
+		if s.s3.copyObject(s.s3.trashKey(kBlocks, sha), key) == nil {
+			s.restored.Add(1)
+			blob, err = s.s3.getObject(key, 2*volfmt.BlockSize)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	raw, err := volfmt.Decode(blob)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > volfmt.BlockSize || shaHex(raw) != sha {
+		return nil, fmt.Errorf("invalid adopted block %.12s", sha)
+	}
+	if len(raw) < volfmt.BlockSize {
+		// Short upload blocks cannot be adopted. Keep looking for legacy data.
+		return nil, ErrNotFound
+	}
+	s.s3Gets.Add(1)
+	s.s3GetBytes.Add(int64(len(blob)))
+	return raw, nil
+}
+
 // fetchS3 reads a chunk's stored form: its recipe and the ranged GETs of
 // its frames (a recipe found naming a pack that is gone is read again from
 // the store once: another writer replaced it); else, in the base store, its
@@ -245,10 +287,24 @@ func (s *ChunkStore) fetchS3(sha string) ([]byte, error) {
 			break
 		}
 		b, err := s.assemble(sha, rec)
+		if try > 0 && s.org != "" && errors.Is(err, ErrNotFound) {
+			// A stale recipe must not hide an independently claimed block.
+			break
+		}
 		if err == nil || try > 0 || !errors.Is(err, ErrNotFound) {
 			return b, err
 		}
 		s.recipes.del(h) // stale: re-read it
+	}
+	if s.org != "" {
+		// An aligned Drive block needs no duplicate recipe or pack.
+		raw, err := s.driveBlock(sha)
+		if err == nil {
+			return rawStored(raw), nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
 	}
 	if s.legacy != nil {
 		b, err := s.legacy.fetchS3(sha)
@@ -335,7 +391,14 @@ func (s *ChunkStore) assembleRaw(sha string, blob []byte) ([]byte, *volfmt.Recip
 	}
 	raw := buf[:recipeLen(rec)]
 	if shaHex(raw) != sha {
-		return nil, nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
+		// A block writer's recipe of the same name leaves the block's
+		// trailing zeros out (volimg chunkplan.go: zero units get no span),
+		// and a recipe is replaced by whichever writer comes last: the chunk
+		// is then the whole 1 MiB block.
+		if len(raw) == len(buf) || shaHex(buf) != sha {
+			return nil, nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
+		}
+		raw = buf
 	}
 	return raw, rec, nil
 }

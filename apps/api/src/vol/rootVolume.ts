@@ -24,7 +24,7 @@ import { and, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
-import { mountKey, notifyVol } from './events';
+import { headKey, mountKey, notifyVol } from './events';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { K, platformSweepMode, retiredBool, retiredNumber, rootSeedPolicy, rootVolumeEnabled } from '../config';
 import { historyPolicy } from './policy';
@@ -37,6 +37,8 @@ import { newCommitId, newVolumeId } from './paths';
 import { startQuery } from '../db/startQuery';
 import type { CommitRef } from './format';
 import type { PreparedMount } from './mounts';
+import { eachLimit } from './sweep';
+import { captureMessage } from '../observability';
 
 type Tx = any;
 const GIB = 1024 ** 3;
@@ -404,15 +406,15 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // The volume row of every single-writer mount (exclusive or root), held to
   // the end of the create: the lock a commit moves head under (commits.ts
   // submitCommit, FOR NO KEY UPDATE, which the mount rows' FK KEY SHARE does
-  // not block). A commit that locked first is seen below (a queued merge
-  // refuses the create); one that comes after waits for the create and then
-  // meets the new writer's mount. Same order as a delete: advisory, then row.
+  // not block). A commit that locked first is seen below (a queued merge or a
+  // moved head refuses the create); one that comes after waits for the create
+  // and then meets the new writer's mount. Same order as a delete: advisory, then row.
   // Shared mounts take none, so they never wait on a commit.
   const sole = [...new Set(prepared.filter((p) => p.exclusive || p.mountPath === ROOT_MOUNT_PATH).map((p) => p.vol.id))].sort();
   if (sole.length) {
     locks.push(send(tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`)));
   }
-  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null }>>));
+  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at, sync_mode, fs_type, head_commit_id FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null; sync_mode: string; fs_type: string; head_commit_id: string | null }>>));
   // Whether the volume has a live root or exclusive mount, and whether it has more than one live
   // mount: the two facts the checks below use, not every live row. A shared Kortix drive carries
   // 1,245 live mounts of 17,157 rows (prod 2026-11-04): reading them all was 15.5 ms and 782
@@ -464,6 +466,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     if (!row || row.deleted_at) {
       throw new VolConflict(404, 'volume_not_found', `volume ${prepared[i].vol.name} was deleted`, { volume: prepared[i].vol.name });
     }
+    if (preparedForAnother(prepared[i].vol, row)) throw volumeChanged(prepared[i].vol.name);
   }
   for (let i = 0; i < prepared.length; i++) {
     const p = prepared[i];
@@ -476,6 +479,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
       throw new VolConflict(409, 'volume_in_use', `volume ${p.vol.name} is mounted exclusively by a sandbox; it has one writer`);
     }
     if (heads[i]) await heads[i];
+    if (exclusiveIds.has(p.vol.id) && (await live[i])[0]!.head_commit_id !== p.baseCommitId) throw headMoved(p.vol.name);
   }
   if (imagesRead) mountedImagesCheck(images, await imagesRead);
   await Promise.all(sent);
@@ -498,16 +502,33 @@ async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
   await releaseOwnershipQuery(tx, volumeId);
 }
 
+// Preparation predates the locks. Never send a stale host policy when the
+// drain (or rollback) won the lock first, nor a mount made for a block volume
+// once it is a shared one (driveToShared.ts), or the other way round: a private
+// device on a shared volume saves where nobody else looks.
+function preparedForAnother(vol: { syncMode?: string; fsType?: string }, now: { sync_mode: string; fs_type: string }): boolean {
+  return now.sync_mode !== (vol.syncMode ?? now.sync_mode) || now.fs_type !== (vol.fsType ?? now.fs_type);
+}
+function volumeChanged(name: string): VolConflict {
+  return new VolConflict(409, 'base_changed', `volume ${name} changed its type or sync mode while the mount was prepared; retry`, { retryable: true, retry_after: 1 });
+}
+
+// A volume's one writer saves only onto the head (commits.ts checkRootWriter).
+// Opened on the version before it, every save of the sandbox would be refused.
+function headMoved(name: string): VolConflict {
+  return new VolConflict(409, 'base_changed', `volume ${name} got a new version while the mount was prepared; retry`, { retryable: true, retry_after: 1 });
+}
+
 /**
  * The attach of a mount to a running sandbox, inside its insert transaction,
- * under the lock a create takes: refused while the volume has an exclusive
- * mount (an exclusive mount is only ever made by a create), and the attach
- * takes the volume out of any earlier sandbox's ownership. A volume some
- * sandbox boots from keeps today's rules (prepareMounts; a pinned read-only
- * mount of it is allowed).
+ * under the lock a create takes: refused while the volume has one writer, a
+ * sandbox that mounts it exclusively or boots from it (either is only ever
+ * made by a create), and the attach takes the volume out of any earlier
+ * sandbox's ownership. A mount pinned to a version is allowed beside a root
+ * disk, as when it was prepared (prepareMounts).
  */
-export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; deleteWithSandbox?: boolean }): Promise<void> {
-  const c = attachBesideChecks(vol);
+export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; syncMode?: string; fsType?: string; deleteWithSandbox?: boolean }, opts: { pinned?: boolean } = {}): Promise<void> {
+  const c = attachBesideChecks(vol, opts);
   c.check(await Promise.all(inOrder(tx, c.queries)));
   if (vol.deleteWithSandbox !== false) await releaseOwnership(tx, vol.id);
 }
@@ -519,9 +540,12 @@ export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string
  * lock is taken before the reads run on the server, as when each was awaited.
  * The ownership release (releaseOwnership) is the caller's, after the check.
  */
-export function attachBesideChecks(vol: { id: string; name: string }, opts: { refuseInSql?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
+export function attachBesideChecks(vol: { id: string; name: string; syncMode?: string; fsType?: string }, opts: { refuseInSql?: boolean; pinned?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
   const deleted = () => new VolConflict(404, 'volume_not_found', `volume ${vol.name} was deleted`, { volume: vol.name });
-  const exclusiveHeld = () => new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`);
+  const held = (mountPath: string | null) => (mountPath === ROOT_MOUNT_PATH
+    ? new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`)
+    : new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`));
+  const oneWriter = opts.pinned ? sql`exclusive` : sql`(mount_path = '/' OR exclusive)`;
   return {
     queries: [
       // Shared: an attach is never exclusive (only a create makes one), so it
@@ -532,32 +556,39 @@ export function attachBesideChecks(vol: { id: string; name: string }, opts: { re
       // (db/pipeline.ts refuseWhen), so the caller can send its writes and
       // COMMIT behind these in the same batch. The rows and the refusals are
       // the same as without it.
+      //
+      // KEY SHARE, which the mount row's foreign key takes a moment later: a
+      // move that changes the volume's type (driveToShared.ts, FOR UPDATE)
+      // either waits for this mount, or is waited for here and its type read.
       opts.refuseInSql
-        ? sql`SELECT v.deleted_at, ${refuseWhen(sql`v.id IS NULL OR v.deleted_at IS NOT NULL`, sql`coalesce(v.id, '-')`)} AS refused
-                FROM (SELECT 1) one LEFT JOIN volumes v ON v.id = ${vol.id}`
-        : sql`SELECT deleted_at FROM volumes WHERE id = ${vol.id}`,
-      opts.refuseInSql
-        ? sql`SELECT ${refuseWhen(sql`true`, sql`id`)} AS refused FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1`
-        : sql`SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1`,
+        ? sql`SELECT v.deleted_at, v.sync_mode, v.fs_type,
+                 ${refuseWhen(sql`v.id IS NULL OR v.deleted_at IS NOT NULL OR v.sync_mode IS DISTINCT FROM ${vol.syncMode ?? sql`v.sync_mode`}
+                     OR v.fs_type IS DISTINCT FROM ${vol.fsType ?? sql`v.fs_type`}`,
+                   sql`CASE WHEN v.id IS NULL OR v.deleted_at IS NOT NULL THEN 'deleted' ELSE 'changed' END`)} AS refused
+                FROM (SELECT 1) one LEFT JOIN (SELECT id, deleted_at, sync_mode, fs_type FROM volumes WHERE id = ${vol.id} FOR KEY SHARE) v ON true`
+        : sql`SELECT deleted_at, sync_mode, fs_type FROM volumes WHERE id = ${vol.id} FOR KEY SHARE`,
+      sql`SELECT ${opts.refuseInSql ? refuseWhen(sql`true`, sql`mount_path`) : sql`mount_path`} AS held_at
+            FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND ${oneWriter} LIMIT 1`,
     ],
     check(rows, failed) {
       if (rows.length < 3) {
         // A read that refused by failing (refuseInSql): the refusal its
         // answer would have given. Any other failure is not judged.
         if (refusalDetail(failed) === null) return;
-        if (rows.length === 1) throw deleted();
-        if (rows.length === 2) throw exclusiveHeld();
+        if (rows.length === 1) throw refusalDetail(failed) === 'changed' ? volumeChanged(vol.name) : deleted();
+        if (rows.length === 2) throw held(refusalDetail(failed));
         return;
       }
-      const [, live, exclusive] = rows;
+      const [, live, holder] = rows;
       // Under the volume's rootvol lock, which every delete takes first
       // (service.ts deleteVolumeRow): the volume prepareMounts read outside
       // this transaction may have been deleted since. Refused, so the create
       // or attach rolls back instead of handing a host a mount whose commits
       // the CP answers with volume_not_found forever.
-      const row = live?.[0] as { deleted_at: Date | null } | undefined;
+      const row = live?.[0] as { deleted_at: Date | null; sync_mode: string; fs_type: string } | undefined;
       if (!row || row.deleted_at) throw deleted();
-      if (exclusive?.length) throw exclusiveHeld();
+      if (preparedForAnother(vol, row)) throw volumeChanged(vol.name);
+      if (holder?.length) throw held((holder[0] as { held_at: string }).held_at);
     },
   };
 }
@@ -648,7 +679,9 @@ async function askHostMountStatus(hostId: string, mountId: string, waitMs: numbe
  * row is parked; 'held': the host still holds it; 'unknown': no answer;
  * 'skipped': nothing to settle.
  */
-type SettleOpts = { now?: number; waitMs?: number; ask?: (hostId: string, mountId: string) => Promise<HostMountStatus | null> };
+type SettleOpts = { now?: number; waitMs?: number; ask?: AskHost };
+/** Asks a host what it still holds of a mount (volume.status); null: no answer. */
+export type AskHost = (hostId: string, mountId: string) => Promise<HostMountStatus | null>;
 
 export async function settleStrandedRootMount(sandboxId: string, opts: SettleOpts = {}): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
   return settleStrandedMount(sandboxId, await sandboxRootMount(sandboxId), 'root-volume', opts);
@@ -690,9 +723,10 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
   const now = opts.now ?? Date.now();
   if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
   const [sbx] = await db.select({ state: sandboxes.state, metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting'
-  // before it re-points the root mount): never a sandbox that runs.
-  if (!sbx || !['stopped', 'starting', 'failed-start'].includes(sbx.state)) return 'skipped';
+  // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting',
+  // or 'unarchiving' for an archived one, before it re-points the root mount):
+  // never a sandbox that runs.
+  if (!sbx || !['stopped', 'starting', 'unarchiving', 'failed-start'].includes(sbx.state)) return 'skipped';
   const rs = (sbx.metadata as any)?.restart;
   const [h] = await db.execute(sql`SELECT state, last_heartbeat AS "lastHeartbeat" FROM hosts WHERE id = ${m.hostId}`) as any[];
   const force = fencedRelease({
@@ -723,20 +757,88 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
         : `lost: host ${m.hostId} could not stop the machine and it was moved off it; changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`);
   }
   if (!st) return 'unknown';
-  if (st.known || (st.onDisk?.length ?? 0) > 0) {
-    if (st.known && st.closed && st.clean === false && m.state !== 'unflushed') {
-      await db.update(volumeMounts).set({
-        state: 'unflushed', dirtyBytes: Math.max(0, Number(st.dirtyBytes ?? m.dirtyBytes ?? 0)),
-        error: st.lastError ? (m.error?.startsWith('tree_too_large') && !st.lastError.startsWith('tree_too_large') ? m.error : st.lastError).slice(0, 1000) : m.error,
-        updatedAt: new Date(),
-      }).where(same);
-      notifyVol(mountKey(m.id));
-    }
-    return 'held';
-  }
+  if (await stillHeld(m, st, same)) return 'held';
   const lost = `lost: host ${m.hostId} no longer holds this mount (its close never reached the control plane); ` +
     `changes not saved by then are gone and the volume is at its last commit${m.lastCommitId ? ` ${m.lastCommitId}` : ''}`;
   return await releaseLost(sandboxId, m, what, same, lost);
+}
+
+/** Whether the host that answered `st` still holds the mount. Closed with writes it has not saved, it reads `unflushed` from here on. */
+async function stillHeld(m: typeof volumeMounts.$inferSelect, st: HostMountStatus, same: SQL | undefined): Promise<boolean> {
+  if (!st.known && !st.onDisk?.length) return false;
+  if (st.known && st.closed && st.clean === false && m.state !== 'unflushed') {
+    await db.update(volumeMounts).set({
+      state: 'unflushed', dirtyBytes: Math.max(0, Number(st.dirtyBytes ?? m.dirtyBytes ?? 0)),
+      error: st.lastError ? (m.error?.startsWith('tree_too_large') && !st.lastError.startsWith('tree_too_large') ? m.error : st.lastError).slice(0, 1000) : m.error,
+      updatedAt: new Date(),
+    }).where(same);
+    notifyVol(mountKey(m.id));
+  }
+  return true;
+}
+
+/** The most mounts of deleted sandboxes one pass asks about, and how many of them at once. */
+const DELETED_ASK_MAX = 100;
+const DELETED_ASK_AT_ONCE = 16;
+
+/**
+ * Ends the root disks and exclusive mounts of deleted sandboxes that no report
+ * ended (the delete failed, or its completion was lost), on their host's word:
+ * one that holds nothing of the mount lets it go; one that still holds it, or
+ * does not answer, keeps every other writer off the volume, however long ago
+ * the delete was. Not while a command of the sandbox is open: it may yet open
+ * the mount, or end it itself. An unflushed mount is not asked about: it ends
+ * by its host's report, or by its absence there (endGhostUnflushed). Nor is a
+ * silent host: a lost one's mounts end with it (endSoleMountsOnLostHosts).
+ * `full`: every open mount of this kind, those of purged sandboxes too, not
+ * only of the sandboxes deleted in the last 3 hours (gc.ts reapDeletedSandboxMounts).
+ */
+export async function endDeletedSoleMounts(opts: SettleOpts & { full?: boolean } = {}): Promise<number> {
+  const settled = sql`now() - make_interval(secs => ${STRANDED_ROOT_GRACE_MS / 1000})`;
+  const due = await db.execute(sql`
+    ${opts.full ? sql`` : sql`WITH s AS MATERIALIZED (
+      SELECT id, deleted_at FROM sandboxes WHERE deleted_at > now() - interval '3 hours')`}
+    SELECT m.id, (s.id IS NULL OR s.deleted_at < now() - interval '1 hour') AS overdue
+      FROM volume_mounts m ${opts.full ? sql`LEFT JOIN sandboxes` : sql`JOIN`} s ON s.id = m.sandbox_id LEFT JOIN hosts h ON h.id = m.host_id
+     WHERE m.unmounted_at IS NULL AND (m.mount_path = '/' OR m.exclusive) AND m.state <> 'unflushed'
+       AND m.updated_at < ${settled} AND (s.id IS NULL OR s.deleted_at < ${settled})
+       AND (m.host_id IS NULL OR h.last_heartbeat > now() - interval '1 minute')
+       AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = m.sandbox_id AND c.status IN ('pending', 'in_progress'))
+     ORDER BY random() LIMIT ${DELETED_ASK_MAX}`) as unknown as Array<{ id: string; overdue: boolean }>;
+  if (!due.length) return 0;
+  const { GHOST_UNFLUSHED_ERROR } = await import('./mounts');
+  const overdue = new Set(due.filter((r) => r.overdue).map((r) => r.id));
+  const rows = await db.select().from(volumeMounts).where(inArray(volumeMounts.id, due.map((r) => r.id)));
+  let ended = 0;
+  await eachLimit(rows as Array<typeof volumeMounts.$inferSelect>, DELETED_ASK_AT_ONCE, async (m) => {
+    const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt),
+      sql`NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = ${m.sandboxId} AND s.deleted_at IS NULL)`);
+    try {
+      if (m.hostId) {
+        const st = await (opts.ask ?? ((hid, id) => askHostMountStatus(hid, id, opts.waitMs ?? 5_000)))(m.hostId, m.id);
+        if (!st || await stillHeld(m, st, same)) {
+          if (opts.full && overdue.has(m.id)) {
+            captureMessage('volume mount of a deleted sandbox is still held by its host', 'warning', {
+              alertKey: 'vol_mount_deleted_still_held', mountId: m.id, hostId: m.hostId, volumeId: m.volumeId, sandboxId: m.sandboxId, answered: !!st,
+            });
+          }
+          return;
+        }
+      }
+      // A mount that was parked, or never opened, had no writes to lose.
+      const error = m.state === 'parked' || m.state === 'pending' ? m.error : GHOST_UNFLUSHED_ERROR;
+      const done = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date(), dirtyBytes: 0, unsavedSince: null, backpressure: false, error })
+        .where(same).returning({ id: volumeMounts.id });
+      if (!done.length) return; // it moved meanwhile: the next pass looks again
+      ended++;
+      console.warn(`[vol] mount ${m.id} (${m.mountPath}, volume ${m.volumeId}, deleted sandbox ${m.sandboxId}) ended from ${m.state}: ${m.hostId ? `host ${m.hostId} holds nothing of it` : 'it has no host'}`);
+      notifyVol(mountKey(m.id));
+      notifyVol(headKey(m.volumeId));
+    } catch (e: any) {
+      console.warn(`[vol] deleted sandbox ${m.sandboxId}: settle mount ${m.id}: ${e?.message ?? e}`);
+    }
+  });
+  return ended;
 }
 
 /** Parks a mount at its last commit with a `lost:` error, and records the loss on the sandbox's restart. */
@@ -762,12 +864,15 @@ async function releaseLost(sandboxId: string, m: typeof volumeMounts.$inferSelec
  * last session's final commit is still draining on the old host: its overlay
  * holds data the head does not have yet. Takes the volume row lock first, the
  * lock every commit takes: a commit of the old generation either lands before
- * this (and the boot reads it) or is fenced after it.
+ * this (and the boot reads it) or is fenced after it. FOR NO KEY UPDATE, as
+ * they take it: FOR UPDATE also waits for every mount row being inserted (its
+ * foreign key), and deadlocked with a create whose row was in and a delete of
+ * the volume, which held the lock that create asks for next.
  */
 export async function repointRootMount(tx: Tx, sandboxId: string, hostId: string): Promise<void> {
   const pre = await sandboxRootMount(sandboxId, tx);
   if (!pre) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
-  const [vol] = await tx.select().from(volumes).where(eq(volumes.id, pre.volumeId)).limit(1).for('update');
+  const [vol] = await tx.select().from(volumes).where(eq(volumes.id, pre.volumeId)).limit(1).for('no key update');
   const [row] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, pre.id)).limit(1).for('update');
   if (!row || row.unmountedAt) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
   const unsaved = unsavedRootRefusal(row);
@@ -802,7 +907,7 @@ export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: 
   // One lock order for every writer: volumes by id, then their mount rows.
   pre.sort((a: { volumeId: string }, b: { volumeId: string }) => (a.volumeId < b.volumeId ? -1 : a.volumeId > b.volumeId ? 1 : 0));
   for (const p of pre) {
-    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, p.volumeId)).limit(1).for('update');
+    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, p.volumeId)).limit(1).for('no key update');
     const [row] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, p.id)).limit(1).for('update');
     if (!row || row.unmountedAt) continue;
     const extra = { mount_id: row.id, mount_path: row.mountPath, host_id: row.hostId };

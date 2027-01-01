@@ -259,6 +259,7 @@ for H in "${HOSTS[@]}"; do
     live_resize_ram='${PT_LIVE_RESIZE_MAX_RAM_MB:-}'
     free_page_reporting='${PT_GUEST_FREE_PAGE_REPORTING:-off}'
     legacy_volume_cleanup='$LEGACY_VOLUME_CLEANUP'
+    host_tuning_addr='${H##*@}'
     expected_agent='${want:-}'
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
     if [ -n \"\$expected_cp\" ]; then
@@ -325,6 +326,20 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: PT_LIVE_RESIZE is '\$lr_now', wanted '\$live_resize'\"; exit 37;
     }
     echo \"    live resize gate: PT_LIVE_RESIZE=\$lr_now\${live_resize_cpu:+ max_cpu=\$live_resize_cpu}\${live_resize_ram:+ max_ram_mb=\$live_resize_ram} free_page_reporting=\$free_page_reporting\"
+    # Per-host tuning: this host's rows of infra/host-tuning.tsv (reviewed, checked
+    # in), keyed by the address this roll reached it at. Written on every roll and
+    # read back by the script; a host the file does not name is left as it is.
+    # Before the CPU governor pin below (PT_CPU_GOVERNOR) and the agent restart,
+    # which is what makes the env keys live. An invalid file or a key that did not
+    # land stops the roll here, before anything restarts.
+    if ! tuning_out=\$(sudo /opt/platinum/infra/scripts/apply-host-tuning.sh \"\$host_tuning_addr\" /opt/platinum/infra/host-tuning.tsv /etc/platinum/host.env 2>&1); then
+      printf '%s\n' \"\$tuning_out\" | sed 's/^/    /'
+      echo \"    GATE FAIL: host tuning did not apply (infra/host-tuning.tsv, see above)\"; exit 40
+    fi
+    printf '%s\n' \"\$tuning_out\" | sed 's/^/    /'
+    # A refused guest token is the safe direction (guests keep their mitigations),
+    # but not what the file asked for: say so where the run summary shows it.
+    case \"\$tuning_out\" in *REFUSED*) echo \"::warning::host tuning on \$host_tuning_addr: guest cmdline tokens REFUSED by the host-state guard; its guests keep their mitigations (see the roll log)\" ;; esac
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was
@@ -334,6 +349,11 @@ for H in "${HOSTS[@]}"; do
     if [ -s /tmp/pt-staging/dist/invm-agent ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/invm-agent /var/platinum/data/builds/invm-agent
     fi
+    # The new agent, under a name nothing runs: /tmp/pt-staging is gone by the
+    # time it is swapped in (agent-binary, below).
+    # -- BEGIN agent-staged --
+    sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/.host-agent.new
+    # -- END agent-staged --
     # Static RX-stall keepalive — template builds bake it into every rootfs
     # (template-from-docker.sh), freeing the keepalive from its python3
     # dependency. Optional: older bundles don't carry it.
@@ -360,13 +380,6 @@ for H in "${HOSTS[@]}"; do
         echo \"    GATE FAIL: the new pt-sharedfs does not run on this host: \$sfs_ver\"; exit 38
       fi
       echo \"    pt-sharedfs \$sfs_ver staged; swapped in after the agent gate\"
-    fi
-    # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
-    # in lockstep with the source tree under /opt/platinum, otherwise the
-    # running daemon stays on an older build (silent drift) while every
-    # template rebuild bakes the new invm-agent into the rootfs.
-    if [ -s /tmp/pt-staging/dist/host-agent ]; then
-      sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/host-agent
     fi
     # Hand Cloud Hypervisor an ELF vmlinux, not a bzImage. A bzImage makes the
     # GUEST decompress ~15 MB into ~66 MB on its single vCPU at EVERY boot —
@@ -440,6 +453,12 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-host-agent.service \
       /opt/platinum/infra/systemd/platinum-host-agent-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-alert.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-watchdog.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-watchdog.timer \
+      /opt/platinum/infra/systemd/platinum-direct-fleet.service \
+      /opt/platinum/infra/systemd/platinum-direct-fleet.timer \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-watchdog.service \
       /opt/platinum/infra/systemd/platinum-edge-watchdog.timer \
@@ -491,6 +510,19 @@ for H in "${HOSTS[@]}"; do
     # Direct tcp exposures (apps/edge/src/directTcp.ts) are accepted by this
     # edge on PT_TCP_PORT_RANGE; the host input chain drops that range until opened.
     sudo bash /opt/platinum/infra/scripts/ensure-direct-tcp-firewall.sh
+    # The direct TLS listener's per-source connection cap (apps/edge/src/directListener.ts), in
+    # place before an operator turns the listener on for this host.
+    sudo bash /opt/platinum/infra/scripts/ensure-direct-listener-firewall.sh
+    # The edge's control-plane TLS port (apps/edge/src/cpTls.ts, EDGE_CP_TLS_PORT in edge-proxy.env)
+    # to the control plane's addresses only, before the edge restarts and publishes it: a host
+    # without the control plane's chain fails its roll here instead of publishing a port the
+    # control plane cannot reach. No port set: removes any rule, changes nothing else.
+    sudo bash /opt/platinum/infra/scripts/ensure-edge-cp-tls-firewall.sh
+    # The fleet addresses' timer (ensure-direct-fleet-set.sh) is linked under the direct listener
+    # (WantedBy= it, BindsTo= it): it runs only where the listener runs, which fills the set itself
+    # before it starts (ExecStartPre). Enabling it here starts nothing.
+    sudo systemctl enable platinum-direct-fleet.timer 2>/dev/null \
+      || echo \"    WARN: platinum-direct-fleet.timer not linked under the direct listener\"
     # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
     # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
     { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
@@ -528,6 +560,34 @@ for H in "${HOSTS[@]}"; do
       *) echo \"    GATE FAIL: edge loopback returned HTTP \$edge_code\"; exit 16;;
     esac
     echo \"    edge gate: active, listening on :80, loopback HTTP \$edge_code\"
+    # The direct listener (apps/edge/src/directListener.ts): the same edge code in its own process,
+    # the one tenants reach with no control plane in front, so it must run what this roll ships.
+    # Only on a host that runs it (enabled or active). PartOf= restarted it with the proxy if it
+    # was running; one that did not restart then (down, failed) is restarted now, and the roll gates
+    # on its close socket answering, as :80's gate above.
+    if sudo systemctl is-enabled --quiet platinum-edge-direct 2>/dev/null || sudo systemctl is-active --quiet platinum-edge-direct; then
+      proxy_t=\$(systemctl show -p ActiveEnterTimestampMonotonic --value platinum-edge-proxy 2>/dev/null)
+      direct_t=\$(systemctl show -p ActiveEnterTimestampMonotonic --value platinum-edge-direct 2>/dev/null)
+      if ! sudo systemctl is-active --quiet platinum-edge-direct || [ \"\${direct_t:-0}\" -lt \"\${proxy_t:-0}\" ]; then
+        sudo systemctl reset-failed platinum-edge-direct || true
+        sudo systemctl restart platinum-edge-direct
+      fi
+      direct_sock=\$(sudo sed -n 's/^EDGE_DIRECT_CONTROL_SOCKET=//p' /etc/platinum/edge-proxy.env 2>/dev/null | tail -1)
+      direct_sock=\${direct_sock:-/var/lib/platinum-edge/direct-control.sock}
+      direct_ok=0
+      for i in \$(seq 1 20); do
+        if sudo curl -fsS --max-time 2 --unix-socket \"\$direct_sock\" http://direct-control.pt.invalid/health >/dev/null 2>&1; then direct_ok=1; break; fi
+        sleep 1
+      done
+      if [ \"\$direct_ok\" != 1 ]; then
+        sudo systemctl status platinum-edge-direct --no-pager --full || true
+        echo \"    GATE FAIL: the direct listener is enabled but its close socket does not answer\"; exit 39
+      fi
+      echo \"    direct listener gate: restarted with this roll, close socket answering\"
+    fi
+    # Its watchdog (infra/scripts/edge-watchdog.sh, as the proxy's): idle on a host without it.
+    sudo systemctl enable --now platinum-edge-direct-watchdog.timer \
+      || echo \"    WARN: platinum-edge-direct-watchdog.timer not enabled: a hung or failed direct listener on this host will not be restarted\"
     # The edge watchdog (infra/scripts/edge-watchdog.sh, #3249) restarts an edge
     # that stops answering routed requests. Armed only after the gate above, so
     # a roll never points it at an edge that did not come up.
@@ -540,6 +600,43 @@ for H in "${HOSTS[@]}"; do
     if sudo systemctl is-enabled --quiet platinum-runner-cache.service 2>/dev/null; then
       { sudo bash /opt/platinum/infra/scripts/install-runner-cache.sh --refresh 2>&1 || echo 'WARN: runner cache refresh failed (see above)'; } | sed 's/^/    /'
     fi
+
+    # -- BEGIN docker-mirror (install) --
+    # The Docker Hub mirror (install-registry-mirror.sh), on every host: runner
+    # VMs land on any of them, and Docker Hub limits pulls per address, so the
+    # jobs of a host without it run out together. Before the restart below,
+    # which is what makes the agent offer its port to guests (host.env). A host
+    # that has it is brought up to date and keeps its Docker Hub account. Never
+    # fails the roll: without the mirror a job pulls from Docker Hub.
+    { sudo timeout 300 bash /opt/platinum/infra/scripts/install-registry-mirror.sh 2>&1 || echo 'WARN: Docker mirror not installed or not refreshed (see above); rolling on without it'; } | sed 's/^/    /'
+    # -- END docker-mirror (install) --
+
+    # -- BEGIN gpu-scrub --
+    # The image the new agent clears GPU memory with between tenants
+    # (infra/gpu-scrub). Without it that agent would quarantine every GPU it
+    # resets, so a GPU host that cannot have one keeps the agent it runs, and that
+    # agent its own image. Nothing to do on any other host, or where this version
+    # is already there.
+    scrub_rc=0
+    scrub_out=\$(sudo nice -n 19 timeout 1800 bash /opt/platinum/infra/gpu-scrub/build-image.sh --if-used 2>&1) || scrub_rc=\$?
+    [ -z \"\$scrub_out\" ] || printf '%s\\n' \"\$scrub_out\" | tail -40 | sed 's/^/    /'
+    if [ \"\$scrub_rc\" != 0 ]; then
+      echo \"    GATE FAIL: no GPU scrub image (see above); the host agent was not replaced\"; exit 41
+    fi
+    # -- END gpu-scrub --
+
+    # -- BEGIN build-vm --
+    # The root disk of the VMs the new agent builds templates in (infra/build-vm).
+    # A host that builds in VMs and cannot have it keeps the agent it runs, and
+    # that agent its own image. Nothing to do on any other host, or where this
+    # version is already there.
+    build_vm_rc=0
+    build_vm_out=\$(sudo nice -n 19 timeout 1800 bash /opt/platinum/infra/build-vm/build-image.sh --if-used 2>&1) || build_vm_rc=\$?
+    [ -z \"\$build_vm_out\" ] || printf '%s\\n' \"\$build_vm_out\" | tail -40 | sed 's/^/    /'
+    if [ \"\$build_vm_rc\" != 0 ]; then
+      echo \"    GATE FAIL: no builder image (see above); the host agent was not replaced\"; exit 42
+    fi
+    # -- END build-vm --
 
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
@@ -761,6 +858,13 @@ for H in "${HOSTS[@]}"; do
     echo \"\$restart_epoch\" | sudo tee /run/pt-roll-restart-epoch >/dev/null 2>&1 || true
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
+    # -- BEGIN agent-binary --
+    # The unit's ExecStart=/usr/local/bin/host-agent, in lockstep with the source
+    # tree under /opt/platinum. Only now, with every gate above passed and what it
+    # needs in place: the unit has Restart=always, so a binary put here earlier is
+    # what runs after any crash, also on a host whose roll stopped halfway.
+    sudo mv -f /usr/local/bin/.host-agent.new /usr/local/bin/host-agent
+    # -- END agent-binary --
     sudo systemctl restart platinum-host-agent
     # Wait up to 20s for the unit to come back active (Bun-free Go binary is
     # fast, but recovery probes each VM's api.sock with a 2s timeout).
@@ -890,6 +994,23 @@ for H in "${HOSTS[@]}"; do
     if [ \"\$lost\" -gt 1 ]; then
       echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs:\$lost_ids (check KillMode=process / pt-vms.slice and the recovery journal)\"; exit 12
     fi
+    # -- BEGIN docker-mirror (check) --
+    # Reported, not gated. Both halves: it answers, and the agent that has just
+    # started lets guests reach its port.
+    mirror_code=000
+    for mirror_i in 1 2 3 4 5 6 7 8 9 10; do
+      mirror_code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://10.42.0.1:5000/v2/ || true)
+      [ \"\$mirror_code\" = 200 ] && break
+      sleep 1
+    done
+    mirror_guests=no
+    if sudo nft list chain inet platinum_filter pt_guest_in 2>/dev/null | grep 'tcp dport' | grep -qw 5000; then mirror_guests=yes; fi
+    if [ \"\$mirror_code\" = 200 ] && [ \"\$mirror_guests\" = yes ]; then
+      echo \"    docker mirror: answers on 10.42.0.1:5000, open to guests\"
+    else
+      echo \"    WARN: docker mirror: HTTP \$mirror_code on 10.42.0.1:5000, open to guests: \$mirror_guests; jobs here pull from Docker Hub\"
+    fi
+    # -- END docker-mirror (check) --
     if [ \"${PT_PROMOTE_SECRET_CARRIER:-0}\" = \"1\" ]; then
       # Source IP identifies the tenant at the egress proxy. The helper refuses
       # any missing or non-zero spoof counter before it enables enforcement.

@@ -226,12 +226,31 @@ test.skipIf(!run)('policy: the guest\'s own DevTools endpoint, page work through
   expect((await c.call('Page.printToPDF', {}, s)).result.data.length).toBeGreaterThan(1000);
   const pdf = await c.call('Page.navigate', { url: `${SITE}doc.pdf` }, s);
   expect(pdf.result?.errorText).toBeUndefined();
+  // That answer comes a few ms before the PDF is in the tab, and until then the tab has no history to tell. A download
+  // asked for meanwhile lands, but no client hears of it: Chromium looks for the page it was asked for from, which is
+  // gone by then (devtools_instrumentation.cc WillBeginDownload, 161).
+  const shown = async () => { const { result: h } = await c.call('Page.getNavigationHistory', {}, s); return h?.entries[h.currentIndex].url; };
+  for (let i = 0; i < 500 && await shown() !== `${SITE}doc.pdf`; i++) await Bun.sleep(20);
+  expect(await shown()).toBe(`${SITE}doc.pdf`);
   await c.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/anywhere', eventsEnabled: true });
   await c.call('Page.navigate', { url: `${SITE}dl` }, s);
-  for (let i = 0; i < 50 && !existsSync(join(downloads, 'd.bin')); i++) await Bun.sleep(100);
-  expect(existsSync(join(downloads, 'd.bin'))).toBe(true);
+  // Up to 20 s, not 5: on a loaded CI runner Chromium's first download can take longer than 5 s to
+  // land (12-11: two runners failed every try at 5 s, others passed). It ends early once Chromium
+  // reports the download finished or cancelled. On failure, the message says what Chromium
+  // reported and what is in the folder.
+  const dl = () => c.events.filter((e) => /^(Browser|Page)\.download/.test(e.method ?? ''));
+  const ended = () => dl().some((e) => e.method?.endsWith('downloadProgress') && e.params?.state !== 'inProgress');
+  let endedAt = -1;
+  for (let i = 0; i < 200 && !existsSync(join(downloads, 'd.bin')); i++) {
+    if (endedAt < 0 && ended()) endedAt = i;
+    if (endedAt >= 0 && i - endedAt >= 10) break; // ended (or cancelled) 1 s ago and still no file
+    await Bun.sleep(100);
+  }
+  const seen = { file: existsSync(join(downloads, 'd.bin')), folder: existsSync(downloads) ? readdirSync(downloads) : 'missing',
+    events: dl().map((e) => `${e.method} ${e.params?.state ?? e.params?.suggestedFilename ?? ''}`) };
+  expect(seen.file ? true : seen).toBe(true);
   c.close();
-}, 30_000);
+}, 45_000);
 
 test.skipIf(!run)('policy and filter: the review\'s chain stops at its first step and returns nothing of the guest', async () => {
   const fileTabs = async () => (await (await fetch(`http://127.0.0.1:${devtools}/json/list`)).json() as { url: string }[]).filter((t) => t.url.startsWith('file://')).length;

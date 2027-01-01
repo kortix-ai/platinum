@@ -6,6 +6,8 @@ description: List the execution backends and select one when you create a sandbo
 
 A runtime is the execution backend that runs a sandbox. The default runtime is `microvm`. Every sandbox created before runtimes existed is a `microvm`.
 
+This page is internal. It is not published on the docs site, because the `cell` runtime and Workers are granted org by org.
+
 ## List runtimes
 
 The response lists every registered runtime. A runtime with `status: planned` is registered but cannot boot yet. Create refuses it with `501`.
@@ -21,7 +23,7 @@ runtimes = client.request("GET", "/v1/runtimes")["runtimes"]
 ```
 
 ```bash
-# no dedicated CLI command — use pt api
+# no dedicated CLI command: use pt api
 pt api /v1/runtimes
 ```
 
@@ -75,7 +77,7 @@ curl -sS "$PT_API_URL/v1/sandboxes?paginated=true&runtime=cell" -H "Authorizatio
 
 An unknown runtime in the filter is a `400` that names the known runtimes. It is not an empty page.
 
-## The cell runtime
+## Understand the cell runtime
 
 A `cell` is a V8 isolate with a private SQLite database. The database replicates to object storage as it runs. A stopped cell holds no memory. A request rebuilds it from object storage.
 
@@ -85,7 +87,7 @@ A cell's log (`GET /v1/sandboxes/:id/logs`) is its Worker's console output. Read
 
 A cell runs Platinum's own `pt-celld` runner. An organization's template of the same name is not used where the platform has one, and naming it by id is a `400 cell_runner_managed`.
 
-The `cell` runtime is switched off by default and granted org by org: `limits.org_overrides[org].cell` (the **workers** toggle under Admin → orgs · flags) wins over `flags.cell_runtime_enabled`. Off for an org means no new cells, `/v1/workers` answers 404, `GET /v1/runtimes` and the template list leave it out, and its storage credentials stop working. Cells already running keep running, and nothing is deleted. This page is not published on the docs site.
+The `cell` runtime is switched off by default and granted org by org: `limits.org_overrides[org].cell` (the **workers** toggle under Admin → orgs · flags) wins over `flags.cell_runtime_enabled`. Off for an org means no new cells, `/v1/workers` answers 404, `GET /v1/runtimes` and the template list leave it out, and its storage credentials stop working. Cells already running keep running, and nothing is deleted.
 
 ## Workers are folders
 
@@ -95,7 +97,7 @@ A cell reads one deployment from the root of its storage prefix. `POST /v1/sandb
 
 celld's internal listener (port 8090, and 8091 for a second node) serves its peer protocol and an operator API that authenticates no one, so it is never exposed: `POST /v1/sandboxes/:id/expose` and an inline `expose` on create refuse it on a cell with `celld_internal_port`. Expose the Worker's port, 8080.
 
-## Deploying a Worker
+## Deploy a Worker
 
 A Worker is a Cloudflare Workers project — its own `wrangler.jsonc`, unmodified — deployed with **stock `celld deploy`** (celld 0.6.2): Durable Objects, KV, R2, D1, Queues, Workflows, static assets, cron triggers, service bindings, Worker Loaders, Python and Wasm modules, `vars`.
 
@@ -144,7 +146,7 @@ folder with its objects (`aborted_uploads` in the reply).
 
 A Worker's values are `vars` in its wrangler config. A cell on a celld 0.5+ template refuses `CELLD_VAR_*` in `envVars` (`400 runtime_env_removed`): celld will not start with one, and a fleet runs one deployment, so there is no per-cell value. A value that differs per cell belongs in its own Worker (a folder per session, deployed with its `vars`), or in the request. A cell on a v0.3.0 template still takes `CELLD_VAR_*` until it is moved.
 
-### Without celld: the one-module upload
+### Deploy without celld
 
 ```
 POST /v1/workers/<name>/versions      multipart: bundle=<index.js>, manifest=<json>
@@ -167,25 +169,25 @@ unreadable immutable manifest as a new upload.
 
 It carries one built module and the bindings the manifest can express — Durable Objects, services and string `vars` (`manifestFromWrangler`, pinned against manifests celld 0.6.2 wrote). A config that declares anything else (`kv_namespaces`, `r2_buckets`, `queues`, `workflows`, `d1_databases`, `assets`, `triggers`, `worker_loaders`, `containers`, `define`, `rules`) is refused by name rather than deployed without it; use celld.
 
-## The `pt worker` CLI
+## Use the `pt worker` CLI
 
 ```
 pt worker deploy [dir] [--name <worker>] [--dry-run]
 pt worker credentials <name> [--ttl <seconds>] [--env]
-pt worker list · pt worker get <name> · pt worker activate <name> <version>
+pt worker list · pt worker get <name> · pt worker activate <name> <version> · pt worker rm <name>
 ```
 
 `deploy` runs stock `celld deploy` on `dir` (its `wrangler.json[c]`, unmodified) against the Worker's storage endpoint, with a short-lived credential for that one Worker in celld's environment — every binding celld supports deploys as it would to a self-hosted fleet, and running cells adopt the version within 30 s. It needs `celld` (0.6.2) and `esbuild` on `PATH`, or `PT_CELLD`. Without celld it uploads one built module through the API (`--bundle`, `--no-activate`), which carries Durable Objects, services and string vars only, and refuses a config declaring anything else by name.
 
 `credentials --env` prints `export AWS_…` lines and the celld flags, for `celld r2 …`, `celld cell list` and friends.
 
-## The TypeScript SDK
+## Use the TypeScript SDK
 
 ```ts
-const cred = await pt.workers.storageCredentials('pi-agent');   // for stock `celld deploy` / `celld r2`
-await pt.workers.deploy('pi-agent', { wrangler: parseJsonc(readFileSync('wrangler.jsonc', 'utf8')), bundle: readFileSync('dist/worker.js') });
-const { workers } = await pt.workers.list();            // name, script_name, version, cells
-await pt.workers.activate('pi-agent', version);         // { cells, restart_required: false } — cells adopt it within 30 s
+const cred = await client.workers.storageCredentials('pi-agent');   // for stock `celld deploy` / `celld r2`
+await client.workers.deploy('pi-agent', { wrangler: parseJsonc(readFileSync('wrangler.jsonc', 'utf8')), bundle: readFileSync('dist/worker.js') });
+const { workers } = await client.workers.list();            // name, script_name, version, cells
+await client.workers.activate('pi-agent', version);         // { cells, restart_required: false } — cells adopt it within 30 s
 ```
 
 `storageCredentials(name)` is a short-lived S3 credential for one Worker's folder: run `celld deploy --bucket <bucket> --endpoint <endpoint> --region <region>` with it to deploy everything celld supports. `deploy` is the one-module upload: `manifestFromWrangler(config)` builds celld's manifest for Durable Objects, services and string vars (pinned against manifests celld 0.6.2 wrote) and throws on anything only `celld deploy` can carry.

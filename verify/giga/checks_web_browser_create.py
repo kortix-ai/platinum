@@ -20,14 +20,17 @@ import checks_web_balance_art as art
 import checks_web_cm as web
 from core import Fail, Skip, check
 
-# What only the launch screen ships: its launch button and three of its control names (none was in #3907's
-# panel), and the POST /v1/browsers fields the old modal never set (it sent name and profile_id only);
-# max_duration_minutes is in every body the screen builds.
+# What only the launch screen ships: its launch button and its control names, one per option (none was in
+# #3907's panel): the custom proxy, the timeout's end, Location's country search, the fingerprint's country
+# ("Follow Location") and the Connect column's copy; and the POST /v1/browsers fields the old modal never set
+# (it sent name and profile_id only); max_duration_minutes is in every body the screen builds.
 MARKERS = (
     "Launch & open",
     "Use my own proxy",
     "When the timeout ends",
     "Search countries",
+    "Follow Location",
+    "Copy for agents",
     "max_duration_minutes",
     "idle_timeout_minutes",
     "web_bot_auth",

@@ -2,6 +2,82 @@
 
 ## Unreleased
 
+### Added
+- `browsers.handoff.start(id, mode="drive")`: the person's live page also has an address bar and opens and closes tabs.
+  The default stays `control`.
+- `client.apps` (sync and `platinum.aio`), the names of the TypeScript SDK: `list`, `get`, `create`, `update`, `delete`,
+  `deploy`, `rollback`, `stop`, `start`, `restart`, `list_deployments`, `deployments`, `get_deployment`,
+  `deployment_logs`, `cancel_deployment`. `wait_for_live=True` answers once the release has ended, and raises
+  `AppDeploymentNotLiveError` with the release when it did not go live. Apps are in preview, turned on per organization.
+- `client.apps.exec`, `logs` and `metrics`: run a command in an app's live VM, and read its output, CPU, memory and disk.
+- `client.apps.logs_search` and `logs_summary`: find and count an app's saved lines, also of VMs that are gone. `requests`: its
+  visits, how they were answered and how long they waited. `traces` and `trace`: the requests it sent traces of, and one step
+  by step. `telemetry`: how long that is kept and how much of the day's room is used. `exec` and `logs` take `vm`: which VM.
+- `client.apps.domains` (`list`, `add`, `verify`, `remove`), `client.apps.connections` (`list`, `create`, `delete`, `repos`) and
+  `client.apps.github_install`: hostnames of your own, and saved git credentials.
+- `client.apps.previews` (`list`, `deploy`): the previews of an app's pull requests.
+- `client.apps.alerts` (`list`, `set`, `reset`): what an app's owner is alerted about, from which value on and how they are told.
+- `client.apps.log_targets` (`list`, `create`, `update`, `delete`, `test`): send the log lines of your apps, or of one, to a service of
+  yours, and see how that goes. The address and the headers can hold a token, so no answer has them.
+- `ports` on `client.apps.create` and `update`: a port beside the main one, by name (`{"admin": 9000}`). The app answers on it at
+  an address of its own, which `get` shows in `port_urls`. `None` takes it off. An API that cannot set it yet refuses it with a 400.
+
+### Fixed
+- `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
+  `timeout` had passed.
+
+## 0.12.0
+
+Framework integrations for Inspect AI, smolagents and the Deep Agents CLI (#4849), plus the API models of the releases since 0.11.1 (GPU types, coding agents in a sandbox, the public volume API). Every server feature this release calls is in Production at c5eb5e300.
+
+### Added
+- `platinum.inspect_ai`: the `platinum` sandbox environment for Inspect AI (extra `inspect-ai`), registered through
+  Inspect's `inspect_ai` entry point. One sandbox per sample, from `pt-base`, a template, an inline image or a
+  one-service compose file (its Dockerfile translated into template steps); `network_mode: none` or
+  `allow_internet_access=False` cuts egress; `inspect sandbox cleanup platinum` deletes what it made. Passes Inspect's
+  provider self-check as root and as a non-root user.
+- `platinum.smolagents.PlatinumExecutor`: a remote Python executor for smolagents' `CodeAgent`
+  (`CodeAgent(..., executor=PlatinumExecutor())`, extra `smolagents`), running the agent's code in a code context
+  of one sandbox; also declared under the `smolagents.executors` entry point proposed in huggingface/smolagents#2722.
+- `platinum.deepagents.PlatinumSandboxProvider`: the `platinum` provider of the Deep Agents CLI, registered under the
+  `deepagents_code.sandbox_providers` entry point (`dcode --sandbox platinum`).
+
+### Deprecated
+- `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()`: the API accepts and ignores them. Every new
+  volume of that type takes in other mounts' commits on its own.
+
+## 0.11.1
+
+A create the API saved and then answered 503 is no longer sent again (#4377), as in the TypeScript SDK 0.13.2. Needs
+the API release that carries #4377 (its server half marks a database failure before a create's COMMIT retryable, so
+those creates are still re-sent). Also the volume S3 credentials and bucket configuration (#4322) and the API models
+of the releases since 0.11.0.
+
+### Added
+- `volumes.s3_credentials(volume=, prefix=, access=, ttl_seconds=, max_object_bytes=, content_types=)`: credentials
+  for the volume S3 API (volumes are buckets, file paths are keys): this API key's own credential, or, with `volume`,
+  a scoped one for that bucket and `prefix`; `volumes.s3_config(name_or_id)` / `volumes.set_s3_config(name_or_id,
+  config)` read and replace a volume's CORS, lifecycle and upload limits. In `platinum` and `platinum.aio`. (#4322)
+
+### Changed
+- API models (`platinum._generated.models`): volume source runs `verify` / `canceled`, `scanned`, `scanned_bytes`,
+  `resumable`, `summary`, a source's `verifying` state, `session_token` and a `custom` endpoint's path (#4325);
+  `cdp_url_direct` / `url_direct` for an organization with direct routing (#4313); file `version` and the ptfs symlink
+  and attribute answers of shared volumes (#4318).
+
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`
+  times, each making another one: `sandboxes.create(expose=...)` answered `tcp_ports_exhausted` (created without its
+  exposures), any create answered `unavailable` after a lost database commit acknowledgement, a browser create
+  answered `browser_not_ready`. A create POST (sandboxes, browsers, volumes, templates, forks, clones, snapshots,
+  backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
+  sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
+  anything (`platinum._retry.REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…).
+  The API now marks a database failure that came before a sandbox or browser create's COMMIT as retryable (`retryable:
+  true`, `Should-Retry: true`), so those creates are still sent again and succeed; an unmarked `unavailable` on them
+  (a COMMIT whose acknowledgement was lost) is not. Other create routes keep re-sending `unavailable` until the API
+  marks theirs. Every other request keeps the old rule.
+
 ## 0.11.0
 
 Regional routing (#4266), in `platinum` and `platinum.aio`: a call about a us-east sandbox or browser goes straight to

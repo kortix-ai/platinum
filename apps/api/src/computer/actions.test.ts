@@ -117,22 +117,46 @@ test('timeouts cover the action and the screenshot', () => {
 const PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x66, 0x61, 0x6b, 0x65]).toString('base64');
 
 test('the guest answer reads back as cursor, display and screenshot', () => {
-  const shot = parseReply('shot', { ok: true, exit_code: 0, stdout: `X=12\nY=34\n1280 800\n${PNG_B64}` });
+  const shot = parseReply('shot', false, { ok: true, exit_code: 0, stdout: `X=12\nY=34\n1280 800\n${PNG_B64}` });
   expect(shot).toEqual({ ok: true, reply: { cursor: { x: 12, y: 34 }, display: { width: 1280, height: 800 },
     screenshot: { type: 'image/png', data: PNG_B64, bytes: 12 } } });
-  expect(parseReply('pos', { ok: true, exit_code: 0, stdout: 'X=1\nY=2\n' })).toEqual({ ok: true, reply: { cursor: { x: 1, y: 2 } } });
+  expect(parseReply('pos', false, { ok: true, exit_code: 0, stdout: 'X=1\nY=2\n' })).toEqual({ ok: true, reply: { cursor: { x: 1, y: 2 } } });
 });
 
 test('the guest\'s failures read back as clear errors', () => {
-  const noDisplay = parseReply('shot', { ok: false, exit_code: EXIT_NO_DISPLAY, stderr: 'no X display :1' });
+  const noDisplay = parseReply('shot', false, { ok: false, exit_code: EXIT_NO_DISPLAY, stderr: 'no X display :1' });
   expect(noDisplay).toMatchObject({ ok: false, status: 409, code: 'desktop_unavailable' });
   expect((noDisplay as { error: string }).error).toContain('pt-desktop');
-  expect(parseReply('shot', { ok: false, exit_code: EXIT_NO_TOOLS })).toMatchObject({ status: 409, code: 'desktop_unavailable' });
-  expect(parseReply('pos', { ok: false, exit_code: EXIT_ACTION_FAILED, stderr: 'boom' })).toMatchObject({ status: 422, code: 'computer_action_failed' });
-  expect(parseReply('shot', { ok: false, exit_code: EXIT_SCREENSHOT_FAILED })).toMatchObject({ status: 502, code: 'screenshot_failed' });
-  expect(parseReply('shot', null)).toMatchObject({ status: 502, code: 'exec_failed' });
-  expect(parseReply('shot', { ok: true, exit_code: 0, stdout: 'X=1\nY=2\n' })).toMatchObject({ status: 502, code: 'screenshot_failed' });
-  expect(parseReply('shot', { ok: true, exit_code: 0, stdout: 'garbage' })).toMatchObject({ status: 502 });
+  expect(parseReply('shot', false, { ok: false, exit_code: EXIT_NO_TOOLS })).toMatchObject({ status: 409, code: 'desktop_unavailable' });
+  expect(parseReply('pos', false, { ok: false, exit_code: EXIT_ACTION_FAILED, stderr: 'boom' })).toMatchObject({ status: 422, code: 'computer_action_failed' });
+  expect(parseReply('shot', false, { ok: false, exit_code: EXIT_SCREENSHOT_FAILED })).toMatchObject({ status: 502, code: 'screenshot_failed' });
+  expect(parseReply('shot', false, null)).toMatchObject({ status: 502, code: 'exec_failed' });
+  expect(parseReply('shot', false, { ok: true, exit_code: 0, stdout: 'X=1\nY=2\n' })).toMatchObject({ status: 502, code: 'screenshot_failed' });
+  expect(parseReply('shot', false, { ok: true, exit_code: 0, stdout: 'garbage' })).toMatchObject({ status: 502 });
+});
+
+test('a done action whose screenshot failed is not an error, so nobody repeats the click', () => {
+  for (const r of [
+    { ok: false, exit_code: EXIT_SCREENSHOT_FAILED, stdout: 'X=12\nY=34\n1280 800\n', stderr: 'scrot: no memory' },
+    { ok: false, exit_code: 1, stdout: `X=12\nY=34\n1280 800\n${PNG_B64}` }, // base64 stopped half way
+    { ok: true, exit_code: 0, stdout: 'X=12\nY=34\n1280 800\n' },
+  ]) {
+    const out = parseReply('shot', true, r);
+    expect(out).toEqual({ ok: true, reply: { cursor: { x: 12, y: 34 }, screenshot_error: expect.any(String) } });
+    expect(parseReply('shot', false, r)).toMatchObject({ ok: false, status: 502, code: 'screenshot_failed' });
+  }
+  expect(planAction({ action: 'left_click' }).input).toBe(true);
+  for (const action of ['screenshot', 'cursor_position'] as const) expect(planAction({ action }).input).toBe(false);
+  expect(planAction({ action: 'wait', duration: 1 }).input).toBe(false);
+});
+
+test('an input with no proof that it was done says so, a refused one does not', () => {
+  const text = (o: ReturnType<typeof parseReply>) => (o as { error: string }).error;
+  for (const r of [null, { ok: false, exit_code: 124, stdout: '' }, { ok: true, exit_code: 0, stdout: '' }]) {
+    expect(text(parseReply('shot', true, r))).toContain('may have been done');
+    expect(text(parseReply('shot', false, r))).not.toContain('may have been done');
+  }
+  expect(text(parseReply('shot', true, { ok: false, exit_code: EXIT_ACTION_FAILED }))).not.toContain('may have been done');
 });
 
 test('a machine with no X display :1 gets exit 90 from the real script', () => {

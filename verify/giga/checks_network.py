@@ -204,6 +204,11 @@ def fair_share_concurrent_downloads(ctx):
     Either way: three boxes boot, all three download, Jain's index of their rates is at least 0.8,
     no guest gets under a third of the fastest, and one guest alone gets at least 0.8x the mean."""
     sids = [ctx.create()[0] for _ in range(3)]
+    with g.EGRESS_LOAD_LOCK:  # the downloads flood the link: no internet fetch is judged beside them
+        _fair_share_downloads(ctx, sids)
+
+
+def _fair_share_downloads(ctx, sids):
     url, solo = None, 0.0
     for u in FAIR_URLS:
         solo = _timed_download(ctx, sids[0], u)

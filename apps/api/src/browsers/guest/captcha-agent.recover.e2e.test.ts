@@ -7,7 +7,7 @@
 // Needs Chromium (PT_TEST_CHROME, or playwright's in its cache); skipped without one. No network.
 
 import { afterAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS } from '../image';
@@ -65,6 +65,7 @@ const plane = Bun.serve({
 
 // ── the site ──
 const site = { posted: false };
+const PX_CHALLENGE = readFileSync(join(import.meta.dir, 'fixtures/px-challenge.html'), 'utf8');
 const html = (title: string, body: string, status = 200, headers: Record<string, string> = {}) =>
   new Response(`<!doctype html><html><head><title>${title}</title></head><body>${body}</body></html>`, { status, headers: { 'content-type': 'text/html', ...headers } });
 const content = () => html('results', '<h1 id="ok">the results</h1>');
@@ -92,6 +93,18 @@ const server = Bun.serve({
         <script src="/px/PXlocal1234/init.js"></script>`);
     }
     if (u.pathname.startsWith('/px/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
+    // PerimeterX's press-and-hold challenge served first-party in place of a site's home, as a refused exit met it (Dev,
+    // 2026-12-17, recorded: fixtures/px-challenge.html, the app id and the site made up): 403 on the page's own URL, its
+    // element and its page config, and the captcha script the page adds from the site's host (here an empty one, so the
+    // third-party client never comes: the frame never draws, as on Prod's 120 s challenge). Served once the exit switched.
+    if (u.pathname === '/pxhome') {
+      return cp.switched ? content() : new Response(PX_CHALLENGE, { status: 403, headers: { 'content-type': 'text/html', server: 'CloudFront' } });
+    }
+    if (u.pathname.startsWith('/Ab12Cd34/')) return new Response('', { headers: { 'content-type': 'application/javascript' } });
+    if (u.pathname === '/logo.svg') return new Response('<svg xmlns="http://www.w3.org/2000/svg"/>', { headers: { 'content-type': 'image/svg+xml' } });
+    // A page that loads with the same config and element in it (200): not a challenge.
+    if (u.pathname === '/pxpage') return new Response(PX_CHALLENGE.replace('<title>Access to this page has been denied</title>', '<title>results</title>')
+      .replace('</body>', '<h1 id="ok">the results</h1></body>'), { headers: { 'content-type': 'text/html' } });
     // DataDome's ban (t=bv) through a refused exit.
     if (u.pathname === '/datadome') {
       return cp.switched ? content() : html('site', `<p id="cmsg">Please enable JS and disable any ad blocker</p><script>var dd={'rt':'c','cid':'AHrl','hsh':'3BD2','t':'bv','s':46977,'host':'geo.captcha-delivery.com'}</script>`,
@@ -108,6 +121,17 @@ const server = Bun.serve({
       return site.posted ? content() : html('Prove your humanity', `<form method="POST" action="/prove?captcha=1"><div class="g-recaptcha" data-sitekey="6LrecoverRECOVERrecoverRECOVER000000000" data-callback="go"></div></form>
         <script>function go() { document.forms[0].submit(); }</script>`);
     }
+    // Glassdoor's home through an exit Cloudflare's edge refuses (Dev, 2026-12-09): a bare 9-byte "Forbidden", server
+    // cloudflare, no cf-mitigated. Through the switched exit: Cloudflare's challenge page (cf-mitigated: challenge, its
+    // inline config and platform script), which clears by itself 2 s in to the page.
+    if (u.pathname === '/cfedge') {
+      if (u.searchParams.has('cleared')) return content();
+      if (!cp.switched) return new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain', server: 'cloudflare', 'cf-ray': 'a6779ae1-IAD' } });
+      return html('Just a moment...', `<div id="challenge-stage">Performing security verification</div>
+        <script>window._cf_chl_opt = { cType: 'managed', cRay: 'a6779ae1' }; setTimeout(() => location.replace('/cfedge?cleared=1'), 2000);</script>
+        <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=a6779ae1"></script>`, 403, { server: 'cloudflare', 'cf-mitigated': 'challenge' });
+    }
+    if (u.pathname.startsWith('/cdn-cgi/')) return new Response('', { headers: { 'content-type': 'text/javascript' } });
     if (u.pathname === '/none') return content();
     return new Response('no', { status: 404 });
   },
@@ -291,6 +315,74 @@ suite('first-page block recovery in a real Chromium, with zero client calls', ()
     reset();
     const c = await launch();
     await visit(c, at('/search?q=x'), OK, 8_000);
+    expect(cp.recovers).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('Cloudflare\'s edge refusing the exit (a bare 403, no challenge) with browserBlockCloudflare: one switch, the challenge on the new exit is the ladder\'s, the route reported passing once it cleared', async () => {
+    reset();
+    const c = await launch({ recover_cf: true });
+    const r = await visit(c, at('/cfedge'), OK, 30_000);
+    expect(r.value).toBe('the results');
+    expect(cp.recovers).toEqual([{ url: at('/cfedge'), signal: 'cloudflare_block', status: 403, whole: true }]);
+    await Bun.sleep(3000);
+    // Not "refused" for the challenge page in between: one result, the pass.
+    expect(cp.results).toEqual([{ url: at('/cfedge?cleared=1'), ok: true }]);
+    expect(cp.solves).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('without browserBlockCloudflare the bare Cloudflare 403 asks nothing and stays, as before', async () => {
+    reset();
+    const c = await launch();
+    const r = await visit(c, at('/cfedge'), OK, 8_000);
+    expect(r.value).toBeNull();
+    expect(cp.recovers).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('PerimeterX\'s first-party challenge (403, recorded) with browserBlockPerimeterX: one switch without the ladder, the page loaded again and shown, the route reported passing', async () => {
+    reset();
+    const c = await launch({ recover_cf: true, recover_px: true });
+    const r = await visit(c, at('/pxhome'), OK, 30_000);
+    expect(r.value).toBe('the results');
+    expect(cp.recovers).toEqual([{ url: at('/pxhome'), signal: 'perimeterx_block', status: 403, whole: true }]);
+    await Bun.sleep(3000);
+    expect(cp.results).toEqual([{ url: at('/pxhome'), ok: true }]);
+    expect(cp.solves).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('the first-party config counts only with browserBlockPerimeterX: the ladder alone reads that page as before (its client never loaded: nothing asked), the ladder with the grant switches', async () => {
+    reset();
+    let c = await launch({ recover_switches: 3, recover_budget_ms: 8000 });
+    expect((await visit(c, at('/pxhome'), OK, 8_000)).value).toBeNull();
+    expect(cp.recovers).toHaveLength(0);
+    c.close();
+    reset();
+    c = await launch({ recover_switches: 3, recover_budget_ms: 8000, recover_px: true });
+    const r = await visit(c, at('/pxhome'), OK, 30_000);
+    expect(r.value).toBe('the results');
+    expect(cp.recovers).toHaveLength(1);
+    expect(cp.recovers[0]).toMatchObject({ signal: 'perimeterx_block', status: 403, whole: true, attempt: 1 });
+    c.close();
+  }, 120_000);
+
+  test('without browserBlockPerimeterX or the ladder (recovery and browserBlockCloudflare alone) the challenge asks nothing and stays, as before', async () => {
+    reset();
+    const c = await launch({ recover_cf: true });
+    const r = await visit(c, at('/pxhome'), OK, 8_000);
+    expect(r.value).toBeNull();
+    expect(cp.recovers).toHaveLength(0);
+    c.close();
+  }, 90_000);
+
+  test('a page that loads with PerimeterX\'s config and element in it (200) is no challenge: nothing asked', async () => {
+    reset();
+    const c = await launch({ recover_px: true });
+    const r = await visit(c, at('/pxpage'), OK, 10_000);
+    expect(r.value).toBe('the results');
+    await Bun.sleep(3000);
     expect(cp.recovers).toHaveLength(0);
     c.close();
   }, 90_000);

@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-platform-lines",
+  "pr": 5123,
+  "commit": "3d3153291c0234556e35a0c728566479a6803f11",
+  "claim": "An app's saved log says what happened to it in fixed words: 'release 1 is live' and 'release 2 failed: the image could not be built or pulled' are 2 of 2 lines looked for; before, 0 of 2 were there.",
+  "metrics": [
+    {
+      "name": "of a release that went live and one that failed, lines about them in the app's saved log",
+      "unit": "lines",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "apps.platform_lines, runs before 20261227T012353-90154c and after 20261227T083825-9e2236: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_telemetry.py::apps.platform_lines",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --match apps.platform_lines on the stack that eval names: PASS in 53.6 s (run 20261227T083825-9e2236)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, 'release 1 is live' was not in the log after 90 s (run 20261227T012353-90154c)"
+    },
+    {
+      "id": "apps/api/src/apps/platformLines.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/platformLines.int.test.ts: 5 pass. Live, failed, cancelled by the owner and not said; asleep, awake; a restart that is asked for, one that cannot be, silence of the app alone and of its VM too, a health check that Platinum could not complete, and one that passes again; nothing without a store",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 32b49774b it fails: with an app and a VM that are both silent the log says that the app did not answer. On c1262f206: for a health check that broke off it says that the app could not be asked, which nobody knows. The live check fails on ec4792e4b (run 20261227T012353-d5cb90): the line was release 2 failed: manifest unknown"
+    },
+    {
+      "id": "apps/api/src/apps/deploy.int.test.ts",
+      "kind": "integration",
+      "result": "pass",
+      "fails_without_change": false,
+      "command": "cd apps/api && bun test, one database each. On this commit: sleep 24, monitor 13, alerts 13 pass. On its parent 32b49774b: deploy 29, vms 39, releaseCmd 48, vmTakeover 21, logRedact 21 pass"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3d3153291c0234556e35a0c728566479a6803f11",
+      "result": "pass",
+      "detail": "Each line is there once, marked as the platform's, the failed one at level error and with a reason of the fixed list.",
+      "source": "python3 verify/giga/giga.py run --match apps.platform_lines against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T083825-9e2236"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM with its guest agent, and a host over the network",
+      "why": "a stand-in plays the host: its log files are real files, its guest agent is not the shipped one"
+    },
+    {
+      "what": "a managed store",
+      "why": "none is provisioned; every result here is one container"
+    },
+    {
+      "what": "dynamic test on the pre-prod lane",
+      "why": "the lane has no store, so the check skips there"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; the release gate runs the checks against staging's head"
+    },
+    {
+      "what": "sleep, wake and a restart on a live control plane",
+      "why": "only the integration test drives them, against a real database and a stand-in host"
+    },
+    {
+      "what": "a VM that ran out of memory",
+      "why": "there is no signal for it, so no line claims one"
+    }
+  ],
+  "rollback": "Revert the PR. No setting and no migration."
+}

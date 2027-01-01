@@ -20,7 +20,7 @@ import { volumeCacheMaxBytes, volumesAvailable, VOLUMES_UNAVAILABLE_MESSAGE } fr
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
 import { scopeAllows } from '../scopes';
 import { jsonObjectBody } from '../vol/validate';
-import { parseSyncMode, serializeVolume } from '../vol/service';
+import { serializeVolume } from '../vol/service';
 import { volumeNameProblem } from '../vol/paths';
 import { VolConflict } from '../vol/commits';
 import { authorOf, fail, volumeSpendGate } from './volumes';
@@ -102,10 +102,8 @@ export const cachesRoute = new Hono<Env>()
     if (!key && !restoreKeys.length) throw new VolConflict(400, 'bad_request', 'key or restore_keys is required');
     const nameProblem = volumeNameProblem(body.name);
     if (nameProblem) throw new VolConflict(400, 'bad_request', `name: ${nameProblem}`);
-    const syncMode = parseSyncMode(body.sync_mode);
-    if (!syncMode) throw new VolConflict(400, 'bad_request', 'sync_mode must be "drive" or "git"');
     const t0 = Date.now();
-    const r = await restoreEntry(auth.orgId, authorOf(auth), { namespace, key, restoreKeys, name: body.name, syncMode });
+    const r = await restoreEntry(auth.orgId, authorOf(auth), { namespace, key, restoreKeys, name: body.name });
     const ms = Date.now() - t0;
     console.log(`[cache] restore org=${auth.orgId} ns=${namespace} hit=${r.hit} entry=${r.entry?.id ?? '-'} volume=${r.volume.id} ms=${ms}`);
     await audit(c, 'cache.restore', { resourceType: 'volume', resourceId: r.volume.id, metadata: {

@@ -11,7 +11,7 @@ import {
   type WorkerStorageGrant,
 } from '../workerStorage';
 import { createHash } from 'node:crypto';
-import { s3Cfg } from '../s3';
+import { s3Cfg, readFallbackResponse, type S3Cfg } from '../s3';
 import { acquireBodyTransfer, acquireBodyBudget, BodyBudgetExhausted } from '../bodyBudget';
 import { releaseOnSettle } from '../responseStream';
 import { spoolFileUpload, splitBodyChunks, FileUploadSpoolExhausted, FILE_UPLOAD_SPOOL_BYTES, type FileUploadSpool } from '../fileUploadSpool';
@@ -28,6 +28,18 @@ import { shipKeys } from '../billingSettlementShip';
 import { db } from '../db/client';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
+
+/**
+ * A request the bucket move's read fallback (../s3.ts) may repeat on the old
+ * store: a plain GET/HEAD of one object. Not a listing, a multipart call, or a
+ * versionId read (version ids are the store's own: the old one would 400 or
+ * 404 on ours). Response-header overrides and partNumber are plain reads.
+ */
+export function readFallbackEligible(method: string, key: string | null | undefined, q: URLSearchParams): boolean {
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  if (!key) return false;
+  return [...q.keys()].every((k) => k === 'partNumber' || k === 'x-id' || k.startsWith('response-'));
+}
 
 const XML_RESPONSE_MAX = 8 << 20;
 const SMALL_BODY_MAX = 1 << 20;
@@ -246,19 +258,26 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
 
     const enc = (k: string) => k.split('/').map(awsEncode).join('/');
     const qs = [...outQ].map(([k, v]) => `${awsEncode(k)}=${awsEncode(v)}`).join('&');
-    const upstreamUrl = `${cfg.endpoint.replace(/\/+$/, '')}/${encodeURIComponent(cfg.bucket)}${scopedKey ? '/' + enc(scopedKey) : ''}${qs ? '?' + qs : ''}`;
     const { AwsClient } = await import('aws4fetch');
-    const aws = new AwsClient({ accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3' });
-    // Signed WITHOUT the body: the hash is UNSIGNED-PAYLOAD (as the host
-    // gateway does), so aws4fetch has no reason to read a stream it would then
-    // have to hold in memory.
-    const signed = await aws.sign(upstreamUrl, { method: req.method, headers });
-    const outHeaders = new Headers(signed.headers);
-    if (headers.has('content-length')) outHeaders.set('content-length', headers.get('content-length')!);
+    const sign = async (store: S3Cfg) => {
+      const upstreamUrl = `${store.endpoint.replace(/\/+$/, '')}/${encodeURIComponent(store.bucket)}${scopedKey ? '/' + enc(scopedKey) : ''}${qs ? '?' + qs : ''}`;
+      const aws = new AwsClient({ accessKeyId: store.access, secretAccessKey: store.secret, region: store.region, service: 's3' });
+      // Signed WITHOUT the body: the hash is UNSIGNED-PAYLOAD (as the host
+      // gateway does), so aws4fetch has no reason to read a stream it would then
+      // have to hold in memory.
+      const signed = await aws.sign(upstreamUrl, { method: req.method, headers });
+      const outHeaders = new Headers(signed.headers);
+      if (headers.has('content-length')) outHeaders.set('content-length', headers.get('content-length')!);
+      return { url: signed.url, headers: outHeaders };
+    };
+    // A plain object GET/HEAD (no multipart or listing parameter): the one
+    // request a bucket move's read fallback may repeat on the old store (../s3.ts).
+    const objectRead = readFallbackEligible(req.method, scopedKey, outQ);
+    const signed = await sign(cfg);
     let upstream: Response;
     try {
-      upstream = await fetch(signed.url, {
-        method: req.method, headers: outHeaders, body: body as any, redirect: 'manual',
+      const send = (s: { url: string; headers: Headers }) => fetch(s.url, {
+        method: req.method, headers: s.headers, body: body as any, redirect: 'manual',
         // The stored bytes, not Bun's gunzip of them: an object stored with a
         // Content-Encoding (R2 httpMetadata.contentEncoding) is answered as
         // stored — except through Cloudflare, which would decode it anyway.
@@ -268,6 +287,8 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
         // A fresh upload connection avoids buffering or replaying a possibly committed write.
         ...(body instanceof ReadableStream ? { duplex: 'half', keepalive: false } : {}),
       } as RequestInit);
+      upstream = await send(signed);
+      if (objectRead) upstream = await readFallbackResponse(cfg, req.method, scopedKey, upstream, async (store) => send(await sign(store)));
     } catch (e: any) {
       console.warn(`[worker-storage] upstream ${req.method} ${scopedKey || '(bucket)'} failed: ${e?.message}`);
       return s3Error(502, 'InternalError', 'upstream unavailable');

@@ -1,0 +1,125 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-s3-object-store",
+ "pr": 4322,
+ "commit": "1ed92be607941f6a854fa73869b9d31fea22fe35",
+ "claim": "An S3 app moves its object store onto a volume by config: 13 of 13 stock-SDK e2e sections pass (8 of 13 failed before): stored metadata and checksums, CORS, lifecycle, scoped keys.",
+ "metrics": [
+  {
+   "name": "S3 SDK e2e sections failed, of 13 (metadata to scoped credential)",
+   "unit": "sections",
+   "before": 8,
+   "after": 0,
+   "n_before": 1,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && E2E_SDK_DIR=$SDK_DIR (the JavaScript S3 SDK v3.758.0 installed there) E2E_BIG_MIB=512 bun scripts/volume-s3-e2e.ts (results.failed): before on a worktree at c3387d4d6 with the same script, after on 1ed92be60, Postgres 17 + test sharedfs metad + in-memory staging S3, over HTTP"
+  },
+  {
+   "name": "GetObject ContentLength the SDK reads for a 300,000-byte object",
+   "unit": "bytes",
+   "before": 0,
+   "after": 300000,
+   "n_before": 1,
+   "n_after": 3,
+   "where": "local",
+   "source": "the same e2e, section content_type_and_metadata, get_300kb_content_length: null on c3387d4d6 (the answer was sent chunked, no Content-Length; recorded as 0), 300000 on every run at 1ed92be60"
+  },
+  {
+   "name": "512 MiB single PutObject (no multipart) to a shared volume, wall time",
+   "unit": "ms",
+   "before": 8639,
+   "after": 5947,
+   "n_before": 1,
+   "n_after": 3,
+   "where": "local",
+   "source": "the same e2e, section big_single_put.put_ms: before 8639 (c3387d4d6, already served), after 5918, 6013, 5947 (median 5947) at 1ed92be60; HEAD length and CRC32 matched on every run"
+  },
+  {
+   "name": "DeleteObjects of 1,000 keys in one call, wall time",
+   "unit": "ms",
+   "before": 4677,
+   "after": 4473,
+   "n_before": 1,
+   "n_after": 3,
+   "where": "local",
+   "source": "the same e2e, section delete_objects_1000.delete_1000_ms: after 4473, 4302, 4907 (median 4473) at 1ed92be60, 0 errors, 0 keys left; unchanged path, paced by the org write budget"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_volume_s3.py::volume.s3.object_store",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=$SCRATCH/giga-targets.json python3 verify/giga/giga.py run --target local --check volume.s3.object_store (a local control plane of this branch: S3 front and /v1/volumes, bearer auth, Postgres, a test metad)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against the same harness on c3387d4d6: FAIL HeadObject -> 200 ('application/octet-stream', None, None), want application/json, u-1 and the PUT's sha256; PutBucketCors 501"
+  },
+  {
+   "id": "apps/api/src/api/volumeS3.objectStore.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55871/platinum2 PATH=$GO/bin:$PATH bun test src/api/volumeS3.objectStore.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "At c3387d4d6 all 7 then-present tests fail (octet-stream and no metadata, no checksum on HEAD, 501 on ?cors and ?lifecycle, an org-wide credential); at efb6b1f0c (before the review fixes) 4 of 9 fail: a mount-written file with a year-old mtime deleted by the sweep, a deleted bucket's 2 rows kept, a plain S3 write left no row"
+  },
+  {
+   "id": "apps/api/src/api/volumeS3.objectStore.int.test.ts (lifecycle pacing and the refused-request CORS path, by mutation)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/volumeS3.objectStore.int.test.ts -t lifecycle, and -t CORS, each with the one line under test removed",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without the org-write draw in expireRule the sweep deleted tmp/paced on a spent budget (Expected 200, Received 404); with a database lookup on the refused path the cold refusal carried Access-Control-Allow-Origin"
+  },
+  {
+   "id": "apps/api/scripts/volume-s3-e2e.ts",
+   "kind": "e2e",
+   "command": "cd apps/api && E2E_SDK_DIR=$SDK_DIR (the JavaScript S3 SDK v3.758.0 installed there) E2E_BIG_MIB=512 bun scripts/volume-s3-e2e.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On c3387d4d6 8 of 13 sections fail, among them presigned GET 501 NotImplemented on X-Amz-Content-Sha256 and GetObject ContentLength undefined on a 300 KB object"
+  },
+  {
+   "id": "apps/api/src/vol/s3Config.test.ts, apps/api/src/scopedCredential.test.ts (Worker storage credential known-answer vector)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/vol/s3Config.test.ts src/scopedCredential.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api S3 suites: volumeS3*, sigv4, vol/s3*, scopedCredential, workerStorage*, requestBodyCap",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/volumeS3 src/sigv4.test.ts src/vol/s3 src/scopedCredential.test.ts src/workerStorage src/requestBodyCap",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "1ed92be607941f6a854fa73869b9d31fea22fe35",
+   "detail": "volume.s3.object_store and volume.s3.object_roundtrip both PASS against a local control plane of this commit (runs 20261208T002441-f54981 and 20261208T002442-88d420); not a lane or Dev run",
+   "source": "python3 verify/giga/giga.py run --target local --check volume.s3.object_store, then --check volume.s3.object_roundtrip",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate and a live-dev run on this head",
+   "why": "this box has no lane or Dev access for development agents; the dynamic check and the SDK e2e ran against a local control plane of this commit instead"
+  },
+  {
+   "what": "the same e2e against Production or Staging volumes",
+   "why": "agents do not write to Staging or Production; the load-test session measured the app's own client against a local control plane"
+  },
+  {
+   "what": "block-volume metadata records through a real block gateway",
+   "why": "the local harness serves shared volumes only (test metad); block files carry their own version, which the record is keyed by, but no block gateway ran here"
+  }
+ ],
+ "rollback": "Revert the PR. Migration 0250 is expand-only (a new table volume_s3_objects and a nullable volumes.s3_config); code before it ignores both, and they can stay.",
+ "links": [
+  "docs/internal/volume-s3-api.md",
+  "https://github.com/kortix-ai/platinum/pull/4322"
+ ]
+}

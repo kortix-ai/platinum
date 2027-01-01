@@ -24,6 +24,9 @@ export type PhaseClock = {
   mark(name: string): void;
   /** Charge `ms` measured elsewhere to `name`; the next mark gets the rest of its interval. */
   charge(name: string, ms: number): void;
+  /** Record `ms` of work that overlapped other work (two reads sent side by side): shown as `name~=ms` after the
+   *  phases, never counted in them, so the phases still add up to the total. */
+  note(name: string, ms: number): void;
   /** The phases so far, in order: [name, ms, count]. */
   phases(): Array<[string, number, number]>;
   line(): string;
@@ -36,6 +39,7 @@ export function createPhaseClock(now: () => number = () => performance.now()): P
   const order: string[] = [];
   const ms = new Map<string, number>();
   const count = new Map<string, number>();
+  const notes: Array<[string, number]> = [];
   const add = (name: string, d: number) => {
     if (!ms.has(name)) order.push(name);
     ms.set(name, (ms.get(name) ?? 0) + d);
@@ -55,6 +59,9 @@ export function createPhaseClock(now: () => number = () => performance.now()): P
       add(name, c);
       charged += c;
     },
+    note(name, d) {
+      if (Number.isFinite(d) && d >= 0) notes.push([name, d]);
+    },
     phases() {
       return order.map((n) => [n, ms.get(n)!, count.get(n) ?? 1]);
     },
@@ -63,7 +70,7 @@ export function createPhaseClock(now: () => number = () => performance.now()): P
         const k = count.get(n) ?? 1;
         return `${n}=${Math.round(ms.get(n)!)}${k > 1 ? `x${k}` : ''}`;
       });
-      return [`total=${Math.round(last - t0)}`, ...parts].join(' ');
+      return [`total=${Math.round(last - t0)}`, ...parts, ...notes.map(([n, d]) => `${n}~=${Math.round(d)}`)].join(' ');
     },
   };
 }

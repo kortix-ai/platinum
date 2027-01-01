@@ -2,7 +2,8 @@
 # Starts the control plane from already-built or pulled images and checks it:
 # both migration lanes on a fresh database and again as a no-op, /health through
 # Caddy, a bootstrap token, the served installer, the host bundle (its version
-# matches the server's, and it carries every host binary), and the console.
+# matches the server's, and it carries every host binary), the Drive service on a
+# fresh store and again after a restart, and the console.
 #
 #   PT_API_IMAGE=ghcr.io/kortix-ai/platinum-api PT_WEB_IMAGE=ghcr.io/kortix-ai/platinum-web \
 #     PLATINUM_VERSION=edge infra/compose/smoke.sh
@@ -38,11 +39,12 @@ trap cleanup EXIT
 # Caddy serves http://localhost on its :80, published on $PORT (the Host header's
 # port does not affect Caddy's host match).
 PT_ENV_FILE="$ENV" "$HERE/setup.sh" --domain "http://localhost" --private-ip 127.0.0.1 \
-  --version "$PLATINUM_VERSION" --no-s3 --quiet
+  --version "$PLATINUM_VERSION" --quiet
 cat >> "$ENV" <<EOF
 PT_HTTP_PORT=$PORT
 PT_HTTPS_PORT=$((PORT + 1))
 PT_POSTGRES_PORT=${PT_SMOKE_PG_PORT:-15432}
+PT_S3_ENDPOINT=http://s3:9000
 PT_API_IMAGE=$PT_API_IMAGE
 PT_WEB_IMAGE=$PT_WEB_IMAGE
 EOF
@@ -70,6 +72,20 @@ echo "smoke: second migrate run is a no-op (exit 0)"
 curl -fsS "$API/health" >/dev/null || fail "/health through Caddy"
 echo "smoke: /health 200 through Caddy"
 
+# metad initializes the store on its first start, and must accept it on the next.
+metad_up() {
+  local cid
+  for _ in $(seq 1 60); do
+    cid="$(dc ps -q metad)"
+    [ -n "$cid" ] && [ "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = healthy ] && return 0
+    sleep 2
+  done
+  return 1
+}
+metad_up || fail "metad (Drives) never became healthy"
+dc up -d --force-recreate --no-deps metad >/dev/null 2>&1 && metad_up || fail "metad (Drives) did not come back on its own store"
+echo "smoke: metad serves a fresh store, and the same store after a restart"
+
 SRC_VERSION="$(dc exec -T server printenv PT_SOURCE_VERSION)"
 case "$SRC_VERSION" in git:[0-9a-f]*) ;; *) fail "PT_SOURCE_VERSION is not git:<hex>: $SRC_VERSION" ;; esac
 
@@ -91,11 +107,11 @@ curl -fsS -D "$HDRS" -H "Authorization: Bearer $HTOK" -H "X-Platinum-Expected-Ve
 BUNDLE_VERSION="$(awk -F': ' 'tolower($1)=="x-platinum-version"{gsub("\r","",$2); print $2}' "$HDRS")"
 [ "$BUNDLE_VERSION" = "$SRC_VERSION" ] || fail "bundle version $BUNDLE_VERSION != server $SRC_VERSION"
 mkdir -p "$WORK/bundle" && tar -xzf "$WORK/bundle.tgz" -C "$WORK/bundle"
-for b in host-agent invm-agent pt-volfs pt-ka vmlinux; do
+for b in host-agent invm-agent pt-volfs pt-ka pt-sharedfs vmlinux; do
   [ -s "$WORK/bundle/bin/$b" ] || fail "bundle has no bin/$b"
 done
 grep -qaF "$SRC_VERSION" "$WORK/bundle/bin/host-agent" || fail "host-agent is not stamped $SRC_VERSION"
-echo "smoke: host bundle $BUNDLE_VERSION carries host-agent, invm-agent, pt-volfs, pt-ka, vmlinux"
+echo "smoke: host bundle $BUNDLE_VERSION carries host-agent, invm-agent, pt-volfs, pt-ka, pt-sharedfs, vmlinux"
 
 docker run -d --name "$WEB_CONTAINER" -e NEXT_PUBLIC_API_ORIGIN="$API" -p "127.0.0.1:$WEB_PORT:3001" \
   "$PT_WEB_IMAGE:$PLATINUM_VERSION" >/dev/null

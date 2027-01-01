@@ -29,6 +29,8 @@ on:
     branches: [main]
     paths:
       - 'apps/web/**'
+      - 'apps/api/src/api/**'
+      - 'apps/api/src/openapi/**'
       - 'docs/**'
       - 'skills/platinum/SKILL.md'
       - 'ptxp/install.sh'

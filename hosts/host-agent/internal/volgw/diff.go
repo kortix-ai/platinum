@@ -15,6 +15,7 @@ import (
 
 // DiffMeta is one side of a change.
 type DiffMeta struct {
+	Nlink uint32 `json:"nlink"`
 	Type  string `json:"type"`
 	Size  uint64 `json:"size"`
 	Mode  uint32 `json:"mode"`
@@ -34,6 +35,7 @@ type DiffChange struct {
 
 // DiffResult is one page of a diff.
 type DiffResult struct {
+	Conversion bool         `json:"conversion,omitempty"`
 	Changes    []DiffChange `json:"changes"`
 	NextCursor *string      `json:"nextCursor"`
 	From       string       `json:"from"`
@@ -50,7 +52,7 @@ func diffMeta(e *volimg.Entry) *DiffMeta {
 	if e.Type == volimg.TypeDir {
 		size = 0
 	}
-	return &DiffMeta{Type: typeName(e.Type), Size: size, Mode: e.Mode & 0o7777, Mtime: e.MtimeNs / 1_000_000}
+	return &DiffMeta{Nlink: e.Nlink, Type: typeName(e.Type), Size: size, Mode: e.Mode & 0o7777, Mtime: e.MtimeNs / 1_000_000}
 }
 
 // hidden paths never appear in a diff: the root itself (its times move with
@@ -221,8 +223,51 @@ func PageDiff(all []DiffChange, prefix, cursor string, limit int) ([]DiffChange,
 	return page, nil
 }
 
+// conversionChanges includes mtime-only directory changes and the parent
+// directories of writes. Even a file overwrite with unchanged parent
+// metadata can touch the parent when it is recreated on the shared side.
+func conversionChanges(ctx context.Context, to *volimg.Index, cs []volimg.Change) ([]DiffChange, error) {
+	changes := DiffChanges(cs)
+	seen := make(map[string]bool)
+	parents := make(map[string]bool)
+	for _, c := range changes {
+		seen[strings.TrimPrefix(c.Path, "/")] = true
+		parents[volimg.ParentOf(strings.TrimPrefix(c.Path, "/"))] = true
+		if c.OldPath != nil {
+			old := strings.TrimPrefix(*c.OldPath, "/")
+			parents[volimg.ParentOf(old)] = true
+		}
+	}
+	for _, c := range cs {
+		if c.M != nil && c.M.Type == volimg.TypeDir && c.B != nil && c.M.MtimeNs != c.B.MtimeNs {
+			parents[c.Path] = true
+		}
+	}
+	for path := range parents {
+		if hiddenDiffPath(path) || seen[path] {
+			continue
+		}
+		e, ok, err := to.Lookup(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || e.Type != volimg.TypeDir {
+			continue
+		}
+		// A synthetic "added" directory requests an idempotent mkdir
+		// followed by restoration of its attributes after all children.
+		changes = append(changes, DiffChange{Status: "added", Path: "/" + path, Type: "dir", After: diffMeta(e)})
+	}
+	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
+	return changes, nil
+}
+
 // DiffIndexes is the whole diff of two loaded indexes, one page of it.
 func DiffIndexes(ctx context.Context, from, to *volimg.Index, prefix, cursor string, limit int) ([]DiffChange, *string, error) {
+	return diffIndexes(ctx, from, to, prefix, cursor, limit, false)
+}
+
+func diffIndexes(ctx context.Context, from, to *volimg.Index, prefix, cursor string, limit int, conversion bool) ([]DiffChange, *string, error) {
 	if from.Sha == to.Sha {
 		return []DiffChange{}, nil, nil
 	}
@@ -233,12 +278,21 @@ func DiffIndexes(ctx context.Context, from, to *volimg.Index, prefix, cursor str
 	if err != nil {
 		return nil, nil, err
 	}
-	page, next := PageDiff(DiffChanges(cs), prefix, cursor, limit)
+	var changes []DiffChange
+	if conversion {
+		changes, err = conversionChanges(ctx, to, cs)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		changes = DiffChanges(cs)
+	}
+	page, next := PageDiff(changes, prefix, cursor, limit)
 	return page, next, nil
 }
 
 // Diff answers GET diff: the changes from one commit to another.
-func (g *Gateway) Diff(ctx context.Context, org, vol string, from, to volimg.CommitRef, prefix string, limit int, cursor string) (*DiffResult, error) {
+func (g *Gateway) Diff(ctx context.Context, org, vol string, from, to volimg.CommitRef, prefix string, limit int, cursor string, conversion bool) (*DiffResult, error) {
 	if cursor != "" {
 		c, err := volimg.CleanPath(cursor)
 		if err != nil {
@@ -254,9 +308,9 @@ func (g *Gateway) Diff(ctx context.Context, org, vol string, from, to volimg.Com
 	if err != nil {
 		return nil, err
 	}
-	page, next, err := DiffIndexes(ctx, fi, ti, prefix, cursor, limit)
+	page, next, err := diffIndexes(ctx, fi, ti, prefix, cursor, limit, conversion)
 	if err != nil {
 		return nil, err
 	}
-	return &DiffResult{Changes: page, NextCursor: next, From: from.CommitID, To: to.CommitID}, nil
+	return &DiffResult{Conversion: conversion, Changes: page, NextCursor: next, From: from.CommitID, To: to.CommitID}, nil
 }

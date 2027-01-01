@@ -4,7 +4,7 @@
 //
 // Run: cd apps/api && bun test src/browsers/blockRecovery.test.ts
 import { afterEach, describe, expect, test } from 'bun:test';
-import { __setConfigValueForTest, blockRecoveryDirectAllowed, blockRecoveryEnabled, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
+import { __setConfigValueForTest, blockRecoveryCloudflareEnabled, blockRecoveryDirectAllowed, blockRecoveryEnabled, blockRecoveryPerimeterXEnabled, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
 import { exitRaceSessionKey } from '../residentialProxy';
 import { targetOf } from '../residentialTargeting';
 import {
@@ -477,5 +477,117 @@ describe('the exit ladder: switches', () => {
     // Another org's browser never reads it.
     expect(seen.exits.get('org_b|www.ebay.com')).toBeUndefined();
     expect(parseExitMemory({ orgId: 'org_a', host: 'www.ebay.com', ...seen.exits.get('org_a|www.ebay.com') }, 'org_b', 'www.ebay.com', NOW)).toEqual({ passed: [], failed: [] });
+  });
+});
+
+// ── Cloudflare's edge refusing the exit outright (browserBlockCloudflare) ──
+
+describe('Cloudflare\'s edge refusal: browserBlockCloudflare', () => {
+  // Glassdoor's home through a managed US exit its edge refuses (Dev, 2026-12-09: a 9-byte "Forbidden", no cf-mitigated).
+  const glassdoor = { url: 'https://www.glassdoor.com/', signal: 'cloudflare_block' as const, status: 403, whole: true };
+
+  test('only with recovery and its own grant; patchable per org, a boolean', () => {
+    grant({ browserBlockCloudflare: true });
+    expect(blockRecoveryCloudflareEnabled('org_a')).toBe(false);
+    grant({ browserBlockRecovery: true });
+    expect(blockRecoveryCloudflareEnabled('org_a')).toBe(false);
+    grant({ browserBlockRecovery: true, browserBlockCloudflare: true });
+    expect(blockRecoveryCloudflareEnabled('org_a')).toBe(true);
+    expect(blockRecoveryCloudflareEnabled('org_b')).toBe(false);
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('browserBlockCloudflare')).toBe(true);
+    expect(configValidationError(REGISTRY[K.ORG_OVERRIDES], { org_a: { browserBlockCloudflare: 'on' } })).toContain('browserBlockCloudflare must be a boolean');
+    expect(configValidationError(REGISTRY[K.ORG_OVERRIDES], { org_a: { browserBlockRecovery: true, browserBlockCloudflare: false } })).toBeNull();
+  });
+
+  test('with recovery alone the refusal is asked about and nothing is counted, raced or pushed', async () => {
+    grant({ browserBlockRecovery: true });
+    const seen = harness();
+    expect(await recoverFromBlock(BROWSER, glassdoor)).toMatchObject({ action: 'none', code: 'cloudflare_block_off' });
+    expect(seen.moves).toBe(0);
+    expect(seen.races).toBe(0);
+    expect(seen.pushed).toHaveLength(0);
+  });
+
+  test('with the grant: a new residential exit with the page\'s zone, checked, pushed, recorded; the route remembered on its result', async () => {
+    grant({ browserBlockRecovery: true, browserBlockCloudflare: true });
+    const seen = harness();
+    const ans = await recoverFromBlock(BROWSER, glassdoor);
+    expect(ans).toEqual({ action: 'reload', route: 'residential', exit_ip: '67.245.179.25', remembered: false });
+    expect(seen.moves).toBe(1);
+    expect(seen.pushed).toHaveLength(1);
+    expect(seen.recorded.at(-1)).toMatchObject({ rec: { host: 'www.glassdoor.com', route: 'residential' }, ip: '67.245.179.25' });
+    expect(seen.events.at(-1)).toMatchObject({ host: 'www.glassdoor.com', signal: 'cloudflare_block', to: 'residential', trigger: 'block_recovery' });
+    // The page after it passed (the challenge there cleared): the exit is the org's remembered route for the host.
+    const rec = (seen.recorded.at(-1) as { rec: RecoverBrowser['captcha']['recovery'] }).rec;
+    expect(await recoveryResult({ ...BROWSER, captcha: { solve: 'auto', recovery: rec } }, 'https://www.glassdoor.com/index.htm', true)).toBe(true);
+    expect(seen.written.at(-1)).toMatchObject({ route: 'residential', ok: true });
+  });
+
+  test('a site past the browser\'s first moves only its host, and only where direct is allowed', async () => {
+    grant({ browserBlockRecovery: true, browserBlockCloudflare: true });
+    harness();
+    expect(await recoverFromBlock(BROWSER, { ...glassdoor, whole: false })).toMatchObject({ action: 'none', code: 'not_first_site' });
+  });
+});
+
+// ── PerimeterX's press-and-hold challenge without the ladder (browserBlockPerimeterX) ──
+
+describe('PerimeterX\'s challenge on a first page: browserBlockPerimeterX', () => {
+  // A site's home through a managed US exit PerimeterX challenges (the agent's perimeterx_block: a 403 with its
+  // press-and-hold element and its first-party config). Its URL stays the page asked for.
+  const home = { url: 'https://www.example-px.test/', signal: 'perimeterx_block' as const, status: 403, whole: true };
+
+  test('only with recovery and its own grant; patchable per org, a boolean', () => {
+    grant({ browserBlockPerimeterX: true });
+    expect(blockRecoveryPerimeterXEnabled('org_a')).toBe(false);
+    grant({ browserBlockRecovery: true });
+    expect(blockRecoveryPerimeterXEnabled('org_a')).toBe(false);
+    grant({ browserBlockRecovery: true, browserBlockPerimeterX: true });
+    expect(blockRecoveryPerimeterXEnabled('org_a')).toBe(true);
+    expect(blockRecoveryPerimeterXEnabled('org_b')).toBe(false);
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('browserBlockPerimeterX')).toBe(true);
+    expect(configValidationError(REGISTRY[K.ORG_OVERRIDES], { org_a: { browserBlockPerimeterX: 'on' } })).toContain('browserBlockPerimeterX must be a boolean');
+    expect(configValidationError(REGISTRY[K.ORG_OVERRIDES], { org_a: { browserBlockRecovery: true, browserBlockPerimeterX: false } })).toBeNull();
+  });
+
+  test('with recovery (and Cloudflare\'s grant) alone it is refused as before, and nothing is counted, raced or pushed', async () => {
+    grant({ browserBlockRecovery: true, browserBlockCloudflare: true });
+    const seen = harness();
+    expect(await recoverFromBlock(BROWSER, home)).toMatchObject({ action: 'none', code: 'ladder_off' });
+    expect(seen.moves).toBe(0);
+    expect(seen.races).toBe(0);
+    expect(seen.pushed).toHaveLength(0);
+  });
+
+  test('with the grant and no ladder: one new residential exit with the page\'s zone, checked, pushed, recorded; the route remembered on its result', async () => {
+    grant({ browserBlockRecovery: true, browserBlockCloudflare: true, browserBlockPerimeterX: true });
+    const seen = harness();
+    const ans = await recoverFromBlock(BROWSER, home);
+    expect(ans).toEqual({ action: 'reload', route: 'residential', exit_ip: '67.245.179.25', remembered: false });
+    expect(seen.moves).toBe(1);
+    expect(seen.pushed).toHaveLength(1);
+    // No ladder: the record is the one-switch record (no rung count), and no exit memory is written.
+    const rec = (seen.recorded.at(-1) as { rec: RecoverBrowser['captcha']['recovery'] }).rec;
+    expect(rec).toEqual({ host: 'www.example-px.test', route: 'residential', key: expect.any(String), provider: 'brightdata' });
+    expect(seen.notes).toHaveLength(0);
+    expect(seen.events.at(-1)).toMatchObject({ host: 'www.example-px.test', signal: 'perimeterx_block', to: 'residential', trigger: 'block_recovery' });
+    // Asked again (the push cut the answer): the switch that was made, no second move.
+    expect(await recoverFromBlock({ ...BROWSER, proxy: { ...BROWSER.proxy!, exit_ip: '67.245.179.25' }, captcha: { solve: 'auto', recovery: rec } }, home))
+      .toEqual({ action: 'reload', route: 'residential', exit_ip: '67.245.179.25', remembered: false });
+    expect(seen.moves).toBe(1);
+    expect(await recoveryResult({ ...BROWSER, captcha: { solve: 'auto', recovery: rec } }, home.url, true)).toBe(true);
+    expect(seen.written.at(-1)).toMatchObject({ route: 'residential', ok: true });
+  });
+
+  test('the grant switches only perimeterx_block: Cloudflare\'s edge refusal still needs its own', async () => {
+    grant({ browserBlockRecovery: true, browserBlockPerimeterX: true });
+    harness();
+    expect(await recoverFromBlock(BROWSER, { ...home, signal: 'cloudflare_block' })).toMatchObject({ action: 'none', code: 'cloudflare_block_off' });
+  });
+
+  test('a site past the browser\'s first moves only its host, and only where direct is allowed', async () => {
+    grant({ browserBlockRecovery: true, browserBlockPerimeterX: true });
+    harness();
+    expect(await recoverFromBlock(BROWSER, { ...home, whole: false })).toMatchObject({ action: 'none', code: 'not_first_site' });
   });
 });

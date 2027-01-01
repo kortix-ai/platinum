@@ -91,7 +91,7 @@ func TestRestoreVMInPlaceFailureKeepsTheDisk(t *testing.T) {
 			restoreVMLaunch.waitCHAPIReady = func(string, string, string, int) error { return tc.apiWait }
 
 			withVMs(t, nil, func() {
-				_, err := restoreVM(sbx, snap, 3, false, "", "/nonexistent-kernel", "/nonexistent-rootfs", nil)
+				_, err := restoreVM(sbx, snap, 3, false, "", "/nonexistent-kernel", "/nonexistent-rootfs", 0, nil)
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("restoreVM error = %v, want one containing %q", err, tc.wantErr)
 				}
@@ -114,8 +114,9 @@ func TestRestoreVMInPlaceFailureKeepsTheDisk(t *testing.T) {
 // A clone's jail is the new sandbox's own: its failures keep removing it, as
 // the clone handler's other failure branches (stopVM) do.
 func TestRestoreVMFailTeardownRemovesOnlyAClonesJail(t *testing.T) {
+	withDataRoot(t, t.TempDir())
 	for _, clone := range []bool{false, true} {
-		jail := t.TempDir()
+		jail := vmJail(t, "sbx_teardown_pick")
 		withVMs(t, map[string]*vmEntry{"sbx_teardown_pick": {jailDir: jail}}, func() {
 			restoreVMFailTeardown("sbx_teardown_pick", clone)
 		})
