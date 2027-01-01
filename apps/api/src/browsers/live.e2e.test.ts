@@ -114,7 +114,7 @@ const cp = Bun.serve<any>({
     await tagCdpSocket(data, link);
     try {
       data.prepared = await prepareGuestWebSocket({ hostname: '127.0.0.1', port, pathAndQs: '/', headers: {} },
-        { maxMessageBytes: 64 << 20 }, { log: () => {} });
+        { maxMessageBytes: 64 << 20, answerMs: 10_000 }, { log: () => {} });
     } catch (e: any) {
       return new Response('edge refused the upgrade', { status: e?.status ?? 502, headers: { 'x-pt-edge-verdict': 'edge-refused-upgrade' } });
     }

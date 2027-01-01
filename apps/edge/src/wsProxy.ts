@@ -9,6 +9,7 @@
 // Bun's WebSocket client: that client inflated and assembled whatever the guest
 // sent before the edge could look at it. guestWebSocket.ts says what it cost.
 import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type PreparedGuestWebSocket } from './guestWebSocket';
+import { EDGE_RESPONSE_HEAD_TIMEOUT_MS } from './rawHttpForward';
 import { edgeWsBudget, type WsBudget } from './wsBudget';
 
 export type WsProxyData = {
@@ -77,7 +78,7 @@ export function prepareWsProxy(data: WsProxyData, opts: PrepareWsOptions, signal
   }
   return prepareGuestWebSocket(
     target,
-    { maxMessageBytes: WS_GUEST_MAX_MESSAGE_BYTES },
+    { maxMessageBytes: WS_GUEST_MAX_MESSAGE_BYTES, answerMs: EDGE_RESPONSE_HEAD_TIMEOUT_MS },
     {
       log: opts.log,
       sandboxKey: opts.sandboxKey,
@@ -212,7 +213,7 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
         if (u.bufferedAmount > WS_UPSTREAM_MAX_BUFFERED_BYTES) {
           log(`[edge-ws] guest is ${u.bufferedAmount} B behind (> ${WS_UPSTREAM_MAX_BUFFERED_BYTES}) — closing`);
           try { ws.close(1009, 'guest not reading'); } catch {}
-          try { u.close(1001, 'client backlog'); } catch {}
+          try { u.close(1009, 'guest not reading'); } catch {}   // a fault here too: it does not get the time of a client that just goes
           return;
         }
         try { u.send(message as any); }
