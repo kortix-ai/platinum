@@ -56,16 +56,30 @@ def projects(ctx):
 
 @check("apps.project_env", "lifecycle", kind="correctness", cost="light", serial=True)
 def project_env(ctx):
-    """A variable that a project would share is refused as not available yet, on a create and on an edit, and nothing is made or changed."""
+    """A project's variables are stored, edited and shown as an app's are: a secret is never shown and stays when an edit does not name it, a merge changes what it names only, and too much is refused. An app in the project keeps its own apart."""
     with apps_on(ctx) as apps, _projects(apps) as make:
-        name, seen = _name(ctx), 0
+        name, secret, done = _name(ctx), f"shh-{ctx.run_id}", 0
+
+        def step(what, ok, said):
+            nonlocal done
+            if not ok:
+                raise Fail(f"{what}: {str(said)[:300]}")
+            done += 1
+            ctx.metric("apps_project_env_steps", done)
+
         p = make(name)
-        for method, path, extra in (("PATCH", f"/{p['id']}", {}), ("POST", "", {"name": f"{name}-2"})):
-            for env in ("runtime_env", "build_env"):
-                code, b, _ = ctx.req(method, f"/v1/apps/projects{path}", {**extra, env: {"K": {"value": "v"}}}, retry_503=False)
-                if code != 400 or "not available yet" not in str(b):
-                    raise Fail(f"{method} with {env} -> HTTP {code}, want 400 and 'not available yet': {str(b)[:300]}")
-                seen += 1
-                ctx.metric("apps_project_env_refused", seen)
-        if [q["name"] for q in apps.call("GET", "/projects") if q["name"].startswith(name)] != [name]:
-            raise Fail("a refused create made a project")
+        path = f"/projects/{p['id']}"
+        got = apps.call("PATCH", path, {"runtime_env": {"TOKEN": {"value": secret, "secret": True}, "MODE": {"value": "a"}}, "build_env": {"ARG": {"value": "b"}}})
+        step("a project shares a secret and a plain variable", got["runtime_env"] == {"TOKEN": {"secret": True}, "MODE": {"secret": False, "value": "a"}} and "ARG" in got["build_env"], got["runtime_env"])
+        got = apps.call("PATCH", path, {"env_mode": "merge", "runtime_env": {"MORE": {"value": "c"}}})
+        step("a merge leaves the others", sorted(got["runtime_env"]) == ["MODE", "MORE", "TOKEN"] and "ARG" in got["build_env"], got["runtime_env"])
+        got = apps.call("PATCH", path, {"runtime_env": {"MODE": {"value": "d"}}})
+        step("a replace keeps the secret it does not name", sorted(got["runtime_env"]) == ["MODE", "TOKEN"], got["runtime_env"])
+        a = apps.call("POST", "", {"slug": name, "port": 80, "project_id": p["id"], "runtime_env": {"OWN": {"value": "e"}}})
+        apps.made.append(a["id"])
+        step("an app in it has its own only", sorted(apps.call("GET", f"/{a['id']}")["runtime_env"]) == ["OWN"], a["runtime_env"])
+        code, b, _ = ctx.req("PATCH", f"/v1/apps{path}", {"env_mode": "merge", "runtime_env": {"BIG": {"value": "x" * 40000}}, "build_env": {"BIG": {"value": "x" * 40000}}}, retry_503=False)
+        step("more than a project can share is refused", code == 400 and b.get("code") == "project_env_too_large", (code, b))
+        shown = str([apps.call("GET", path), apps.call("GET", "/projects"), apps.call("GET", f"/{a['id']}")])
+        step("the secret is in no answer", secret not in shown, "an answer has the secret's value")
+        apps.call("PATCH", f"/{a['id']}", {"project_id": None})

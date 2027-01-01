@@ -13,6 +13,7 @@ import { plainRepoUrl } from '../repoUrl';
 import { configOf, deploymentView } from '../apps/deploys';
 import { maskEnv } from '../apps/env';
 import { deployByHand } from '../apps/previewPass';
+import { sharedBy } from '../apps/projects';
 import { PREVIEWS, disconnected, mostAtOnce, noPreview, previewsHere, sleepsAfter, type NoPreview, type Waits } from '../apps/previews';
 import { appDeployments, appPullRequests, apps, type PullRequestApp } from '../apps/schema';
 import { vmSize } from '../apps/size';
@@ -114,7 +115,7 @@ async function pullRequestsOf(app: AppRow, on: boolean, only?: number) {
   };
 }
 
-/** Which variables of the app's own its previews are not given, by name. */
+/** Which variables that the app has, of its own or from its project, its previews are not given, by name. */
 const missing = (own: object, chosen: object = {}): string[] => Object.keys(own).filter((k) => !Object.hasOwn(chosen, k)).sort();
 
 export const NOT_HERE = { error: 'pull request previews are not available in this region yet', code: 'region_unsupported' };
@@ -124,11 +125,11 @@ export async function appPreviews(c: any): Promise<Response> {
   const { app } = await loadApp(c);
   if (!app) return c.json({ error: 'app not found' }, 404);
   if (!previewsHere()) return c.json(NOT_HERE, 409);
-  const why = noPreview({ of: app, disconnected: await disconnected(db, app) }), { runtime_env, build_env } = app.previews ?? {};
+  const why = noPreview({ of: app, disconnected: await disconnected(db, app) }), { runtime_env, build_env } = app.previews ?? {}, shared = await sharedBy(dbGlobal, app.projectId);
   return c.json({
     enabled: !why, paused_by: why === 'off' ? null : why,
     runtime_env: maskEnv(runtime_env), build_env: maskEnv(build_env),
-    missing: { runtime_env: missing(app.runtimeEnv, runtime_env), build_env: missing(app.buildEnv, build_env) },
+    missing: { runtime_env: missing({ ...shared.runtimeEnv, ...app.runtimeEnv }, runtime_env), build_env: missing({ ...shared.buildEnv, ...app.buildEnv }, build_env) },
     estimate: estimateOf(app), limits: await limitsOf(app),
     ...await pullRequestsOf(app, !why),
   });

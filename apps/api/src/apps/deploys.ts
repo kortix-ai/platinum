@@ -16,7 +16,7 @@ import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
-import { holdProject, sharedBy, type Shared } from './projects';
+import { holdProject, sharedBy, type ProjectRow, type Shared } from './projects';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
@@ -385,6 +385,9 @@ export async function appsBehind(of: AppRow[], shared: Shared): Promise<Set<stri
     .orderBy(appDeployments.appId, desc(appDeployments.seq));
   return new Set(newest.flatMap((d) => (editedSince(d, of.find((a) => a.id === d.appId)!, shared) ? [d.appId] : [])));
 }
+/** Those of project `p`. */
+export const behindIn = async (p: ProjectRow): Promise<Set<string>> =>
+  appsBehind(await dbGlobal.select().from(apps).where(and(eq(apps.projectId, p.id), isNull(apps.deletedAt))), p);
 
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
 export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
