@@ -224,6 +224,43 @@ dbTest('an app that was never well has its one time to start over all its short 
   await remove(a.id);
 });
 
+dbTest('an app that was well and answers badly is restarted after a minute of that awake: a sleep between two bad answers is not of it, seen or not', async () => {
+  const { monitorPass } = await import('./monitor');
+  const a = await rig.create('web:dozed', 'dozed', { sleep_after_minutes: 1 });
+  const vm = (await rig.ended(a.d)).sandbox_id as string;
+  await rig.settled(a.id);
+  const hour = 3_600_000;
+  for (const [what, minutes, seen, bad, upS, left] of [
+    // Two bad answers in all, with the sleep between them: one just before it, one a second after.
+    ['not seen', null, false, 1, 1, 60], ['not seen, with a limit', 2, false, 1, 1, 60], ['seen', null, true, 1, 1, 60],
+    // Nor was it seen to be bad while nobody looked, for ten minutes after it woke.
+    ['not seen, nor looked at for long after', null, false, 1, 600, 60],
+    // 50 s of it before the sleep: ten more are enough.
+    ['bad for 50 s before', null, false, 6, 1, 10],
+  ] as const) {
+    await limit(a.id, minutes, null);
+    await pg`UPDATE app_deployments SET config = CASE WHEN ${minutes}::int IS NULL THEN config - 'start_timeout_minutes' ELSE config || jsonb_build_object('start_timeout_minutes', ${minutes}::int) END WHERE id = ${a.d}`;
+    const t0 = Date.now(), at = (ms: number) => new Date(t0 + ms), restarts = async () => (await pg`SELECT restarts FROM app_runtime WHERE app_id = ${a.id}`)[0]!.restarts as number;
+    const up = (ms: number, memory: boolean) => pg`UPDATE sandboxes SET state = 'running', started_at = ${at(ms)}, metadata = COALESCE(metadata, '{}'::jsonb)
+      || ${pg.json({ last_start: { restore: memory ? 'memory' : 'disk_only', ram_restored: memory, at: at(ms).toISOString() } })}::jsonb WHERE id = ${vm}`;
+    await up(-hour, false);
+    await pg`UPDATE app_runtime SET health = 'healthy', healthy_since = ${at(-hour / 2)}, unhealthy_since = NULL, checked_at = ${at(-10_000)}, detail = NULL, restarts = 0, next_restart_at = NULL WHERE app_id = ${a.id}`;
+    rig.answers.set('dozed', { status: 503 });
+    for (let n = 0; n < bad; n++) await monitorPass(at(n * 10_000));
+    const woke = bad * 10_000 + hour;
+    if (seen) { await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${vm}`; await monitorPass(at(woke / 2)); }
+    await up(woke, true);
+    await monitorPass(at(woke + upS * 1000));
+    const after = [await restarts()];
+    // Bad for as long as an app that never slept: then it is sick like any other, and not a moment before.
+    for (const s of [left - 1, left]) { await monitorPass(at(woke + (upS + s) * 1000)); after.push(await restarts()); }
+    expect([what, after]).toEqual([what, [0, 0, 1]]);
+    rig.answers.clear();
+    await rig.until('it to run and be well', async () => { await monitorPass(at(woke + 900_000)); return (await pg`SELECT 1 FROM app_runtime r, sandboxes s WHERE r.app_id = ${a.id} AND s.id = ${vm} AND s.state = 'running' AND r.health = 'healthy'`).length; });
+  }
+  await remove(a.id);
+});
+
 dbTest('its last health check is asked for as its time ends: a good answer to that one goes live, and none is asked later', async () => {
   const a = await rig.create('web:last', 'last');
   await rig.ended(a.d);

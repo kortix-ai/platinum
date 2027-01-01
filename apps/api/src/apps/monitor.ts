@@ -225,6 +225,21 @@ function wasWell(rt: VmRow, vm: VmState): boolean {
     || (sinceStart(rt.unhealthySince, vm) && (rt.health === 'healthy' || (rt.health === 'unhealthy' && rt.detail !== HOST_LOST)));
 }
 
+/**
+ * Since when its bad answers go on, without the time it slept: it may have slept since the last look at it, seen asleep or
+ * not. With its memory it goes on as it was before, and without, it has given none yet. An app that is not well yet since
+ * its start is at it from the moment it woke. Of one that was well nothing is known of then: it may have been well again.
+ */
+function badSince(rt: VmRow, { started = null, remembers }: VmState, good: boolean, now: Date): Date | null {
+  const since = rt.unhealthySince;
+  if (!since || started === null || since.getTime() >= started) return since;
+  if (remembers === false) return null;
+  // Moved once for each wake, at the first look since.
+  if ((rt.checkedAt?.getTime() ?? 0) >= started) return since;
+  // Never past the wake for one that starts: that tells it from an answer of this wake (wasWell).
+  return good ? unasked(rt, now.getTime()) : new Date(Math.min(unasked(rt, started)!.getTime(), started - 1));
+}
+
 /** One look at one VM that serves. */
 async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clock: () => Date): Promise<void> {
   const seen = await look(app, at.id);
@@ -262,14 +277,10 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     // of that start. What was written tells of one: `good`, or that it was well, or sick, since then. Woken with its
     // memory it goes on as it was, which is no start; without, it is one. Not known which: as with it.
     const limitMs = startMs(releaseConfig(d, app)), started = vm.started ?? null, good = wasWell(rt, vm);
-    // A bad answer from before it last woke, of an app that was not well yet: with its memory it is still at that start,
-    // and has what is left of its time. That is time awake: who only slept has used up none. Without, it starts anew.
-    const before = started !== null && !good && rt.unhealthySince && rt.unhealthySince.getTime() < started ? rt.unhealthySince : null;
-    const woken = before && vm.remembers !== false;
-    // Moved once for each wake, at the first look since; and never past it, which is what tells it from an answer of this wake.
-    const first = !woken ? null : (rt.checkedAt?.getTime() ?? 0) >= started! ? before : new Date(Math.min(unasked(rt, started!)!.getTime(), started! - 1));
+    // Bad since before it last woke, and not well yet: it is still at that start, and has what is left of its time.
+    const bad = badSince(rt, vm, good, now), startedAt = !good && bad && started !== null ? Math.min(bad.getTime(), started) : started;
     if (answer.ok === null) {
-      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt, !!woken, now), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });
+      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt, startedAt !== started, now), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });
       return;
     }
     if (answer.ok) {
@@ -282,8 +293,8 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       return;
     }
     const detail = answer.wrong === 'silent' ? NOTHING_ANSWERS : storable(answer.detail, d);
-    const since = first ?? (before ? now : rt.unhealthySince ?? now);
-    const starting = started !== null && !good && now.getTime() - (first?.getTime() ?? started) < limitMs;
+    const since = bad ?? now;
+    const starting = startedAt !== null && !good && now.getTime() - startedAt < limitMs;
     const sick = lost || answer.sure || (!starting && now.getTime() - since.getTime() >= HEALTH.unhealthyMs);
     // One bad answer is not an outage: it reads unhealthy once it has lasted. Well before this start says nothing of it.
     const health = sick ? 'unhealthy' : starting && rt.health === 'healthy' ? 'unknown' : rt.health;
