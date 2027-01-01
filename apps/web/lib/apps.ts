@@ -8,7 +8,7 @@
 /* ── types ────────────────────────────────────────────────────────────────── */
 
 export type AppSource =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token?: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   /** An uploaded folder served as it is, with no VM: there is nowhere to run a release command. */
@@ -18,7 +18,10 @@ export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
-export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null };
+export type SkippedPush = { sha: string; message?: string | null; author?: string | null; files: number; at: string };
+export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null;
+  /** The port the app listens on in place of its own, when that failed the health check. */
+  listens_on?: number };
 
 export type Deployment = {
   id: string; seq: number; status: string; source?: AppSource | null;
@@ -33,12 +36,22 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
-  port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  port: number; healthPath?: string | null; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  /** How many VMs it is to run on, each of that size. */
+  replicas?: number;
+  /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
+  size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
+  /** The folders and files a push has to touch to be deployed; none: every push is. An older API leaves it out. */
+  watch_paths?: string[];
+  /** The last push since the newest release that touched none of them. */
+  skipped_push?: SkippedPush | null;
   /** via_github_app: the GitHub App is set up to send the pushes; whether they arrive is not known. An older API leaves it out. */
   git_webhook?: { path: string; secret: string | null; via_github_app?: boolean } | null;
+  /** Whether it has a secret address that deploys it; the address is only in the answer to making it. An API without them leaves it out. */
+  deploy_hook?: { created_at: string } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
   volumes?: Record<string, AppVolumeMount> | null;
@@ -48,8 +61,12 @@ export type App = {
   release_cmd?: string[] | null;
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
-  /** The VMs that serve it now. An older API leaves it out. */
-  vms?: Array<{ id: string; state: string }>;
+  /** Run in the app to see whether it is well, in place of `healthPath`. null: none. With neither it is well while its program runs. An API that cannot set it leaves it out. */
+  health_cmd?: string[] | null;
+  /** Its ports beside `port`, by name, at most one, and the address of each. An API that cannot set one leaves them out. */
+  ports?: Record<string, number>; port_urls?: Record<string, string>;
+  /** The VMs that serve it now. `detail`: why one is unhealthy, which can be what the app printed. An older API leaves either out. */
+  vms?: Array<{ id: string; state: string; health?: string; detail?: string | null }>;
   /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
   github_access?: { pull_requests: 'yes' | 'no' | 'unknown'; approve_url: string | null };
   /** The app and the pull request that it is a preview of; absent when it is none. It follows both, and takes no change by itself. */
@@ -139,9 +156,20 @@ export function withAnswer(app: App | undefined, answer: any): App | undefined {
   return { ...app, ...now };
 }
 
+/** On how many VMs an app runs, for one that is to run on several, and how many of them are well when not all are. While
+ *  nothing is known of any, as when it is asleep, the number alone. */
+export function vmsText(a: Pick<App, 'replicas' | 'vms'>): string | null {
+  const n = a.replicas ?? 1, vms = a.vms ?? [], well = vms.filter((v) => v.state === 'running' && v.health === 'healthy').length;
+  return n < 2 ? null : well < n && vms.some((v) => v.health === 'healthy' || v.health === 'unhealthy') ? `${well} of ${n} healthy` : String(n);
+}
+
+/** Its VM is on its way up, and has not been asked for its health yet: just started, woken, or replaced. */
+export const isStarting = (a: Pick<App, 'state' | 'health'>) => a.state === 'degraded' && a.health === 'unknown';
+
 /** An app's one state word. Unhealthy wins over running: the API may report either first. */
 export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
   if (isAsleep(a)) return { label: 'Sleeping', tone: 'neutral' };
+  if (isStarting(a)) return { label: 'Starting', tone: 'info' };
   if (a.state === 'degraded' || (a.state === 'running' && a.health === 'unhealthy')) return { label: 'Unhealthy', tone: 'warn' };
   const known: Record<string, { label: string; tone: Tone }> = {
     running: { label: 'Running', tone: 'ok' }, deploying: { label: 'Deploying', tone: 'info' },
@@ -186,7 +214,7 @@ export function canCancel(d: Deployment): boolean {
 }
 
 export const TRIGGER_LABEL: Record<string, string> = {
-  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback',
+  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback', hook: 'Deploy hook',
 };
 
 /* ── steps ────────────────────────────────────────────────────────────────── */
@@ -276,20 +304,22 @@ export const fmtSleep = (min?: number | null): string => (!min ? 'Always on' : m
 
 /* ── who can open it ───────────────────────────────────────────────────────── */
 
-export type AccessMode = 'public' | 'password' | 'token';
+/** `none`: the app has no address. */
+export type AccessMode = 'public' | 'password' | 'token' | 'none';
+export const hasSecret = (mode: AccessMode) => mode === 'password' || mode === 'token';
 /** The form. `secret` is the new one as typed, or null while the stored one is kept. */
 export type AccessForm = { mode: AccessMode; secret: string | null };
 export const accessForm = (a: Pick<App, 'access_mode' | 'has_access_secret'>): AccessForm => ({ mode: a.access_mode ?? 'public', secret: a.has_access_secret ? null : '' });
 /** `stored`: the app has a secret, so a blank one keeps it. */
 export function accessProblem({ mode, secret }: AccessForm, stored: boolean): string | null {
-  if (mode === 'public') return null;
+  if (!hasSecret(mode)) return null;
   if (!secret) return stored ? null : `Enter a ${mode}.`;
   if (secret.length < 8 || secret.length > 512) return `Use 8 to 512 characters for the ${mode}.`;
   return mode === 'token' && !/^[!-~]([ -~]*[!-~])?$/.test(secret) ? 'Use plain letters, digits and symbols for the token, with no space at either end.' : null;
 }
 /** What the API is sent: the mode when it changed, a secret only when one was typed for it. */
 export const accessPatch = (f: AccessForm, was: AccessMode): { access_mode?: AccessMode; access_secret?: string } =>
-  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(f.mode !== 'public' && f.secret ? { access_secret: f.secret } : {}) });
+  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(hasSecret(f.mode) && f.secret ? { access_secret: f.secret } : {}) });
 
 /* ── custom domains ───────────────────────────────────────────────────────── */
 
@@ -348,6 +378,28 @@ export function hostnameProblem(v: string): string | null {
   const ours = OURS.find((d) => atOrUnder(h, d));
   return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
 }
+/* ── an app's extra port ───────────────────────────────────────────────────── */
+
+/** A port beside the main one, as it is typed. Both blank: none. */
+export type PortForm = { name: string; port: string };
+export const portForm = (ports?: Record<string, number>): PortForm => { const [name, port] = Object.entries(ports ?? {})[0] ?? ['', '']; return { name, port: String(port) }; };
+export const portsValue = (f: PortForm): Record<string, number> | null => (f.name ? { [f.name]: Number(f.port) } : null);
+/** Where the app answers on a port of this name: the API puts the name behind the app's own. */
+export const portUrl = (a: Pick<App, 'url'>, name: string): string => (a.url && name ? a.url.replace('.', `--${name}.`) : '');
+/** Where the app answers beside its own address, by the name of the port. A static site has one address, whatever port it kept. */
+export const extraUrls = (a: Pick<App, 'url' | 'source' | 'port_urls'>): Array<[name: string, url: string]> => (a.url && a.source?.kind !== 'static' ? Object.entries(a.port_urls ?? {}) : []);
+/** Why its name cannot be one, by the API's rules (apps/api/src/apps/ports.ts). */
+export function portNameProblem(name: string, slug: string): string | null {
+  if (name && !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) return 'Use lowercase letters, digits and single hyphens.';
+  const most = 63 - slug.length - 2;
+  return name.length > most ? (most > 0 ? `Use at most ${most} characters.` : 'This app’s name leaves no room for one.') : null;
+}
+export function extraPortProblem(f: PortForm, main: string, slug: string): string | null {
+  if (!f.name && !f.port) return null;
+  if (!f.name) return 'Name the extra port. The name is part of its address.';
+  return portNameProblem(f.name, slug) ?? (!(+f.port >= 1 && +f.port <= 65535) ? 'Enter the extra port, from 1 to 65535.' : +f.port === +main ? `${main} is the main port already.` : null);
+}
+
 /* ── an app's commands ─────────────────────────────────────────────────────── */
 
 const PLAIN_WORD = /^[\w@%+=:,./-]+$/;
@@ -363,7 +415,17 @@ export function cmdWords(line: string): string[] | null {
   if (!text) return null;
   return words.length <= 64 && !words[0].includes('=') && words.every((w) => PLAIN_WORD.test(w)) ? words : ['sh', '-c', text];
 }
-export const cmdProblem = (what: string, line: string): string | null => (line.trim().length > 4096 ? `Keep the ${what} command under 4,096 characters.` : null);
+/** What says that the app is well, in a word or two, and what is wrong when it does not. */
+export function healthOf(a: Pick<App, 'port' | 'healthPath' | 'health_cmd'>): { by: 'cmd' | 'program' | 'http'; ask: string; fails: string } {
+  if (a.health_cmd?.length) return { by: 'cmd', ask: cmdLine(a.health_cmd), fails: 'does not exit 0.' };
+  if (a.healthPath === null) return { by: 'program', ask: 'Its program runs', fails: 'The program ended. It is started again, with longer waits in between.' };
+  return { by: 'http', ask: `:${a.port}${a.healthPath || '/'}`, fails: 'does not answer 2xx or 3xx.' };
+}
+/** What the API refuses in a command that is sent: an argument over 4,096 characters, and over 16 KiB in all. */
+export function cmdProblem(what: string, cmd?: string[] | null): string | null {
+  if (cmd?.some((w) => w.length > 4096)) return `Keep ${cmd[0] === 'sh' && cmd[1] === '-c' ? '' : 'each word of '}the ${what} command under 4,096 characters.`;
+  return new TextEncoder().encode(cmd?.join('')).length > 16 * 1024 ? `Keep the ${what} command under 16 KiB in all.` : null;
+}
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
 export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
 
@@ -438,6 +500,8 @@ export function commitUrl(s: AppSource | null | undefined, sha?: string | null):
   if (s?.kind !== 'git' || !sha || !/^https?:\/\/(www\.)?github\.com\//i.test(s.repo)) return null;
   return `https://github.com/${repoName(s.repo)}/commit/${encodeURIComponent(sha)}`;
 }
+/** Paths as they are typed, one on a line. */
+export const pathLines = (v: string): string[] => v.split('\n').map((l) => l.trim()).filter(Boolean);
 export const shortSha = (sha?: string | null) => (sha || '').slice(0, 7);
 
 /** What a release is, in one line: its commit message, else the image it runs, else the repo. */
@@ -482,6 +546,14 @@ export function imageProblem(image: string): string | null {
   const tag = v.split('/').pop()!.split(':')[1];
   if (!tag) return 'Add a version, like :1.2.3.';
   return tag === 'latest' ? 'Use a fixed version instead of :latest, so every deploy runs the same image.' : null;
+}
+
+/** The repository an image is in, written the one way all its spellings share, as the API compares them. */
+export function imageRepository(image: string): string {
+  const name = image.trim().replace(/@.*$/, '').replace(/:[^/:]*$/, ''), slash = name.indexOf('/'), first = name.slice(0, Math.max(slash, 0));
+  const own = /[.:]|^localhost$/i.test(first), path = own ? name.slice(slash + 1) : name;
+  const registry = own ? first.toLowerCase().replace(/^index\.docker\.io$/, 'docker.io') : 'docker.io';
+  return `${registry}/${registry === 'docker.io' && !path.includes('/') ? 'library/' : ''}${path}`;
 }
 
 /* ── variables ────────────────────────────────────────────────────────────── */
@@ -552,6 +624,9 @@ export function logLines(text: string): string[] {
   if (lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
+/** Why an app is unhealthy, as lines: what each of its VMs that is says, and the same only once. */
+export const whyUnhealthy = (a: Pick<App, 'vms'>): string[] =>
+  [...new Set((a.vms ?? []).flatMap((v) => (v.health === 'unhealthy' && v.detail ? [v.detail] : [])))].flatMap(logLines).filter((l) => l.trim());
 export type LineTone = 'error' | 'warn' | 'step' | undefined;
 export function lineTone(line: string): LineTone {
   if (line.startsWith('[release] ')) return /^\[release\] (\$ |exited 0$)/.test(line) ? 'step' : 'error';
@@ -562,17 +637,30 @@ export function lineTone(line: string): LineTone {
 
 /* ── metrics ──────────────────────────────────────────────────────────────── */
 
-/** `limit` is the memory (MiB) that `vms` VMs had together when the sample was taken; an older API gives neither. `disk` (MiB) is of the fullest VM. */
-export type Point = { t: number; cpu: number | null; mem: number | null; limit?: number; vms?: number; disk?: number; diskLimit?: number };
+/** `limit` is the memory (MiB) that `vms` VMs had together when the sample was taken; an older API gives neither.
+ *  `mem` is what the VMs' hosts see in use, file cache included; `own` of `ownLimit` is what their programs hold, where each VM says so. `disk` (MiB) is of the fullest VM. */
+export type Point = { t: number; cpu: number | null; mem: number | null; limit?: number; vms?: number; own?: number; ownLimit?: number; disk?: number; diskLimit?: number };
 /** Samples in time order. `t` may be ISO text, seconds or milliseconds. */
 export function metricPoints(raw: any): Point[] {
   const at = (t: any) => typeof t === 'string' && !/^\d+$/.test(t) ? Date.parse(t) : Number(t) < 1e11 ? Number(t) * 1000 : Number(t);
   const n = (v: any) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   return (Array.isArray(raw?.points) ? raw.points : [])
-    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb), ...(n(p?.mem_limit_mb) ? { limit: n(p.mem_limit_mb) } : {}), ...(n(p?.vms) ? { vms: n(p.vms) } : {}), ...(n(p?.disk_limit_mb) && n(p?.disk_used_mb) != null ? { disk: n(p.disk_used_mb), diskLimit: n(p.disk_limit_mb) } : {}) }))
+    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb), ...(n(p?.mem_limit_mb) ? { limit: n(p.mem_limit_mb) } : {}), ...(n(p?.vms) ? { vms: n(p.vms) } : {}), ...(n(p?.mem_own_limit_mb) && n(p?.mem_own_mb) != null ? { own: n(p.mem_own_mb), ownLimit: n(p.mem_own_limit_mb) } : {}), ...(n(p?.disk_limit_mb) && n(p?.disk_used_mb) != null ? { disk: n(p.disk_used_mb), diskLimit: n(p.disk_limit_mb) } : {}) }))
     .filter((p: Point) => Number.isFinite(p.t)).sort((a: Point, b: Point) => a.t - b.t);
 }
 export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GiB` : `${Math.round(mb)} MiB`;
+
+/** What it gets where its owner set no size, in words; nothing for what they did set, or that the API does not say. */
+export const usualSize = ({ cpu, ramMb, diskGb, size }: Pick<App, 'cpu' | 'ramMb' | 'diskGb' | 'size'>) => size ? {
+  ...(cpu == null ? { cpu: `${size.cpu} vCPU (default)` } : {}), ...(ramMb == null ? { ram: `${fmtMem(size.ram_mb)} (default)` } : {}), ...(diskGb == null ? { disk: `${size.disk_gb} (default)` } : {}),
+} : {};
+/** The size on one line: "2 vCPU, 2 GiB, 5 GiB disk". */
+export function sizeText({ cpu, ramMb, diskGb, size }: Pick<App, 'cpu' | 'ramMb' | 'diskGb' | 'size'>): string {
+  const none = cpu == null && ramMb == null && diskGb == null, mark = (set: unknown) => (set == null && !none ? ' (default)' : '');
+  const has = { cpu: cpu ?? size?.cpu, ram: ramMb ?? size?.ram_mb, disk: diskGb ?? size?.disk_gb };
+  const parts = [has.cpu && `${has.cpu} vCPU${mark(cpu)}`, has.ram && `${fmtMem(has.ram)}${mark(ramMb)}`, has.disk && `${has.disk} GiB disk${mark(diskGb)}`].filter(Boolean).join(', ');
+  return parts ? `${parts}${none ? ' (default)' : ''}` : 'Default';
+}
 
 /* ── alerts ───────────────────────────────────────────────────────────────── */
 
@@ -592,7 +680,7 @@ export type AppAlertEvent = {
 /** `channels`: what can be told at all. Email needs mail to be set up, a webhook needs one in the organization. */
 export type AppAlerts = { alerts: AppAlert[]; events: AppAlertEvent[]; channels?: { email?: boolean; webhook?: boolean } };
 
-type AlertKind = { label: string; min?: number; max?: number; step?: number; unit?: string; fmt?: (v: number) => string };
+type AlertKind = { label: string; note?: string; min?: number; max?: number; step?: number; unit?: string; fmt?: (v: number) => string };
 const round = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 1 });
 const percent = { min: 1, max: 100, step: 1, unit: '%', fmt: (v: number) => `${round(v)}%` };
 /** The kinds this page knows, with the limits the API takes. */
@@ -602,7 +690,7 @@ const ALERT_KINDS: Record<string, AlertKind> = {
   error_rate: { label: 'Error rate', ...percent },
   latency: { label: 'p95 latency', min: 10, max: 120_000, step: 10, unit: 'ms', fmt: (v) => `${round(v)} ms` },
   requests: { label: 'Requests', min: 0.1, max: 100_000, step: 0.1, unit: 'per second', fmt: (v) => `${round(v)}/s` },
-  cpu: { label: 'CPU', ...percent }, memory: { label: 'Memory', ...percent }, disk: { label: 'Disk', ...percent },
+  cpu: { label: 'CPU', ...percent }, memory: { label: 'Memory', note: 'Files in /tmp count: they are kept in memory.', ...percent }, disk: { label: 'Disk', ...percent },
 };
 /** A kind from a newer API still reads as words. */
 export const alertKind = (kind: string): AlertKind => ALERT_KINDS[kind] ?? { label: (kind[0] ?? '').toUpperCase() + kind.slice(1).replaceAll('_', ' ') };
@@ -659,10 +747,12 @@ export function alertLasted(from: string, to: string): string {
 }
 
 /** An API failure in words: the field problems when there are any, else its message. */
+/** The app's name is another app's. Not so when it is the address of an extra port: that has a "--", and the API says it in its own words. */
+export const nameTaken = (e: any): boolean => e?.body?.code === 'slug_taken' && !String(e.body.error).includes('--');
 export function errText(e: any): string {
   const issues = Array.isArray(e?.body?.issues) ? e.body.issues : [];
   if (issues.length) return issues.map((i: any) => [Array.isArray(i?.path) ? i.path.join('.') : i?.path, i?.message].filter(Boolean).join(': ')).join('. ');
-  if (e?.body?.code === 'slug_taken') return 'That name is taken. Pick another one.';
+  if (nameTaken(e)) return 'That name is taken. Pick another one.';
   if (e?.body?.code === 'volume_not_shared') return 'A writable mount needs a shared volume. Mount the block volume read-only, or choose a shared one.';
   return String(e?.body?.error || e?.message || e || 'Something went wrong.');
 }

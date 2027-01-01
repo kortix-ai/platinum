@@ -5,6 +5,8 @@
 // records the answer (apps/vms.ts says where). What it does about a bad one:
 //
 //   the app answers wrong or not at all for UNHEALTHY_MS  → cold restart that VM
+//   its program ended, for one that is asked no more       → the same, at once
+//   than that it runs (apps/health.ts)
 //   the VM is stopped                                     → start it
 //   the VM no longer exists                               → boot the live release again;
 //                                                           of several, only that VM
@@ -26,7 +28,11 @@ import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { SANDBOX_STATES } from '../sandboxState';
+import { healthOf } from './health';
 import { RestoreRefused, asItIs, hasVolumes, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, startsEarly, wanted, type Tx } from './deploys';
+import { ASK } from './askToEnd';
+import { guestMemory } from './guestMemory';
+import { startMs } from './limits';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { NotYet, platform, refusalOf, sleepPolicy, type Platform, type VmState } from './platform';
@@ -34,6 +40,7 @@ import { appDeployments, appRuntime, appVms, apps } from './schema';
 import { AppVolumeRefusal } from './volumes';
 import { platformLine, type Wrong } from './platformLines';
 import type { AppMetricPoint } from './schema';
+import { autoscale } from './autoscale';
 import { sleepMinutesOf } from './sleep';
 import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, refreshAppStates, type AppRow, type DeploymentRow } from './state';
 import { RUNTIME, agree, perVmOf, replaceVm, repoint, runtimePatch, unsettled, vmsAndSample, vmsNow, vmsOf, withHealth, withVms, type VmPatch, type VmRow } from './vms';
@@ -166,7 +173,9 @@ export async function checkApp(app: AppRow, clock = () => new Date()): Promise<v
     let { rows, sampledAt } = await vmsAndSample(app.id);
     // What a control plane from before app_vms did to it.
     if (!agree(rows, app)) rows = await withVms(app.id, vmsOf) ?? [];
-    if (await unsettled(app, d, rows, HEALTH.maxRecoveries)) await makeDue(d.id);
+    // Not one the deploy worker looks at again by itself within two passes: it does so less and less often while it only waits.
+    const next = (d.runAt?.getTime() ?? 0) - Date.now();
+    if (!(next > 0 && next < 2 * HEALTH.everyMs) && await unsettled(app, d, rows, HEALTH.maxRecoveries)) await makeDue(d.id);
     return { d, rows, sampledAt };
   });
   if (!read) return;
@@ -175,6 +184,23 @@ export async function checkApp(app: AppRow, clock = () => new Date()): Promise<v
   const vms = serving(rows).filter((v) => v.deploymentId === d.id);
   await Promise.all(vms.map((v) => inTurn(() => checkVm(app, d, v, rows, clock))));
   if (!app.stoppedAt) await inTurn(() => sample(app, d, vms, clock(), sampledAt));
+  if (app.autoscale) await inTurn(() => autoscale(app, d, clock));
+}
+
+/** What a VM that runs says of its app. `sure`: waiting for it to pass would only be waiting. */
+type Answer = { ok: true } | { ok: false; wrong: Wrong; detail: string; sure?: boolean } | { ok: null; detail: string };
+async function ask(app: AppRow, d: DeploymentRow, id: string): Promise<Answer> {
+  const cfg = releaseConfig(d, app), health = healthOf(cfg);
+  if (health.by !== 'http') {
+    const said = await on.inside(id, health);
+    if (said.is === 'well') return { ok: true };
+    if (said.is === 'unreachable') return { ok: null, detail: said.detail };
+    return { ok: false, wrong: said.is === 'cmd_failed' && said.exit !== undefined ? { exit: said.exit } : said.is, detail: said.is === 'silent' ? NOTHING_ANSWERS : said.detail, sure: said.is === 'ended' };
+  }
+  const said = await on.probe(id, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
+  if (said.kind === 'unreachable') return { ok: null, detail: said.detail };
+  if (said.kind === 'answered') return passes(said.status, cfg.health_allow_auth) ? { ok: true } : { ok: false, wrong: said.status, detail: `${health.path} answered ${said.status}` };
+  return said.asked === false || !await on.vmAnswers(id) ? { ok: false, wrong: 'silent', detail: NOTHING_ANSWERS } : { ok: false, wrong: 'no_answer', detail: said.detail };
 }
 
 /** One look at one VM that serves. */
@@ -186,7 +212,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
 
   if (app.stoppedAt) {
     // Asked to stop, and the stop never reached the VM.
-    if (vm.state === 'running' && await wanted(app.id, d) === 'down') await on.stopVm(d, id);
+    if (vm.state === 'running') await stopCold(app, d, id, 'down');
     return;
   }
   // Setting its timer, or starting it, goes by the app as its owner last wrote it: a region's copy may be behind.
@@ -204,17 +230,24 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     return;
   }
   if (vm.state === 'running') {
-    const cfg = releaseConfig(d, app);
     // It runs, so what was asked is done but for the answer. One still waiting for its turn is an app like any other meanwhile.
     const restart = rt.restart === 'start' ? 'check' : rt.restart;
-    const answer = await meanwhile(() => on.probe(id, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) }));
-    const ok = answer.kind === 'answered' && passes(answer.status, cfg.health_allow_auth);
-    const silent = answer.kind === 'no_answer' && (answer.asked === false || !await meanwhile(() => on.vmAnswers(id))), now = clock();
+    const said = await meanwhile(() => ask(app, d, id)), now = clock(), lost = lostProgram(vm);
+    const answer: Answer = said.ok && lost ? { ok: false, wrong: 'told_to_end', detail: 'its program was told to end' } : said;
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
-    if (!ok && (await on.vmState(id)).state !== 'running') return;
-    if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt) }); return; }
-    if (ok) {
-      const since = rt.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
+    if (!answer.ok && (await on.vmState(id)).state !== 'running') return;
+    // A release that says how long its VMs take to start is given that at every start, not only at its first: until the
+    // first good answer of that start. What was written tells of one: `good`, or that it was well, or sick, since then.
+    const limitMs = startMs(releaseConfig(d, app), 0), started = limitMs ? vm.started ?? null : null;
+    const sinceStart = (at: Date | null) => !!at && (started === null || at.getTime() >= started);
+    const good = sinceStart(rt.healthySince) || rt.health === 'sleeping'
+      || (sinceStart(rt.unhealthySince) && (rt.health === 'healthy' || (rt.health === 'unhealthy' && rt.detail !== HOST_LOST)));
+    if (answer.ok === null) {
+      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });
+      return;
+    }
+    if (answer.ok) {
+      const since = rt.health === 'healthy' && rt.healthySince && sinceStart(rt.healthySince) ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       const said = await conclude(seen, { health: 'healthy', detail: null, restart: restart === 'cold' ? restart : null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
       if (said && rt.health === 'sleeping') platformLine(app, `${id}:${now.getTime()}`, { what: 'awake' }, { vm: id, release: d.seq });
@@ -222,17 +255,21 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       if (said && rt.restarts > 0 && rt.health !== 'healthy' && rt.healthySince === null) platformLine(app, `${rt.id}:${now.getTime()}`, { what: 'recovered' }, { vm: id, release: d.seq });
       return;
     }
-    const detail = silent ? NOTHING_ANSWERS : storable(answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail, d);
+    const detail = answer.wrong === 'silent' ? NOTHING_ANSWERS : storable(answer.detail, d);
     const since = rt.unhealthySince ?? now;
-    const sick = now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
-    // One bad answer is not an outage: it reads unhealthy once it has lasted.
-    if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
+    const starting = started !== null && !good && now.getTime() - started < limitMs;
+    const sick = lost || answer.sure || (!starting && now.getTime() - since.getTime() >= HEALTH.unhealthyMs);
+    // One bad answer is not an outage: it reads unhealthy once it has lasted. Well before this start says nothing of it.
+    const health = sick ? 'unhealthy' : starting && rt.health === 'healthy' ? 'unknown' : rt.health;
+    const wasGood = started !== null && good && health === 'unknown' ? rt.healthySince : null;
+    if (!await conclude(seen, { health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: wasGood })) return;
     if (sick) await recover(seen, d, now, async () => {
-      if (await wanted(app.id, d) !== 'up') return NOT_OURS;
-      const r = await on.stopVm(d, id);
+      let r = await meanwhile(() => stopCold(app, d, id, 'up'));
+      while (r === 'asked') r = await meanwhile(() => Bun.sleep(ASK.againMs).then(() => stopCold(app, d, id, 'up')));
+      if (r === NOT_OURS) return r;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
       return r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress' ? NOT_OURS : r;
-    }, 'restart', answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', detail);
+    }, 'restart', answer.wrong, detail);
     return;
   }
   const now = clock(), away = leftBehind(app, d, vm);
@@ -286,8 +323,9 @@ const refusal = (r: LoopbackResult, d: DeploymentRow): string => storable(refusa
 /**
  * Another VM for the one row `v` lost, if the app should still run it. An app
  * with one VM is deployed again as it was. Of several, only this one is made
- * again, by the deploy worker, which deletes what is left of it: the others
- * serve on. At once: the wait before the next recovery is for the VM this makes.
+ * again, by the deploy worker, which deletes what is left of it and has that end
+ * first (worker.ts tend): the others serve on. No other wait: the one before the
+ * next recovery is for the VM this makes.
  * `away`: its host was lost, which says nothing about the app: the new one has every try a first one has.
  */
 export async function replace(app: AppRow, d: DeploymentRow, v: Vm, away = false): Promise<boolean> {
@@ -308,6 +346,23 @@ const bootAgain = (app: AppRow, d: DeploymentRow, v: Vm, away = false): Promise<
     if (e instanceof RestoreRefused) return { status: 409, body: { error: e.message }, retryAfterS: null };
     throw e;
   });
+
+/**
+ * Stop this VM of the live release without its memory, once its program was asked to end (askToEnd.ts). 'asked' = it is
+ * still at it: call again. NOT_OURS = the app is no longer to be `want`, also if that changed meanwhile.
+ */
+async function stopCold(app: AppRow, d: DeploymentRow, vm: string, want: 'up' | 'down'): Promise<LoopbackResult | 'asked' | typeof NOT_OURS> {
+  if (await wanted(app.id, d) !== want) return NOT_OURS;
+  if (!await on.askToEnd(vm)) return 'asked';
+  return await wanted(app.id, d) === want ? on.stopVm(d, vm) : NOT_OURS;
+}
+
+/**
+ * It runs, and its program was asked to end (platform.ts askToEnd): for a stop that the app was started again before,
+ * or by a control plane that is gone. What runs there is no longer the app, whatever it answers: if that is to be up,
+ * the VM is restarted, for what its owner asked (step) or as a recovery (checkVm).
+ */
+const lostProgram = (vm: VmState): boolean => vm.state === 'running' && !vm.hostLost && vm.askedMs !== undefined;
 
 /** Start the live release's VM. NOT_OURS = the app is not to run it now; null = it is on its way, or booted again. */
 async function startLive(app: AppRow, d: DeploymentRow, v: Vm): Promise<LoopbackResult | null | typeof NOT_OURS> {
@@ -331,10 +386,16 @@ async function startLive(app: AppRow, d: DeploymentRow, v: Vm): Promise<Loopback
  */
 async function step(app: AppRow, d: DeploymentRow, v: Vm, vm: VmState, rows: VmRow[]): Promise<{ took: boolean; waits?: boolean; refused?: LoopbackResult }> {
   if (vm.state === 'running') {
+    const lost = lostProgram(vm);
+    if (v.restart === 'start' && lost) {
+      await write(v, { restart: 'cold' });
+      return { took: true };
+    }
     if (v.restart !== 'cold') return { took: false };
-    if (!itsTurn(v, rows) || !itsTurn(v, await vmsNow(v.appId))) return { took: false, waits: true };
-    if (await wanted(app.id, d) !== 'up') return { took: true };
-    const r = await on.stopVm(d, v.sandboxId);
+    // One without its program serves nobody: it waits for no other's turn.
+    if (!lost && (!itsTurn(v, rows) || !itsTurn(v, await vmsNow(v.appId)))) return { took: false, waits: true };
+    const r = await stopCold(app, d, v.sandboxId, 'up');
+    if (r === 'asked' || r === NOT_OURS) return { took: true };
     // Or it is going down by itself, with its memory: then it is woken to be stopped without.
     if (r.status < 400 || r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return { took: true };
     await write(v, { detail: refusal(r, d), restart: null });
@@ -381,8 +442,8 @@ export async function carryOut(appId: string): Promise<LoopbackResult | null> {
     const settling = MOVING.includes(vm.state) && !leftBehind(app, d, vm);
     if (app.stoppedAt) {
       // Woken just before it was stopped: down as soon as it is up.
-      if (vm.state === 'running' && await wanted(app.id, d) === 'down') await on.stopVm(d, v.sandboxId);
-      return { again: settling };
+      const asked = vm.state === 'running' && await stopCold(app, d, v.sandboxId, 'down') === 'asked';
+      return { again: settling || asked };
     }
     if (offPolicy(app, vm)) await setSleepPolicy(app, d, v.sandboxId);
     if (!isRestarting(v.restart)) return { again: false };
@@ -494,19 +555,23 @@ async function sample(app: AppRow, d: DeploymentRow, vms: Vm[], now: Date, sampl
   if (vms.every((v) => v.health === 'sleeping')) return;
   const t = Math.floor(now.getTime() / 1000);
   if (sampledAt !== null && Math.floor(t / MIN) <= Math.floor(sampledAt / MIN)) return;
-  const { liveUtil } = await import('../api/sandboxes');
+  const { liveUtil, LIVE_STALE_MS } = await import('../api/sandboxes');
+  // What a VM's own kernel says it has and can still give. Nothing in its place where it says none: the host's number holds the file cache too.
+  const own = (m: any) => (now.getTime() - Date.parse(m?.vmMem?.at) < LIVE_STALE_MS ? guestMemory(m.vmMem) : null);
   const used = (await db.select({ id: sandboxes.id, state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes)
-    .where(and(inArray(sandboxes.id, vms.map((v) => v.sandboxId)), eq(sandboxes.state, 'running')))).flatMap((s) => { const u = liveUtil(s); return u ? [{ id: s.id, ...u, limit: u.mem_limit_mb ?? s.ramMb }] : []; });
+    .where(and(inArray(sandboxes.id, vms.map((v) => v.sandboxId)), eq(sandboxes.state, 'running')))).flatMap((s) => { const u = liveUtil(s); return u ? [{ id: s.id, ...u, limit: u.mem_limit_mb ?? s.ramMb, own: own(s.metadata) }] : []; });
   if (used.length && sampleDue(app.id, now)) offerSamples(app, d.seq, now, used);
   const [rt] = await db.select({ metrics: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
   const points = rt?.metrics ?? [];
   const known = (of: (number | null)[]) => of.filter((n): n is number => typeof n === 'number');
   const sum = (of: number[]) => of.reduce((a, b) => a + b, 0), cpus = known(used.map((u) => u.cpu_pct)), mems = used.filter((u) => typeof u.mem_used_mb === 'number');
+  const owns = mems.flatMap((u) => u.own ?? []), mb = (bytes: number[]) => Math.round(sum(bytes) / 2 ** 20);
   // Every point says how much memory its own VMs had: the next one can have more of them, or larger ones.
   const point: AppMetricPoint = {
     t, cpu_pct: cpus.length ? Math.round(sum(cpus) / cpus.length * 100) / 100 : null,
     mem_mb: mems.length ? Math.round(sum(mems.map((u) => u.mem_used_mb!)) * 100) / 100 : null,
     vms: mems.length, mem_limit_mb: mems.length ? sum(mems.map((u) => u.limit)) : null,
+    ...(owns.length && owns.length === mems.length ? { mem_own_mb: mb(owns.map((o) => o.used)), mem_own_limit_mb: mb(owns.map((o) => o.total)) } : {}),
   };
   if (point.cpu_pct === null && point.mem_mb === null) return;
   const metrics = keepPoints([...points, point], t);

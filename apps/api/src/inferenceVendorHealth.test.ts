@@ -7,7 +7,7 @@ import {
   inferenceVendorAlerts, inferenceVendorCheck, probeModel, probeRequest, probeVendors, vendorMessage, vendorsInUse, verdictOf,
   type VendorProbe,
 } from './inferenceVendorHealth';
-import { AUDIO_MODELS, INFERENCE_MODELS, MIN_VENDORS_PER_MODEL, type UpstreamName } from './inferenceModels';
+import { AUDIO_MODELS, INFERENCE_MODELS, MIN_VENDORS_PER_MODEL, vendorSteps, type UpstreamName } from './inferenceModels';
 
 const cfg = { windowMin: 10, unservedMin: 3 };
 const ok = (upstream: UpstreamName): VendorProbe => ({ upstream, verdict: 'ok', status: 200, detail: 'ok', ms: 300 });
@@ -19,7 +19,7 @@ describe('what is probed', () => {
     const v = vendorsInUse();
     expect([...v.keys()].sort()).toEqual(['google', 'inworld', 'morph', 'openrouter', 'zen']);
     expect(v.get('morph')).toContain('ergo-1.0');
-    expect(v.get('zen')).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash', 'qwen3.8-27b', 'gpt-oss-20b', 'gemini-3.5-flash-lite']);
+    expect(v.get('zen')).toEqual(['deepseek-v4.1-flash', 'ergo-1.0', 'glm-5.3-flash', 'qwen3.8-27b', 'gpt-oss-20b', 'gemini-3.5-flash-lite']);
     expect(v.get('inworld')).toEqual(AUDIO_MODELS.map((m) => m.id));
     expect(v.get('google')).toEqual(['gemini-3.5-flash-lite', ...AUDIO_MODELS.map((m) => m.id)]);
   });
@@ -27,7 +27,7 @@ describe('what is probed', () => {
   test('the probe asks each chat vendor for the model Platinum routes there, with one tiny completion', () => {
     expect(probeModel('zen')).toBe('deepseek-v4.1-flash');
     expect(probeModel('morph')).toBe('morph-dsv41flash-1214');
-    // Bedrock is wired but no chain routes there (Ergo is Morph-only for now): nothing to probe.
+    // Bedrock is wired but no chain routes there (Ergo is on Morph and Zen): nothing to probe.
     expect(probeModel('bedrock')).toBeUndefined();
     expect(probeModel('google')).toBe('gemini-3.5-flash-lite');
     const zen = probeRequest('zen', { url: 'https://zen.test/v1', key: 'zk' })!;
@@ -142,7 +142,7 @@ describe('the alerts', () => {
   test('every model is designed with the minimum number of vendors, but a named singleVendor one', () => {
     expect(MIN_VENDORS_PER_MODEL).toBe(2);
     for (const m of INFERENCE_MODELS) {
-      const vendors = new Set(m.chain.map((s) => s.upstream)).size;
+      const vendors = new Set(vendorSteps(m, '').map((s) => s.upstream)).size;
       if (m.singleVendor) expect(vendors, m.id).toBe(1);
       else expect(vendors, m.id).toBeGreaterThanOrEqual(MIN_VENDORS_PER_MODEL);
     }
