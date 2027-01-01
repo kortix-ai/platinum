@@ -126,7 +126,7 @@
       "source": "load program in the sandboxes, 8 s a run: lock, read, add one, write, unlock; two host VMs, metadata on Postgres 17, the three builds by turns; #5575 and this commit run with the host agent of #5576, 01a614daa7, main with its own"
     },
     {
-      "name": "rounds of the dynamic check's first sandbox while a second one on another host appends to the same file, fsync every 100 rounds, median",
+      "name": "the dynamic check: rounds of its first sandbox while a second one appends to the file, fsync every 100 rounds, median",
       "unit": "rounds/s",
       "before": 39.8,
       "after": 187.3,
@@ -140,7 +140,7 @@
   "tests": [
     {
       "id": "hosts/sharedfs/internal/client2/together_test.go::TestWritesAndAppendsAreSavedTogether",
-      "kind": "go",
+      "kind": "unit",
       "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestWritesAndAppendsAreSavedTogether' -count=1",
       "result": "pass",
       "fails_without_change": true,
@@ -148,7 +148,7 @@
     },
     {
       "id": "hosts/sharedfs/internal/metad/mergetail_test.go::TestMergePublishAppends",
-      "kind": "go",
+      "kind": "unit",
       "command": "cd hosts/sharedfs && go test ./internal/metad -run '^TestMergePublishAppends' -count=1",
       "result": "pass",
       "fails_without_change": true,
@@ -156,14 +156,14 @@
     },
     {
       "id": "hosts/sharedfs/internal/client2/together_test.go::TestSaveOfBothAtAnOlderService",
-      "kind": "go",
+      "kind": "unit",
       "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestSaveOfBothAtAnOlderService' -count=1",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "hosts/sharedfs/internal/client2/together_test.go::TestBothUnsavedWhenTheDirectoryChanges",
-      "kind": "go",
+      "kind": "unit",
       "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestBothUnsavedWhenTheDirectoryChanges' -count=1",
       "result": "pass",
       "fails_without_change": false
