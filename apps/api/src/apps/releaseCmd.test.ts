@@ -103,6 +103,16 @@ describe('as whom', () => {
     expect([who('node'), who('42424:42425')]).toEqual(['1000:1001 su node a b', '42424:42425 su pt-release a b']);
   });
   const beforeEntries = () => file('etc/passwd', 'root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1001::/home/node:/bin/sh');
+  test('a user without an entry is given one once, however often a command is run', () => {
+    runuser();
+    const entries = () => readFileSync(join(root, 'etc/passwd'), 'utf8').split('\n').filter((l) => l.startsWith('pt-release:'));
+    expect([who('42424:42425'), entries()]).toEqual(['42424:42425 runuser pt-release a b', ['pt-release:x:42424:42425::/:/bin/sh']]);
+    const once = readFileSync(join(root, 'etc/passwd'), 'utf8');
+    expect([who('42424:42425'), readFileSync(join(root, 'etc/passwd'), 'utf8')]).toEqual(['42424:42425 runuser pt-release a b', once]);
+    // Nor where nothing can become it.
+    tool('runuser', 'exit 1');
+    expect([who('42424:42425').slice(0, 4), readFileSync(join(root, 'etc/passwd'), 'utf8')]).toEqual(['126 ', once]);
+  });
   test('as root only when the image names root, or has no such file', () => {
     expect(['root', '0', '0:0', 'root:root'].map(who)).toEqual(Array(4).fill('0:0  a b'));
     rmSync(join(root, 'etc/pt-app-user'));

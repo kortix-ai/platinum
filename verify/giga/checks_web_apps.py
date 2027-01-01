@@ -27,6 +27,7 @@ MARKERS = (
     "Create deploy hook",
     "Release command",
     "Start command",
+    "Health command",
     '"Use port "',
     "Whoever can open the app can open this address too.",
     "Search everything kept",
@@ -43,6 +44,10 @@ MARKERS = (
     "An open pull request gets one with its next push.",
     "There is no monthly maximum.",
     " healthy`",  # of the VMs of an app, how many
+    "ap-why",  # what a failing health check saw
+    "Leave it empty if the app answers no HTTP.",
+    "Stored encrypted and used only to pull the image.",
+    "The login is used from the next deploy.",
 )
 
 

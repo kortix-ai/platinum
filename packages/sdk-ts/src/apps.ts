@@ -27,18 +27,20 @@ export type AppHealth = typeof APP_HEALTHS[number];
 export type AppDeploymentStatus = 'queued' | 'building' | 'booting' | 'checking' | 'live' | 'superseded' | 'failed' | 'cancelled';
 
 /** Where a release is built from. An image must be pinned (a tag other than
- *  `latest`, or a digest). `source` is a build context uploaded through
+ *  `latest`, or a digest). When its registry asks for a login, give `username`
+ *  and `token`, its password or access token (write-only). Without them the app
+ *  keeps the login it has for that repository; `token: null` removes it. `source` is a build context uploaded through
  *  /v1/templates/from-build/presign. `git` clones `repo` at `ref` (its default
  *  branch when omitted); a private repository needs `token` (write-only) or a
  *  `connection_id` from `apps.connections`. */
 export type AppSource =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; token?: string | null }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token?: string | null; connection_id?: string };
 
-/** A source as the API shows it: a git token is never returned, only whether one is stored. */
+/** A source as the API shows it: a token is never returned, only whether one is stored. */
 export type AppSourceView =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token: boolean };
 
@@ -129,7 +131,8 @@ export interface AppInfo {
   name: string | null;
   source: AppSourceView;
   port: number;
-  healthPath: string;
+  /** null: it is not asked over HTTP. */
+  healthPath: string | null;
   health_allow_auth: boolean;
   /** The command run once for each release before it serves; null: none. */
   release_cmd: string[] | null;
@@ -139,6 +142,8 @@ export interface AppInfo {
   ports?: Record<string, number>;
   /** The address of each of `ports`, by its name. A preview whose name is too long for one has none. Absent as `ports` is. */
   port_urls?: Record<string, string>;
+  /** What is run in the app to see whether it is well, in place of `healthPath`; null: none. Absent: this API cannot set it yet. */
+  health_cmd?: string[] | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   /** The size its owner set; null: not set. What it then gets is in `size`. */
@@ -227,11 +232,15 @@ export interface AppCreateOptions {
   name?: string;
   /** Without a source the app is created but nothing is deployed. */
   source?: AppSource;
-  /** The port the app serves HTTP on. Only an app from a git repository can leave it out: it takes the one its Dockerfile
-   *  exposes, else 3000. */
+  /** The port the app serves HTTP on. An app from a git repository can leave it out: it takes the one its Dockerfile
+   *  exposes, else 3000. So can one with `access_mode` `none`: it is then not asked over HTTP. */
   port?: number;
-  /** Default `/`. */
-  health_path?: string;
+  /** Default `/`. null: not asked over HTTP; without a `health_cmd` the app is well while its program runs. */
+  health_path?: string | null;
+  /** A command run in the app to see whether it is well, in place of `health_path` (`['pg_isready', '-q']`): the program
+   *  and its arguments, not a shell line. It must exit 0 within 5 s. null: none. An API that cannot set it yet refuses it
+   *  (400, `not available yet`). */
+  health_cmd?: string[] | null;
   /** Let the health path answer 401 or 403 and still pass. */
   health_allow_auth?: boolean;
   /** Deploy on every push to a git app's branch. Default true. */
@@ -269,11 +278,17 @@ export interface AppCreateOptions {
 
 export interface AppUpdateOptions {
   name?: string | null;
-  source?: AppSource;
+  /** `{ kind: 'image', token: null }` removes the login of the image the app has, whichever that is by then, and deploys
+   *  nothing. An app without one refuses it (400 `no_image_login`). */
+  source?: AppSource | { kind: 'image'; image?: undefined; token: null };
   port?: number;
   runtime_env?: Record<string, AppEnvEdit>;
   build_env?: Record<string, AppEnvEdit>;
-  health_path?: string;
+  /** null: not asked over HTTP; without a `health_cmd` the app is well while its program runs. */
+  health_path?: string | null;
+  /** A command run in the app to see whether it is well, in place of `health_path`: the program and its arguments, not a
+   *  shell line. It must exit 0 within 5 s. null: none. An API that cannot set it yet refuses it (400, `not available yet`). */
+  health_cmd?: string[] | null;
   health_allow_auth?: boolean;
   auto_deploy?: boolean;
   /** Of a git app: the folders and files that a push has to change to be deployed. Replaces the list; `[]`: every push is. */
@@ -679,7 +694,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd', 'ports',
+  'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd',
 ]);
 
 const LOG_TARGETS = '/v1/apps/log-targets';
@@ -855,7 +870,7 @@ export class AppsClient {
    * An installation that keeps no telemetry has only `1h` and `24h`, and no `vm`.
    */
   async metrics(id: string, opts?: { range?: '1h' | '6h' | '24h' | '7d' | '30d'; vm?: string }): Promise<AppMetrics> {
-    return this.read(`${this.base(id)}/metrics`, { range: opts?.range, vm: opts?.vm });
+    return this.read(`${this.base(id)}/metrics`, asked(opts, 'apps.metrics'));
   }
 
   /**

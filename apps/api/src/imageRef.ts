@@ -9,7 +9,9 @@
 // could refuse a reference podman accepts.
 import { z } from 'zod';
 
-export const imageRefZ = z.string().min(1).max(256)
+/** The longest reference a build takes, as it is sent there. */
+export const IMAGE_REF_MAX = 256;
+export const imageRefZ = z.string().min(1).max(IMAGE_REF_MAX)
   .regex(/^[^\s\p{Cc}\p{Cf}]+$/u, 'an image reference has no spaces or control characters');
 
 // The full grammar (the distribution project's), for where the answer must be certain: a

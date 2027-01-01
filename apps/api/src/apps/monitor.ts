@@ -32,6 +32,7 @@ import { healthOf } from './health';
 import { RestoreRefused, asItIs, hasVolumes, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, startsEarly, wanted, type Tx } from './deploys';
 import { ASK } from './askToEnd';
 import { guestMemory } from './guestMemory';
+import { startMs } from './limits';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { NotYet, platform, refusalOf, sleepPolicy, type Platform, type VmState } from './platform';
@@ -39,6 +40,7 @@ import { appDeployments, appRuntime, appVms, apps } from './schema';
 import { AppVolumeRefusal } from './volumes';
 import { platformLine, type Wrong } from './platformLines';
 import type { AppMetricPoint } from './schema';
+import { autoscale } from './autoscale';
 import { sleepMinutesOf } from './sleep';
 import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, refreshAppStates, type AppRow, type DeploymentRow } from './state';
 import { RUNTIME, agree, perVmOf, replaceVm, repoint, runtimePatch, unsettled, vmsAndSample, vmsNow, vmsOf, withHealth, withVms, type VmPatch, type VmRow } from './vms';
@@ -182,6 +184,7 @@ export async function checkApp(app: AppRow, clock = () => new Date()): Promise<v
   const vms = serving(rows).filter((v) => v.deploymentId === d.id);
   await Promise.all(vms.map((v) => inTurn(() => checkVm(app, d, v, rows, clock))));
   if (!app.stoppedAt) await inTurn(() => sample(app, d, vms, clock(), sampledAt));
+  if (app.autoscale) await inTurn(() => autoscale(app, d, clock));
 }
 
 /** What a VM that runs says of its app. `sure`: waiting for it to pass would only be waiting. */
@@ -192,7 +195,7 @@ async function ask(app: AppRow, d: DeploymentRow, id: string): Promise<Answer> {
     const said = await on.inside(id, health);
     if (said.is === 'well') return { ok: true };
     if (said.is === 'unreachable') return { ok: null, detail: said.detail };
-    return { ok: false, wrong: said.is, detail: said.is === 'silent' ? NOTHING_ANSWERS : said.detail, sure: said.is === 'ended' };
+    return { ok: false, wrong: said.is === 'cmd_failed' && said.exit !== undefined ? { exit: said.exit } : said.is, detail: said.is === 'silent' ? NOTHING_ANSWERS : said.detail, sure: said.is === 'ended' };
   }
   const said = await on.probe(id, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
   if (said.kind === 'unreachable') return { ok: null, detail: said.detail };
@@ -233,9 +236,18 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     const answer: Answer = said.ok && lost ? { ok: false, wrong: 'told_to_end', detail: 'its program was told to end' } : said;
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
     if (!answer.ok && (await on.vmState(id)).state !== 'running') return;
-    if (answer.ok === null) { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt) }); return; }
+    // A release that says how long its VMs take to start is given that at every start, not only at its first: until the
+    // first good answer of that start. What was written tells of one: `good`, or that it was well, or sick, since then.
+    const limitMs = startMs(releaseConfig(d, app), 0), started = limitMs ? vm.started ?? null : null;
+    const sinceStart = (at: Date | null) => !!at && (started === null || at.getTime() >= started);
+    const good = sinceStart(rt.healthySince) || rt.health === 'sleeping'
+      || (sinceStart(rt.unhealthySince) && (rt.health === 'healthy' || (rt.health === 'unhealthy' && rt.detail !== HOST_LOST)));
+    if (answer.ok === null) {
+      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });
+      return;
+    }
     if (answer.ok) {
-      const since = rt.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
+      const since = rt.health === 'healthy' && rt.healthySince && sinceStart(rt.healthySince) ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       const said = await conclude(seen, { health: 'healthy', detail: null, restart: restart === 'cold' ? restart : null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
       if (said && rt.health === 'sleeping') platformLine(app, `${id}:${now.getTime()}`, { what: 'awake' }, { vm: id, release: d.seq });
@@ -245,9 +257,12 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     }
     const detail = answer.wrong === 'silent' ? NOTHING_ANSWERS : storable(answer.detail, d);
     const since = rt.unhealthySince ?? now;
-    const sick = lost || answer.sure || now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
-    // One bad answer is not an outage: it reads unhealthy once it has lasted.
-    if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
+    const starting = started !== null && !good && now.getTime() - started < limitMs;
+    const sick = lost || answer.sure || (!starting && now.getTime() - since.getTime() >= HEALTH.unhealthyMs);
+    // One bad answer is not an outage: it reads unhealthy once it has lasted. Well before this start says nothing of it.
+    const health = sick ? 'unhealthy' : starting && rt.health === 'healthy' ? 'unknown' : rt.health;
+    const wasGood = started !== null && good && health === 'unknown' ? rt.healthySince : null;
+    if (!await conclude(seen, { health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: wasGood })) return;
     if (sick) await recover(seen, d, now, async () => {
       let r = await meanwhile(() => stopCold(app, d, id, 'up'));
       while (r === 'asked') r = await meanwhile(() => Bun.sleep(ASK.againMs).then(() => stopCold(app, d, id, 'up')));

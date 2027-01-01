@@ -330,7 +330,7 @@ export function CommitMeta({ d, link = true }: { d: Deployment; link?: boolean }
       {c?.sha && (link && href
         ? <a href={href} target="_blank" rel="noopener noreferrer" className="ap-link font-mono">{shortSha(c.sha)}<NewTab /></a>
         : <span className="font-mono">{shortSha(c.sha)}</span>)}
-      {c?.author && <span className="ap-meta-item ap-author"><User size={14} aria-hidden />{c.author}</span>}
+      {c?.author && <span className="ap-meta-item ap-author"><User size={14} aria-hidden /><span className="truncate">{c.author}</span></span>}
     </>
   );
 }

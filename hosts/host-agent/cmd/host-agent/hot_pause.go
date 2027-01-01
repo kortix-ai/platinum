@@ -758,7 +758,7 @@ func hotEndGone(sandboxID string, m hotMarker, why string) {
 }
 
 // hotDiscard ends a hot pause for a delete without letting the guest run
-// again: the delete then kills the paused hypervisor (teardownVM signals it,
+// again: the delete then kills the paused hypervisor (endVM signals it,
 // no guest call). A guest that ran again would have its network while the
 // control plane counts it gone. Nothing is reported: the delete owns what
 // follows.
@@ -899,7 +899,8 @@ func hotRelievePressure() int {
 // still holds (its probe not answered yet) is decided once recovery has: it is
 // adopted, or recovery gives it up (recovery.PendingMaxHeld). Calling a held
 // VM gone earlier would write a disk-only stop-meta that makes recovery kill a
-// live, paused VM as the leftover of a stop.
+// live, paused VM as the leftover of a stop. Nor before one that is ending here has
+// stopped running.
 func hotPauseAdoptAtStartup() {
 	if n := hotResendEndsAtStartup(); n > 0 {
 		log.Printf("[hot-pause] %d end report(s) an earlier agent left are sent again", n)
@@ -917,9 +918,12 @@ func hotPauseAdoptAtStartup() {
 		if !ok {
 			continue
 		}
-		if hotVM(id) == nil && isPendingRecovery(id) {
+		undecided := func() bool {
+			return hotVM(id) == nil && (isPendingRecovery(id) || vmEnding(id) && vmMayRun(id))
+		}
+		if undecided() {
 			go func() {
-				for end := time.Now().Add(recovery.PendingMaxHeld + time.Minute); time.Now().Before(end) && hotVM(id) == nil && isPendingRecovery(id); {
+				for end := time.Now().Add(recovery.PendingMaxHeld + time.Minute); time.Now().Before(end) && undecided(); {
 					time.Sleep(2 * time.Second)
 				}
 				hotAdoptOne(id, m)

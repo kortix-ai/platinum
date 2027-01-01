@@ -24,6 +24,12 @@ func vmJail(t *testing.T, id string) string {
 
 func isThere(p string) bool { _, err := os.Lstat(p); return err == nil }
 
+// runningIn is how many hypervisors run in a jail.
+func runningIn(jail string) int {
+	pids, _ := vmPids(filepath.Base(jail))
+	return len(pids)
+}
+
 // leftTAPs has the TAPs that are torn down noted, not touched.
 func leftTAPs(t *testing.T) *[]string {
 	t.Helper()
@@ -49,11 +55,11 @@ func TestLeftBuildVMsEndAndSandboxesStay(t *testing.T) {
 	running, reused, stopped, sandbox := vmJail(t, buildVMPrefix+"running"), vmJail(t, buildVMPrefix+"reused"), vmJail(t, buildVMPrefix+"stopped"), vmJail(t, "sbx_beside")
 	startJailCH(t, running, "--net", "tap=pt-tap-71,mac=02:00:00:00:00:01")
 	startJailCH(t, reused, "--net", "tap=pt-tap-72,mac=02:00:00:00:00:02")
-	sandboxPid := startJailCH(t, sandbox, "--net", "tap=pt-tap-72,mac=02:00:00:00:00:03")
+	startJailCH(t, sandbox, "--net", "tap=pt-tap-72,mac=02:00:00:00:00:03")
 
 	<-endLeftBuildVMs()
 
-	if n := len(liveCHPidsForJail(running)) + len(liveCHPidsForJail(reused)); n != 0 {
+	if n := runningIn(running) + runningIn(reused); n != 0 {
 		t.Errorf("%d build VMs still run", n)
 	}
 	for _, jail := range []string{running, reused, stopped} {
@@ -61,8 +67,8 @@ func TestLeftBuildVMsEndAndSandboxesStay(t *testing.T) {
 			t.Errorf("%s is still there", filepath.Base(jail))
 		}
 	}
-	if len(liveCHPidsForJail(sandbox)) != 1 && !decoyKilledByOthers(sandboxPid) {
-		t.Errorf("the sandbox's hypervisor (pid %d) is gone", sandboxPid)
+	if runningIn(sandbox) != 1 {
+		t.Error("the sandbox's hypervisor is gone")
 	}
 	if !isThere(filepath.Join(sandbox, "rootfs.ext4")) {
 		t.Error("the sandbox's disk is gone")
@@ -83,12 +89,13 @@ func TestLeftBuildVMsTAPsThatNobodyHas(t *testing.T) {
 	withDataRoot(t, t.TempDir())
 	a, b := vmJail(t, "sbx_a"), vmJail(t, "sbx_b")
 	says := startJailCH(t, a, "--net", "tap=pt-tap-72,mac=02:00:00:00:00:03")
-	free := unclaimedTAPs(map[string]bool{"pt-tap-71": true, "pt-tap-72": true}, map[string]int{a: says})
-	if !slices.Equal(free, []string{"pt-tap-71"}) && !decoyKilledByOthers(says) {
+	onlyThese(t, map[int]string{says: inScopeOf("sbx_a")})
+	if free := unclaimedTAPs(map[string]bool{"pt-tap-71": true, "pt-tap-72": true}); !slices.Equal(free, []string{"pt-tap-71"}) {
 		t.Errorf("free: %v", free)
 	}
 	silent := startJailCH(t, b)
-	if free := unclaimedTAPs(map[string]bool{"pt-tap-71": true}, map[string]int{a: says, b: silent}); len(free) != 0 && !decoyKilledByOthers(silent) {
+	onlyThese(t, map[int]string{says: inScopeOf("sbx_a"), silent: inScopeOf("sbx_b")})
+	if free := unclaimedTAPs(map[string]bool{"pt-tap-71": true}); len(free) != 0 {
 		t.Errorf("one does not say which it has, and these are free: %v", free)
 	}
 }
@@ -99,9 +106,9 @@ func TestLeftBuildVMIsFoundByItsSocket(t *testing.T) {
 	taps := leftTAPs(t)
 	jail := vmJail(t, buildVMPrefix+"1")
 	for _, other := range []string{"sbx_reads", buildVMPrefix[:len(buildVMPrefix)-1] + "x"} { // no build VM's name
-		pid := startJailCH(t, vmJail(t, other), "--disk", "path="+jail+"0/rootfs.ext4", "path="+jail+"/rootfs.ext4")
+		startJailCH(t, vmJail(t, other), "--disk", "path="+jail+"0/rootfs.ext4", "path="+jail+"/rootfs.ext4")
 		defer func() {
-			if len(liveCHPidsForJail(filepath.Join(dataRoot, "vms", other))) != 1 && !decoyKilledByOthers(pid) {
+			if runningIn(filepath.Join(dataRoot, "vms", other)) != 1 {
 				t.Errorf("%s was killed", other)
 			}
 		}()
@@ -115,33 +122,34 @@ func TestLeftBuildVMIsFoundByItsSocket(t *testing.T) {
 // A hypervisor that outlives SIGKILL may still write its disks: its jail and its TAP
 // stay. However many there are, the agent's start waits once.
 func TestLeftBuildVMsThatDoNotEndKeepTheirJails(t *testing.T) {
+	withDataRoot(t, t.TempDir())
 	withLeftWait(t, time.Second)
+	withDeafKill(t)
 	taps := leftTAPs(t)
-	onSurvivingDecoy(t, buildVMPrefix+"wedged", func(root, jail string, pid int) string {
-		withDataRoot(t, root)
-		*taps = nil
-		for i := range 4 {
-			startJailCH(t, vmJail(t, fmt.Sprintf("%swedged%d", buildVMPrefix, i)), "--net", "tap=pt-tap-73,mac=02:00:00:00:00:01")
+	var wedged []string
+	for i := range 5 {
+		wedged = append(wedged, vmJail(t, fmt.Sprintf("%swedged%d", buildVMPrefix, i)))
+		startJailCH(t, wedged[i], "--net", "tap=pt-tap-73,mac=02:00:00:00:00:01")
+	}
+	gone := vmJail(t, buildVMPrefix+"stopped")
+	start := time.Now()
+	done := endLeftBuildVMs()
+	took := time.Since(start)
+	<-done
+	for _, jail := range wedged {
+		if !isThere(jail) {
+			t.Errorf("the jail of %s, which still runs, is gone", filepath.Base(jail))
 		}
-		gone := vmJail(t, buildVMPrefix+"stopped")
-		start := time.Now()
-		done := endLeftBuildVMs()
-		took := time.Since(start)
-		<-done
-		switch {
-		case decoyKilledByOthers(pid):
-			return ""
-		case !isThere(jail):
-			return "the jail of a hypervisor that still runs is gone"
-		case len(*taps) != 0:
-			return fmt.Sprintf("its TAP is gone: %v", *taps)
-		case isThere(gone):
-			return "one that has ended waits for those that do not"
-		case took < time.Second || took > 3*time.Second:
-			return fmt.Sprintf("5 of them took %s, with a second for all", took)
-		}
-		return ""
-	})
+	}
+	if len(*taps) != 0 {
+		t.Errorf("their TAP is gone: %v", *taps)
+	}
+	if isThere(gone) {
+		t.Error("one that has ended waits for those that do not")
+	}
+	if took < time.Second || took > 3*time.Second {
+		t.Errorf("5 of them took %s, with a second for all", took)
+	}
 }
 
 // Only a directory is deleted, and nothing through a link or a mount, nor when mounts

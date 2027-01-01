@@ -65,6 +65,7 @@ import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { hostGpus } from '../gpuModels';
 import { adminUserAgentsRoute } from './adminUserAgents';
 import { adminDeletionDiagnosticsRoute } from './adminDeletionDiagnostics';
+import { dbWaitMetrics } from './adminDbWaitMetrics';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
 import { adminBrowsersRoute } from './adminBrowsers';
@@ -1934,6 +1935,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Daily avg/p99 per host-command op, for the Metrics tab. See adminMetrics.ts.
   .get('/metrics.json', async (c) => {
+    if (c.req.query('dbWait') === '1') return dbWaitMetrics(c);
     const days = Math.min(Math.max(parseInt(c.req.query('days') ?? '30') || 30, 1), 90);
     return c.json({ days, ops: await cachedOpLatencySeries(days) });
   })
@@ -3122,6 +3124,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // rereads the current row, validates the entire final map, and reloads the
   // cache only after commit.
   .patch('/org-overrides/:orgId', async (c) => {
+    if (c.get('auth')?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const orgId = c.req.param('orgId');
     let body: any;
     try { body = await c.req.json(); }
@@ -3167,7 +3170,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         orgId, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.org_override_patch', resourceType: 'config', resourceId: `${K.ORG_OVERRIDES}:${orgId}`,
         actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-        metadata: { set_fields: Object.keys(body.set ?? {}), unset_fields: body.unset ?? [], actor_role: auth?.role ?? 'unknown' },
+        metadata: { set_fields: Object.keys(body.set ?? {}), unset_fields: body.unset ?? [], actor_role: auth?.role ?? 'unknown',
+          ...(Object.hasOwn(body.set ?? {}, 'volStoredBudget') || (body.unset ?? []).includes('volStoredBudget')
+            ? { vol_stored_budget: { from: result.old.volStoredBudget ?? null, to: result.entry?.volStoredBudget ?? null } } : {}),
+        },
       }, { sync: true });
       return c.json({ ok: true, org_id: orgId, old: result.old, entry: result.entry });
     } catch (e: any) {

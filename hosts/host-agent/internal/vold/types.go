@@ -485,6 +485,11 @@ type CommitStats struct {
 	// between): a copy of the mount's image under a new id, whose entries
 	// keep the vids of the commits that wrote them.
 	ResubmitOf string `json:"resubmit_of,omitempty"`
+	// SettlesBehind: UploadedBytes counts every pending block whole, and this
+	// host may report what they really stored with the last of them
+	// (FlushedReport.StoredBytes, settle.go). A control plane that does not
+	// know it keeps the whole count.
+	SettlesBehind bool `json:"settles_behind,omitempty"`
 }
 
 // Holder is a guest process that keeps a mount busy.
@@ -738,6 +743,9 @@ type BlocksCP interface {
 type FlushedReport struct {
 	CommitID string
 	Shas     []string
+	// StoredBytes: what storing all of the commit's pending blocks uploaded
+	// (settle.go); nil when that is not known for certain.
+	StoredBytes *int64
 }
 
 // BlocksBatchCP reports the flushed blocks of several commits in one request
