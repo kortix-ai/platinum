@@ -1,0 +1,117 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "home-phone-nav",
+ "pr": 4798,
+ "commit": "0df84c5fb539850cac8d07d5c9a1787950886b7e",
+ "claim": "Behind NEXT_PUBLIC_SITE_PHONE_NAV=1, phones see Star on GitHub and the /pricing menu on platinum.dev's home page: 0 to 2 phone widths with the star.",
+ "metrics": [
+  {
+   "name": "phone widths (320 and 390 px) where the home page header shows a visible Star on GitHub",
+   "unit": "widths",
+   "before": 0,
+   "after": 2,
+   "n": 2,
+   "where": "local",
+   "source": "DASH_E2E_SCRIPT=home-phone-nav.mjs verify/web-e2e/run.sh with DASH_E2E_WEB_URL=http://localhost:3300 for origin/main c2a78e3fd on next dev (FAIL '/ 320px: a visible site header with the Menu', same at 390 px) vs DASH_E2E_WEB_URL=http://127.0.0.1:3200 for this head built with NEXT_PUBLIC_SITE_PHONE_NAV=1 on next start (PASS '/ 320px: Star on GitHub is visible', same at 390 px)"
+  },
+  {
+   "name": "home-phone-nav.mjs browser steps that pass",
+   "unit": "steps",
+   "before": 35,
+   "after": 79,
+   "n_before": 45,
+   "n_after": 79,
+   "where": "local",
+   "source": "the same two runs: origin/main c2a78e3fd 'home-phone-nav: 35 pass, 10 fail'; this head with the switch on 'home-phone-nav: 79 pass, 0 fail'. This head with the switch unset: '35 pass, 10 fail', the same 10 steps as origin/main"
+  },
+  {
+   "name": "phone menu links followed at 390 px that open their exact path, query and hash",
+   "unit": "links",
+   "after": 24,
+   "n": 24,
+   "where": "local",
+   "source": "home-phone-nav.mjs on this head built with the switch on: 12 menu links on / and 12 on /pricing, each clicked from the open menu, the landing URL's path + query + hash compared with the link's href"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/web-e2e/home-phone-nav.mjs",
+   "kind": "e2e",
+   "command": "cd apps/web && NEXT_PUBLIC_SITE_PHONE_NAV=1 bun run build && bun --bun node_modules/.bin/next start -p 3200; DASH_E2E_SCRIPT=home-phone-nav.mjs DASH_E2E_WEB_URL=http://127.0.0.1:3200 verify/web-e2e/run.sh (Playwright 1.65.1, headless Chromium): 79 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "origin/main c2a78e3fd on next dev: 35 pass, 10 fail. '/ 320px' and '/ 390px: a visible site header with the Menu' fail (only the section tab bar), '/pricing 320px' and '/pricing 390px: Star on GitHub is visible' fail, and the two 'menus hold the same links' steps fail"
+  },
+  {
+   "id": "apps/web/test/home-mobile-nav.test.mjs",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/home-mobile-nav.test.mjs (bun 1.3.14): 4 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with app/page.tsx from origin/main: 3 pass, 1 fail (missing <header class=\"pt-site-top pt-home-top\">); with app/page.tsx and app/_site/site-actions.tsx from the unswitched commit 9b3763345: 2 pass, 2 fail (the star class, and the switch-off test because the phone header renders anyway)"
+  },
+  {
+   "id": "verify/giga/checks_web_home.py::web.home_phone_header",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=/tmp/lanesim.json (target lanesim: api http://127.0.0.1:9, no public web) NEXT_PUBLIC_SITE_PHONE_NAV=1 python3 -I giga.py run --target lanesim --check web.home_phone_header: PASS 91.9 s, lanesim run 20261221T151121-777fea",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/test_web_home.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_web_home: 12 OK",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web/test",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test (bun 1.3.14): 856 pass, 0 fail across 132 files",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "d88895aff5a6a57c459b231d04df01582900c435",
+   "result": "pass",
+   "detail": "lanesim run 20261221T151121-777fea: web.home_phone_header PASS 91.9 s on a next build of this commit with NEXT_PUBLIC_SITE_PHONE_NAV=1, served by next start (1 pass, 0 fail, 0 skip). Against https://www.platinum.dev (anonymous GET) the check skips: the switch is off there.",
+   "source": "verify/giga/giga.py run --target lanesim --check web.home_phone_header on the krtx-5867-mobile-nav worktree, Linux sandbox"
+  },
+  {
+   "kind": "ci",
+   "commit": "d88895aff5a6a57c459b231d04df01582900c435",
+   "result": "pass",
+   "detail": "apps/web: bun test test 856 pass, 0 fail; bun run typecheck exit 0; bun run lint exit 0 with 39 warning lines, the same count as origin/main; NEXT_PUBLIC_SITE_PHONE_NAV=1 bun run build exit 0. verify/giga: unittest discovery 1829 OK.",
+   "source": "krtx-5867-mobile-nav worktree, Linux sandbox, bun 1.3.14"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "a web-only change (apps/web, verify/giga, verify/web-e2e; no apps/api/src, hosts or guest): the bench lane runs after ready-for-test"
+  },
+  {
+   "what": "live-dev eval on dev.platinum.dev",
+   "why": "Development serves main until this merges, and the switch stays off there until a person sets NEXT_PUBLIC_SITE_PHONE_NAV=1 for the lane and rebuilds its web"
+  },
+  {
+   "what": "the giga check on a lane whose web build leaves the switch unset",
+   "why": "web.home_phone_header skips a build with the switch off, because that build serves no phone header to check; the off state is held by the unit test and by the browser run of this head with the switch unset (the same 35 pass, 10 fail as origin/main)"
+  },
+  {
+   "what": "real phones (iOS Safari, Android Chrome)",
+   "why": "the browser runs emulate 320 and 390 px viewports in headless Chromium; no device lab in this sandbox"
+  }
+ ],
+ "rollback": "Unset NEXT_PUBLIC_SITE_PHONE_NAV for the lane and rebuild its web (deploy-web.yml force), or revert this PR on main. No data or API change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4798",
+  "apps/web/lib/site-nav.ts",
+  "apps/web/app/_site/site-actions.tsx",
+  "verify/web-e2e/home-phone-nav.mjs",
+  "verify/giga/checks_web_home.py"
+ ]
+}

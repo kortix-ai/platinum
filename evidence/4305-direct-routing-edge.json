@@ -1,0 +1,257 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "direct-routing-edge",
+  "pr": 4305,
+  "commit": "88050cd151d17f9fe6d362a029ff931a825deebc",
+  "claim": "A CDP round trip sent straight to the browser's host edge instead of through the region CP: Dev p50 15.83 ms to 14.91 ms, 1200 samples per path, one client.",
+  "metrics": [
+    {
+      "name": "cdp_round_trip_p50",
+      "unit": "ms",
+      "before": 15.831,
+      "after": 14.907,
+      "n_before": 1200,
+      "n_after": 1200,
+      "where": "dev",
+      "source": "scratchpad rttpool.ts 30 40: 30 fresh connection pairs, 40 Browser.getVersion round trips per path per pair, alternating every request; before = wss://3000-sandbox.eu-west.sbx-dev.platinum.dev (CP path), after = wss://51.159.110.159:443 with the direct Host, this commit's apps/edge on Dev host h3 (2026-12-07T20:55Z)"
+    },
+    {
+      "name": "cdp_round_trip_p99",
+      "unit": "ms",
+      "before": 22.681,
+      "after": 20.967,
+      "n_before": 1200,
+      "n_after": 1200,
+      "where": "dev",
+      "source": "same run as cdp_round_trip_p50 (rttpool.ts 30 40, 2026-12-07T20:55Z), 99th percentile of each path's 1200 samples"
+    },
+    {
+      "name": "cdp_round_trip_p50_single_run",
+      "unit": "ms",
+      "before": 15.579,
+      "after": 14.686,
+      "n_before": 300,
+      "n_after": 300,
+      "where": "dev",
+      "source": "rtt.ts 300 10: one connection per path, blocks of 10 alternating, same browser and token (2026-12-07T20:49Z)"
+    },
+    {
+      "name": "cdp_round_trip_p50_same_host_runner",
+      "unit": "ms",
+      "before": 2.565,
+      "after": 1.912,
+      "n_before": 300,
+      "n_after": 300,
+      "where": "dev",
+      "source": "a pt-base sandbox on Dev host h3 beside a browser on h3, stdlib Python WebSocket client, Browser.getVersion alternating every request, this commit's listener on h3:443 (2026-12-07T21:39Z); three runs of 300 each: CP p50 2.565/2.522/2.570 ms, direct p50 1.912/1.852/1.824 ms (pair shown: run 1)"
+    },
+    {
+      "name": "guest_to_own_host_public_edge_round_trip_p50",
+      "unit": "ms",
+      "after": 0.082,
+      "n": 200,
+      "where": "dev",
+      "source": "a sandbox on Dev host h1, keep-alive HTTP round trips to its own host's public address :80 (0.082 ms) against another host's (1.468 ms), 2026-12-07T21:33Z: same-host runners reach the direct listener on the public address with no bridge listener"
+    },
+    {
+      "name": "real_connections_admitted_beside_20_half_open_syns",
+      "unit": "connections",
+      "before": 0,
+      "after": 3,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "local",
+      "source": "two network namespaces on the dev box (kernel 6.8.0-88, the hosts' pinned kernel): 20 handshakes from 10.211.0.2 left half-open (the client drops their SYN-ACKs, as spoofed SYNs never complete), then 3 real connections from it. Before: the SYN-time per-address cap (5) refused all 3. After: per-/24 cap 5 counted at handshake completion, 3 of 3."
+    },
+    {
+      "name": "other_network_connections_admitted_when_half_opens_fill_the_total",
+      "unit": "connections",
+      "before": 0,
+      "after": 2,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "same run, total cap 7: before, the 20 half-open handshakes filled the SYN-time total and 10.212.0.2 got 0 of 2; after, half-open handshakes are not counted and it got 2 of 2."
+    },
+    {
+      "name": "fin_stuck_connections_counted_seconds",
+      "unit": "s",
+      "before": 84,
+      "after": 14,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "two network namespaces, kernel 6.8.0-88: the generated rules at 3 per address; 3 connections whose client never sees the server's FIN (it drops it), then a new connection from that address every 2 s until one is admitted. Before: the same rules without the ct timeout set lines (default fin_wait 120 s). After: with them (5 s)."
+    },
+    {
+      "name": "connections_past_a_cap_refused",
+      "unit": "connections",
+      "after": 3,
+      "n": 8,
+      "where": "local",
+      "source": "sudo bash infra/scripts/direct-conncount-selftest.sh on kernel 6.8.0-88 (the boot self-test, the generated rules at 2 per address, 4 per /24, 5 in all): 8 connections, ok ok refused ok ok refused ok refused: the third from one address, the fifth in the /24 and the sixth in all were reset."
+    },
+    {
+      "name": "fleet_address_connections_admitted",
+      "unit": "connections",
+      "before": 2,
+      "after": 4,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "two network namespaces, kernel 6.8.0-88, the generated rules at 2 per address, 4 per /24: 5 connections from 10.211.0.2. Before: not in direct_fleet4, 2 admitted (per-address cap). After: in direct_fleet4, 4 admitted (held to the /24 cap only)."
+    },
+    {
+      "name": "customer_connections_admitted_beside_a_fleet_host",
+      "unit": "connections",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "two network namespaces, kernel 6.8.0-88, the generated rules at 1 per address, 2 per /24, 3 per fleet address: 4 connections from a fleet address (10.211.0.2, in direct_fleet4), then 1 from a customer address in the same /24. Before (round-4 rules): the fleet address took the /24's 2 and the customer was refused. After: the fleet address got 3 from its own bucket and the customer got in."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/edge/src/server.directtls.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/edge && bun test src/server.directtls.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 9f051c6ae 2 fail: the direct process served TLS before binding its close socket, and with the socket unbindable it stayed up instead of exiting."
+    },
+    {
+      "id": "apps/api/src/directRouting.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres 16, migrated, bun test src/directRouting.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 14ac9cd58 2 fail: the fleet list was every non-lost host's self-reported public_ip (an installing register could add any), and heartbeats recorded no observed address."
+    },
+    {
+      "id": "apps/api/src/directClose.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/directClose.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main startHandoff has no closeDirectForHandoff call: the order test fails on that needle (1 of 3 fail)."
+    },
+    {
+      "id": "apps/edge/src/directListener.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun test src/directListener.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On bd7e2b6a8 (before the round-3 fixes) 2 fail: WebSocket caps were per /24 (256), with no per-org cap, so an org past its share was admitted and a /24 neighbour was counted against an address."
+    },
+    {
+      "id": "apps/edge/src/directRouting.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun test src/directRouting.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 19d179bd4 a ninth admission ask from one sandbox was not refused while eight were in flight (the test timed out at 5 s waiting for the 503): one tenant could hold all 64 slots."
+    },
+    {
+      "id": "verify/giga/checks_direct_routing.py::network.direct_routing",
+      "kind": "giga",
+      "command": "GIGA_DEV_KEY_FILE=dev.key python3 pt-climb/bin/giga-dev-one . network.direct_routing out.json (run 20261207T205726-a9314d, mode off)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/edge/src/directSockets.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun test src/directSockets.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 19d179bd4: 2,500 open socket groups gave 1 report of 2,000 (expected 2 pages), so 500 sockets lost their lease; 25,000 served requests went in one report, where the control plane metered 10,000 of them."
+    },
+    {
+      "id": "apps/api/src/directSuffix.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/directSuffix.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 19d179bd4 there is no directSuffix.ts: nothing refused a direct domain inside the dashboard cookie's domain, and the stack put direct names under the sandbox domain (h.sbx.platinum.dev on Production)."
+    },
+    {
+      "id": "infra/test/ensure-direct-listener-firewall.test.sh",
+      "kind": "unit",
+      "command": "bash infra/test/ensure-direct-listener-firewall.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 14ac9cd58 (before the round-5 fixes) it fails: root wrote the transaction to a predictable file under TMPDIR and ran nft -f on it; fleet addresses shared the /24 budget."
+    },
+    {
+      "id": "infra/test/edge-direct-unit.test.sh",
+      "kind": "unit",
+      "command": "bash infra/test/edge-direct-unit.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 9f051c6ae the direct unit has no PartOf= or OnFailure=, takes its role from Environment= (which the env file overrides), and the roll never restarts it."
+    },
+    {
+      "id": "infra/test/edge-watchdog.test.sh",
+      "kind": "unit",
+      "command": "bash infra/test/edge-watchdog.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 9f051c6ae 5 of 38 fail: no unix probe, no revival of a failed unit, alerts always named platinum-edge-proxy, no direct watchdog units."
+    },
+    {
+      "id": "infra/test/direct-conncount-selftest.test.sh",
+      "kind": "unit",
+      "command": "bash infra/test/direct-conncount-selftest.test.sh (sudo; network namespaces)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On a1445461e it fails: the unit did not put the caps on the live chain before the listener; and run as root from a directory holding a socket.py, the self-test imported it (the planted file ran as root)."
+    },
+    {
+      "id": "infra/test/ensure-direct-fleet-set.test.sh",
+      "kind": "unit",
+      "command": "bash infra/test/ensure-direct-fleet-set.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 14ac9cd58 it fails: the fleet timer was enabled --now on every host, not bound to the direct listener."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "e5734c494f1da7cb873e6d89c853b323cb64e936",
+      "result": "pass",
+      "detail": "This commit's apps/edge ran on Dev host h3 as a transient unit on :443 with the host's real EDGE_HMAC_SECRET; a local stand-in answered direct-admit with the browser's real route; the same Dev browser answered the same Browser.getVersion on both paths (same_browser true) for 1200 round trips each.",
+      "source": "scratchpad meas/setup.sh (systemd-run pt-direct-measure-edge) and rttpool.ts 30 40; teardown.sh removed both units and files"
+    },
+    {
+      "kind": "giga",
+      "commit": "5a39ce6414eefa2f78f274dafcee369e14f669ef",
+      "result": "pass",
+      "detail": "network.direct_routing on Dev in off mode: a browser create answered no direct URL, the control-plane CDP URL served Browser.getVersion, a handoff started and completed.",
+      "source": "giga-dev-one network.direct_routing, run 20261207T205726-a9314d, Dev at git:bf5c26392026"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the control plane's admission and sync endpoints on Dev",
+      "why": "they ship in this PR, and Dev runs main: the Dev measurement used a stand-in for direct-admit, which is called once per connection and is not on the per-round-trip path."
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "PR heads no longer run on the load lane (12-06); the lane cannot serve direct routing until a host has a certificate and its org the grant, so the gate runs the check's off contract."
+    },
+    {
+      "what": "the round trip saved for a host 7 ms from its control plane",
+      "why": "Dev's CP and hosts share one datacenter, so the hop is 0.3 ms there; the OVH fast host needs PR 2 and PR 3 to be enabled before it can be measured."
+    }
+  ],
+  "rollback": "Remove the org grant (limits.org_overrides directRouting, or flags.direct_routing): admissions are refused and open direct sockets close at the next sync, within 2 s. Or unset EDGE_DIRECT_PORT on a host and restart its edge. Or git revert this PR; it has no migration.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4305",
+    "apps/edge/src/directRouting.ts",
+    "apps/api/src/directRouting.ts",
+    "apps/api/src/directClose.ts"
+  ]
+}

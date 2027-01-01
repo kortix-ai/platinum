@@ -73,6 +73,23 @@ function isReadOnlyLink(err: unknown): boolean {
 }
 
 /**
+ * A failure the Postgres client itself raised: its own connection codes
+ * (postgres.js CONNECTION_ENDED / CLOSED / DESTROYED, CONNECT_TIMEOUT) or a
+ * SQLSTATE the server sent. Unlike isTransientDbConnectionError, never a bare
+ * runtime socket error (ECONNRESET, EPIPE, "Socket is closed"): those can come
+ * from any connection in the request, a cross-region fetch included, so they
+ * say nothing about which side of a database COMMIT a failure fell on.
+ */
+export function isPostgresClientFailure(err: unknown): boolean {
+  return anyLink(err, (e) => {
+    const x = e as { code?: unknown; name?: unknown } | null | undefined;
+    if (typeof x?.code !== 'string') return false;
+    return ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(x.code)
+      || (x.name === 'PostgresError' && /^[0-9A-Z]{5}$/.test(x.code));
+  });
+}
+
+/**
  * The pooled connection went away underneath us. A fresh connection succeeds,
  * so the correct answer is a retryable 503 rather than a 500 — these are reaped
  * idle connections and pooler episodes, not bugs.
@@ -168,6 +185,20 @@ export function isUnsentStatementError(err: unknown): boolean {
 }
 
 /**
+ * A statement the global database's breaker gave up on after a connection had
+ * taken it (db/breaker.ts deadlineError): it was cancelled, but it may have been
+ * applied first. Not transient and not retryable: a caller that re-sent it could
+ * apply it twice.
+ */
+export function isDbOutcomeUnknownError(err: unknown): boolean {
+  return anyLink(err, isOutcomeUnknownLink);
+}
+
+function isOutcomeUnknownLink(err: unknown): boolean {
+  return (err as { ptOutcomeUnknown?: unknown } | null | undefined)?.ptOutcomeUnknown === true;
+}
+
+/**
  * A stable grouping key for infrastructure errors, so ONE episode is ONE alert.
  *
  * Without this every failing statement is its own exception — different SQL,
@@ -181,6 +212,7 @@ export function infraFingerprint(err: unknown): string | null {
   // the outermost infrastructure fault rather than the deepest one, so a
   // connection drop wrapped by a read-only complaint still groups by the drop.
   for (const link of causeChain(err)) {
+    if (isOutcomeUnknownLink(link)) return 'db-outcome-unknown';
     if (isAuthAdapterUnavailable(link)) return 'db-unavailable';
     if (isReadOnlyLink(link)) return 'db-read-only';
     if (isTransientConnectionLink(link)) return 'db-connection-transient';

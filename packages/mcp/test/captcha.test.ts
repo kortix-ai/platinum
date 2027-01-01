@@ -52,7 +52,7 @@ describe('CAPTCHA tools', () => {
     expect(def).not.toContain('browser_captcha_solve');
     expect(DEFAULT_PERMISSIONS).not.toContain('solve');
     expect(ALL_PERMISSIONS).toContain('solve');
-    expect(await toolNames(['solve'])).toEqual(['browser_captcha_solve']);
+    expect(await toolNames(['solve'])).toEqual(['browser_captcha_solve', 'browser_captcha_solve_billed']);
   });
 
   it('browser_captcha_solve refuses a browser that signs with Web Bot Auth, before connecting to it', async () => {

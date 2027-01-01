@@ -38,6 +38,8 @@ export type PlanHost = {
   region: string; pool: string; ready: boolean;
   cpuTotal: number; ramTotalMb: number; diskTotalGb: number;
   cpuAllocated: number; ramAllocatedMb: number; diskAllocatedGb: number;
+  /** hosts.gpu_total: a GPU host's RAM ratio is at most 1 (ramRatioFor). Absent reads as 0. */
+  gpuTotal?: number;
 };
 export type PlanSample = { ts: string; region: string; pool: string; orgId: string; cpu: number; ramMb: number; diskGb: number };
 export type PlanOrg = {
@@ -53,7 +55,8 @@ type PlanParams = {
   nearCapPct: number;          // an org whose peak reaches this % of its cap is near it
   suggestHeadroom: number;     // suggested cap = peak × this, rounded up
   fleetSharePct: number;       // limits.org_max_fleet_share_pct: no org above this share of the region
-  ramRatioFor: (pool: string) => number;
+  // The RAM ratio placement sells a host at (scheduler.ts ramAllocRatioFor): at most 1 on a GPU host.
+  ramRatioFor: (pool: string, gpuTotal?: number | null) => number;
   cpuRatio: number;
 };
 
@@ -164,7 +167,7 @@ export function computeCapacityPlan(input: {
   // orgPool.ts enforces it: fleetSharePct of supply, never below one host.
   const ready0 = hosts.filter((h) => h.ready);
   const hostAlloc = ready0.map((h) => ({
-    cpu: Math.floor(h.cpuTotal * P.cpuRatio), ramMb: Math.floor(h.ramTotalMb * P.ramRatioFor(h.pool)), diskGb: h.diskTotalGb,
+    cpu: Math.floor(h.cpuTotal * P.cpuRatio), ramMb: Math.floor(h.ramTotalMb * P.ramRatioFor(h.pool, h.gpuTotal)), diskGb: h.diskTotalGb,
   }));
   const regionSupply = hostAlloc.reduce((a, h) => add(a, h), ZERO);
   const pct = Math.min(100, Math.max(1, P.fleetSharePct));
@@ -231,9 +234,15 @@ export function computeCapacityPlan(input: {
   const pools: PoolPlan[] = poolNames.map((pool) => {
     const ph = readyHosts.filter((h) => h.pool === pool);
     const ramRatio = P.ramRatioFor(pool);
+    // RAM supply at the ratio placement sells each host at: a GPU host's is at
+    // most 1 (scheduler.ts, NO RAM OVERCOMMIT ON A GPU HOST). Summed per kind,
+    // so a pool without GPU hosts is the same sum x ratio as before.
+    const isGpu = (h: PlanHost) => (h.gpuTotal ?? 0) > 0;
+    const cpuHostRam = ph.reduce((a, h) => a + (isGpu(h) ? 0 : h.ramTotalMb), 0);
+    const gpuHostRam = ph.reduce((a, h) => a + (isGpu(h) ? h.ramTotalMb : 0), 0);
     const supply: Res = {
       cpu: Math.floor(ph.reduce((a, h) => a + h.cpuTotal, 0) * P.cpuRatio),
-      ramMb: Math.floor(ph.reduce((a, h) => a + h.ramTotalMb, 0) * ramRatio),
+      ramMb: Math.floor(cpuHostRam * ramRatio + gpuHostRam * P.ramRatioFor(pool, 1)),
       diskGb: ph.reduce((a, h) => a + h.diskTotalGb, 0),
     };
     const allocated_now: Res = {
@@ -241,8 +250,12 @@ export function computeCapacityPlan(input: {
       ramMb: ph.reduce((a, h) => a + h.ramAllocatedMb, 0),
       diskGb: ph.reduce((a, h) => a + h.diskAllocatedGb, 0),
     };
-    const shape = modeShape(ph);
-    const unit: Res | null = shape ? { cpu: Math.floor(shape.cpu * P.cpuRatio), ramMb: Math.floor(shape.ramMb * ramRatio), diskGb: shape.diskGb } : null;
+    // The host to buy is the pool's most common host without a GPU (what its
+    // CPU demand needs); a pool of GPU hosts only buys its own shape, at its ratio.
+    const cpuHosts = ph.filter((h) => !isGpu(h));
+    const shape = modeShape(cpuHosts.length ? cpuHosts : ph);
+    const unitRamRatio = cpuHosts.length || !ph.length ? ramRatio : P.ramRatioFor(pool, 1);
+    const unit: Res | null = shape ? { cpu: Math.floor(shape.cpu * P.cpuRatio), ramMb: Math.floor(shape.ramMb * unitRamRatio), diskGb: shape.diskGb } : null;
     const ser = poolSeries.get(pool);
     const st = seriesStats(ser?.capped ?? []);
     const peakRaw = seriesStats(ser?.raw ?? []).peak;

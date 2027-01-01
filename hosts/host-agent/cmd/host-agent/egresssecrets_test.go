@@ -716,13 +716,6 @@ func TestScrubOverlappingValuesLeaveNoTail(t *testing.T) {
 	}
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // ── unit: arm-time policy compatibility ─────────────────────────────────────
 
 // TestSecretsPolicySupportsArming is the BLOCKING check from the design.
@@ -2770,8 +2763,10 @@ func newSecOrigin(t *testing.T, reply func(n int, req *http.Request, br *bufio.R
 					o.seen = append(o.seen, req.Method+" "+req.URL.Path)
 					o.lastHdr = req.Header.Clone()
 					o.mu.Unlock()
-					// Drain so the next request starts at a message boundary.
-					_, _ = io.Copy(io.Discard, req.Body)
+					// Read it all so the next request starts at a message boundary,
+					// and leave reply a copy.
+					body, _ := io.ReadAll(req.Body)
+					req.Body = io.NopCloser(bytes.NewReader(body))
 					if !reply(n, req, br, c) {
 						return
 					}

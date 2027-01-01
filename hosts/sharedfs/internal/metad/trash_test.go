@@ -271,6 +271,13 @@ func TestTrashTwoMetads(t *testing.T) {
 		waitEmpty(t, cs[i], gts[i], 30*time.Second)
 		waitFor(t, "trash settled", func() bool { return !pending(t, kv, prefix, vol) })
 	}
+	// A reclaimer adds its pass's count after the pass returns, so a pass
+	// whose last unlink emptied the trash may not have counted yet when the
+	// other metad settles the row. Wait for the counts to land; an entry
+	// handled twice still overshoots and fails below.
+	waitFor(t, "reclaim counts", func() bool {
+		return a.s.stats.trashReclaimed.Load()+b.s.stats.trashReclaimed.Load() >= total.Load()
+	})
 	ra, rb := a.s.stats.trashReclaimed.Load(), b.s.stats.trashReclaimed.Load()
 	t.Logf("TWO a=%d b=%d total=%d", ra, rb, total.Load())
 	if ra+rb != total.Load() {

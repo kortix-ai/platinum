@@ -93,7 +93,10 @@ type fileData struct {
 	spec      map[int]uint8 // chunks landed by speculation, not read yet (kind)
 	writers   int
 	opens     int
-	gone      bool // unlinked (last link) locally: publishes are no-ops
+	// pages: the kernel's cached pages of a small file open for writing,
+	// as it read them (pagebase.go)
+	pages map[int64][]byte
+	gone  bool // unlinked (last link) locally: publishes are no-ops
 	// sharedNew: created here in shared mode (not an O_EXCL lock file:
 	// createEntry) and not published since: metad holds the name with no
 	// content, so its first publish commits before it returns (publish),
@@ -368,6 +371,9 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 		in.Size = fd.size
 		if fd.mtime > 0 {
 			in.Mtime = fd.mtime
+			if fd.mtime > in.Ctime { // a write changes the ctime too
+				in.Ctime = fd.mtime
+			}
 		}
 	case fd.have && fd.last != nil && fd.last.Ver == fd.ver && in.Ver < fd.ver:
 		l := fd.last
@@ -375,6 +381,28 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 		in.Mtime, in.Ctime = l.Mtime, l.Ctime
 	}
 	fd.mu.Unlock()
+}
+
+// foldMtime: a utimes of the modification time alone on a file this mount
+// is writing (an open write handle, data not published yet) is kept here
+// and committed by that publish (close, fsync), not by a setattr of its
+// own: tar's write + futimens + close costs one commit, not two. It is
+// also the only way the time sticks: the publish carries the file's
+// mtime, which was the last write's clock, so a setattr committed before
+// it was overwritten at close. Other mounts see the time when they see
+// the data, at the close, as they see a write's mtime. Not taken (false,
+// a setattr as before) while a publish is out with fd.mu released (its
+// commit resets mtime), for O_APPEND data, and for a time <= 0 (a
+// publish's 0 means "now"; localAttr shows only times > 0). fd.mu taken.
+func (fd *fileData) foldMtime(mt int64) bool {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if mt <= 0 || fd.writers == 0 || !fd.have || !fd.isDirty() || fd.gone || fd.lost || fd.dropped ||
+		fd.appendOnly || fd.unk != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 {
+		return false
+	}
+	fd.mtime = mt
+	return true
 }
 
 // reopenIdle opens the cache file closeIdle closed, before anything reads
@@ -812,6 +840,7 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	fd.appendOnly, fd.appendBuf = false, nil
 	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
 	if err == nil {
+		fd.notePageWrite(off, data[:n])
 		fd.kickMerge()
 	}
 	return n, err
@@ -1022,6 +1051,7 @@ func (fd *fileData) truncateLocked(n int64) error {
 	if err := fd.fhFor(n).Truncate(n); err != nil {
 		return err
 	}
+	fd.notePageTruncate(n)
 	if n > fd.size && !fd.sizeDirty {
 		// only extends: zeros past our EOF, like a write past it. The
 		// chunks it zero-fills are holes (another mount's chunks there win
@@ -1697,6 +1727,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		}
 		return 0
 	}
+	if fd.c.pubFault() {
+		return syscall.EIO // as a publish that failed before it sent anything: data stays dirty
+	}
 	defer track("c:publish").done()
 	c := fd.c
 	t0 := time.Now()
@@ -1712,6 +1745,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var shas []string
 	var newLeaves []clist.Hash
 	var upload chan error
+	var needs []string // the chunk upload PUTs (for the batch's Needs)
 	var mergeFull bool
 	if fd.size <= wire2.InlineMax {
 		var need []int
@@ -1741,10 +1775,22 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		shas = make([]string, n)
 		var fresh []int
 		var freshBytes int64
+		// under a lease whose batches may name chunks in flight
+		// (ChunkWait), a write-behind PUT still under way is named in the
+		// batch (wbOpen) instead of waited for here
+		var wbOpen []*preChunk
+		wbNamed := c.k.chunkWait.Load() && c.leaseFor(c.parentOf(fd.ino)) != nil
 		for i := 0; i < n; i++ {
 			if !fd.dirty[i] && !fd.baseInline && i < len(fd.shas) {
 				shas[i] = fd.shas[i]
 				continue
+			}
+			if wbNamed && int64(i+1)*cs <= fd.size {
+				if p := fd.wbOpen(i); p != nil {
+					shas[i] = p.sha
+					wbOpen = append(wbOpen, p)
+					continue
+				}
 			}
 			if sha, ok := fd.wbTake(i); ok && int64(i+1)*cs <= fd.size {
 				shas[i] = sha // already stored by the write-behind
@@ -1769,8 +1815,51 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return syscall.EIO
 		}
 		if len(fresh) > 0 && snap != nil {
-			upload = c.uploadAsync(snap)
-		} else if len(fresh) > 0 {
+			upload = c.uploadAsync(snap, fd.deltas(shas, fresh))
+			if len(snap) == 1 {
+				// one chunk, PUT without a missing check (uploadSnap): the
+				// batch may name it while its PUT is in flight
+				for s := range snap {
+					needs = []string{s}
+				}
+			}
+		}
+		if len(wbOpen) > 0 {
+			if snap == nil { // no batch to name them in: stored first, as before
+				for _, p := range wbOpen {
+					if err := c.wbFinish(p); err != nil {
+						return syscall.EIO
+					}
+				}
+			} else {
+				// the batch waits for them with the upload; it names them
+				// only if it names every chunk the upload PUTs (one, or none)
+				named := len(fresh) == 0 || len(needs) > 0
+				up, out := upload, make(chan error, 1)
+				upload = out
+				go func() {
+					var err error
+					if up != nil {
+						err = <-up
+					}
+					for _, p := range wbOpen {
+						if e := c.wbFinish(p); e != nil && err == nil {
+							err = e
+						}
+					}
+					out <- err
+				}()
+				if named {
+					for _, p := range wbOpen {
+						needs = append(needs, p.sha)
+					}
+					c.stats.wbNamed.Add(int64(len(wbOpen)))
+				} else {
+					needs = nil
+				}
+			}
+		}
+		if len(fresh) > 0 && snap == nil {
 			if err := fd.upload(shas, fresh); err != nil {
 				c.logf("publish ino=%d upload: %v", fd.ino, err)
 				if errors.Is(err, errNoSpace) {
@@ -1803,7 +1892,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var in *wire2.Inode
 	var handled bool
 	var lerr syscall.Errno
-	in, handled, lerr = c.leasedPublish(req, upload) // not handled when multi-linked
+	in, handled, lerr = c.leasedPublish(req, upload, needs) // not handled when multi-linked
 	if handled && lerr == syscall.ENOENT {
 		// the inode is not in this mount's cache: an event of another
 		// mount's unlink or rename over it was applied while this close
@@ -1978,6 +2067,55 @@ func (fd *fileData) hashChunks(shas []string, idx []int, snap map[string][]byte)
 
 // hashWidth: cores one publish hashes on.
 var hashWidth = min(runtime.GOMAXPROCS(0), 8)
+
+// deltaMax: a chunk is sent as a delta (wire2/delta.go) when this mount
+// wrote at most this share of it (in 1/8ths) since its base version.
+const deltaMax = 4
+
+// chunkDelta: a fresh chunk as ranges over its base version's chunk.
+type chunkDelta struct {
+	base  string
+	spans [][2]int64
+}
+
+// deltas: the fresh chunks (idx, named in shas) that go as a delta: the
+// base version has a stored chunk at that index and this mount wrote
+// little of it. Only a hint: metad refuses a delta whose result does not
+// hash to the chunk's name, and the whole chunk goes then. fd.mu held.
+func (fd *fileData) deltas(shas []string, idx []int) map[string]chunkDelta {
+	if fd.baseInline || !fd.shasKnown || fd.c.noDelta.Load() {
+		return nil
+	}
+	var out map[string]chunkDelta
+	for _, i := range idx {
+		if i >= len(fd.shas) || i >= fd.nbase || fd.shas[i] == "" || fd.shas[i] == shas[i] {
+			continue
+		}
+		ss := fd.spans[i]
+		if len(ss) == 0 {
+			continue
+		}
+		l := min(cs, fd.size-int64(i)*cs)
+		var n int64
+		sp := make([][2]int64, 0, len(ss))
+		for _, s := range ss {
+			a, b := s.a, min(s.b, l)
+			if a >= b {
+				continue
+			}
+			n += b - a
+			sp = append(sp, [2]int64{a, b})
+		}
+		if n*8 > l*deltaMax {
+			continue
+		}
+		if out == nil {
+			out = map[string]chunkDelta{}
+		}
+		out[shas[i]] = chunkDelta{base: fd.shas[i], spans: sp}
+	}
+	return out
+}
 
 // putMax bounds one chunk PUT inside a progress-bounded upload.
 func putMax(c *Client) time.Duration { return 4 * c.cfg.ReqTimeout }

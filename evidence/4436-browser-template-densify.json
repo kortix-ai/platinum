@@ -1,0 +1,144 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-template-densify",
+  "pr": 4436,
+  "commit": "8c7a7652cb802b247dde681278a9ef690df015bf",
+  "claim": "With flags.browser_template_densify on, platform browser template captures get a dense rootfs, copied with O_DIRECT: one reflink 144 ms as captured, 4 ms dense.",
+  "metrics": [
+    {
+      "name": "us-east host restoreClone clone= during a bench-lab browser run, p50",
+      "unit": "ms",
+      "before": 207,
+      "n_before": 237,
+      "where": "prod",
+      "source": "ssh us-node1 \"sudo journalctl -u platinum-host-agent --since '2026-12-11 11:15' -o cat | grep -F 'restoreClone TOTAL='\" (run 2026-12-11 11:55 UTC, during a bench-lab browser run on that host; 237 restores; nearest-rank percentiles)"
+    },
+    {
+      "name": "us-east host restoreClone clone= during a bench-lab browser run, p95",
+      "unit": "ms",
+      "before": 1727,
+      "n_before": 237,
+      "where": "prod",
+      "source": "ssh us-node1 \"sudo journalctl -u platinum-host-agent --since '2026-12-11 11:15' -o cat | grep -F 'restoreClone TOTAL='\" (run 2026-12-11 11:55 UTC, during a bench-lab browser run on that host; 237 restores; nearest-rank percentiles)"
+    },
+    {
+      "name": "us-east host restoreClone TOTAL during a bench-lab browser run, p95",
+      "unit": "ms",
+      "before": 2592,
+      "n_before": 237,
+      "where": "prod",
+      "source": "ssh us-node1 \"sudo journalctl -u platinum-host-agent --since '2026-12-11 11:15' -o cat | grep -F 'restoreClone TOTAL='\" (run 2026-12-11 11:55 UTC, during a bench-lab browser run on that host; 237 restores; nearest-rank percentiles)"
+    },
+    {
+      "name": "One reflink of a browser template rootfs: as captured (2,338 extents) vs a dense capture (13 extents) on the same host",
+      "unit": "ms",
+      "before": 144,
+      "after": 4,
+      "n": 1,
+      "where": "prod",
+      "source": "us-node1 (23.29.127.142) 2026-12-11 12:05 UTC: for each /var/platinum/data/snapshot-templates/*/rootfs-template.ext4, filefrag, then time cp --reflink=always to a scratch file on the same filesystem, removed after: stateful-tpl_01M9JBTK1TK2P3QKEX3JVR2CPE (browser-3d8e0ae1-7e57bf8f, headless) 2338 extents 144 ms; stateful-tpl_01M96VM737NGEFYKK31KAZ5NS2 (densified, 2048 MiB allocated of 2048) 13 extents 4 ms"
+    },
+    {
+      "name": "Platform browser templates (page-cache-kept) per prod host, all sparse",
+      "unit": "templates",
+      "before": 9,
+      "n_before": 5,
+      "where": "prod",
+      "source": "ls /var/platinum/data/snapshot-templates/*/page-cache-kept | wc -l on us-node1, pt-host-ams-1/3/4/5 (9 each; ams-2 has none), 2026-12-11 12:10 UTC; on us-node1 each rootfs-template.ext4 is 10240 MiB apparent, 2218-2468 MiB allocated"
+    },
+    {
+      "name": "Free disk on the fullest prod host with browser templates (pt-host-ams-1) before densify's ~70 GiB",
+      "unit": "GiB",
+      "before": 2179,
+      "n_before": 1,
+      "where": "prod",
+      "source": "df -BG /var/platinum/data on pt-host-ams-1, 2026-12-11 12:10 UTC: 6941G size, 2179G free (31%); densifyTemplateRootfs keeps 20% free and skips beyond it"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/densify_test.go::TestDensifyCopyLeavesThePageCacheAlone",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -count=1 -run Densify (go1.27.4): 10 pass; CI go-host-agent shards pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "densify.go from gh/main (cp --sparse=never, buffered), 2026-12-11 12:35 UTC: FAIL, \"the copy left 16384 of its 16384 pages in the page cache: it did not bypass it\""
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/densify_test.go::TestDensifyTakesABrowserSizedRootfs",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -count=1 -run Densify (go1.27.4): 10 pass; CI go-host-agent shards pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "densify.go from gh/main (densifyMaxExtra 8 GiB): FAIL, \"a 10 GiB browser rootfs was skipped before the copy (copied=false swapped=false)\""
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/densify_test.go::TestDensifyFloorCountsTheWholeCopy",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -count=1 -run Densify (go1.27.4): 10 pass; CI go-host-agent shards pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "densify.go from gh/main (the floor counted only the holes): FAIL, \"a copy that would leave the data root under the floor went ahead (copied=true)\""
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/densify_test.go::TestDensifyCopiesFromAPrivateReflink",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -count=1 -run Densify (go1.27.4): 10 pass; CI go-host-agent shards pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the copy reading the live rootfs (from = path), 2026-12-11 12:55 UTC: FAIL, \"the dense copy read .../rootfs-template.ext4 (snapshot of .../rootfs-template.ext4): it must read a private reflink\""
+    },
+    {
+      "id": "apps/api/src/browserTemplateDensify.test.ts::on: both browser kinds ask for densify, and nothing else does",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browserTemplateDensify.test.ts ./src/templateDensify.test.ts ./src/seedBaker.pagecache.test.ts: pass; bunx tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "seedBaker.ts from gh/main, 2026-12-11 12:20 UTC: (fail) on: both browser kinds ask for densify, and nothing else does"
+    },
+    {
+      "id": "apps/api/src/browserTemplateDensify.test.ts::off by default: a browser capture asks for no densify",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browserTemplateDensify.test.ts ./src/templateDensify.test.ts ./src/seedBaker.pagecache.test.ts: pass; bunx tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_dense_template.py::browsers.dense_template_clone",
+      "kind": "giga",
+      "command": "giga.py list registers it (correctness, browsers, heavy); the 4 check-scanning giga guards pass (24). Its template lookup, host-id read and state read ran on us-node1 12:58 UTC (2338 extents, kept, no densify marker). Live it recaptures the template and requires it dense; it runs at the pre-prod gate",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8c7a7652cb802b247dde681278a9ef690df015bf",
+      "result": "pass",
+      "detail": "The PR's Tests run on this commit: all 8 host-agent shards under -race (go hosts/host-agent, cmd-rest with the reflinkGate guard, cmd-vol, cmd-ptguard, cas, reflink on a real reflink filesystem, vold-a, vold-b), api-unit 1-3, api-int 1-2 and test-guards passed.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/48783582811"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "A live run of browsers.dense_template_clone",
+      "why": "It recaptures a browser template on a host with the flag on and waits up to 45 min for the dense copy; the pre-prod gate runs it on the lane for the release"
+    },
+    {
+      "what": "Prod clone= and TOTAL after the change",
+      "why": "Needs the merge, a release, the flag on and the browser templates recaptured; the before numbers above are the baseline"
+    },
+    {
+      "what": "Browser templates already on the hosts",
+      "why": "They stay sparse until their next capture (a browser recipe change recaptures them); this change does not rewrite existing captures at boot, so a host roll never writes GiBs per host"
+    }
+  ],
+  "rollback": "Turn flags.browser_template_densify off: new browser captures stay sparse again. The host-agent half (O_DIRECT copy, 12 GiB holes cap, whole-copy floor) also governs the per-org templateDensify captures and needs a revert and a roll to undo; already densified files keep the same bytes.",
+  "links": [
+    "apps/api/src/config.ts",
+    "apps/api/src/seedBaker.ts",
+    "hosts/host-agent/cmd/host-agent/densify.go",
+    "verify/giga/checks_browsers_dense_template.py"
+  ]
+}

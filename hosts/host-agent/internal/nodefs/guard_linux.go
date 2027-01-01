@@ -69,7 +69,7 @@ var minIn = map[uint32]uintptr{
 // maxReplyAsk bounds the Size a request may ask go-fuse to allocate.
 const maxReplyAsk = 1 << 16
 
-func checkRequest(p []byte) string {
+func checkRequest(p []byte, maxIO int) string {
 	op := binary.LittleEndian.Uint32(p[4:])
 	if min, ok := minIn[op]; ok && uintptr(len(p)) < min {
 		if op != 12 || uintptr(len(p)) < unsafe.Sizeof(fuse.Rename1In{}) {
@@ -82,7 +82,7 @@ func checkRequest(p []byte) string {
 	h := nodefswire.FuseInHeaderLen
 	switch op {
 	case 15, 28, 44: // READ, READDIR, READDIRPLUS: ReadIn.Size
-		if binary.LittleEndian.Uint32(p[h+16:]) > MaxWrite {
+		if binary.LittleEndian.Uint32(p[h+16:]) > uint32(maxIO) {
 			return "FUSE read larger than max_read"
 		}
 	case 22, 23: // GETXATTR, LISTXATTR: GetXAttrIn.Size

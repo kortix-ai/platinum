@@ -5,6 +5,7 @@
 // start re-points it at head only once its last session's writes are saved;
 // and it cannot be deleted, detached, pulled or restored under its sandbox.
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
@@ -318,6 +319,54 @@ dbTest('a root disk\'s late save after its mount ended is kept, never merged ove
   expect(n).toBe(0);
 });
 
+// The head standing where the old writer left it does not say that nobody took
+// over: a mount made since may be writing without having saved yet (a drive
+// mount would be handed the older files under a running program), or may have
+// come and gone.
+dbTest('a late save is kept once another writable mount was made after the single writer\'s, though the head has not moved', async () => {
+  const { submitCommit } = await import('./commits');
+  const end = async (m: { mount: string }) => { await endMount(m.mount); };
+  const got: Record<string, string> = {}, want: Record<string, string> = {};
+  for (const path of ['/work', '/']) {
+    const cases: Array<[string, (vid: string, head: string) => Promise<{ mount: string } | void>, boolean]> = [
+      ['an exclusive mount that left without a change', async (v, h) => end(await workSandbox(v, h, hostB)), false],
+      ['a plain mount that left without a change', async (v, h) => end(await workSandbox(v, h, hostB, { exclusive: false })), false],
+      ['a plain mount that is still there', async (v, h) => workSandbox(v, h, hostB, { exclusive: false }), false],
+      ['a read-only mount', async (v, h) => {
+        const m = await workSandbox(v, h, hostB, { exclusive: false });
+        await pg`UPDATE volume_mounts SET read_only = true WHERE id = ${m.mount}`;
+      }, true],
+      ['a mount of another volume', async () => { const o = await volume(); await workSandbox(o.id, o.head, hostB); }, true],
+    ];
+    for (const [who, arrives, lands] of cases) {
+      const v = await volume();
+      // A mount from before the single writer's says nothing about who came after it.
+      await end(await workSandbox(v.id, v.head, hostB, { exclusive: false }));
+      const old = await workSandbox(v.id, v.head, hostA, { exclusive: path !== '/' });
+      await pg`UPDATE volume_mounts SET mount_path = ${path} WHERE id = ${old.mount}`;
+      const saved = await submitCommit(commitArgs(v.id, v.head, { mountId: old.mount, hostId: hostA, generation: 1 }));
+      await end(old);
+      const after = await arrives(v.id, saved.commitId);
+
+      const late = await submitCommit(commitArgs(v.id, saved.commitId, { mountId: old.mount, hostId: hostA, generation: 1 }));
+      const head = await headOf(v.id);
+      got[`${path}, then ${who}`] = head === late.commitId ? 'landed' : head === saved.commitId ? late.outcome : head;
+      want[`${path}, then ${who}`] = lands ? 'landed' : 'queued';
+      if (late.outcome !== 'queued') continue;
+      // Kept: recorded with its base, given up to the host, never merged, and in nobody's way.
+      const job = await jobOf(late.mergeJobId!);
+      expect([job.state, job.superseded_at !== null], who).toEqual(['failed', true]);
+      expect(job.error).toContain('another sandbox has mounted the volume since');
+      const [side] = await pg`SELECT on_head, base_id FROM volume_commits WHERE id = ${late.commitId}`;
+      expect([side!.on_head, side!.base_id]).toEqual([false, saved.commitId]);
+      if (!after) continue;
+      const mine = await submitCommit(commitArgs(v.id, saved.commitId, { mountId: after.mount, hostId: hostB, generation: 1 }));
+      expect(mine.outcome).toBe('fast');
+    }
+  }
+  expect(got).toEqual(want);
+});
+
 dbTest('a plain mount\'s save after its row ended still merges, as before', async () => {
   const { submitCommit } = await import('./commits');
   const v = await volume({ syncMode: 'git' });
@@ -622,9 +671,9 @@ dbTest('a holder deleted with its final save in flight keeps the volume until th
   expect(b!.baseCommitId).toBe(final.commitId);
 });
 
-dbTest('a holder whose host was lost is released by the deleted-sandbox reaper, and its late save then cannot move the head', async () => {
+dbTest('a holder whose host was lost is released with that host, and its late save then cannot move the head', async () => {
   const { reapDeletedSandboxMounts } = await import('./gc');
-  const { markHostMountsLost } = await import('./mounts');
+  const { endSoleMountsOnLostHosts, markHostMountsLost } = await import('./mounts');
   const { submitCommit } = await import('./commits');
   const lost = await makeHost(pg, { state: 'lost' });
   try {
@@ -632,12 +681,12 @@ dbTest('a holder whose host was lost is released by the deleted-sandbox reaper, 
     const a = await workSandbox(v.id, v.head, lost, { state: 'mounted', generation: 2 });
     await markHostMountsLost(lost);
     expect((await pg`SELECT state FROM volume_mounts WHERE id = ${a.mount}`)[0]!.state).toBe('lost');
-    // Deleted 5 minutes ago: still held (the reaper waits 10 minutes from the delete).
-    await pg`UPDATE sandboxes SET deleted_at = now() - interval '5 minutes', state = 'deleted' WHERE id = ${a.sbx}`;
+    // Deleted long ago, but that does not release it.
+    await pg`UPDATE sandboxes SET deleted_at = now() - interval '20 minutes', state = 'deleted' WHERE id = ${a.sbx}`;
     await reapDeletedSandboxMounts();
     expect((await pg`SELECT unmounted_at FROM volume_mounts WHERE id = ${a.mount}`)[0]!.unmounted_at).toBeNull();
-    await pg`UPDATE sandboxes SET deleted_at = now() - interval '11 minutes' WHERE id = ${a.sbx}`;
-    await reapDeletedSandboxMounts();
+    await pg`UPDATE hosts SET last_heartbeat = now() - interval '11 minutes' WHERE id = ${lost}`;
+    await endSoleMountsOnLostHosts(10 * 60_000, sql`h.id = ${lost}`);
     expect((await pg`SELECT unmounted_at FROM volume_mounts WHERE id = ${a.mount}`)[0]!.unmounted_at).not.toBeNull();
     // B takes the volume and saves.
     const b = await workSandbox(v.id, v.head, hostB, { generation: 1 });
@@ -818,7 +867,7 @@ dbTest('a merge never lands under an exclusive mount: no retry, dispatch parks i
   expect(await retryFailedMergeJob(plainJob)).toBe('ok');
 });
 
-dbTest('flag-off behaviour: a pinned read-only attach of a volume some sandbox boots from is still allowed', async () => {
+dbTest('an attach of a volume some sandbox boots from is refused under the lock; a read-only one pinned to a version is allowed', async () => {
   const { assertAttachBeside } = await import('./rootVolume');
   const { db } = await import('../db/client');
   const v = await volume();
@@ -826,5 +875,6 @@ dbTest('flag-off behaviour: a pinned read-only attach of a volume some sandbox b
   sandboxesMade.push(sbx);
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
            VALUES (${newMountId()}, ${v.id}, ${orgId}, ${sbx}, ${hostA}, '/', 1, ${v.head}, ${v.head}, 'mounted')`;
-  expect(await code(db.transaction(async (tx: any) => assertAttachBeside(tx, { id: v.id, name: v.name, deleteWithSandbox: false })))).toBe('ok');
+  const attached = (opts?: { pinned: boolean }) => code(db.transaction(async (tx: any) => assertAttachBeside(tx, { id: v.id, name: v.name, deleteWithSandbox: false }, opts)));
+  expect([await attached(), await attached({ pinned: true })]).toEqual(['root_volume_in_use', 'ok']);
 });

@@ -25,7 +25,7 @@ beforeAll(() => {
       const u = new URL(req.url);
       const p = u.pathname;
       if (p === '/v1/sandboxes' && req.method === 'GET') {
-        return Response.json({ rows: [{ id: SBX, name: 'box-a', state: 'running' }, { id: 'sbx_02OTHER', name: 'box-b', state: 'running' }] });
+        return Response.json({ rows: [{ id: SBX, name: 'box-a', state: 'running' }, { id: 'sbx_02OTHER', name: 'box-b', state: 'running' }], total: 2, has_more: false });
       }
       if (p === `/v1/sandboxes/${SBX}/exec`) {
         const body = await req.json();

@@ -16,7 +16,8 @@
 // forgiven: platform faults, retried attempts (a retry reuses the command, and
 // only the last attempt's picked_at..finished window is billed), a build whose
 // command was never claimed (picked_at NULL → nothing ran → nothing to bill),
-// dedup/adopt and global templates.
+// dedup/adopt and global templates, and the first rebuild of an image a guest
+// contract raise causes (contractRebuild.ts).
 //
 // Idempotent on the command id across ALL three callers: the billing_events id
 // and every outbox key derive from it, so whichever of ratify / cancel / stall
@@ -38,6 +39,7 @@ import { shipKeys } from './billingSettlementShip';
 import { debitScope, meterPrice, recordCharge } from './meterCharge';
 import { isBuildProducingOp } from './buildOps';
 import { isTenantBuildFault } from './buildRetry';
+import { buildIsOnUs } from './contractRebuild';
 
 const METER_ATTEMPTS = 4;
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
@@ -70,6 +72,7 @@ export async function meterTemplateBuild(b: {
   let keys: string[] = [];
   for (let attempt = 1; ; attempt++) {
     try {
+      if (await buildIsOnUs(b.templateId)) return;
       // Inside the retry: an enforcement lookup that fails (debitEnabledFor
       // throws rather than forgive) is retried like the write.
       const enforced = await debitScope([charge.orgId], 'build-billing');
@@ -109,19 +112,19 @@ export async function meterTemplateBuild(b: {
 // isTenantBuildFault the ratify path uses. Everything else is skipped, and the
 // host_commands rollup still counts it as absorbed work (internalCosts.ts).
 //
-// Each command must carry {id, op, picked_at, payload.templateId}; a non-build
-// command, or one never picked up, is skipped.
-// Wall-clock picked_at→now (no host-reported active window survives the stall).
+// Each command must carry {id, op, began, payload.templateId}; a non-build
+// command, or one that never began (buildOps.ts RUN_BEGAN_SQL), is skipped.
+// Wall-clock began→now (no host-reported active window survives the stall).
 // `templates` is global (db/ownership.ts); its org/creator come from dbGlobal.
 // Idempotent on the command id (meterTemplateBuild), so a build the cancel path
 // or a racing completion also metered is never double-billed. Never throws —
 // the reconciler fires it off its sweep.
 export async function meterStalledBuildCommands(
-  cmds: Array<{ id: string; op: string; picked_at: unknown; payload: unknown }>,
+  cmds: Array<{ id: string; op: string; began: unknown; payload: unknown }>,
 ): Promise<void> {
   const finishedAt = new Date();
   for (const cmd of cmds) {
-    if (!isBuildProducingOp(cmd.op) || !cmd.picked_at) continue;
+    if (!isBuildProducingOp(cmd.op) || !cmd.began) continue;
     const templateId = (cmd.payload as { templateId?: string } | null)?.templateId;
     if (!templateId) continue;
     try {
@@ -136,7 +139,7 @@ export async function meterStalledBuildCommands(
       await meterTemplateBuild({
         commandId: cmd.id, op: cmd.op, templateId,
         orgId: t.org_id, userId: t.created_by ?? null,
-        pickedAt: new Date(cmd.picked_at as string | number | Date), finishedAt, outcome: 'stalled',
+        pickedAt: new Date(cmd.began as string | number | Date), finishedAt, outcome: 'stalled',
       });
     } catch (e: any) {
       console.error(`[build-billing] stalled build ${cmd.id} not metered: ${e?.message ?? e}`);

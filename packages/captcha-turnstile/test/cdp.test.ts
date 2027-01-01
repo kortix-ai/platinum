@@ -3,7 +3,7 @@
 // method it sends is in CDP_METHODS. (The solve loop over raw CDP is driven end to end in
 // packages/mcp/test/captcha*.test.ts.)
 import { expect, test } from 'bun:test';
-import { CDP_METHODS, detectCdp, type CdpTab } from '../src/cdp.ts';
+import { CDP_METHODS, cdpMouse, detectCdp, PRESS_FORCE, type CdpTab } from '../src/cdp.ts';
 import type { Box } from '../src/core.ts';
 
 interface FakeFrame { id: string; url: string; parent: string; oopif: boolean; box: Box; checked?: 'true' | 'false' }
@@ -86,4 +86,15 @@ test('detection sends no input, scrolls nothing, runs no script, and only method
   await detectCdp(tab);
   expect(sent.filter((m) => m.startsWith('Input.') || m.startsWith('Runtime.') || m === 'DOM.scrollIntoViewIfNeeded')).toEqual([]);
   expect(sent.filter((m) => !(CDP_METHODS as readonly string[]).includes(m))).toEqual([]);
+});
+
+test('the CDP mouse presses with an X11 button\'s pressure (0.5), drags with it, and releases with none', async () => {
+  const sent: { method: string; params: Record<string, unknown>; session?: string }[] = [];
+  const tab = { sessionId: 'S1', targetId: 'T1', send: async (method: string, params: Record<string, unknown> = {}, session?: string) => { sent.push({ method, params, session }); return {}; } } as unknown as CdpTab;
+  const m = cdpMouse(tab);
+  await m.move(10, 20); await m.down(); await m.move(30, 20); await m.up(); await m.move(40, 20);
+  expect(PRESS_FORCE).toBe(0.5);
+  expect(sent.map((s) => [s.params.type, s.params.buttons, s.params.force])).toEqual([
+    ['mouseMoved', 0, undefined], ['mousePressed', 1, 0.5], ['mouseMoved', 1, 0.5], ['mouseReleased', 0, undefined], ['mouseMoved', 0, undefined]]);
+  expect(sent.every((s) => s.method === 'Input.dispatchMouseEvent' && s.session === 'S1')).toBe(true);
 });

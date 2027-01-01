@@ -33,7 +33,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Box-local (tmpfs, on this box's own disk): created by box setup, owned by dev.
+/// Box-local (tmpfs): the host mounts it at every boot, root's (host-agent
+/// guest_guard.go `guestRunTmpfs`); box setup and every box start make it
+/// dev's, and the agent asks for that itself when it cannot write ([`ensure_dir`]).
 pub const DIR: &str = "/run/pt";
 pub const FILE: &str = "/run/pt/context.md";
 /// What every agent reads (a symlink to [`FILE`] on the shared home).
@@ -682,6 +684,58 @@ fn disk_line(s: &mut String, what: &str, free: u64, total: u64, l: &Local, f: Op
 }
 
 /// Atomic: a temp file beside it, then rename (a reader never sees half a file).
+/// [`DIR`] writable by this agent (dev), asked of root once a minute at most.
+///
+/// Why: since #2713 the host mounts /run/pt as a root-owned tmpfs at every
+/// boot, and only box setup (at create and resize) made it dev's. After a
+/// restart the agent could write nothing there: on main2 from 2026-12-01 to
+/// 12-03 all 5,926 cleanup passes failed with EACCES while /work filled to
+/// 99%, the box context was never written and placement's status was lost.
+/// The box's dev has `sudo -n` (placement and dockerd use it too).
+pub fn ensure_dir() -> bool {
+    ensure_dir_at(Path::new(DIR), &["sudo", "-n"])
+}
+
+static ENSURE_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`ensure_dir`] for `dir`, asking root through `sudo` (a test passes its own).
+pub fn ensure_dir_at(dir: &Path, sudo: &[&str]) -> bool {
+    if writable(dir) {
+        return true;
+    }
+    // SAFETY: plain libc getters.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if uid == 0 {
+        return std::fs::create_dir_all(dir).is_ok() && writable(dir);
+    }
+    let now = unix_now();
+    let last = ENSURE_ASKED.load(std::sync::atomic::Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 60 {
+        return false;
+    }
+    ENSURE_ASKED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+    let (u, g) = (uid.to_string(), gid.to_string());
+    let mut argv: Vec<&str> = sudo.to_vec();
+    argv.extend(["install", "-d", "-o", &u, "-g", &g, "-m", "755"]);
+    let d = dir.to_string_lossy();
+    argv.push(&d);
+    let ok = std::process::Command::new(argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    ok && writable(dir)
+}
+
+fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a valid C string.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
 pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -778,7 +832,11 @@ pub async fn run(o: ContextOpts, link: Arc<dyn Fn() -> Link + Send + Sync>, kick
             None => Default::default(),
         };
         let text = render_full(&now_iso(), &local, fleet.as_ref(), &lk, &others);
-        let _ = write(&o.path, &text);
+        if let Err(e) = write(&o.path, &text) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied && o.path.parent() == Some(Path::new(DIR)) && ensure_dir() {
+                let _ = write(&o.path, &text);
+            }
+        }
         tokio::select! {
             _ = tokio::time::sleep(o.every) => {}
             _ = kick.notified() => {
@@ -792,6 +850,29 @@ pub async fn run(o: ContextOpts, link: Arc<dyn Fn() -> Link + Send + Sync>, kick
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unwritable_run_dir_is_made_the_agents_again_and_asked_at_most_once_a_minute() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root writes anywhere: nothing to show
+        }
+        let d = tempfile::tempdir().unwrap();
+        let run = d.path().join("run-pt");
+        std::fs::create_dir(&run).unwrap();
+        // As the host leaves it after a restart: not writable by the agent.
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(std::fs::write(run.join("clean.lock"), "").is_err());
+        // `env` stands in for `sudo -n`: install -d -o/-g/-m on a folder we own.
+        assert!(ensure_dir_at(&run, &["env"]));
+        std::fs::write(run.join("clean.lock"), "").unwrap();
+        assert_eq!(std::fs::metadata(&run).unwrap().permissions().mode() & 0o777, 0o755);
+        // Writable: nothing asked. Unwritable again within the minute: not asked again.
+        assert!(ensure_dir_at(&run, &["false"]));
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!ensure_dir_at(&run, &["env"]), "a second ask within a minute waits");
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     fn fake_proc(load: &str, avail_kb: u64, cpu_psi: &str, mem_psi: &str) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();

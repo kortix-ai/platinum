@@ -7,25 +7,32 @@
 //!
 //! `ptxp agent` (the box side of the link, always running) runs one pass
 //! ([`pass`]) when:
-//! - the disk passes [`CLEAN_AT_PCT`] used (space or inodes), at most every
-//!   30 min, backing off to 3 h when the last such pass freed under 1 GB,
-//!   and every 5 min from [`URGENT_PCT`], 5 points below the control plane's
-//!   auto-grow ([`AUTOGROW_AT_PCT`], apps/api/src/diskGrow.ts). So a disk
-//!   filling at any ordinary pace is cleaned first and grows only if it still
-//!   needs to. (Live, 2026-10-27: waiting the 30 min at 85% let a refill reach
-//!   97%, and the disk grew in the same 30 s it was cleaned.) A burst past
-//!   90% within seconds gets both; growing costs nothing until it is written;
+//! - the disk passes [`PRESSURE_AT_PCT`] used (space or inodes of the fuller
+//!   of `/` and `/work`): at once, then at most every 30 min, backing off to
+//!   3 h when the last such pass freed under 1 GB, and every 5 min from
+//!   [`URGENT_AT_PCT`]. (Live, 2026-10-27: waiting 30 min at 85% let a
+//!   refill reach 97%. 2026-12-03: main2's /work reached 99% with dozens of
+//!   agents' worktrees, each with its own node_modules, .next and target.)
 //! - once a day otherwise, when the box is idle (it is never later than 36 h).
 //!
-//! A pass is one bash script ([`SCRIPT`], `cleanup.sh`) run as dev at the
-//! lowest CPU and IO priority (`nice -n 19`, `ionice -c 3`). Its rules are
-//! for any user, repository, folder layout, package manager or coding
-//! agent: worktrees are found through git wherever an agent made them, and
-//! only what can be rebuilt or re-fetched goes. A worktree with anything in
-//! it that is not on a remote, a process in it or a recent change is never
-//! removed, and its branch always stays. What it did is one line in the box
-//! context, `ptxp status` and the metrics log ([`ptxp_link::cleanup`]).
-//! `ptxp doctor --fix` runs a pass at once when the disk is nearly full.
+//! The rules tighten with the disk's fill ([`Tier`]): a week for finished
+//! worktrees and 3 days for the build output of worktrees kept for their
+//! work; a day for both from 85%, plus caches least recently used first;
+//! from 95% the build output of any checkout with no process for an hour.
+//!
+//! A pass is one bash script ([`SCRIPT`], `cleanup.sh`) run as dev at a low,
+//! never starved CPU and IO priority, holding the one lock placement's scan
+//! holds too, with every deletion paced on the disk's pressure (workscan.rs).
+//! Its rules are for any user, repository, folder layout, package manager or
+//! coding agent: worktrees are found through git wherever an agent made
+//! them, and only what can be rebuilt or re-fetched goes. A worktree with
+//! anything in it that is not on a remote, a process in it, a `keep` rule
+//! (`ptxp work keep`) or a recent change is never removed, and its branch
+//! always stays. Every removal is a line in `/work/.pt/clean.log` with its
+//! branch and commit. What it did is one line in the box context, `ptxp
+//! status` and the metrics log ([`ptxp_link::cleanup`]), and a notification
+//! on this computer when a pass the disk's fill started freed space. `ptxp
+//! work clean --plan` shows the next pass; `ptxp work clean` runs it now.
 
 use crate::output::{json, out, Output};
 use ptxp_api::{exec, spec, CliError};
@@ -44,13 +51,18 @@ pub const SCRIPT: &str = include_str!("cleanup.sh");
 /// installed from it. (The script adds pnpm's XDG default under `$HOME`.)
 pub const STORES: [&str; 6] = ["/opt/pt/pnpm/store", "/var/cache/pt/pnpm-store", "/work/.cache/pnpm-store", "/work/.pnpm-store", "/.pnpm-store", "/scratch/pnpm-store"];
 
-/// A pass starts when the disk is this full (percent of space or inodes).
-pub const CLEAN_AT_PCT: u32 = 80;
-/// From here the next pass waits only 5 min, however much the last one freed:
-/// the disk is about to grow.
-pub const URGENT_PCT: u32 = AUTOGROW_AT_PCT - 5;
+/// From here a pass runs at once (percent of space or inodes of the fuller
+/// of `/` and `/work`), then every 30 min (3 h after one that freed under
+/// 1 GB), with the short windows: worktrees and build output idle a day,
+/// caches least recently used first.
+pub const PRESSURE_AT_PCT: u32 = 85;
+/// Nearly full: a pass every 5 min, and the build output of any checkout
+/// with no process in it for an hour goes too.
+pub const URGENT_AT_PCT: u32 = 95;
 /// The control plane grows a root disk at this (apps/api/src/diskGrow.ts AUTOGROW_AT_PCT).
 pub const AUTOGROW_AT_PCT: u32 = 90;
+/// What the least-recently-used cache trim brings a disk down to.
+pub const CACHE_TARGET_PCT: u32 = 75;
 
 const TICK: Duration = Duration::from_secs(30);
 const DAILY: u64 = 24 * 3600;
@@ -58,21 +70,22 @@ const OVERDUE: u64 = 36 * 3600;
 /// The first daily pass after the agent starts: an hour in, when idle.
 const FIRST_AFTER: u64 = 3600;
 const PRESSURE_EVERY: u64 = 30 * 60;
-/// A disk about to grow (from [`URGENT_PCT`]) is looked at again this soon.
+/// A nearly full disk (from [`URGENT_AT_PCT`]) is looked at again this soon.
 const URGENT_EVERY: u64 = 5 * 60;
 const PRESSURE_BACKOFF: u64 = 3 * 3600;
 const FREED_ENOUGH: u64 = 1 << 30;
 /// A pass never runs longer.
 const PASS_MAX: Duration = Duration::from_secs(3600);
+const DAY_MIN: u64 = 24 * 60;
 
 /// What started a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// The daily pass.
     Schedule,
-    /// The disk passed [`CLEAN_AT_PCT`].
+    /// The disk passed [`PRESSURE_AT_PCT`].
     Disk,
-    /// `ptxp doctor --fix`.
+    /// A person or `ptxp doctor --fix`.
     Asked,
 }
 
@@ -84,27 +97,54 @@ impl Why {
             Why::Asked => "asked",
         }
     }
+}
 
-    /// The daily pass takes only what has sat finished for a week; a filling
-    /// disk (or a person asking) also takes what is a day old, the download
-    /// caches and all unused Docker build cache.
+/// How full the disk is, as the rules see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    Normal,
+    /// From [`PRESSURE_AT_PCT`].
+    Pressure,
+    /// From [`URGENT_AT_PCT`].
+    Urgent,
+}
+
+impl Tier {
+    pub fn of(used_pct: Option<u32>) -> Tier {
+        match used_pct.unwrap_or(0) {
+            p if p >= URGENT_AT_PCT => Tier::Urgent,
+            p if p >= PRESSURE_AT_PCT => Tier::Pressure,
+            _ => Tier::Normal,
+        }
+    }
+
+    /// The rules of each tier (docs/internal/storage-classes.md "Housekeeping").
     pub fn policy(self) -> Policy {
         match self {
-            Why::Schedule => Policy { age_min: 7 * 24 * 60, other_age_min: 30 * 24 * 60, caches: false, docker_all: false },
-            Why::Disk | Why::Asked => Policy { age_min: 24 * 60, other_age_min: 7 * 24 * 60, caches: true, docker_all: true },
+            // The daily pass: worktrees finished a week ago; build output of
+            // worktrees kept for their work, idle 3 days.
+            Tier::Normal => Policy { age_min: 7 * DAY_MIN, trim_min: 3 * DAY_MIN, noproc_min: 0, trim_main: false, caches_at: 0, docker_all: false },
+            Tier::Pressure => Policy { age_min: DAY_MIN, trim_min: DAY_MIN, noproc_min: 0, trim_main: false, caches_at: PRESSURE_AT_PCT, docker_all: true },
+            Tier::Urgent => Policy { age_min: DAY_MIN, trim_min: DAY_MIN, noproc_min: 60, trim_main: true, caches_at: PRESSURE_AT_PCT, docker_all: true },
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
-    /// A worktree in a folder coding agents make worktrees in stays when
-    /// touched more recently (minutes; 0 = no limit).
+    /// A clean, pushed linked worktree goes once nothing in it changed for
+    /// this long (minutes; 0 = no limit).
     pub age_min: u64,
-    /// Any other linked worktree (one a person made, say): a longer wait.
-    pub other_age_min: u64,
-    /// Package-manager download caches and the pnpm store's unused packages.
-    pub caches: bool,
+    /// A worktree kept for its work loses its rebuildable folders once
+    /// nothing in it changed for this long (minutes; 0 = never).
+    pub trim_min: u64,
+    /// … or once no process has been in it for this long (0 = not this way).
+    pub noproc_min: u64,
+    /// That also for main checkouts (only with `noproc_min`).
+    pub trim_main: bool,
+    /// Caches on a disk at least this full (percent) lose their least
+    /// recently used files down to [`CACHE_TARGET_PCT`] (0 = never).
+    pub caches_at: u32,
     /// All unused Docker build cache, not only the dangling.
     pub docker_all: bool,
 }
@@ -115,41 +155,148 @@ pub enum Mode {
     Apply,
 }
 
+/// Where the box keeps what a pass reads besides /work.
+#[derive(Clone, Debug, Default)]
+pub struct Env<'a> {
+    /// workscan.rs's checkout list.
+    pub checkouts: Option<&'a Path>,
+    /// [`Seen`]'s file.
+    pub seen: Option<&'a Path>,
+    /// Unix seconds the agent (and so [`Seen`]) started.
+    pub agent_started: u64,
+    /// A folder for the pass's own cache (box-local).
+    pub state: Option<&'a Path>,
+    /// The scratch disk.
+    pub scratch: Option<&'a str>,
+}
+
 /// The script for `mode`. `allow`: remove only these (a plan's items);
 /// None: everything that passes its checks.
 pub fn script(mode: Mode, p: &Policy, work: &str, allow: Option<&[String]>) -> String {
+    script_with(mode, p, work, allow, &Env::default())
+}
+
+/// [`script`] with what the box keeps besides /work ([`Env`]).
+pub fn script_with(mode: Mode, p: &Policy, work: &str, allow: Option<&[String]>, env: &Env) -> String {
     let q = exec::sh_quote;
+    let path = |p: Option<&Path>| q(&p.map(|c| c.to_string_lossy().into_owned()).unwrap_or_default());
     format!(
-        "MODE={mode}\nWORK={work}\nAGE_MIN={age}\nAGE_OTHER_MIN={other}\nCACHES={caches}\nDOCKER_ALL={docker}\nSTORES={stores}\"  ${{XDG_DATA_HOME:-$HOME/.local/share}}/pnpm/store\"\nALLOW={allow}\nALLOW_ALL={all}\n{SCRIPT}",
+        "MODE={mode}\nWORK={work}\nSCR={scr}\nSCR_AT={scr_at}\nSCR_URGENT={scr_urgent}\nAGE_MIN={age}\nTRIM_MIN={trim}\nNOPROC_MIN={noproc}\nTRIM_MAIN={main}\nCACHES={caches}\nCACHE_TARGET={target}\nDOCKER_ALL={docker}\n\
+         STORES={stores}\"  ${{XDG_DATA_HOME:-$HOME/.local/share}}/pnpm/store\"\nALLOW={allow}\nALLOW_ALL={all}\nCHECKOUTS={list}\nSEEN={seen}\nAGENT_STARTED={started}\n{state}{pace}\n{rebuildable}\n{SCRIPT}",
         mode = if mode == Mode::Plan { "plan" } else { "apply" },
         work = q(work),
+        scr = q(env.scratch.unwrap_or(spec::SCRATCH)),
+        scr_at = PRESSURE_AT_PCT,
+        scr_urgent = URGENT_AT_PCT,
         age = p.age_min,
-        other = p.other_age_min,
-        caches = u8::from(p.caches),
+        trim = p.trim_min,
+        noproc = p.noproc_min,
+        main = u8::from(p.trim_main),
+        caches = p.caches_at,
+        target = CACHE_TARGET_PCT,
         docker = u8::from(p.docker_all),
         stores = q(&STORES.join(" ")),
         allow = q(&allow.unwrap_or_default().join("\n")),
         all = u8::from(allow.is_none()),
+        list = path(env.checkouts),
+        seen = path(env.seen),
+        started = env.agent_started,
+        state = env.state.map(|s| format!("STATE={}\n", q(&s.to_string_lossy()))).unwrap_or_default(),
+        pace = crate::workscan::PACE_SH,
+        rebuildable = crate::workscan::REBUILDABLE_SH,
     )
+}
+
+/// Where processes have been (`ptxp agent` samples /proc every tick): the
+/// last time each folder under /work was a process's working directory or
+/// on its command line. The pass reads it to tell how long a checkout has
+/// had no process in it (the rule from [`URGENT_AT_PCT`]). Box-local and
+/// lost at a restart, so a pass counts from the agent's start.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    at: std::collections::HashMap<String, u64>,
+}
+
+/// [`Seen`]'s file (box-local tmpfs).
+pub const SEEN: &str = "/run/pt/seen.tsv";
+/// Folders kept in [`Seen`] (the oldest go first).
+const SEEN_MAX: usize = 20_000;
+/// Command lines of the box's own scans name the folders they act on: never a process "in" them.
+const OWN_MARKERS: [&str; 2] = ["ptxp-cleanup-pass", "placement.sh: where each byte"];
+
+impl Seen {
+    /// One look at every process under `proc_root` (this user's: others'
+    /// working directories are not readable, their command lines are).
+    pub fn sample(&mut self, proc_root: &Path, work: &str, now: u64) {
+        let base = format!("{}/", work.trim_end_matches('/'));
+        let Ok(rd) = std::fs::read_dir(proc_root) else { return };
+        for e in rd.flatten() {
+            if !e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let dir = e.path();
+            let cmd = std::fs::read(dir.join("cmdline")).unwrap_or_default();
+            let cmd = String::from_utf8_lossy(&cmd);
+            if OWN_MARKERS.iter().any(|m| cmd.contains(m)) {
+                continue;
+            }
+            if let Ok(cwd) = std::fs::read_link(dir.join("cwd")) {
+                let c = cwd.to_string_lossy();
+                if c.starts_with(&base) {
+                    self.at.insert(c.into_owned(), now);
+                }
+            }
+            for a in cmd.split('\0') {
+                let a = a.split_once('=').map_or(a, |(_, v)| if v.starts_with('/') { v } else { a });
+                if a.starts_with(&base) && !a.contains(['\t', '\n']) {
+                    self.at.insert(a.trim_end_matches('/').to_string(), now);
+                }
+            }
+        }
+        if self.at.len() > SEEN_MAX {
+            let mut v: Vec<(String, u64)> = self.at.drain().collect();
+            v.sort_by_key(|e| std::cmp::Reverse(e.1));
+            v.truncate(SEEN_MAX * 9 / 10);
+            self.at = v.into_iter().collect();
+        }
+    }
+
+    /// Folders not seen for 8 days are forgotten (no rule looks back further).
+    pub fn prune(&mut self, now: u64) {
+        self.at.retain(|_, t| now.saturating_sub(*t) < 8 * 24 * 3600);
+    }
+
+    pub fn render(&self) -> String {
+        let mut v: Vec<(&String, &u64)> = self.at.iter().collect();
+        v.sort();
+        v.into_iter().map(|(p, t)| format!("{p}\t{t}\n")).collect()
+    }
+
+    pub fn write(&self, path: &Path) {
+        let text = self.render();
+        if ptxp_api::config::write_atomic(path, text.as_bytes(), 0o644).is_err() && ptxp_link::agent_context::ensure_dir() {
+            let _ = ptxp_api::config::write_atomic(path, text.as_bytes(), 0o644);
+        }
+    }
 }
 
 /// One line of the script's answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Item {
-    /// `wt`, `store`, `cache`, `docker`.
+    /// `wt` (a worktree), `trim` (a checkout's rebuildable folders), `store`, `cache`, `docker`.
     pub kind: String,
     /// `remove` (plan), `removed`, `failed`, `keep`.
     pub action: String,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
-    /// Files (Docker: images).
+    /// Files (Docker: images; trim: folders; cache: cache folders).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<u64>,
     pub reason: String,
 }
 
-/// `df` of `/`: bytes used and free, inodes used.
+/// `df` of /work: bytes used and free, inodes used.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Df {
     pub used_bytes: u64,
@@ -189,7 +336,7 @@ impl Report {
                 }
                 continue;
             }
-            if !matches!(f[0], "wt" | "store" | "cache" | "docker") {
+            if !matches!(f[0], "wt" | "trim" | "store" | "cache" | "docker") {
                 continue;
             }
             r.items.push(Item { kind: f[0].into(), action: f[1].into(), path: f[2].into(), bytes: num(f[3]).map(|k| k * 1024), files: num(f[4]), reason: f[5..].join("\t") });
@@ -202,9 +349,9 @@ impl Report {
         self.items.iter().filter(move |i| i.action == a)
     }
 
-    /// Bytes and files the `action` items add up to (Docker counts images, not files).
+    /// Bytes and files the `action` items add up to (only worktrees and stores count files).
     pub fn total(&self, action: &str) -> (u64, u64) {
-        self.with(action).fold((0, 0), |(b, f), i| (b + i.bytes.unwrap_or(0), f + if i.kind == "docker" { 0 } else { i.files.unwrap_or(0) }))
+        self.with(action).fold((0, 0), |(b, f), i| (b + i.bytes.unwrap_or(0), f + if matches!(i.kind.as_str(), "wt" | "store") { i.files.unwrap_or(0) } else { 0 }))
     }
 
     /// `8 uncommitted changes · 3 in use · 2 commits not on any remote`: why worktrees stay.
@@ -227,13 +374,14 @@ impl Report {
             at,
             why: why.as_str().into(),
             worktrees: n(&["wt"]),
+            trimmed: n(&["trim"]),
             caches: n(&["store", "cache"]),
             docker: self.with("removed").any(|i| i.kind == "docker" && i.bytes.unwrap_or(0) > 0),
             bytes,
             used_pct_before: self.before.and_then(|d| d.used_pct()),
             used_pct_after: self.after.and_then(|d| d.used_pct()),
         };
-        (p.worktrees + p.caches > 0 || p.docker).then_some(p)
+        (p.worktrees + p.trimmed + p.caches > 0 || p.docker).then_some(p)
     }
 }
 
@@ -253,9 +401,9 @@ pub fn update(rec: &mut Record, why: Why, now: u64, rep: Option<&Report>) {
 /// Whether a pass is due: `used_pct` is the disk's fill now, `idle` whether
 /// the box is quiet, `started` when this agent started (unix seconds).
 pub fn decide(now: u64, rec: &Record, used_pct: Option<u32>, idle: bool, started: u64) -> Option<Why> {
-    if let Some(p) = used_pct.filter(|p| *p >= CLEAN_AT_PCT) {
+    if let Some(p) = used_pct.filter(|p| *p >= PRESSURE_AT_PCT) {
         let little = rec.pressure_at > 0 && rec.pressure_freed < FREED_ENOUGH;
-        let wait = if p >= URGENT_PCT { URGENT_EVERY } else if little { PRESSURE_BACKOFF } else { PRESSURE_EVERY };
+        let wait = if p >= URGENT_AT_PCT { URGENT_EVERY } else if little { PRESSURE_BACKOFF } else { PRESSURE_EVERY };
         if rec.pressure_at == 0 || now.saturating_sub(rec.pressure_at) >= wait {
             return Some(Why::Disk);
         }
@@ -268,27 +416,26 @@ pub fn decide(now: u64, rec: &Record, used_pct: Option<u32>, idle: bool, started
 /// Percent used of the fuller of `/` and `work` (when it is another local
 /// filesystem), counting space and inodes alike, as `df` rounds it.
 pub fn used_pct(work: &Path) -> Option<u32> {
-    let mut best = statvfs_pct(Path::new("/"));
-    if let Some(w) = statvfs_pct(work) {
+    let mut best = crate::workscan::used_pct(Path::new("/"));
+    if let Some(w) = crate::workscan::used_pct(work) {
         best = Some(best.map_or(w, |b| b.max(w)));
     }
     best
 }
 
-fn statvfs_pct(path: &Path) -> Option<u32> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: statvfs fills the zeroed struct; the path is a valid C string.
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
+/// Percent used of the scratch disk's deps filesystem (placed dependencies
+/// and build output), when the box has one.
+pub fn scratch_pct() -> Option<u32> {
+    let deps = Path::new(spec::SCRATCH).join("deps");
+    deps.is_dir().then(|| crate::workscan::used_pct(&deps)).flatten()
+}
+
+/// The fill a pass is due on: the fuller of /work (and /) and the scratch disk.
+pub fn due_fill(work: Option<u32>, scratch: Option<u32>) -> Option<u32> {
+    match (work, scratch) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     }
-    #[allow(clippy::unnecessary_cast)]
-    let (blocks, bfree, bavail, files, ffree) = (st.f_blocks as u64, st.f_bfree as u64, st.f_bavail as u64, st.f_files as u64, st.f_ffree as u64);
-    let pct = |used: u64, avail: u64| (used + avail > 0).then(|| (used * 100).div_ceil(used + avail) as u32);
-    let space = pct(blocks.saturating_sub(bfree), bavail)?;
-    // A shared or network mount may report no inodes at all.
-    Some(pct(files.saturating_sub(ffree), ffree).map_or(space, |i| space.max(i)))
 }
 
 /// The box is quiet: its 1-minute load under a quarter of its CPUs.
@@ -297,18 +444,36 @@ fn idle() -> bool {
     std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok()).is_some_and(|l| l < (cpus * 0.25).max(0.5))
 }
 
-/// Where the record and the lock live.
+/// Where the record, the lock and the pass's box-local files live.
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub record: PathBuf,
     pub lock: PathBuf,
+    /// [`Seen`]'s file.
+    pub seen: PathBuf,
 }
 
 impl Default for Paths {
     fn default() -> Paths {
-        Paths { record: ptxp_link::cleanup::FILE.into(), lock: Path::new(ptxp_link::agent_context::DIR).join("clean.lock") }
+        // One scan of /work at a time: placement's lock (workscan.rs).
+        Paths { record: ptxp_link::cleanup::FILE.into(), lock: crate::workscan::LOCK.into(), seen: SEEN.into() }
     }
 }
+
+impl Paths {
+    /// Everything in one folder (tests).
+    pub fn in_dir(d: &Path) -> Paths {
+        Paths { record: d.join("clean.json"), lock: d.join("work.lock"), seen: d.join("seen.tsv") }
+    }
+}
+
+/// The log of every removal, on /work (saved): time, what, path, branch,
+/// commit, KB, why. `ptxp work clean --log` prints it.
+pub fn log_path(work: &str) -> PathBuf {
+    Path::new(work).join(".pt/clean.log")
+}
+/// The log is cut here (the older half kept as `clean.log.1`).
+const LOG_MAX: u64 = 2 << 20;
 
 /// How a pass runs the script.
 #[derive(Clone, Debug, Default)]
@@ -319,17 +484,21 @@ pub struct Run<'a> {
     pub login: bool,
     /// Extra variables (tests' hooks).
     pub env: &'a [(&'a str, String)],
+    /// Unix seconds the agent started (0: now; [`Seen`] counts from it).
+    pub agent_started: u64,
 }
 
 impl Run<'static> {
     /// The box's: a login shell, no hooks.
     pub fn box_shell() -> Run<'static> {
-        Run { login: true, env: &[] }
+        Run { login: true, env: &[], agent_started: 0 }
     }
 }
 
-/// Run a script here as this user, at the lowest CPU and IO priority, from
-/// `/` (so its own working directory is in no worktree).
+/// Run a script here as this user, at a low CPU and IO priority that is never
+/// starved (best effort, lowest level: the idle class would wait forever on a
+/// busy disk; pace.sh paces the deletions), from `/` (so its own working
+/// directory is in no worktree).
 pub fn run_script(script: &str, how: &Run) -> anyhow::Result<Report> {
     let has = |b: &str| ["/usr/bin", "/bin", "/usr/local/bin"].iter().any(|d| Path::new(d).join(b).exists());
     let mut argv: Vec<&str> = Vec::new();
@@ -337,7 +506,7 @@ pub fn run_script(script: &str, how: &Run) -> anyhow::Result<Report> {
         argv.extend(["nice", "-n", "19"]);
     }
     if cfg!(target_os = "linux") && has("ionice") {
-        argv.extend(["ionice", "-c", "3"]);
+        argv.extend(["ionice", "-c", "2", "-n", "7"]);
     }
     argv.extend(["timeout", "--kill-after=30", "3600"].iter().filter(|_| cfg!(target_os = "linux") && has("timeout")));
     argv.push("bash");
@@ -359,23 +528,29 @@ pub fn run_script(script: &str, how: &Run) -> anyhow::Result<Report> {
     Ok(rep)
 }
 
-/// One pass now: the lock (None when another pass holds it), the script,
-/// the record (`paths.record`) and, with `metrics`, one `box.clean` event.
-pub fn pass(why: Why, paths: &Paths, work: &str, metrics: bool, how: &Run) -> anyhow::Result<Option<(Report, Record)>> {
-    if let Some(d) = paths.lock.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&paths.lock)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-    }
+/// The script as a pass runs it here: its checkouts listed beside the lock
+/// (on the box /run/pt; a test's own folder), the processes seen, the state.
+fn box_script(mode: Mode, policy: &Policy, paths: &Paths, work: &str, allow: Option<&[String]>, how: &Run) -> String {
+    let list = paths.lock.with_file_name("checkouts.tsv");
+    let list = crate::workscan::write_list(Path::new(work), &list).ok().map(|_| list);
+    let state = paths.lock.parent().map(Path::to_path_buf);
+    let started = if how.agent_started > 0 { how.agent_started } else { ptxp_api::root_disk::now_secs() };
+    let scratch = Path::new(spec::SCRATCH).is_dir().then_some(spec::SCRATCH);
+    let env = Env { checkouts: list.as_deref(), seen: Some(&paths.seen), agent_started: started, state: state.as_deref(), scratch: scratch.or(Some("/nonexistent-scratch")) };
+    script_with(mode, policy, work, allow, &env)
+}
+
+/// One pass now with `policy`: the lock (None when another pass holds it),
+/// the script, the record (`paths.record`) and, with `metrics`, one
+/// `box.clean` event.
+pub fn pass(why: Why, policy: &Policy, paths: &Paths, work: &str, metrics: bool, how: &Run) -> anyhow::Result<Option<(Report, Record)>> {
+    let Some(lock) = crate::workscan::try_lock(&paths.lock)? else { return Ok(None) };
     let t0 = Instant::now();
-    let r = run_script(&script(Mode::Apply, &why.policy(), work, None), how);
+    let r = run_script(&box_script(Mode::Apply, policy, paths, work, None, how), how);
     // What the git safety net kept, after its 30 days (gitnet.rs, recover.rs).
     let rec_root = std::env::var_os("PTXP_RECOVER_DIR").map(PathBuf::from).unwrap_or_else(|| Path::new(work).join(".recovered"));
     let pruned = crate::recover::prune(&rec_root, crate::gitnet::KEEP_DAYS, ptxp_metrics::time::now_ms(), Path::new("git"));
+    rotate_log(&log_path(work));
     let now = ptxp_api::root_disk::now_secs();
     let mut rec = Record::read(&paths.record).unwrap_or_default();
     update(&mut rec, why, now, r.as_ref().ok());
@@ -385,7 +560,13 @@ pub fn pass(why: Why, paths: &Paths, work: &str, metrics: bool, how: &Run) -> an
         if let Ok(rep) = &r {
             let (bytes, files) = rep.total("removed");
             let n = |k: &str| rep.with("removed").filter(|i| i.kind == k).count() as u64;
-            ev = ev.bytes(bytes).attr("files", files).attr("worktrees", n("wt")).attr("caches", n("cache") + n("store")).attr("failed", rep.with("failed").count() as u64);
+            ev = ev
+                .bytes(bytes)
+                .attr("files", files)
+                .attr("worktrees", n("wt"))
+                .attr("trimmed", n("trim"))
+                .attr("caches", n("cache") + n("store"))
+                .attr("failed", rep.with("failed").count() as u64);
             if let Some(p) = rep.before.and_then(|d| d.used_pct()) {
                 ev = ev.attr("used_pct_before", p);
             }
@@ -399,28 +580,92 @@ pub fn pass(why: Why, paths: &Paths, work: &str, metrics: bool, how: &Run) -> an
     Ok(Some((r?, rec)))
 }
 
-/// The agent's loop: a pass whenever [`decide`] says one is due.
+/// The removal log past [`LOG_MAX`]: the older part kept once, as `.1`.
+fn rotate_log(p: &Path) {
+    if std::fs::metadata(p).is_ok_and(|m| m.len() > LOG_MAX) {
+        let _ = std::fs::rename(p, p.with_extension("log.1"));
+    }
+}
+
+/// After a pass that could not run at all (no record was written, so
+/// [`decide`] would ask again on the next tick), the agent waits this long.
+const FAILED_WAIT: u64 = 10 * 60;
+/// [`Seen`] is written this often (and before every pass).
+const SEEN_WRITE_EVERY: u64 = 5 * 60;
+
+/// The agent's loop: where processes are, every tick; a pass whenever
+/// [`decide`] says one is due; a notification on this computer when a pass
+/// under pressure freed space.
 pub async fn keep_clean() {
     let started = ptxp_api::root_disk::now_secs();
     let paths = Paths::default();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failed_at = 0u64;
+    let mut seen = Seen::default();
+    let mut seen_written = 0u64;
     loop {
         tick.tick().await;
+        let now = ptxp_api::root_disk::now_secs();
+        seen.sample(Path::new("/proc"), spec::WORK, now);
+        if now.saturating_sub(seen_written) >= SEEN_WRITE_EVERY {
+            seen.prune(now);
+            seen.write(&paths.seen);
+            seen_written = now;
+        }
+        if failed_at > 0 && now.saturating_sub(failed_at) < FAILED_WAIT {
+            continue;
+        }
         let rec = Record::read(&paths.record).unwrap_or_default();
         let used = used_pct(Path::new(spec::WORK));
-        let Some(why) = decide(ptxp_api::root_disk::now_secs(), &rec, used, idle(), started) else { continue };
+        // A filling scratch disk starts a pass too (its own tiers are the script's).
+        let fill = due_fill(used, scratch_pct());
+        let Some(why) = decide(now, &rec, fill, idle(), started) else { continue };
+        seen.write(&paths.seen);
+        seen_written = now;
+        let tier = Tier::of(used);
         let p = paths.clone();
-        let r = tokio::time::timeout(PASS_MAX + Duration::from_secs(60), tokio::task::spawn_blocking(move || pass(why, &p, spec::WORK, true, &Run::box_shell()))).await;
+        let how = Run { agent_started: started, ..Run::box_shell() };
+        let r = tokio::time::timeout(PASS_MAX + Duration::from_secs(60), tokio::task::spawn_blocking(move || pass(why, &tier.policy(), &p, spec::WORK, true, &how))).await;
+        failed_at = 0;
         let msg = match r {
-            Ok(Ok(Ok(Some((rep, _))))) => summary(&rep),
-            Ok(Ok(Ok(None))) => "another pass is running".into(),
-            Ok(Ok(Err(e))) => format!("failed: {e:#}"),
-            Ok(Err(e)) => format!("failed: {e}"),
+            Ok(Ok(Ok(Some((rep, _))))) => {
+                if let Some(n) = notice(why, &rep) {
+                    let _ = tokio::time::timeout(Duration::from_secs(15), ptxp_link::local::notify(&n, None)).await;
+                }
+                summary(&rep)
+            }
+            Ok(Ok(Ok(None))) => "a placement scan is running; next tick".into(),
+            Ok(Ok(Err(e))) => {
+                failed_at = now;
+                format!("failed: {e:#} (next try in {} min)", FAILED_WAIT / 60)
+            }
+            Ok(Err(e)) => {
+                failed_at = now;
+                format!("failed: {e} (next try in {} min)", FAILED_WAIT / 60)
+            }
             Err(_) => "did not finish within the hour".into(),
         };
-        eprintln!("cleanup ({}, disk {}% used): {msg}", why.as_str(), used.unwrap_or(0));
+        eprintln!("cleanup ({}, {:?}, disk {}% used): {msg}", why.as_str(), tier, used.unwrap_or(0));
     }
+}
+
+/// What this computer is told after a pass the disk's fill started that
+/// freed something: one notification, nothing to do.
+pub fn notice(why: Why, rep: &Report) -> Option<String> {
+    if why != Why::Disk {
+        return None;
+    }
+    let p = rep.pass(why, 0).filter(|p| p.bytes > 0)?;
+    let mut l = p.line(0);
+    if let Some(i) = l.rfind(", just now") {
+        l.truncate(i);
+    }
+    let pct = match (p.used_pct_before, p.used_pct_after) {
+        (Some(a), Some(b)) => format!(" (/work {a}% → {b}%)"),
+        _ => String::new(),
+    };
+    Some(format!("Your computer's disk was filling: {l}{pct}. Nothing unsaved was touched; every removal is in /work/.pt/clean.log."))
 }
 
 /// `cleaned 3 finished worktrees, 2.1 GB (84% → 61% used)` or why nothing went.
@@ -447,30 +692,63 @@ pub fn summary(rep: &Report) -> String {
     }
 }
 
-/// `ptxp cleanup` (hidden; on a box): one pass now, or the plan with --dry-run.
+/// `ptxp cleanup` (hidden; on a box; `ptxp doctor --fix`): one pass now with
+/// at least the disk-is-filling rules, or the plan with --dry-run.
 pub async fn run(g: &crate::cli::Global, a: crate::cli::CleanupArgs) -> anyhow::Result<i32> {
-    if !crate::autopilot::on_box() {
-        return Err(CliError::new("the cleanup runs on a box, by itself").hint("on your computer: ptxp doctor <box> --fix").code(2).into());
+    let tier = Tier::of(used_pct(Path::new(spec::WORK))).max(Tier::Pressure);
+    clean(g, a.dry_run, tier, if a.disk { Why::Disk } else { Why::Asked }).await
+}
+
+/// `ptxp work clean [--plan]` (on a box): what the next automatic pass would
+/// do, with the rules of how full the disk is now; or that pass now.
+pub async fn work_clean(g: &crate::cli::Global, plan: bool, log: bool) -> anyhow::Result<i32> {
+    if log {
+        let p = log_path(spec::WORK);
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        if text.is_empty() {
+            out(&format!("nothing removed yet ({})\n", p.display()))?;
+        } else {
+            out(&text)?;
+        }
+        return Ok(0);
     }
-    let why = if a.disk { Why::Disk } else { Why::Asked };
-    if a.dry_run {
-        let s = script(Mode::Plan, &why.policy(), spec::WORK, Some(&[]));
-        let rep = tokio::task::spawn_blocking(move || run_script(&s, &Run::box_shell())).await??;
+    let tier = Tier::of(used_pct(Path::new(spec::WORK)));
+    clean(g, plan, tier, Why::Asked).await
+}
+
+async fn clean(g: &crate::cli::Global, plan: bool, tier: Tier, why: Why) -> anyhow::Result<i32> {
+    if !crate::autopilot::on_box() {
+        return Err(CliError::new("the cleanup runs on your computer on Platinum, by itself").hint("there: ptxp work clean --plan; from here: ptxp doctor <box> --fix").code(2).into());
+    }
+    let policy = tier.policy();
+    if plan {
+        let rep = tokio::task::spawn_blocking(move || -> anyhow::Result<Report> {
+            let _lock = crate::placement::wait_for_lock()?;
+            let paths = Paths::default();
+            run_script(&box_script(Mode::Plan, &policy, &paths, spec::WORK, Some(&[]), &Run::box_shell()), &Run::box_shell())
+        })
+        .await??;
         if g.output == Output::Json {
-            json(&json!({ "dry_run": true, "plan": rep }))?;
+            json(&json!({ "plan": true, "tier": format!("{tier:?}").to_lowercase(), "items": rep }))?;
         } else {
             let go: Vec<&Item> = rep.with("remove").collect();
             if !go.is_empty() {
                 out(&table(&go))?;
             }
             let (bytes, _) = rep.total("remove");
-            ptxp_ui::note(&format!("would free about {}; worktrees kept: {}", ptxp_ui::fmt_bytes(bytes), rep.kept_summary()));
+            let used = rep.before.and_then(|d| d.used_pct()).map(|p| format!("/work {p}% used, ")).unwrap_or_default();
+            ptxp_ui::note(&format!("{used}{} rules: would free about {}; worktrees kept: {}", format!("{tier:?}").to_lowercase(), ptxp_ui::fmt_bytes(bytes), rep.kept_summary()));
         }
         return Ok(0);
     }
-    let r = tokio::task::spawn_blocking(move || pass(why, &Paths::default(), spec::WORK, true, &Run::box_shell())).await??;
+    let r = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(Report, Record)>> {
+        // Wait for a running scan, then take the lock for the pass.
+        drop(crate::placement::wait_for_lock()?);
+        pass(why, &policy, &Paths::default(), spec::WORK, true, &Run::box_shell())
+    })
+    .await??;
     let Some((rep, _)) = r else {
-        return Err(CliError::new("a cleanup is already running on this box").into());
+        return Err(CliError::new("a scan of /work started meanwhile; try again in a minute").into());
     };
     if g.output == Output::Json {
         json(&json!({ "done": rep, "summary": summary(&rep) }))?;
@@ -497,6 +775,7 @@ fn table(items: &[&Item]) -> String {
     for i in items {
         let what = match i.kind.as_str() {
             "wt" => "worktree",
+            "trim" => "build output",
             "store" => "pnpm store",
             k => k,
         };
@@ -529,20 +808,21 @@ mod tests {
     #[test]
     fn the_script_parses() {
         for (mode, allow) in [(Mode::Apply, Some(&["/work/a b".to_string(), "it's".to_string()][..])), (Mode::Apply, None), (Mode::Plan, Some(&[][..]))] {
-            let s = script(mode, &Why::Disk.policy(), "/work", allow);
+            let s = script(mode, &Tier::Urgent.policy(), "/work", allow);
             let o = Command::new("bash").arg("-n").arg("-c").arg(&s).output().unwrap();
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         }
-        assert!(script(Mode::Apply, &Why::Schedule.policy(), "/work", None).contains("\nALLOW_ALL=1\n"));
-        assert!(script(Mode::Apply, &Why::Schedule.policy(), "/work", Some(&[])).contains("\nALLOW_ALL=0\n"));
+        assert!(script(Mode::Apply, &Tier::Normal.policy(), "/work", None).contains("\nALLOW_ALL=1\n"));
+        assert!(script(Mode::Apply, &Tier::Normal.policy(), "/work", Some(&[])).contains("\nALLOW_ALL=0\n"));
+        assert!(SCRIPT.lines().next().unwrap().contains("ptxp-cleanup-pass"), "the marker that keeps the pass from seeing itself as a process in a worktree");
     }
 
     #[test]
     fn cleaning_starts_below_where_the_disk_grows() {
-        const { assert!(CLEAN_AT_PCT < URGENT_PCT && URGENT_PCT < AUTOGROW_AT_PCT) };
+        const { assert!(PRESSURE_AT_PCT < AUTOGROW_AT_PCT && AUTOGROW_AT_PCT < URGENT_AT_PCT && CACHE_TARGET_PCT < PRESSURE_AT_PCT) };
         // The control plane's number, read from its source: a change there must change this.
         let ts = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../apps/api/src/diskGrow.ts")).unwrap();
-        assert!(ts.contains(&format!("export const AUTOGROW_AT_PCT = {AUTOGROW_AT_PCT};")), "apps/api/src/diskGrow.ts AUTOGROW_AT_PCT moved");
+        assert!(ts.lines().any(|l| l.trim_start().trim_start_matches("export ") == format!("const AUTOGROW_AT_PCT = {AUTOGROW_AT_PCT};")), "apps/api/src/diskGrow.ts AUTOGROW_AT_PCT moved");
     }
 
     #[test]
@@ -559,19 +839,19 @@ mod tests {
         assert_eq!(decide(t0 + 23 * H, &ran, Some(40), true, t0), None);
         assert_eq!(decide(t0 + DAILY, &ran, Some(40), true, t0), Some(Why::Schedule));
         // The disk passes the threshold: at once, then at most every 30 min.
-        assert_eq!(decide(t0 + 60, &ran, Some(CLEAN_AT_PCT), false, t0), Some(Why::Disk));
-        assert_eq!(decide(t0 + 60, &ran, Some(CLEAN_AT_PCT - 1), false, t0), None);
+        assert_eq!(decide(t0 + 60, &ran, Some(PRESSURE_AT_PCT), false, t0), Some(Why::Disk));
+        assert_eq!(decide(t0 + 60, &ran, Some(PRESSURE_AT_PCT - 1), false, t0), None);
         let freed = Record { ran_at: t0, pressure_at: t0, pressure_freed: 5 << 30, ..Default::default() };
-        assert_eq!(decide(t0 + 29 * 60, &freed, Some(82), false, t0), None);
-        assert_eq!(decide(t0 + 30 * 60, &freed, Some(82), false, t0), Some(Why::Disk));
-        // One that freed little backs off to 3 h, unless the disk is about to grow.
+        assert_eq!(decide(t0 + 29 * 60, &freed, Some(87), false, t0), None);
+        assert_eq!(decide(t0 + 30 * 60, &freed, Some(87), false, t0), Some(Why::Disk));
+        // One that freed little backs off to 3 h, unless the disk is nearly full.
         let little = Record { pressure_freed: 10 << 20, ..freed.clone() };
-        assert_eq!(decide(t0 + 2 * H, &little, Some(84), false, t0), None);
-        assert_eq!(decide(t0 + 3 * H, &little, Some(84), false, t0), Some(Why::Disk));
-        assert_eq!(decide(t0 + 4 * 60, &little, Some(URGENT_PCT), false, t0), None);
-        assert_eq!(decide(t0 + 5 * 60, &little, Some(URGENT_PCT), false, t0), Some(Why::Disk), "about to grow: 5 min, however little the last freed");
-        assert_eq!(decide(t0 + 5 * 60, &freed, Some(85), false, t0), Some(Why::Disk), "filled again right after a big pass (live, 2026-10-27)");
-        assert_eq!(decide(t0 + 5 * 60, &freed, Some(84), false, t0), None);
+        assert_eq!(decide(t0 + 2 * H, &little, Some(90), false, t0), None);
+        assert_eq!(decide(t0 + 3 * H, &little, Some(90), false, t0), Some(Why::Disk));
+        assert_eq!(decide(t0 + 4 * 60, &little, Some(URGENT_AT_PCT), false, t0), None);
+        assert_eq!(decide(t0 + 5 * 60, &little, Some(URGENT_AT_PCT), false, t0), Some(Why::Disk), "nearly full: 5 min, however little the last freed");
+        assert_eq!(decide(t0 + 5 * 60, &freed, Some(99), false, t0), Some(Why::Disk), "filled again right after a big pass (live, 2026-10-27; main2 2026-12-03)");
+        assert_eq!(decide(t0 + 5 * 60, &freed, Some(94), false, t0), None);
         assert_eq!(decide(t0 + 60, &ran, None, false, t0), None, "no disk reading: no pressure pass");
     }
 
@@ -636,11 +916,59 @@ mod tests {
     #[test]
     fn the_lock_lets_one_pass_run() {
         let d = tempfile::tempdir().unwrap();
-        let paths = Paths { record: d.path().join("clean.json"), lock: d.path().join("clean.lock") };
-        let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&paths.lock).unwrap();
-        held.try_lock().unwrap();
-        assert!(pass(Why::Asked, &paths, d.path().to_str().unwrap(), false, &Run::default()).unwrap().is_none());
+        let paths = Paths::in_dir(d.path());
+        // Placement's scan holds it (the same lock).
+        let held = crate::workscan::try_lock(&paths.lock).unwrap().unwrap();
+        assert!(pass(Why::Asked, &Tier::Normal.policy(), &paths, d.path().to_str().unwrap(), false, &Run::default()).unwrap().is_none());
         assert!(!paths.record.exists(), "a pass that did not run records nothing");
+        drop(held);
+    }
+
+    #[test]
+    fn the_rules_tighten_as_the_disk_fills() {
+        assert_eq!((Tier::of(None), Tier::of(Some(84)), Tier::of(Some(85)), Tier::of(Some(94)), Tier::of(Some(95))), (Tier::Normal, Tier::Normal, Tier::Pressure, Tier::Pressure, Tier::Urgent));
+        let (n, p, u) = (Tier::Normal.policy(), Tier::Pressure.policy(), Tier::Urgent.policy());
+        assert_eq!((n.age_min, n.trim_min, n.noproc_min, n.caches_at), (7 * DAY_MIN, 3 * DAY_MIN, 0, 0), "a week for finished worktrees, 3 days for build output, caches alone");
+        assert_eq!((p.age_min, p.trim_min, p.noproc_min, p.caches_at), (DAY_MIN, DAY_MIN, 0, PRESSURE_AT_PCT));
+        assert_eq!((u.noproc_min, u.trim_main), (60, true), "nearly full: no process for an hour is enough, main checkouts too");
+        assert!(!n.trim_main && !p.trim_main);
+    }
+
+    #[test]
+    fn seen_records_where_this_users_processes_are_never_its_own_scans() {
+        let d = tempfile::tempdir().unwrap();
+        let proc_root = d.path().join("proc");
+        let mk = |pid: &str, cwd: &str, cmd: &[&str]| {
+            let p = proc_root.join(pid);
+            std::fs::create_dir_all(&p).unwrap();
+            std::os::unix::fs::symlink(cwd, p.join("cwd")).unwrap();
+            std::fs::write(p.join("cmdline"), cmd.join("\0")).unwrap();
+        };
+        mk("10", "/work/a/wt1/src", &["node", "/work/a/wt2/node_modules/.bin/next", "dev"]);
+        mk("11", "/home/dev", &["cargo", "--manifest-path=/work/b/Cargo.toml"]);
+        mk("12", "/", &["bash", "-c", "# ptxp-cleanup-pass: …", "/work/a/wt3"]);
+        mk("13", "/workshop", &["vim", "/workx/y"]);
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        let mut s = Seen::default();
+        s.sample(&proc_root, "/work", 1_000);
+        let text = s.render();
+        assert!(text.contains("/work/a/wt1/src\t1000\n") && text.contains("/work/a/wt2/node_modules/.bin/next\t1000\n") && text.contains("/work/b/Cargo.toml\t1000\n"), "{text}");
+        assert!(!text.contains("wt3"), "the cleanup's own command line names what it may remove: {text}");
+        assert!(!text.contains("workshop") && !text.contains("workx"), "only under /work/: {text}");
+        s.sample(&proc_root, "/work", 2_000);
+        s.prune(1_000 + 8 * 24 * 3600 + 1);
+        assert!(s.render().contains("\t2000\n"));
+        s.prune(2_000 + 8 * 24 * 3600);
+        assert_eq!(s.render(), "", "forgotten after 8 days");
+    }
+
+    #[test]
+    fn a_notice_only_after_a_pressure_pass_that_freed_something() {
+        let rep = Report::parse("df\tbefore\t/work\t99\t1\t1\nwt\tremoved\t/w/a\t2000000\t\tclean\ntrim\tremoved\t/w/b\t3000000\t2\tnode_modules, .next: idle\ndf\tafter\t/work\t80\t20\t1\n");
+        let n = notice(Why::Disk, &rep).unwrap();
+        assert!(n.contains("cleaned 1 finished worktree and build output of 1 idle worktree, 5.1 GB (/work 99% → 80%).") && n.contains("/work/.pt/clean.log"), "{n}");
+        assert_eq!(notice(Why::Schedule, &rep), None, "the daily pass says nothing");
+        assert_eq!(notice(Why::Disk, &Report::parse("df\tbefore\t/work\t99\t1\t1\nwt\tkeep\t/w/a\t\t\tuncommitted changes\n")), None);
     }
 
     // ── the script against fixture repositories ──────────────────────────────
@@ -738,7 +1066,17 @@ mod tests {
     /// The script on the fixture, with every hook: never this computer's
     /// sudo, Docker, package managers or home.
     fn run_in(fx: &Fx, mode: Mode, p: &Policy, allow: Option<&[String]>, extra: &[(&str, String)]) -> Report {
-        let mut s = script(mode, p, fx.work.to_str().unwrap(), allow);
+        run_at(fx, mode, p, allow, extra, 1)
+    }
+
+    /// [`run_in`] with the agent started at `started` (unix seconds).
+    fn run_at(fx: &Fx, mode: Mode, p: &Policy, allow: Option<&[String]>, extra: &[(&str, String)], started: u64) -> Report {
+        let list = fx.root.join("checkouts.tsv");
+        crate::workscan::write_list(&fx.work, &list).unwrap();
+        let (seen, state, scr) = (fx.root.join("seen.tsv"), fx.root.join("state"), fx.root.join("scratch"));
+        std::fs::create_dir_all(&state).unwrap();
+        let env = Env { checkouts: Some(&list), seen: Some(&seen), agent_started: started, state: Some(&state), scratch: scr.to_str() };
+        let mut s = script_with(mode, p, fx.work.to_str().unwrap(), allow, &env);
         // The fixture's stores instead of the box's.
         let stores = s.lines().find(|l| l.starts_with("STORES=")).unwrap().to_string();
         s = s.replacen(&stores, &format!("STORES={}", exec::sh_quote(&format!("{} {}/.cache/pnpm-store", fx.root.join("opt-store").display(), fx.work.display()))), 1);
@@ -760,7 +1098,7 @@ mod tests {
             env.retain(|(e, _)| e != k);
             env.push((k, v.clone()));
         }
-        run_script(&s, &Run { login: false, env: &env }).unwrap()
+        run_script(&s, &Run { login: false, env: &env, agent_started: started }).unwrap()
     }
 
     fn why(r: &Report, name: &str) -> (String, String) {
@@ -769,7 +1107,7 @@ mod tests {
     }
 
     fn now() -> Policy {
-        Policy { age_min: 0, other_age_min: 0, caches: false, docker_all: false }
+        Policy { age_min: 0, trim_min: 0, noproc_min: 0, trim_main: false, caches_at: 0, docker_all: false }
     }
 
     #[test]
@@ -797,11 +1135,11 @@ mod tests {
         assert!(!store(&plan, "remove").iter().any(|p| p.ends_with("/.cache/pnpm-store")), "the configured store stays");
         assert!(plan.before.is_some() && plan.after.is_some());
 
-        // The daily policy's ages: an agent's folder waits a week, anything else a month.
-        let daily = run_in(&fx, Mode::Plan, &Why::Schedule.policy(), Some(&[]), &[]);
+        // The daily rules wait a week for every linked worktree, an agent's or a person's.
+        let daily = run_in(&fx, Mode::Plan, &Tier::Normal.policy(), Some(&[]), &[]);
         assert_eq!(why(&daily, "/done").1, "touched in the last 7 days");
-        assert_eq!(why(&daily, "/app-mine").1, "touched in the last 30 days");
-        let disk = run_in(&fx, Mode::Plan, &Why::Disk.policy(), Some(&[]), &[]);
+        assert_eq!(why(&daily, "/app-mine").1, "touched in the last 7 days");
+        let disk = run_in(&fx, Mode::Plan, &Tier::Pressure.policy(), Some(&[]), &[]);
         assert_eq!(why(&disk, "/done").1, "touched in the last day");
 
         // Apply removes only what was allowed, and re-checks it: `done`
@@ -862,30 +1200,275 @@ mod tests {
         assert!(r.items.iter().any(|i| i.kind == "wt" && i.reason.starts_with("shared /work")));
     }
 
+    /// A repository with a lockfile, a Next app and a Cargo workspace, and a
+    /// worktree of it in each state that matters for its build output.
+    #[cfg(target_os = "linux")]
+    fn deps_fixture() -> Fx {
+        let fx = fixture();
+        let g = |args: &[&str]| git(&fx.repo, args);
+        std::fs::write(fx.repo.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        std::fs::write(fx.repo.join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(fx.repo.join("web/vendor-mods/node_modules")).unwrap();
+        std::fs::write(fx.repo.join("web/next.config.mjs"), "").unwrap();
+        std::fs::write(fx.repo.join("web/package.json"), "{}").unwrap();
+        std::fs::write(fx.repo.join("web/vendor-mods/pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(fx.repo.join("web/vendor-mods/node_modules/committed.js"), "1").unwrap();
+        std::fs::write(fx.repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(fx.repo.join(".gitignore"), "node_modules/\n!web/vendor-mods/node_modules/\ntarget/\n.next/\n.env*\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-qm", "deps"]);
+        g(&["push", "-q", "origin", "main"]);
+        // Every linked worktree gets the commit's files and build output.
+        for (name, p) in [("t-dirty", "t-dirty"), ("t-ahead", "t-ahead"), ("t-busy", "t-busy"), ("t-kept", "t-kept"), ("t-locked", "t-locked"), ("t-env", "t-env")] {
+            let wt = fx.repo.join(".claude/worktrees").join(p);
+            g(&["worktree", "add", "-q", "-b", name, wt.to_str().unwrap(), "main"]);
+            for d in ["node_modules/x", "web/.next/cache", "target/debug"] {
+                std::fs::create_dir_all(wt.join(d)).unwrap();
+                std::fs::write(wt.join(d).join("blob"), vec![1u8; 8192]).unwrap();
+            }
+        }
+        let wts = fx.repo.join(".claude/worktrees");
+        std::fs::write(wts.join("t-dirty/a.txt"), "unsaved edit").unwrap();
+        std::fs::write(wts.join("t-dirty/new-untracked.txt"), "untracked work").unwrap();
+        std::fs::write(wts.join("t-ahead/b.txt"), "b").unwrap();
+        git(&wts.join("t-ahead"), &["add", "."]);
+        git(&wts.join("t-ahead"), &["commit", "-qm", "local only"]);
+        std::fs::write(wts.join("t-env/.env.local"), "K=mine").unwrap();
+        std::fs::write(wts.join("t-busy/a.txt"), "edit").unwrap();
+        std::fs::write(wts.join("t-kept/a.txt"), "edit").unwrap();
+        std::fs::write(wts.join("t-locked/a.txt"), "edit").unwrap();
+        g(&["worktree", "lock", wts.join("t-locked").to_str().unwrap()]);
+        // The main checkout has build output too.
+        std::fs::create_dir_all(fx.repo.join("node_modules/y")).unwrap();
+        std::fs::write(fx.repo.join("node_modules/y/blob"), vec![1u8; 8192]).unwrap();
+        fx
+    }
+
+    /// The build output of worktrees kept for their work goes once they are
+    /// idle; nothing else in them does, and never in a busy, locked or kept one.
     #[test]
-    fn download_caches_go_only_when_the_disk_fills_and_no_install_runs() {
+    #[cfg(target_os = "linux")]
+    fn idle_worktrees_lose_only_their_build_output_never_their_work() {
+        let fx = deps_fixture();
+        let wts = fx.repo.join(".claude/worktrees");
+        std::fs::create_dir_all(fx.work.join(".pt")).unwrap();
+        std::fs::write(fx.work.join(".pt/storage-rules"), format!("keep {}\n", wts.join("t-kept").display())).unwrap();
+        let idle = Policy { trim_min: 3 * DAY_MIN, ..now() };
+        let later = (ptxp_api::root_disk::now_secs() + 4 * 86_400).to_string();
+        let busy = wts.join("t-busy/web").display().to_string();
+        let hooks = |t: &str| vec![("PTXP_CLEAN_NOW", t.to_string()), ("PTXP_CLEAN_CWDS", busy.clone())];
+        // Touched just now: nothing.
+        let r = run_in(&fx, Mode::Plan, &idle, Some(&[]), &hooks(&ptxp_api::root_disk::now_secs().to_string()));
+        assert!(!r.items.iter().any(|i| i.kind == "trim"), "{r:#?}");
+        // Four days on: the plan names the build output of the dirty, ahead and env ones.
+        let r = run_in(&fx, Mode::Plan, &idle, Some(&[]), &hooks(&later));
+        let trims: Vec<&Item> = r.items.iter().filter(|i| i.kind == "trim").collect();
+        let named = |n: &str| trims.iter().find(|i| i.path.ends_with(n));
+        for n in ["/t-dirty", "/t-ahead", "/t-env"] {
+            let i = named(n).unwrap_or_else(|| panic!("{n}: {r:#?}"));
+            assert!(i.reason.starts_with("web/.next, node_modules, target: nothing changed in 3 days; kept: "), "{n}: {}", i.reason);
+            assert_eq!(i.files, Some(3));
+        }
+        for n in ["/t-busy", "/t-kept", "/t-locked"] {
+            assert!(named(n).is_none(), "{n} is never trimmed: {r:#?}");
+        }
+        assert!(!trims.iter().any(|i| i.path == fx.repo.to_string_lossy()), "never the main checkout at this fill");
+        // Apply: exactly those folders go, every byte of work stays.
+        let r = run_in(&fx, Mode::Apply, &idle, None, &hooks(&later));
+        assert_eq!(r.with("removed").filter(|i| i.kind == "trim").count(), 3, "{r:#?}");
+        for n in ["t-dirty", "t-ahead", "t-env"] {
+            for d in ["node_modules", "target", "web/.next"] {
+                assert!(!wts.join(n).join(d).exists(), "{n}/{d} trimmed");
+            }
+            assert!(wts.join(n).join("web/vendor-mods/node_modules/committed.js").exists(), "a node_modules git tracks is the user's");
+            assert!(wts.join(n).join("web/next.config.mjs").exists() && wts.join(n).join("a.txt").exists());
+        }
+        assert_eq!(std::fs::read_to_string(wts.join("t-dirty/a.txt")).unwrap(), "unsaved edit");
+        assert_eq!(std::fs::read_to_string(wts.join("t-dirty/new-untracked.txt")).unwrap(), "untracked work");
+        assert_eq!(std::fs::read_to_string(wts.join("t-env/.env.local")).unwrap(), "K=mine");
+        assert_eq!(git(&wts.join("t-ahead"), &["log", "-1", "--format=%s"]), "local only");
+        for n in ["t-busy", "t-kept", "t-locked"] {
+            assert!(wts.join(n).join("node_modules/x/blob").exists() && wts.join(n).join("target/debug/blob").exists(), "{n} untouched");
+        }
+        assert!(fx.repo.join("node_modules/y/blob").exists(), "the main checkout untouched");
+        // The log names each with its branch.
+        let log = std::fs::read_to_string(fx.work.join(".pt/clean.log")).unwrap();
+        for n in ["t-dirty", "t-ahead", "t-env"] {
+            assert!(log.lines().any(|l| l.contains("\ttrim\t") && l.contains(&format!("/{n}\t{n}\t"))), "{n} in {log}");
+        }
+    }
+
+    /// From 95%: the build output of any checkout with no process for an
+    /// hour, main checkouts too; one a process was in within the hour stays,
+    /// and so does everything when the agent itself started under an hour ago.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn nearly_full_takes_build_output_with_no_process_for_an_hour() {
+        let fx = deps_fixture();
+        let wts = fx.repo.join(".claude/worktrees");
+        let urgent = Policy { trim_min: DAY_MIN, noproc_min: 60, trim_main: true, ..now() };
+        let t = ptxp_api::root_disk::now_secs();
+        std::fs::write(fx.root.join("seen.tsv"), format!("{}\t{}\n", wts.join("t-ahead/web").display(), t - 600)).unwrap();
+        let hooks = vec![("PTXP_CLEAN_NOW", t.to_string()), ("PTXP_CLEAN_CWDS", String::new())];
+        // The agent started 10 min ago: it cannot know who was there before.
+        let r = run_at(&fx, Mode::Plan, &urgent, Some(&[]), &hooks, t - 600);
+        assert!(!r.items.iter().any(|i| i.kind == "trim"), "{r:#?}");
+        let r = run_at(&fx, Mode::Apply, &urgent, None, &hooks, t - 2 * 3600);
+        let trimmed: Vec<String> = r.with("removed").filter(|i| i.kind == "trim").map(|i| i.path.clone()).collect();
+        assert!(trimmed.iter().any(|p| p.ends_with("/t-dirty")), "{r:#?}");
+        assert!(!trimmed.iter().any(|p| p.ends_with("/t-ahead")), "a process was in it 10 min ago: {r:#?}");
+        // That process was also inside the main checkout (its agent worktrees live in it).
+        assert!(!trimmed.iter().any(|p| p == &fx.repo.to_string_lossy()) && fx.repo.join("node_modules/y/blob").exists(), "{r:#?}");
+        // An hour later, nobody there: the main checkout's build output goes too, never its files.
+        std::fs::write(fx.root.join("seen.tsv"), format!("{}\t{}\n", wts.join("t-ahead/web").display(), t - 2 * 3600)).unwrap();
+        let r = run_at(&fx, Mode::Apply, &urgent, None, &hooks, t - 3 * 3600);
+        let trimmed: Vec<String> = r.with("removed").filter(|i| i.kind == "trim").map(|i| i.path.clone()).collect();
+        assert!(trimmed.iter().any(|p| p == &fx.repo.to_string_lossy()) && trimmed.iter().any(|p| p.ends_with("/t-ahead")), "{r:#?}");
+        assert!(!fx.repo.join("node_modules").exists() && fx.repo.join("a.txt").exists());
+        assert_eq!(git(&wts.join("t-ahead"), &["log", "-1", "--format=%s"]), "local only");
+        assert!(wts.join("t-locked/node_modules/x/blob").exists(), "a locked worktree is never touched");
+        assert_eq!(std::fs::read_to_string(wts.join("t-dirty/a.txt")).unwrap(), "unsaved edit");
+    }
+
+    /// A keep rule, or a process naming the worktree on its command line
+    /// (no cwd there), keeps a clean, pushed worktree; the pass's own command
+    /// line, which names every worktree it may remove, does not.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_keep_rule_or_a_command_line_keeps_a_finished_worktree() {
+        let fx = fixture();
+        let wts = fx.repo.join(".claude/worktrees");
+        std::fs::create_dir_all(fx.work.join(".pt")).unwrap();
+        std::fs::write(fx.work.join(".pt/storage-rules"), format!("keep {}/\n", wts.join("done").display())).unwrap();
+        let mut child = Command::new("sh").args(["-c", "sleep 60", &fx.work.join("conductor/workspaces/app/lima").display().to_string()]).spawn().unwrap();
+        let hooks = vec![("PTXP_CLEAN_CWDS", String::new())];
+        let plan = run_in(&fx, Mode::Plan, &now(), Some(&[]), &hooks);
+        assert_eq!(why(&plan, "/done"), ("keep".into(), "a keep rule (ptxp work keep)".into()));
+        assert_eq!(why(&plan, "/workspaces/app/lima"), ("keep".into(), "in use: a process runs in it".into()));
+        // Apply with the plan's list in the script's own command line.
+        let allow: Vec<String> = plan.with("remove").map(|i| i.path.clone()).collect();
+        assert!(allow.iter().any(|p| p.ends_with("/1a2b/app")));
+        let r = run_in(&fx, Mode::Apply, &now(), Some(&allow), &hooks);
+        assert_eq!(why(&r, "/1a2b/app").0, "removed", "{r:#?}");
+        assert!(wts.join("done").exists() && fx.work.join("conductor/workspaces/app/lima").exists());
+        let _ = child.kill();
+        let _ = child.wait();
+        let log = std::fs::read_to_string(fx.work.join(".pt/clean.log")).unwrap();
+        let l = log.lines().find(|l| l.contains("/1a2b/app")).unwrap();
+        assert!(l.contains("\tworktree\t") && l.contains("\t(detached)\t") && l.contains("git worktree add"), "{l}");
+    }
+
+    /// When the scratch disk fills, idle worktrees' placed folders there are
+    /// emptied (the mounts stay), by the same rules: never with a process in
+    /// it, never locked or kept, never what git tracks; placement is told not
+    /// to reinstall them; nothing on /work changes.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_filling_scratch_disk_empties_idle_worktrees_placed_folders() {
+        let fx = deps_fixture();
+        let wts = fx.repo.join(".claude/worktrees");
+        let scr = fx.root.join("scratch");
+        std::fs::create_dir_all(scr.join("deps")).unwrap();
+        // node_modules of these worktrees are "placed" (mount points, by the hook).
+        let placed: Vec<String> = ["t-dirty", "t-ahead", "t-busy", "t-locked", "t-kept"].iter().map(|n| wts.join(n).join("node_modules").display().to_string()).collect();
+        std::fs::create_dir_all(fx.work.join(".pt")).unwrap();
+        std::fs::write(fx.work.join(".pt/storage-rules"), format!("keep {}\n", wts.join("t-kept").display())).unwrap();
+        std::fs::write(fx.work.join(".pt/placed-installed"), placed.join("\n") + "\n").unwrap();
+        let later = (ptxp_api::root_disk::now_secs() + 4 * 86_400).to_string();
+        let hooks = |pct: &str| {
+            vec![
+                ("PTXP_CLEAN_NOW", later.clone()),
+                ("PTXP_CLEAN_CWDS", wts.join("t-busy").display().to_string()),
+                ("PTXP_CLEAN_MOUNTS", placed.join("\n")),
+                ("PTXP_CLEAN_SCR_PCT", pct.to_string()),
+            ]
+        };
+        // /work's own rules trim nothing here (no trim window): only the scratch disk's.
+        let r = run_in(&fx, Mode::Apply, &now(), None, &hooks("70"));
+        assert!(!r.items.iter().any(|i| i.kind == "trim"), "scratch at 70%: nothing {r:#?}");
+        let r = run_in(&fx, Mode::Apply, &now(), None, &hooks("90"));
+        let t: Vec<&Item> = r.with("removed").filter(|i| i.kind == "trim").collect();
+        assert_eq!(t.len(), 2, "{r:#?}");
+        for n in ["t-dirty", "t-ahead"] {
+            let i = t.iter().find(|i| i.path.ends_with(n)).unwrap();
+            assert!(i.reason.starts_with("node_modules on the scratch disk: nothing changed in day"), "{}", i.reason);
+            let nm = wts.join(n).join("node_modules");
+            assert!(nm.is_dir() && std::fs::read_dir(&nm).unwrap().next().is_none(), "{n}: emptied, the mount point stays");
+            assert!(wts.join(n).join("target/debug/blob").exists() && wts.join(n).join("web/.next/cache/blob").exists(), "{n}: what is on /work is not the scratch disk's to free");
+        }
+        assert_eq!(std::fs::read_to_string(wts.join("t-dirty/a.txt")).unwrap(), "unsaved edit");
+        for n in ["t-busy", "t-locked", "t-kept"] {
+            assert!(wts.join(n).join("node_modules/x/blob").exists(), "{n} untouched");
+        }
+        let had = std::fs::read_to_string(fx.work.join(".pt/placed-installed")).unwrap();
+        assert!(!had.contains("/t-dirty/") && !had.contains("/t-ahead/") && had.contains("/t-busy/"), "placement does not reinstall what was trimmed: {had}");
+        let log = std::fs::read_to_string(fx.work.join(".pt/clean.log")).unwrap();
+        assert!(log.lines().any(|l| l.contains("\ttrim\t") && l.contains("/t-dirty\tt-dirty\t") && l.contains("on the scratch disk")), "{log}");
+        // The scratch disk's caches go least recently used first too, though /work's rules take none.
+        let npm = scr.join("cache/npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::write(npm.join("old"), vec![1u8; 64 * 1024]).unwrap();
+        assert!(Command::new("touch").args(["-a", "-d", "30 days ago", npm.join("old").to_str().unwrap()]).status().unwrap().success());
+        let mut h = hooks("90");
+        h.extend([("PTXP_CLEAN_PCT", "90".to_string()), ("PTXP_CLEAN_CACHE_DIRS", String::new()), ("PTXP_CLEAN_LRU_NEED_KB", "10".to_string())]);
+        let r = run_in(&fx, Mode::Apply, &now(), None, &h);
+        assert!(r.with("removed").any(|i| i.kind == "cache"), "{r:#?}");
+        assert!(!npm.join("old").exists());
+    }
+
+    #[test]
+    fn a_filling_scratch_disk_starts_a_pass_too() {
+        assert_eq!(due_fill(Some(40), Some(91)), Some(91));
+        assert_eq!(due_fill(Some(90), Some(10)), Some(90));
+        assert_eq!(due_fill(None, Some(88)), Some(88));
+        assert_eq!(due_fill(Some(5), None), Some(5));
+        let rec = Record { ran_at: 1_000, ..Default::default() };
+        assert_eq!(decide(1_060, &rec, due_fill(Some(40), Some(91)), false, 1_000), Some(Why::Disk));
+        // /work's rules stay /work's: the tier comes from /work alone.
+        assert_eq!(Tier::of(Some(40)), Tier::Normal);
+    }
+
+    /// Caches are trimmed only when their disk is filling, least recently
+    /// used first, never a file used in the last hour or linked from
+    /// elsewhere, never while an install runs.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn caches_lose_their_least_recently_used_files_only_when_the_disk_fills() {
         let fx = fixture();
         let npm = fx.root.join("cache/npm/_cacache");
-        let bun = fx.root.join("cache/bun");
-        for d in [&npm, &bun] {
-            std::fs::create_dir_all(d.join("content")).unwrap();
-            std::fs::write(d.join("content/blob"), vec![7u8; 64 * 1024]).unwrap();
-        }
-        let dirs = format!("npm\t{}\nbun\t{}\nbun\t{}", npm.display(), bun.display(), bun.display());
-        let hooks = |busy: &str| vec![("PTXP_CLEAN_CACHE_DIRS", dirs.clone()), ("PTXP_CLEAN_CACHE_MIN_KB", "8".to_string()), ("PTXP_CLEAN_PM_BUSY", busy.to_string())];
-        // The daily policy leaves caches alone.
-        let r = run_in(&fx, Mode::Apply, &Policy { caches: false, ..now() }, None, &hooks("0"));
-        assert!(!r.items.iter().any(|i| i.kind == "cache") && npm.join("content/blob").exists());
-        // An install running: kept.
-        let r = run_in(&fx, Mode::Apply, &Policy { caches: true, ..now() }, None, &hooks("1"));
+        let hf = fx.work.join(".cache/huggingface");
+        std::fs::create_dir_all(npm.join("content")).unwrap();
+        std::fs::create_dir_all(&hf).unwrap();
+        let file = |p: &Path, days: u32| {
+            std::fs::write(p, vec![7u8; 64 * 1024]).unwrap();
+            let st = Command::new("touch").args(["-a", "-d", &format!("{days} days ago"), p.to_str().unwrap()]).status().unwrap();
+            assert!(st.success());
+        };
+        file(&npm.join("content/old"), 30);
+        file(&hf.join("model-old"), 20);
+        file(&npm.join("content/mid"), 5);
+        file(&hf.join("model-new"), 0);
+        std::fs::write(npm.join("content/linked"), vec![7u8; 64 * 1024]).unwrap();
+        Command::new("touch").args(["-a", "-d", "40 days ago", npm.join("content/linked").to_str().unwrap()]).status().unwrap();
+        std::fs::hard_link(npm.join("content/linked"), fx.root.join("install-of-it")).unwrap();
+        let dirs = format!("npm\t{}", npm.display());
+        let hooks = |pct: &str, busy: &str| {
+            vec![("PTXP_CLEAN_CACHE_DIRS", dirs.clone()), ("PTXP_CLEAN_PCT", pct.to_string()), ("PTXP_CLEAN_PM_BUSY", busy.to_string()), ("PTXP_CLEAN_LRU_NEED_KB", "120".to_string())]
+        };
+        let lru = Policy { caches_at: PRESSURE_AT_PCT, ..now() };
+        // Not filling: nothing.
+        let r = run_in(&fx, Mode::Apply, &lru, None, &hooks("70", "0"));
+        assert!(r.items.iter().filter(|i| i.kind == "cache").all(|i| i.action == "keep"), "{r:#?}");
+        assert!(npm.join("content/old").exists());
+        // Filling, an install running: kept.
+        let r = run_in(&fx, Mode::Apply, &lru, None, &hooks("90", "1"));
         assert!(r.items.iter().filter(|i| i.kind == "cache").all(|i| i.action == "keep" && i.reason == "a package manager is running"), "{r:#?}");
-        assert!(npm.join("content/blob").exists());
-        // The disk filling: emptied (the folders stay), each once.
-        let r = run_in(&fx, Mode::Apply, &Policy { caches: true, ..now() }, None, &hooks("0"));
-        let gone: Vec<&Item> = r.items.iter().filter(|i| i.kind == "cache" && i.action == "removed").collect();
-        assert_eq!(gone.len(), 2, "{r:#?}");
-        assert!(gone.iter().all(|i| i.bytes.unwrap_or(0) >= 64 * 1024));
-        assert!(npm.exists() && !npm.join("content").exists() && bun.exists() && !bun.join("content").exists());
-        assert_eq!(r.pass(Why::Disk, 1).unwrap().caches, 2);
+        // Filling: the two oldest (about 128 KB) go, across the tools' and /work/.cache's caches.
+        let r = run_in(&fx, Mode::Apply, &lru, None, &hooks("90", "0"));
+        assert!(r.with("removed").any(|i| i.kind == "cache"), "{r:#?}");
+        assert!(!npm.join("content/old").exists() && !hf.join("model-old").exists(), "least recently used first");
+        assert!(npm.join("content/mid").exists() && hf.join("model-new").exists(), "only as much as needed; never one used in the last hour");
+        assert!(npm.join("content/linked").exists(), "a hard-linked file frees nothing and is someone's install");
+        assert!(npm.join("content").is_dir(), "the cache folders stay");
     }
 }

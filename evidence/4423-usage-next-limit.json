@@ -1,0 +1,109 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "usage-next-limit",
+  "pr": 4423,
+  "commit": "f6ca89caf360",
+  "claim": "Owners and admins on automatic tiers see one row in Organization > Usage with the next tier's pool and what is missing, e.g. 64 vCPU for $15.00 more.",
+  "metrics": [
+    {
+      "name": "next-limit row markers in the served /dashboard scripts (giga web.usage_next_limit metric usage_next_limit_markers)",
+      "unit": "markers",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=lanesim.json python3 -I giga.py run --target lanesim --check web.usage_next_limit (lanesim api = a local next dev proxying to https://api-dev.platinum.dev with the Dev owner key; no public web, so the check builds this checkout with next build and serves it with next start). Before: detached gh/main b2f736253 with only checks_web_usage_next_limit.py copied in, run 20261210T222952-cec8fe, FAIL: none of the 24 scripts /dashboard loads carries ['Next limit: ']. After: f6ca89caf, run 20261210T222848-c1aa5b, PASS"
+    },
+    {
+      "name": "browser cases passing for the row against the Dev API",
+      "unit": "cases",
+      "after": 12,
+      "n": 12,
+      "where": "dev",
+      "source": "node e2e.mjs (Playwright 1.65.1 Chromium) on a local next dev of f6ca89caf against https://api-dev.platinum.dev, the Dev owner key added to the dashboard's own API requests; only /v1/billing/tier (and /v1/auth/me for the member case) stubbed. Owner with a next step and with a large next pool at 1440x900 and 390x844, dark and light (8): title, one sentence, one text-variant action, between Storage and Sandboxes, meter font size, no badge/icon/meter/alert, no overflow; the action lands on #billing. Top rung, 500 failure (no error text in Usage), member, live Dev org: no row"
+    },
+    {
+      "name": "GET /v1/billing/tier requests per Organization page load, owner (the row shares the Plan panel's load)",
+      "unit": "requests",
+      "after": 1,
+      "n": 8,
+      "where": "dev",
+      "source": "the same e2e.mjs: requests to /v1/billing/tier counted by the Playwright route per page load, all 8 owner cases (tierCalls=1 each); the member case counted 0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/test/usage-next-limit.test.tsx (6 tests: pool, missing and one action; only the next step; the action from the structured requirement; nothing when there is no next step or no data; a member never fires the request; placement under Storage with one shared load)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/usage-next-limit.test.tsx: 6 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web/app/dashboard/PlanPanel.tsx and OrganizationTab.tsx restored from gh/main: SyntaxError: Export named 'loadTierStatus' not found in module PlanPanel.tsx; 0 pass, 1 fail"
+    },
+    {
+      "id": "verify/giga/checks_web_usage_next_limit.py::web.usage_next_limit",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=lanesim.json python3 -I giga.py run --target lanesim --check web.usage_next_limit: PASS (run 20261210T222848-c1aa5b, 46-49 s including next build)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same lanesim run from a detached gh/main b2f736253 worktree with only the check copied in (run 20261210T222952-cec8fe): FAIL, none of the 24 scripts /dashboard loads carries ['Next limit: ']"
+    },
+    {
+      "id": "verify/giga/test_web_usage_next_limit.py (10 tests: registered light web check, the /v1/billing/tier contract the row reads, the bundle marker in a later chunk, a missing marker and an unloadable script fail)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_web_usage_next_limit: Ran 10 tests, OK",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web full unit suite",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test (bun 1.3.14, as web-unit in tests.yml): 770 pass, 0 fail across 127 files; bun run typecheck: exit 0; bun run lint: 0 errors",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "browser E2E of the row (12 cases, see metrics)",
+      "kind": "e2e",
+      "command": "node e2e.mjs ./run2 on f6ca89caf against the Dev API: 12/12 pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "f6ca89caf360",
+      "detail": "local next dev of the commit against https://api-dev.platinum.dev: 12/12 browser cases pass; the live Dev org (automatic upgrades off, hand-set plan) gets no row, as specified",
+      "source": "node e2e.mjs (Playwright 1.65.1 Chromium), results.json of run2",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "f6ca89caf360",
+      "detail": "web.usage_next_limit PASS on lanesim with the live Dev API behind it: /v1/billing/tier contract held (row not expected for the Dev org), marker present in the built bundle",
+      "source": "giga run 20261210T222848-c1aa5b",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the row-present branch against a live org below its next rung",
+      "why": "the lane and Dev orgs run hand-set plans with automatic tiers off (Dev answers enabled=false, managed=false), so the live half checks the no-row branch and the bundle; the row-present branch is covered by the browser cases with a stubbed /v1/billing/tier body in the API's shape"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "web-only change with no apps/api, host, edge or guest code; the gate runs web.usage_next_limit on the release from the candidate's own verify/giga"
+    },
+    {
+      "what": "requests per page load before the change",
+      "why": "not counted on gh/main; before this change only the Plan panel requested /v1/billing/tier"
+    }
+  ],
+  "rollback": "Revert the commit on main and promote the revert. No flag, no API or schema change: the row reads the existing GET /v1/billing/tier.",
+  "links": [
+    "apps/web/app/dashboard/PlanPanel.tsx",
+    "apps/web/app/dashboard/OrganizationTab.tsx",
+    "verify/giga/checks_web_usage_next_limit.py"
+  ]
+}

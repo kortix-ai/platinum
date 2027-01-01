@@ -1,0 +1,126 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "oidc-ci-login",
+  "pr": 4042,
+  "commit": "fe39386addd92f6815d145cc4b1660a1521ff2c8",
+  "claim": "CI jobs exchange an OIDC token at /v1/auth/oidc/exchange for a short-lived key; deleting a trust with 66,001 live keys now revokes all of them instead of a 500.",
+  "rollback": "Revert this PR: the /v1/auth/oidc routes go away and minted keys expire on their TTL. The oidc_trusts table, api_keys.oidc_trust_id and its partial index are expand-only and stay; nothing reads them after the revert.",
+  "metrics": [
+    {
+      "name": "keys revoked by deleting a trust with 66,000 live, 3,000 expired keys and 1 delegated child",
+      "unit": "count",
+      "before": 0,
+      "after": 66001,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/oidc/oidc.int.test.ts on a throwaway Postgres 17 (:55561, db:migrate plus every apps/api/migrations file), with service.ts and authInvalidation.ts from 95eea9f10 (before: MAX_PARAMETERS_EXCEEDED, HTTP 500, delete rolled back) and from fe39386ad (after: 200, keys_revoked 66001)"
+    },
+    {
+      "name": "denied-exchange audit rows written to an org whose trust shares the issuer and audience but pins another tenant",
+      "unit": "count",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "same command and database as the revocation metric: test 'a denied token lands only in the log of an org whose trust pins its tenant', Expected 0 Received 2 with service.ts from 95eea9f10, pass at fe39386ad"
+    },
+    {
+      "name": "busy-trust delete test (66,001 live keys) duration in CI api-int",
+      "unit": "ms",
+      "before": 120000,
+      "after": 4978,
+      "n": 1,
+      "where": "ci",
+      "source": "gh api repos/kortix-ai/platinum/actions/jobs/145061243657/logs (Tests run 47338787507 on 7666b7eb3, EXISTS form: 'timed out after 120000ms') and jobs/145106209275/logs (run 47351781047 on fe39386ad, scalar-subquery form: pass [4978.20ms])"
+    },
+    {
+      "name": "busy-trust delete transaction time (db.background.slow line)",
+      "unit": "ms",
+      "after": 2531,
+      "n": 1,
+      "where": "ci",
+      "source": "gh api repos/kortix-ai/platinum/actions/jobs/145106209275/logs, Tests run 47351781047 on fe39386ad: '[db.background.slow] 2531 ms ... update oidc_trusts set deleted_at'; 2348 ms in the local run of the revocation metric"
+    },
+    {
+      "name": "giga auth.oidc_trust_lifecycle trust create latency, p50",
+      "unit": "ms",
+      "after": 10,
+      "n": 5,
+      "where": "local",
+      "source": "GIGA_TARGETS=targets.json (local4042 = http://127.0.0.1:3842, an owner key with scope *) python3 verify/giga/giga.py run --target local4042 --check auth.oidc_trust_lifecycle, 5 runs against a CP from fe39386ad on :3842 over the throwaway Postgres; oidc_trust_create 31, 10, 9, 10, 9 ms; oidc_trust_delete 25, 20, 22, 23, 21 ms"
+    },
+    {
+      "name": "api-int tests on fe39386ad",
+      "unit": "count",
+      "after": 5732,
+      "n": 1,
+      "where": "ci",
+      "source": "gh api repos/kortix-ai/platinum/actions/jobs/145106209275/logs, summed ' N pass' lines: 5732 pass, 0 fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/oidc/oidc.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55561/pt4042 bun test src/oidc/oidc.int.test.ts (13 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With service.ts and authInvalidation.ts from 95eea9f10: 3 of 13 fail. Denied-audit test Expected 0 Received 2; key-provenance test created_by is usr_oidc_3174658_mx9n45l9, not the key; busy-trust test MAX_PARAMETERS_EXCEEDED (65534), Expected 200 Received 500."
+    },
+    {
+      "id": "apps/api/src/oidc/oidc.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/oidc/oidc.test.ts (21 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On the base branch feat/runners-compute-split-ttl there is no apps/api/src/oidc module, so every import in the file fails and every test fails."
+    },
+    {
+      "id": "verify/giga/checks_oidc.py::auth.oidc_trust_lifecycle",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json (local4042 = http://127.0.0.1:3842, an owner key with scope *) python3 verify/giga/giga.py run --target local4042 --check auth.oidc_trust_lifecycle against a CP from this branch on :3842 (5 of 5 PASS)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With server.ts from feat/runners-compute-split-ttl (no OIDC routes): FAIL, POST /v1/auth/oidc/trusts -> HTTP 404 no such route. With only trustMaker reverted to auth.userId ?? auth.apiKeyId: FAIL, created_by 'usr_giga4042', wanted the key's key_ id."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "fe39386addd92f6815d145cc4b1660a1521ff2c8",
+      "result": "pass",
+      "detail": "Tests run 47351781047 on fe39386ad: every test job passed (api-unit, api-int 5732 pass 0 fail, edge, infra-sh, test-guards, native-runtime, runner-cache). The gate job failed only on policy: no evidence file and no bench lane run yet.",
+      "source": "gh run view 47351781047 --json headSha,jobs"
+    },
+    {
+      "kind": "giga",
+      "commit": "fe39386addd92f6815d145cc4b1660a1521ff2c8",
+      "result": "pass",
+      "detail": "auth.oidc_trust_lifecycle passed 5 of 5 runs against a local CP built from fe39386ad (the check file itself ships in this evidence commit); it failed against the same CP with the OIDC routes unmounted and with the created_by fix reverted.",
+      "source": "python3 verify/giga/giga.py run --target local4042 --check auth.oidc_trust_lifecycle"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a successful exchange in the giga check",
+      "why": "It needs an https issuer whose JWKS the control plane can fetch; no lane target has one, so the check covers trusts and the exchange's refusals, and oidc.int.test.ts covers minting with in-memory test issuers."
+    },
+    {
+      "what": "real GitHub Actions, GitLab and Buildkite tokens",
+      "why": "The tests sign GitHub-, GitLab- and Buildkite-shaped tokens with keys generated in the test; no real CI job has exchanged a token against this branch."
+    },
+    {
+      "what": "trust delete time on a production-sized api_keys table",
+      "why": "Measured only on CI and local Postgres with 69,001 test keys; nothing here is deployed, and prod is out of scope for this track."
+    },
+    {
+      "what": "pre-prod gate and bench lane run",
+      "why": "Not run on this head yet; the bench lane runs auth.oidc_trust_lifecycle once this commit is pushed."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4042",
+    "apps/api/src/oidc/service.ts",
+    "verify/giga/checks_oidc.py"
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-spread-visitors",
+  "pr": 4797,
+  "commit": "ad84cfd6d38a535b656b01757013a7ab80f1be92",
+  "claim": "Visitors of an app with several VMs are spread over them: of 60 visits the less visited of two VMs got 45 %, where all 60 went to one VM before.",
+  "metrics": [
+    {
+      "name": "share of 60 visits that the less visited of two VMs got",
+      "unit": "percent",
+      "before": 0,
+      "after": 45,
+      "n": 60,
+      "where": "local",
+      "source": "apps_smaller_share_pct of apps.vms_share_visitors on a local stack with real VMs, 2026-12-21; before is the server of apps/vm-table at 8be198eff, after that of 81a500fcd, the last commit of this stack"
+    },
+    {
+      "name": "database pages the route query of an app with one VM reads",
+      "unit": "pages",
+      "before": 18,
+      "after": 18,
+      "n": 1,
+      "where": "local",
+      "source": "EXPLAIN (ANALYZE, BUFFERS) with 2,000 apps in Postgres 17; before is 1883fc37a, an earlier head of this stack, after is this change with its question whether the live release has a row"
+    },
+    {
+      "name": "a visit to an app with one VM, one at a time, median",
+      "unit": "ms",
+      "before": 2.33,
+      "after": 2.36,
+      "n": 3000,
+      "where": "local",
+      "source": "1,000 visits a side in each of 3 passes on a local stack with real VMs, 2026-12-21; the middle one of the 3 medians; before is main 904040ce9, after is 81a500fcd; with 16 at once this version answered 0.95 to 1.08 times as many a second"
+    },
+    {
+      "name": "an app asleep on two VMs, from a visit to its answer, median",
+      "unit": "ms",
+      "after": 2853,
+      "n": 3,
+      "where": "local",
+      "source": "a script on a local stack with real VMs at b9bc9012d, an earlier head of this stack, 2026-12-21 14:24 to 14:28 UTC; the other VM stayed asleep each time"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_vms.py::apps.vms_share_visitors",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.vms_share_visitors",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the server of the branch below (8be198eff): FAIL, all 60 visits went to one VM and none to the other"
+    },
+    {
+      "id": "apps/api/src/apps/vms.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/vms.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the commit before this one, \"each of them gets its share\": 0 pass, 1 fail; one of the two VMs answered every visitor"
+    },
+    {
+      "id": "apps/api/src/sandboxProxy.appaccess.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/sandboxProxy.appaccess.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 8bdd37f5d, an earlier head of this stack: 2 fail; a visitor was let in by a rule its owner had just changed"
+    },
+    {
+      "id": "apps/api/src/apps/spread.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/spread.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "81a500fcd81f9a2c594562678e716f4ada417f4f",
+      "result": "pass",
+      "detail": "apps.vms_share_visitors passed in 78.0 s on a local stack of 81a500fcd, the last commit of this stack, with real VMs, 2026-12-21, 15:27:02 to 15:28:21 UTC: both VMs answered, and once one was deleted the other answered all of 20 visits.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.vms_share_visitors"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "more than one control plane process on real VMs",
+      "why": "the stack runs one; the test suite runs a second proxy process and it followed each change"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert after the two PRs that build on it. Every visitor then goes to one VM of the app again; nothing is stored."
+}

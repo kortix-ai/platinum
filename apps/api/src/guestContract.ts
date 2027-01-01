@@ -108,7 +108,28 @@ export const GUEST_CONTRACT = 6;
 /* 2026-12-03 (no GUEST_CONTRACT bump, #3971): the build log shows an explicit
  *  entrypoint's first 200 characters and its length instead of all of it (a global
  *  template's may be 64 KiB). Nothing that reaches a guest changes. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'd796c928e8973ae5dc07d4291d3fc72ea2d7dc376c709a7fe45f8a77f4650c95';
+/* 2026-11-29 (digest only, #3857): /etc/resolv.conf gains `options timeout:1
+ *  attempts:3`, so a lost DNS reply costs a lookup ~1 s instead of glibc's
+ *  default 5 s (2 of 3,194 fresh API calls from a prod sandbox stalled 5.03 s
+ *  in name lookup). It reaches a guest, but it trims a rare tail, not a fix
+ *  worth rebuilding every org's default template: named templates get it on
+ *  their next build, default templates with the next real GUEST_CONTRACT bump. */
+/* 2026-12-21 (digest only): pt-init's GPU hook says in /dev/pt-gpu whether the
+ *  driver is ready. Only a guest with an NVIDIA GPU runs it, and no default
+ *  template carries a driver. */
+/* 2026-12-21 (digest only, #4758): the build writes the image's WORKDIR to
+ *  /etc/pt-app-workdir, when it names one. Only an app's release command reads
+ *  it (apps/releaseCmd.ts), and an image without the file is read by its
+ *  /sbin/pt-app, which has always named the same folder. Nothing at boot
+ *  changes, and no default template runs a release command. */
+/* 2026-12-27 (digest only): /sbin/pt-app waits for the volumes a VM names in
+ *  PT_APP_AFTER before it starts the program, and the build links pt-vol, which
+ *  the agent itself links just after it first starts. Only an app's VM will name
+ *  any. Without them the program starts as before
+ *  (infra/test/pt-app-volumes-first.test.sh), and no default template runs an app. */
+/* 2026-12-29 (digest only): --store and --keep-free-mb say where a build's image and
+ *  scratch are and how much disk must stay free. Nothing that reaches a guest changes. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'd1e6a2914034894ea59511000fa2322d453e39cc5e5775adb934627a4a01b38f';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

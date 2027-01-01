@@ -1,0 +1,104 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-proxy-saver",
+  "pr": 4109,
+  "commit": "ff530a6ce62d4a51dc332648e91ec2d2b35224a9",
+  "claim": "With flags.browser_proxy_saver on, a managed-proxy browser's first idle minute costs 20.0 KB of residential traffic instead of 47.9 KB, with identical camouflage scores.",
+  "rollback": "Unset limits.org_overrides[org].proxySaver / proxySaverAds or the two flags (default off): browsers created afterwards get neither. Or revert this PR; there is no migration and no template change.",
+  "metrics": [
+    {
+      "name": "residential bytes in the first 60 s after a Chromium start, idle (meter)",
+      "unit": "KB",
+      "before": 47.9,
+      "after": 20.0,
+      "n_before": 3,
+      "n_after": 2,
+      "where": "dev",
+      "source": "bun run.ts before1|before2|before4|saverF3|saverF4 before|saver (measurement harness): POST https://api-dev.platinum.dev/v1/browsers {proxy:{type:managed,country:US}}, launch flags = create env (+ saverFlags() of this commit), Chromium restarted on a wiped profile, GET /v1/browsers/:id usage.residential_bytes after 60 s; runs before1 50.5, before2 45.8, before4 47.5; saverF3 20.0, saverF4 19.9 KB; 2026-12-05 12:1x-12:3x UTC"
+    },
+    {
+      "name": "Chromium's own wire bytes in the first 60 s, idle (NetLog of every socket)",
+      "unit": "KB",
+      "before": 55.5,
+      "after": 10.6,
+      "n_before": 3,
+      "n_after": 2,
+      "where": "dev",
+      "source": "same runs, --log-net-log=/tmp/pt-netlog.json --net-log-capture-mode=Default, socket bytes summed per host: before GCM 29.3 + component updater 15.6 + Gaia ListAccounts 9.1 + network time 1.6 KB; after Gaia 9.1 + network time 1.6 KB"
+    },
+    {
+      "name": "residential bytes over a 10-minute idle life (meter)",
+      "unit": "KB",
+      "before": 63.2,
+      "after": 20.1,
+      "n": 1,
+      "where": "dev",
+      "source": "bun idle.ts idle10-before before 10 and bun idle.ts idle10-saver saver 10: usage.residential_bytes read every 60 s for 10 min, then once more 60 s later; before 47.5 at minute 1 rising to 63.2, after 20.1 from minute 1 to 10"
+    },
+    {
+      "name": "bytes to the 224 listed ad and tracker hosts during a 5-page agent task (ads sub-flag)",
+      "unit": "KB",
+      "before": 460.4,
+      "after": 0,
+      "n_before": 3,
+      "n_after": 2,
+      "where": "dev",
+      "source": "bun run.ts before1|before2|before4|adsF4|adsF6 before|ads: cnn.com, amazon.com, airbnb.com, bing.com search, dropbox.com/login, each to network idle; NetLog socket bytes to hosts in adHosts.ts AD_HOSTS: before1 527.8, before2 319.9, before4 533.5 KB (mean 460.4); adsF4 0, adsF6 0 KB"
+    },
+    {
+      "name": "5-page agent task total, residential meter",
+      "unit": "MB",
+      "before": 43.1,
+      "after": 45.6,
+      "n_before": 3,
+      "n_after": 2,
+      "where": "dev",
+      "source": "same runs, usage.residential_bytes after the pages minus after the idle minute: before 46.3, 34.1, 49.0; saver+ads 43.0, 48.2 MB (page content dominates: one CNN autoplay loop is about 15 MB; run-to-run swing up to 15 MB)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pbytes_saverads_1796472968 bun test src/api/browsers.int.test.ts (31 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With service.ts from the branch base df4edce6d: 30 pass, 1 fail (PT_BROWSER_LAUNCH_FLAGS was '--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic', no saver switches). With only the ads wiring removed (ads = false): 30 pass, 1 fail (no hosts step before the exit check: index -1)."
+    },
+    {
+      "id": "apps/api/src/browsers/proxySaver.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/proxySaver.test.ts src/browsers/adHosts.test.ts src/browsers/proxy.test.ts (35 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the branch base the saver's exports (SAVER_SWITCHES, saverFlags, browserProxySaver, browserProxySaverAds, adHostsCmd) do not exist and the files fail to load; the camo-3-like command line test also fails on an earlier draft that appended --disable-features (ThirdPartyStoragePartitioning came back)."
+    },
+    {
+      "id": "verify/giga/checks_browsers_proxy_saver.py::browsers.proxy_saver",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.proxy_saver on this PR head's bench lane; locally cd verify/giga && python3 -m unittest test_browsers_proxy_saver (5 tests OK)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main a managed browser's Chromium carries none of SAVER_SWITCHES and the guest hosts file holds no pt-saver-ads lines, so the check's 'runs Chromium without' and hosts assertions fail; auth/me has no features.browserProxySaver, which the check refuses."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "ff530a6ce62d4a51dc332648e91ec2d2b35224a9",
+      "result": "pass",
+      "detail": "This commit's saverFlags() and AD_HOSTS applied on Dev browsers as the create applies them (launch flags, /etc/hosts via exec): idle first minute 47.9 to 20.0 KB metered, listed ad hosts 460 KB to 0 per 5-page task, camouflage scorecard 4/4 on both arms (sannysoft 0 fails, CreepJS headless 0 stealth 0 lies 0).",
+      "source": "node verify/stealth/scorecard.ts --api https://api-dev.platinum.dev --browser-id brw_01M932DGNMN09K8B7WJQHNP8TD (baseline) and brw_01M932EN4X0KGERJPC6XF9SR3M (saver+ads) --client playwright --checks sannysoft,creepjs,botd,browserscan --tries 1, runs 202612051222-q2sw (baseline) and 202612051223-l9pg (saver+ads)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on this PR head",
+      "why": "Not run by this agent; the bench lane runs the PR head, including browsers.proxy_saver, before merge."
+    },
+    {
+      "what": "the saver on a headful browser and on a deployed build of this commit",
+      "why": "The create path (env switches, hosts step) only exists once deployed; Dev numbers were taken by applying this commit's exact switches and hosts block to Dev browsers, headless only."
+    }
+  ]
+}

@@ -1,0 +1,154 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-datadome-slide",
+ "pr": 4272,
+ "commit": "458d5066ccbf",
+ "claim": "A captcha auto browser drags DataDome's slide-right CAPTCHA itself through its own exit, free: Yelp on Dev 0/6 to 5/12 passed, t=fe pages 0/3 to 5/6.",
+ "metrics": [
+  {
+   "name": "Yelp search (DataDome) passed within 45 s, walls.ts Playwright client that never sends input, all personas",
+   "unit": "%",
+   "before": 0.0,
+   "after": 41.7,
+   "n_before": 6,
+   "n_after": 12,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/tools/run-walls.sh (walls.ts plus a guest-agent swap): managed US exit, captcha auto, org grants browserBlockRecovery + browserBlockDirect + captchaClick, Linux and Windows fingerprints. Before: main's agent, 3 rounds, 0/6. After: this branch's agent written into each guest with slide true, 3 rounds 2/6 (sha256 7d75510aaa63 round 1, 9131952800af rounds 2-3, earlier cuts of the rung) plus 6 visits with the head's agent (5c475209412d) 3/6"
+  },
+  {
+   "name": "Yelp pages DataDome answered with its CAPTCHA (t=fe) that passed: the Linux persona's",
+   "unit": "%",
+   "before": 0.0,
+   "after": 83.3,
+   "n_before": 3,
+   "n_after": 6,
+   "where": "dev",
+   "source": "the same runs, rows whose agent log names a slide (after) or a datadome_challenge (before): before 0/3 (recovery switched each, then Yelp's own 403); after 5/6 slides passed (walls 2/3, head's agent 3/3: 224 px drags, 6.5 to 8.0 s), 1 rejected (DataDome's captcha/check 403, then recovery switched)"
+  },
+  {
+   "name": "Yelp pages DataDome answered banned (t=bv, no slider), by persona",
+   "unit": "count",
+   "after": 9.0,
+   "n": 18,
+   "where": "dev",
+   "source": "all 18 Yelp visits above (both arms): Windows fingerprint 8/8 t=bv, Linux 1/10 t=bv; nothing to slide on those, left to recovery"
+  },
+  {
+   "name": "stock Chrome 158 in the same guest (plain launch, no CDP) whose first Yelp request DataDome challenged",
+   "unit": "%",
+   "before": 100.0,
+   "n": 7,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/tools/matrix.ts rounds 0-3: per exit stock Chrome 158 read through its NetLog, then our browser over CDP: stock 7/7 residential exits 403 DataDome dd rt=i then rt=c t=fe, ours 7/7 the same; our first request byte-identical to stock 158 on tls.peet.ws with a 158 UA override (JA4 t13d1517h2_8daaf6152771_cb7bf5808d99)"
+  },
+  {
+   "name": "page load, guest page with 12 cross-site frames, slide rung off vs on with nothing to slide",
+   "unit": "ms",
+   "before": 296.9,
+   "after": 302.9,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/tools/overhead.ts: one managed US browser, this branch's agent (9131952800af) restarted with slide false and true in alternating blocks of 10, medians; p90 335.7 off, 324.4 on"
+  },
+  {
+   "name": "page load (loadEventEnd), example.com through the managed exit, slide rung off vs on",
+   "unit": "ms",
+   "before": 183.2,
+   "after": 180.3,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/tools/overhead.ts, same browser and blocks as above, medians"
+  },
+  {
+   "name": "spend on the slide's passes",
+   "unit": "usd",
+   "after": 0.0,
+   "n": 18,
+   "where": "dev",
+   "source": "GET /v1/browsers/{id}/captcha after each Yelp run above: totals.spend_usd 0, totals.solved 0"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-slide.e2e.test.ts (9 tests, real Chromium, a DataDome-shaped local site whose frame takes only a trusted drag)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-slide.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs: 2 pass, 6 fail (nothing is dragged, the page stays DataDome's; the two that pass assert that nothing is dragged)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-slide.test.ts (12 tests: frame URL rule incl. a page naming its own frame's host, slider from a DOM snapshot, drag path, dd host, budget)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-slide.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs: 0 pass, 11 fail (no slideFrameOf, sliderOf, dragPath, dd host)"
+  },
+  {
+   "id": "apps/api/src/api/browserLive.int.test.ts (a handoff holds a browser with captcha.slide)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/browserLive.int.test.ts (DATABASE_URL at a database migrated as tests.yml api-int does)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With live.ts holding only captcha.click: 10 pass, 1 fail (no hold written for a slide browser)"
+  },
+  {
+   "id": "apps/api/src/browsers/captcha.int.test.ts (a slide pass is one free datadome row, webhook rung slide, slide_rejected event, datadome refused as a solver type)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/captcha.int.test.ts (DATABASE_URL at a database migrated as tests.yml api-int does)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/captchaAgentStart.test.ts (slide reaches the agent's config only for an auto browser created with it)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/captchaAgentStart.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_slide.py::browsers.captcha_datadome_slide",
+   "kind": "giga",
+   "command": "python3 ~/.cache/browser-walls-fp/giga/flow.py verify/giga agent-final-5c47.cjs: the check's _welcome_ms and _report through giga's Ctx against Dev, one browser with this commit's agent written into its guest with slide on (the grant step needs an operator credential), one with main's agent",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's agent as Dev deploys it: DataDome's page still there after 20 s. With this commit's agent (5c475209412d): 'welcome' in 7.1 s, 'captcha slide on 127.0.0.1: passed (221 px)'."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "458d5066ccbf",
+   "detail": "This commit's guest agent written into fresh Dev browsers (our org, managed US exit, captcha auto, recovery granted) with slide on: Yelp Linux persona 3/4 passed (every t=fe page: 3/3 slides passed, 224 px, 6.5 to 8.0 s; the 4th was t=bv), Windows persona 0/2 (t=bv), $0; the giga page flow passed in 7.1 s",
+   "source": "SWAP_AGENT=agent-final-5c47.cjs SWAP_CFG={slide:true} bun wallsx.ts SITES=yelp (out/yelp-final.jsonl); python3 giga/flow.py",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the giga check's grant step (captchaSolving and captchaSlide through org overrides) and its free datadome row end to end",
+   "why": "the grant needs the target's operator credential, and Dev's control plane runs main, which refuses the datadome event type; its page flow ran on Dev through giga's Ctx with the agent written in by hand, and the whole check runs on the lane from this PR's giga"
+  },
+  {
+   "what": "Dev after deploy, with captchaSlide set through the control plane",
+   "why": "Dev runs main; the after numbers put this branch's agent and the slide field into Dev guests by hand. After merge: the captchaSlide org override and the same walls runs without SWAP_AGENT"
+  },
+  {
+   "what": "pre-prod gate on this head",
+   "why": "the lane gates Prod only, under the 12-06 rule; it runs after merge with the release"
+  },
+  {
+   "what": "DataDome's picture-puzzle and audio kinds",
+   "why": "none showed on Dev in these runs (Yelp served the slider with no picture every time it served a CAPTCHA); the rung leaves them to recovery"
+  }
+ ],
+ "rollback": "Turn it off: limits.org_overrides[org].captchaSlide = false, or browsers.captcha_slide = false (the default). Revert the PR to drop the rung, the event fields and the handoff hold change. No migration, no template rebuild.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4272",
+  "docs/browsers-captcha.md",
+  "verify/giga/checks_browsers_captcha_slide.py"
+ ]
+}

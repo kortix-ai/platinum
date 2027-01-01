@@ -947,9 +947,11 @@ fn sample_row(op: &str, us: Vec<u64>) -> Row {
 // ── pieces ───────────────────────────────────────────────────────────────────
 
 /// The `ptxp_api::boxes::create` body (template, root volume, the home at
-/// /home/dev shared per node, the three metadata keys, sleep after 60 min,
-/// never archived or deleted), for a test home. No env: a root-volume box
-/// created with env fails to boot (lesson 1).
+/// /home/dev shared per node, the three metadata keys, never archived or
+/// deleted), for a test home. Unlike a user's primary (no idle sleep since
+/// 2026-12-12) a bench box sleeps after 60 idle min, so one a run leaves
+/// behind stops by itself. No env: a root-volume box created with env fails
+/// to boot (lesson 1).
 pub(super) fn create_body(name: &str, home: &str, size: Size, region: Option<&str>) -> Value {
     let mut body = json!({
         "template": spec::TEMPLATE,

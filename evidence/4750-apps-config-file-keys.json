@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-config-file-keys",
+  "pr": 4750,
+  "commit": "37e0d93ccd0b9ce13fc68346c358cd1015f7b032",
+  "claim": "An app deployed from its folder has the sleep time and the access rule its platinum.toml names, and keeps both through a second deploy.",
+  "metrics": [
+    {
+      "name": "of the two settings sleep = 30 and access = token in platinum.toml, those the app had after each of two deploys",
+      "unit": "settings",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "the check apps.cli_config: sleep_after_minutes 30, access_mode token, a visit without the token 401 and with it 200, read after each deploy; main's CLI at 7f1d7cd0d refused the file before the first deploy"
+    },
+    {
+      "name": "releases queued by the second deploy, new code and one changed variable",
+      "unit": "releases",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps_releases_per_change of the same check"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.cli_config",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_config",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI at 7f1d7cd0d and the same check: pt app deploy exited 1, platinum.toml line 4: unknown key \"sleep\""
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "37e0d93ccd0b9ce13fc68346c358cd1015f7b032",
+      "result": "pass",
+      "detail": "apps.cli_config passed with this commit's CLI against a local stack at main 7f1d7cd0d, which this commit contains and changes only in the CLI and one live check file. The token was in the environment of the first deploy only; neither deploy printed it, and the second said that only MODE changed.",
+      "source": "the command in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "access = \"password\" and access = \"public\" on a real app",
+      "why": "the live check sets a token; the CLI tests cover the other two modes"
+    },
+    {
+      "what": "the hidden prompt for the secret",
+      "why": "the live check has no terminal and gives the token in PT_APP_ACCESS_SECRET"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit; the CLI is not released until a version is published. Apps keep the settings they have."
+}

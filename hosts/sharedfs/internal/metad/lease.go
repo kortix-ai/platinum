@@ -602,6 +602,9 @@ func (v *Volume) grantOpt(cid, ep string, dir uint64, ignoreCool bool) (*wire2.R
 	r, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 		c := &txc{v: v, k: k, tx: tx, req: &wire2.Req{}, cid: cid, ep: ep, now: time.Now().UnixNano()}
 		inF, coolF := c.vget(kI, dir), tx.Get(k.cool(dir))
+		if err := c.roCheck(); err != nil {
+			return nil, err
+		}
 		if _, err := c.dirInode(inF, dir); err != nil {
 			return nil, err
 		}
@@ -849,13 +852,41 @@ func (v *Volume) batch(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "op " + op.Op + " not allowed in a batch"}, FailAt: i}, 0
 		}
 	}
+	// the org's write budget (orgfair.go): a batch over it waits, never fails
+	v.admitBatch(len(r.Ops))
 	bytes := 0
 	for i := range r.Ops {
 		bytes += len(r.Ops[i].Data) + 200 + len(r.Ops[i].Name) + len(r.Ops[i].Name2)
 	}
-	g := &gbatch{cid: cid, ep: ep, r: r, opKey: v.k.op(cid, ep, r.ID), bytes: bytes, done: make(chan struct{})}
-	v.submitBatch(g)
-	return g.res, g.attempts
+	var cs *ChunkStore
+	if len(r.Needs) > 0 {
+		var err error
+		if cs, err = v.chunks(); err != nil {
+			return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EIO, Detail: err.Error()}}, 0
+		}
+		cs.needWaits.Add(1)
+		if !needsWaitTxn(v.srv.kv) && !cs.needsStored(r.Needs, needsWait) {
+			return needsFailed(), 0
+		}
+	}
+	attempts := 0
+	for try := 0; ; try++ {
+		g := &gbatch{cid: cid, ep: ep, r: r, opKey: v.k.op(cid, ep, r.ID), bytes: bytes, done: make(chan struct{}), cs: cs}
+		if !needsWaitTxn(v.srv.kv) {
+			g.cs = nil // stored already (above)
+		}
+		v.submitBatch(g)
+		attempts += g.attempts
+		if g.res != needsResp {
+			return g.res, attempts
+		}
+		// its chunks were not there when its transaction was ready to
+		// commit: wait outside any transaction, then run it again
+		cs.needSlow.Add(1)
+		if try > 0 || !cs.needsStored(r.Needs, needsWait) {
+			return needsFailed(), attempts
+		}
+	}
 }
 
 // prefetch reads every key the batch's ops will read, in a few rounds, and
@@ -917,36 +948,7 @@ func (c *txc) prefetchMany(opss [][]wire2.Req, leases []uint64) {
 	}
 	for _, ops := range opss {
 		for i := range ops {
-			o := &ops[i]
-			switch o.Op {
-			case wire2.OCreate, wire2.OMkdir, wire2.OSymlink:
-				ino(c.k.inode(o.Parent), o.Parent)
-				dent(o.Parent, o.Name)
-				ino(c.k.inode(o.NewIno), o.NewIno)
-				ino(c.k.parent(o.NewIno), o.NewIno) // known absent: the create's history upkeep skips it
-				walk(o.Parent)
-			case wire2.OLink:
-				ino(c.k.inode(o.Parent), o.Parent)
-				dent(o.Parent, o.Name)
-				ino(c.k.inode(o.Ino), o.Ino)
-				pa(o.Ino)
-				walk(o.Parent)
-			case wire2.OUnlink, wire2.ORmdir:
-				dent(o.Parent, o.Name)
-				walk(o.Parent)
-			case wire2.ORename:
-				dent(o.Parent, o.Name)
-				dent(o.Parent2, o.Name2)
-				ino(c.k.inode(o.Parent2), o.Parent2)
-				walk(o.Parent)
-				walk(o.Parent2)
-			case wire2.OSetattr, wire2.OPublish:
-				ino(c.k.inode(o.Ino), o.Ino)
-				pa(o.Ino)
-				if o.Op == wire2.OPublish {
-					ino(c.k.writer(o.Ino), o.Ino) // a record from before the writer moved into the inode (publish)
-				}
-			}
+			c.opKeys(&ops[i], ino, dent, pa, walk)
 		}
 	}
 	for _, l := range leases {
@@ -986,6 +988,66 @@ func (c *txc) prefetchMany(opss [][]wire2.Req, leases []uint64) {
 		pas = nil
 	}
 	c.prefetchHist(ct, opss)
+}
+
+// opKeys names the keys op o reads first: inode rows (ino), dentries
+// (dent), parent pointers (pa), and the dirs whose fencing rows it walks.
+func (c *txc) opKeys(o *wire2.Req, ino func(k []byte, v uint64), dent func(p uint64, n string), pa, walk func(uint64)) {
+	switch o.Op {
+	case wire2.OCreate, wire2.OMkdir, wire2.OSymlink:
+		ino(c.k.inode(o.Parent), o.Parent)
+		dent(o.Parent, o.Name)
+		ino(c.k.inode(o.NewIno), o.NewIno)
+		ino(c.k.parent(o.NewIno), o.NewIno) // known absent: the create's history upkeep skips it
+		walk(o.Parent)
+	case wire2.OLink:
+		ino(c.k.inode(o.Parent), o.Parent)
+		dent(o.Parent, o.Name)
+		ino(c.k.inode(o.Ino), o.Ino)
+		pa(o.Ino)
+		walk(o.Parent)
+	case wire2.OUnlink, wire2.ORmdir:
+		dent(o.Parent, o.Name)
+		walk(o.Parent)
+	case wire2.ORename:
+		dent(o.Parent, o.Name)
+		dent(o.Parent2, o.Name2)
+		ino(c.k.inode(o.Parent2), o.Parent2)
+		walk(o.Parent)
+		walk(o.Parent2)
+	case wire2.OSetattr, wire2.OPublish:
+		ino(c.k.inode(o.Ino), o.Ino)
+		pa(o.Ino)
+		if o.Op == wire2.OPublish {
+			ino(c.k.writer(o.Ino), o.Ino) // a record from before the writer moved into the inode (publish)
+		}
+	}
+}
+
+// prefetchOne: for a shared op that runs alone in its transaction, its own
+// first keys (opKeys, the ones prefetchMany's first round reads for a group)
+// and the lease counter, read in one round alongside its idempotency record
+// (issued before). Otherwise each is a round trip after the other: record,
+// lease counter (leasesExist), the op's reads, and for a create the history
+// upkeep of its parent pointer. The fencing walk stays with the op: it runs
+// only when leases exist. Point reads with their usual conflict keys
+// (MultiGet), the lease counter a snapshot read as leasesExist makes it.
+func (c *txc) prefetchOne(o wire2.Req) {
+	ct, ok := c.tx.(*cacheTx)
+	if !ok {
+		return
+	}
+	var ks []mkey
+	ino := func(k []byte, v uint64) { ks = append(ks, mkey{k, len(k) - len(tupInt(nil, v))}) }
+	dent := func(p uint64, n string) {
+		k := c.k.dent(p, n)
+		ks = append(ks, mkey{k, len(k) - len(tupStr(nil, n))})
+	}
+	pa := func(x uint64) { ino(c.k.parent(x), x) }
+	nl := ct.SnapGet(c.k.nleases())
+	c.opKeys(&o, ino, dent, pa, func(uint64) {})
+	ct.MultiGet(ks)
+	must(nl)
 }
 
 // prefetchHist: the history-row existence checks the ops' uncollapse will
@@ -1308,7 +1370,7 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 				return nil, fail(wire2.ETIMEDOUT, "client deadline passed: not read")
 			}
 			c := &txc{v: v, k: v.k, tx: tx, req: &r.Req, cid: cid, ep: ep, now: time.Now().UnixNano(), at: at}
-			if err := c.checkHistFloor(); err != nil {
+			if err := c.checkFloor(true); err != nil {
 				return nil, err
 			}
 			limit := r.Limit
@@ -1349,9 +1411,34 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 		}
 		out := resultL(res, err)
 		out.ID = r.ID
+		if r.PlusRaw && out.Errno == 0 && len(out.Inodes) > 0 {
+			moveInlineToPayload(out)
+		}
 		v.srv.stats.record("readdirplus", time.Since(t0), 1, out.Errno)
 		return out
 	}
+}
+
+// moveInlineToPayload: a readdirplus answer to a client that takes the
+// inline bytes raw (ReqL.PlusRaw): every inode's Inline goes, in order, into
+// the frame payload, its length into InlineLens, and leaves the JSON.
+func moveInlineToPayload(out *wire2.RespL) {
+	n := 0
+	for i := range out.Inodes {
+		n += len(out.Inodes[i].Inline)
+	}
+	if n == 0 {
+		return
+	}
+	data := make([]byte, 0, n)
+	lens := make([]int, len(out.Inodes))
+	for i := range out.Inodes {
+		in := &out.Inodes[i]
+		lens[i] = len(in.Inline)
+		data = append(data, in.Inline...)
+		in.Inline = nil
+	}
+	out.Data, out.InlineLens = data, lens
 }
 
 // kicks: in-process wake-ups keyed by a string (a holder session's recall

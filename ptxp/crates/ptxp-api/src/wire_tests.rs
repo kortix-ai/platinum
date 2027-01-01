@@ -830,3 +830,30 @@ fn the_spool_says_why_it_refused() {
     assert_eq!(sandbox::spool_refusal(&e("overloaded", "busy")), None);
     assert_eq!(sandbox::spool_refusal(&e("rate_limited", "x (y)")), None);
 }
+
+/// A primary made before 2026-12-12 is kept on with one PATCH; an API
+/// without `auto_stop_minutes` on PATCH (a 4xx, or a 200 that ignored it)
+/// is skipped silently, never an error the user sees.
+#[tokio::test]
+async fn a_primary_is_kept_on_once_and_an_old_api_is_skipped() {
+    let answer = Arc::new(Mutex::new(Resp::json(200, json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": "running", "autoStopMinutes": 0}))));
+    let a2 = answer.clone();
+    let m = Mock::start(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+        ("PATCH", "/v1/sandboxes/sbx_01JXABCDEFGH") => {
+            assert_eq!(r.json(), json!({"auto_stop_minutes": 0}), "only the idle timer, nothing else");
+            a2.lock().unwrap().clone()
+        }
+        _ => Resp::json(404, json!({"error": "not found"})),
+    })
+    .await;
+    let (ctx, _) = ctx_for(&m);
+    let b = the_box(&m);
+    assert!(crate::boxes::keep_on(&ctx, &b).await.unwrap(), "the API now reports 0");
+    *answer.lock().unwrap() = Resp::json(200, json!({"id": "sbx_01JXABCDEFGH", "name": "box-main", "state": "running", "autoStopMinutes": 60}));
+    assert!(!crate::boxes::keep_on(&ctx, &b).await.unwrap(), "an old API ignored the field: not set, no error");
+    *answer.lock().unwrap() = Resp::json(400, json!({"error": "invalid body", "code": "invalid_name"}));
+    assert!(!crate::boxes::keep_on(&ctx, &b).await.unwrap(), "a 4xx: skipped silently");
+    *answer.lock().unwrap() = Resp::json(403, json!({"error": "forbidden", "code": "insufficient_scope"}));
+    assert!(!crate::boxes::keep_on(&ctx, &b).await.unwrap());
+    assert_eq!(m.reqs().iter().filter(|r| r.method == "PATCH").count(), 4, "one call each, never retried");
+}

@@ -21,6 +21,8 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type postgres from 'postgres';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { gpuBootAllowedSql } from './gpu';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 
@@ -79,9 +81,14 @@ function eligibilitySql(): string {
   const marksSql = marks.slice(marks.indexOf('sql`') + 4, marks.indexOf('`;'));
   const exclusive = src.slice(src.indexOf('const LIVE_EXCLUSIVE_MOUNT_SQL'));
   const exclusiveSql = exclusive.slice(exclusive.indexOf('sql`') + 4, exclusive.indexOf('`;'));
+  const ended = src.slice(src.indexOf('const GPU_LIMIT_ENDED_SQL'));
+  const failure = src.slice(src.indexOf('const FAILURE_SQL'));
   return q
+    .replace(/\$\{GPU_LIMIT_ENDED_SQL\}/g, ended.slice(ended.indexOf('sql`') + 4, ended.indexOf('`;')))
+    .replace(/\$\{FAILURE_SQL\}/g, failure.slice(failure.indexOf('sql`') + 4, failure.indexOf('`;')))
     .replace(/\$\{RECOVERABLE_MARKS_SQL\}/g, marksSql)
     .replace(/\$\{LIVE_EXCLUSIVE_MOUNT_SQL\}/g, exclusiveSql)
+    .replace(/\$\{gpuBootAllowedSql\(\)\}/g, new PgDialect().sqlToQuery(gpuBootAllowedSql()).sql)
     .replace(/\$\{sandboxes\}/g, 'sandboxes')
     .replace(/AND EXISTS \(SELECT 1 FROM \$\{hosts\}[\s\S]*?\)\n/, '')
     .replace(/\$\{PHANTOM_RESTORE_WINDOW_MS \/ 1000\}/, '3600');
@@ -206,9 +213,11 @@ dbTest('restorePhantomReaped is called from the reconciler cycle', () => {
   const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const cycleBody = src.slice(src.indexOf('async function cycle()'), src.indexOf('// 3.6) Continuous backup'));
   expect(cycleBody).toContain('await restorePhantomReaped()');
-  // The claim must re-check the state it selected on, or two CPs restore the
+  // The claim must re-check the failure it selected on, or two CPs restore the
   // same sandbox onto two hosts.
   const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
-  const claim = fn.slice(fn.indexOf('const locked ='), fn.indexOf('const supersededAttachmentIds'));
-  expect(claim).toContain("current.state !== 'failed-start'");
+  const claim = fn.slice(fn.indexOf('backupStillGood('), fn.indexOf("op: 'sandbox.restore_from_backup'"));
+  expect(claim).toContain('backupStillGood(tx, row, BACKUP_STALE_MULTIPLIER, true)) return;');
+  expect(claim).toContain('.where(sameFailure(row))');
+  expect(claim).toContain('if (!moved.length) return;');
 });

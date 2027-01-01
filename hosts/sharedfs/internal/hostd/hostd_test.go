@@ -368,7 +368,10 @@ func TestResumeAfterGuestReconnect(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			r := newRig(t, 1, func(c *Config) {
 				if mode == "catchup" {
-					c.RingBytes = 2 << 10 // a few frames
+					// Keep the initial five writes even if the subscriber is
+					// descheduled. The 55 disconnected writes must still evict
+					// its cursor, as the metad catch-up assertion below checks.
+					c.RingBytes = 16 << 10
 				}
 			})
 			w := r.guest("w", false, nil)
@@ -792,6 +795,10 @@ func TestChunkCacheShared(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	// One more, that looked in the cache just before the fetch ended.
+	if _, code, err := r.h.chunks.fetch(sha, ""); code != 200 || err != nil {
+		t.Errorf("fetch after the fetch: %d %v", code, err)
+	}
 	stored := int64(len(dedupe.Encode(data))) // metad compresses a bare body
 	if f := r.h.st.upFetchBytes.Load(); f != stored {
 		t.Fatalf("upstream fetched %d bytes for 32 readers, want one stored chunk (%d)", f, stored)

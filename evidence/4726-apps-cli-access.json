@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-cli-access",
+  "pr": 4726,
+  "commit": "e19c870745c30076ca64a1420f422cf1824ff698",
+  "claim": "pt app deploy --access puts a new app online already protected: 0 of 123 requests without the token were served, 2 of 67 when it was protected after.",
+  "metrics": [
+    {
+      "name": "requests without the token that a new app served, from the start of its first deploy until it was protected",
+      "unit": "requests",
+      "before": 2,
+      "after": 0,
+      "n_before": 67,
+      "n_after": 123,
+      "where": "local",
+      "source": "apps_cli_unauthorized_served of apps.access on this commit. Before: the same requests with main's CLI at 092ada248, the folder deployed with pt app deploy --wait and set to need a token over the API as soon as pt returned. A request every 0.2 s to the app's URL; its first answers are 404, while there is no app"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.access",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.access",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI at 092ada248: pt app deploy of a folder with --access token exited 1, unknown flag --access, and there was no app"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the source sent in the create request, 3 tests fail; with the server's answer not checked, the test for an API from before access rules fails"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e19c870745c30076ca64a1420f422cf1824ff698",
+      "result": "pass",
+      "detail": "apps.access passed with the check and the CLI at this commit, on a local stack with a real host agent in a KVM VM. The stack ran main at b95200395; between the two only packages/cli and verify/giga differ.",
+      "source": "the command in tests[]"
+    },
+    {
+      "kind": "giga",
+      "commit": "bd55ba936f4524e8054a6e1b4e2b48309391d1ba",
+      "result": "pass",
+      "detail": "apps.cli and apps.cli_folder, the checks for apps without an access rule, passed with the CLI at this earlier commit of the PR. They were not repeated on the measured commit.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the rewritten CLI against a live API from before access rules",
+      "why": "the unit tests use a stand-in for one; an earlier form of this change was run against main's real API routes at 197b4d1e2, which got no source and deployed nothing"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. pt app then refuses --access as an unknown flag. Apps already protected stay protected: the rule is kept by the API."
+}

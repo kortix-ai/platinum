@@ -504,7 +504,9 @@ func mustOpen(t *testing.T, p string, flags int) int {
 }
 
 // A file another guest deleted while this guest holds it open: stat by
-// path sees it gone at once, reads through the open fd keep working, and
+// path sees it gone within statBound (like any change a stat without an
+// open sees: the open may have kept the attributes its LOOKUP brought,
+// attr_linux.go), reads through the open fd keep working, and
 // fstat answers ESTALE (the server cannot tell it from a stat through the
 // stale name), as on NFS. Known P0 limitation, see the doc.
 func TestAFileDeletedByAPeerWhileOpen(t *testing.T) {
@@ -515,9 +517,12 @@ func TestAFileDeletedByAPeerWhileOpen(t *testing.T) {
 	if err := os.Remove(a.path("tmp")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(b.path("tmp")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stat by path: %v, want not-exist", err)
-	}
+	statWithin(t, b.path("tmp"), func(_ os.FileInfo, err error) error {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat by path: %v, want not-exist", err)
+		}
+		return nil
+	})
 	buf := make([]byte, 16)
 	if n, err := unix.Pread(fd, buf, 0); err != nil || string(buf[:n]) != "scratch" {
 		t.Fatalf("read of the unlinked file: %q, %v", buf[:n], err)

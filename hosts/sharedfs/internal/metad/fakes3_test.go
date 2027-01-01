@@ -20,20 +20,27 @@ import (
 // with Last-Modified, server-side copy, DELETE and ListObjectsV2, with
 // injectable 503s. Keys are the URL path (/bucket/key).
 type fakeS3 struct {
-	mu      sync.Mutex
-	objs    map[string][]byte
-	mtime   map[string]time.Time
-	fail    atomic.Int32 // fail the next N requests with 503
-	down    atomic.Bool  // fail everything
-	puts    atomic.Int32
-	p412    atomic.Int32
-	authBad atomic.Int32
-	reject  atomic.Bool  // answer every PUT with a non-transient 400
-	hang    atomic.Int32 // hold the next N requests without answering (the store's 30 s stalls)
+	mu    sync.Mutex
+	objs  map[string][]byte
+	mtime map[string]time.Time
+	fail  atomic.Int32 // fail the next N requests with 503
+	down  atomic.Bool  // fail everything
+	puts  atomic.Int32
+	// packGets, packGetBytes: GETs of pack objects (piece reads) and their bytes
+	packGets     atomic.Int32
+	packGetBytes atomic.Int64
+	putBytes     atomic.Int64 // bytes of every object PUT (copies excluded)
+	p412         atomic.Int32
+	authBad      atomic.Int32
+	reject       atomic.Bool  // answer every PUT with a non-transient 400
+	hang         atomic.Int32 // hold the next N requests without answering (the store's 30 s stalls)
 	// beforeDelete, when set, runs (unlocked) before a DELETE is applied
 	beforeDelete func(key string)
 	now          time.Time // mtime of new objects (zero: the real clock)
-	url          string
+	// putDelay: each object PUT takes this long first (a remote store's
+	// latency), outside the lock so PUTs overlap
+	putDelay time.Duration
+	url      string
 }
 
 func (f *fakeS3) setNow(t time.Time) {
@@ -70,8 +77,19 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 			return
 		}
 		key := r.URL.Path
+		if r.Method == http.MethodPut && f.putDelay > 0 && strings.Count(key, "/") > 1 {
+			time.Sleep(f.putDelay)
+		}
 		if r.Method == http.MethodDelete && f.beforeDelete != nil {
 			f.beforeDelete(key)
+		}
+		// an object's body is read and checked before the lock, so PUTs
+		// in flight overlap as they do on a real store
+		var body []byte
+		var bodyOK bool
+		if r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") == "" {
+			body, _ = io.ReadAll(r.Body)
+			bodyOK = shaHex(body) == r.Header.Get("x-amz-content-sha256")
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -103,14 +121,15 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 				fmt.Fprint(w, "<CopyObjectResult></CopyObjectResult>")
 				return
 			}
-			b, _ := io.ReadAll(r.Body)
-			if shaHex(b) != r.Header.Get("x-amz-content-sha256") {
+			b := body
+			if !bodyOK {
 				w.WriteHeader(400)
 				return
 			}
 			f.objs[key] = b
 			f.mtime[key] = f.clock()
 			f.puts.Add(1)
+			f.putBytes.Add(int64(len(b)))
 		case http.MethodDelete:
 			delete(f.objs, key)
 			delete(f.mtime, key)
@@ -148,6 +167,10 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 					b = b[a:min(e+1, len(b))]
 				}
 				w.WriteHeader(206)
+			}
+			if strings.Contains(key, "/packs/") {
+				f.packGets.Add(1)
+				f.packGetBytes.Add(int64(len(b)))
 			}
 			w.Write(b)
 		}

@@ -29,8 +29,14 @@ func TestReplayRefusedOpDropsOnlyItsDependents(t *testing.T) {
 	// metad gets "logs" behind the cache's back (a direct request: the
 	// lease is this client's own, so metad lets it through)
 	ino, _ := a.allocIno()
-	if _, errno := a.call(wire2.Req{Op: wire2.OMkdir, Parent: d, Name: "logs", Mode: 0o755, NewIno: ino}); errno != 0 {
+	r, errno := a.call(wire2.Req{Op: wire2.OMkdir, Parent: d, Name: "logs", Mode: 0o755, NewIno: ino})
+	if errno != 0 {
 		t.Fatal(errno)
+	}
+	// Apply the mkdir event before faking a stale cache. A late event
+	// would restore the name before the journaled mkdir.
+	if !a.settle(r.Stamp) {
+		t.Fatal("mkdir event did not reach the cache")
 	}
 	a.mu.Lock()
 	if dc := a.dirs[d]; dc != nil {

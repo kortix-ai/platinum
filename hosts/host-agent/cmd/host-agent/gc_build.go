@@ -46,6 +46,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -331,12 +332,14 @@ func podmanImagePrune(rootfulAll, rootlessAll bool) {
 	defer releaseAllBuildSlots()
 	reapBuildCaches(time.Now(), rootfulAll, rootlessAll)
 	if rootfulAll {
-		reapStaleRootfulBuildContainers()
+		reapStaleBuildContainers("podman")
 	}
 	runPodmanPrune(podmanPruneArgs(rootfulAll, os.Geteuid() == 0), rootfulAll, "")
 	// PT_BUILD_ROOTLESS=1 builds commit to pt-builder's own store (build_rootless.go).
 	if buildRootless() {
 		if l, err := rootlessLauncher(); err == nil {
+			railpackSweep(l)
+			reapStaleBuildContainers("bash", l)
 			runPodmanPrune(rootlessPruneArgs(l, rootlessAll, os.Geteuid() == 0), rootlessAll, "rootless ")
 		}
 	}
@@ -496,38 +499,30 @@ func checkBuildDiskHeadroom() {
 // it holds every build slot.
 const staleBuildContainerAge = 2 * buildWallCeiling
 
-// staleBuildContainerArgs lists the rootful store's external (buildah) working
-// containers older than staleBuildContainerAge. podman ps hides them without
-// --external.
-func staleBuildContainerArgs(isRoot bool) []string {
-	args := []string{"podman", "ps", "-a", "--external", "-q", "--filter", "until=" + staleBuildContainerAge.String()}
-	if !isRoot {
-		args = append([]string{"sudo"}, args...)
-	}
-	return args
+// staleBuildContainerArgs lists a store's external (buildah) working containers
+// older than staleBuildContainerAge. podman ps hides them without --external.
+// podman is the argv that runs podman on that store.
+func staleBuildContainerArgs(podman []string) []string {
+	return append(slices.Clone(podman), "ps", "-a", "--external", "-q", "--filter", "until="+staleBuildContainerAge.String())
 }
 
 // staleBuildContainerRmArgs removes them from storage, unmounting each one's
 // own overlay: a killed build leaves its working container mounted, and
 // "podman rm --storage" refuses a mounted one without --force.
-func staleBuildContainerRmArgs(isRoot bool, ids []string) []string {
-	args := append([]string{"podman", "rm", "--storage", "--force"}, ids...)
-	if !isRoot {
-		args = append([]string{"sudo"}, args...)
-	}
-	return args
+func staleBuildContainerRmArgs(podman, ids []string) []string {
+	return append(append(slices.Clone(podman), "rm", "--storage", "--force"), ids...)
 }
 
-// reapStaleRootfulBuildContainers removes the working containers killed or
-// failed rootful builds left behind. Every image under one counts as in use,
+// reapStaleBuildContainers removes the working containers killed or failed
+// builds left behind in a store. Every image under one counts as in use,
 // so "prune -af" alone could not reclaim them. Prod .125 2026-10-31: 482 such
 // containers, 2-8 days old, every one still mounted, held 190 images (60 GB)
 // after the prune. The caller holds every build slot.
-func reapStaleRootfulBuildContainers() int {
+func reapStaleBuildContainers(podman ...string) int {
+	podman = maybeSudo(podman)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	isRoot := os.Geteuid() == 0
-	list := staleBuildContainerArgs(isRoot)
+	list := staleBuildContainerArgs(podman)
 	out, err := exec.CommandContext(ctx, list[0], list[1:]...).Output()
 	if err != nil {
 		log.Printf("[build-gc] listing stale build containers failed (retries next cycle): %v", err)
@@ -537,7 +532,7 @@ func reapStaleRootfulBuildContainers() int {
 	if len(ids) == 0 {
 		return 0
 	}
-	rm := staleBuildContainerRmArgs(isRoot, ids)
+	rm := staleBuildContainerRmArgs(podman, ids)
 	if out, err := exec.CommandContext(ctx, rm[0], rm[1:]...).CombinedOutput(); err != nil {
 		log.Printf("[build-gc] removing %d stale build container(s) failed (retries next cycle): %v — %s", len(ids), err, strings.TrimSpace(string(out)))
 		return 0

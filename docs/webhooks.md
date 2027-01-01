@@ -1,10 +1,10 @@
 ---
 icon: Webhook
 title: Webhooks
-description: "Signed HTTP events for sandbox, snapshot, template, spend, and balance changes."
+description: "Signed HTTP events for sandbox, browser, snapshot, template, spend, and balance changes."
 ---
 
-A webhook sends your organization's events to your endpoint as signed HTTP `POST` requests. Use webhooks to react to [sandbox](sandboxes.md) changes, [template](templates.md) builds, and [billing](billing.md) alerts without polling.
+A webhook sends your organization's events to your endpoint as signed HTTP `POST` requests. Use webhooks to react to [sandbox](sandboxes.md) and [browser](browsers-manage.md#follow-browser-events) changes, [template](templates.md) builds, and [billing](billing.md) alerts without polling.
 
 Manage webhooks in the **Webhooks** tab of the [dashboard](https://www.platinum.dev/dashboard#webhooks). Webhook routes are account routes: an API key needs the `*` scope, and only owners and admins can change a webhook.
 
@@ -56,7 +56,7 @@ A webhook gets every event (`["*"]`) unless you name events. Name them exactly: 
 | `sandbox.created` | A sandbox create succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` or `"cold-boot"`) |
 | `sandbox.state_updated` | A sandbox changes state | `sandbox_id, state, internal_ip`. A stop the host confirms adds `memory_saved`. See [Sandboxes](sandboxes.md). |
 | `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
-| `sandbox.volume_mount_updated` | A mount with `required: false` is held, fails, attaches again, or mounts | `sandbox_id, mount` |
+| `sandbox.volume_mount_updated` | A mount with `required: false` is held, fails, attaches again, or mounts. Also a required one that waits after a [conversion](volumes.md#convert-between-a-disk-and-a-drive) because another sandbox took the volume for itself. | `sandbox_id, mount` |
 | `snapshot.created` | A snapshot you take, or a fork's snapshot, is recorded. Once per snapshot. | `snapshot_id, sandbox_id, size_bytes, via` (`"api"` or `"fork"`) |
 | `snapshot.removed` | A snapshot is deleted, alone or with its sandbox. Once per snapshot. | `snapshot_id, sandbox_id, reason` (`"deleted"` or `"sandbox_deleted"`) |
 | `template.state_updated` | An async template build ends | `template_id, state` (`ready` or `failed`), `image` |
@@ -65,8 +65,40 @@ A webhook gets every event (`["*"]`) unless you name events. Name them exactly: 
 | `billing.credits_low` | The balance drops below the low-balance threshold. Again only after it recovers. | `balance_micros, balance_usd, threshold_usd` |
 | `billing.credits_exhausted` | The balance goes below zero | `balance_micros, balance_usd, threshold_usd, negative_since, grace_minutes, grace_deadline, action` |
 | `billing.auto_topup_paused` | Auto top-up stops charging the saved card. Once per pause. | `cause, reason, balance_micros, balance_usd, resumes_automatically` |
+| `app.deploy_succeeded` | A deploy of an app went live. Once per deploy, also for a rollback and for a preview of a pull request. Not when the app is started again on the release it runs. | `app_id, app_name, preview_of` (the app, when this is a preview of it), `url` (`null` for an app without an address), `deployment_id, seq, trigger` (`create`, `manual`, `push`, `env`, `rollback`, or `hook`), `commit` (`sha` and `branch`, or `null`), `started_at, finished_at, error` (`null`) |
+| `app.deploy_failed` | A deploy of an app failed. Once per deploy. Not sent for one that you cancelled, or that a newer deploy replaced while it waited. | The same, with `error`: `code, step, message, hint` |
+| `app.alert_fired` | An app is in trouble: one of its alerts fired. Once per alert. | `app_id, app_name, alert_id, kind` (`app_down`, `deploy_failed`, `cpu`, `memory`, or `disk`), `ref` (the failed deployment), `value` and `limit` (percent, for `cpu`, `memory` and `disk`; when a VM reported nothing, `value` is the least it can be and `detail` says so), `detail, fired_at, resolved_at, resolution` |
+| `app.alert_resolved` | That alert is over. Sent for every alert this webhook got as `app.alert_fired`. | The same, with `resolved_at` set and `resolution`: `recovered` (it is up again, back under the limit, or a newer deploy is live), `asleep` (the app went to sleep), `stopped` (you stopped it), `off` (you turned the alert off), or `deleted` (you deleted the app) |
+| `browser.created` | A browser create has made its sandbox | One [browser event](#order-browser-events) |
+| `browser.ready` | A browser's Chromium answers and its create returns | One browser event |
+| `browser.failed` | A browser create failed | One browser event, with `reason` |
+| `browser.paused` | `POST /v1/browsers/:id/pause` returned | One browser event |
+| `browser.resumed` | `POST /v1/browsers/:id/resume` returned and Chromium answers | One browser event |
+| `browser.deleted` | A browser is deleted | One browser event |
 
 The `ping` event comes only from `test`. Spend limits and alerts are set on [Billing](billing.md#set-spend-limits).
+
+A webhook on `["*"]` also gets event types added later. Ignore the types you do not handle.
+
+### Order browser events
+
+A `browser.*` delivery's `data` is one item of the [browser events](browsers-manage.md#follow-browser-events) list.
+
+```json
+{
+  "event":       "browser.ready",
+  "org_id":      "org_01K…",
+  "ts":          "2026-12-02T10:00:03.120Z",
+  "delivery_id": "whd_01K…",
+  "data": {
+    "id": "bev_01K…", "type": "browser.ready", "browser_id": "brw_01K…", "org_id": "org_01K…",
+    "status": "running", "sandbox_id": "sbx_01K…", "region": "eu-west", "seq": 2,
+    "occurred_at": "2026-12-02T10:00:03.105Z"
+  }
+}
+```
+
+Deliveries run in parallel and retry on their own schedule, so they can arrive out of order. Order a browser's events by `data.seq`, which counts 1, 2, 3 for each browser. A gap in `seq` means a missed or late delivery: read the browser's events from the list to catch up. Dedupe on `data.id`, which is the same in the delivery and in the list.
 
 ## Create a webhook
 
@@ -224,7 +256,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks/$WH/deliverie
 curl -X POST -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks/$WH/deliveries/whd_01K…/retry"
 ```
 
-Each delivery row has `event`, `status` (`pending`, `success`, `failed`, `dead_letter`), `attempt`, `response_code`, `error_message`, and `next_retry_at`.
+Each delivery row has `event`, `status` (`pending`, `success`, `failed`, `dead_letter`), `attempt`, `response_code`, `error_message`, and `next_retry_at`. Platinum keeps delivery history for 30 days.
 
 ## Pause, change, and delete a webhook
 

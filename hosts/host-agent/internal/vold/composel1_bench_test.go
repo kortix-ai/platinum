@@ -72,10 +72,7 @@ func benchCompose(t *testing.T, gib, l1GiB int64, mode string) {
 	size := gib << 30
 	m := newTestMount(t, size)
 	m.d.cfg.Parallelism = 64
-	l1, err := NewL1(filepath.Join(t.TempDir(), "l1"), l1GiB<<30)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openL1(t, filepath.Join(t.TempDir(), "l1"), l1GiB<<30)
 	m.d.l1 = l1
 	st := &countingBlockStore{BlockStore: m.d.cfg.Store}
 	m.d.cfg.Store = st

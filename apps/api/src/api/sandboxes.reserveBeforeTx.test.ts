@@ -9,11 +9,12 @@ import { join } from 'node:path';
 // ~1,800 lines; pin the wiring.
 
 const SBX = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
-const handler = SBX.slice(SBX.indexOf("  .post('/', async (c) => {"), SBX.indexOf("const finalState = await maybeWait(c, sbxId, 'provisioning'"));
+const handler = SBX.slice(SBX.indexOf("\n  .post('/', "), SBX.indexOf("const finalState = await maybeWait(c, sbxId, 'provisioning'"));
 
 test('only the unpinned path reserves early, and only behind the flag', () => {
   expect(handler).toContain(
-    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;');
+    // Fenced canary keeps every capacity write inside the regional resource transaction.
+    'const reserveEarly = !fencedCreate && cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;');
 });
 
 test('the early reservation and the in-transaction schedule() ask for the same placement', () => {
@@ -37,7 +38,7 @@ test('the placed host is read once, after placement is known, on every path', ()
 
 test('a create that does not commit returns the reservation, and only once', () => {
   // In-transaction refusals leave it to the code after the transaction...
-  expect((handler.match(/if \(early === undefined\) await releaseCapacity\(/g) ?? []).length).toBe(2);
+  expect((handler.match(/if \(early === undefined\) await releaseCapacity\(/g) ?? []).length).toBe(3);
   // ...which returns it on any outcome but a committed cold create...
   expect(handler).toMatch(/if \(outcome\?\.kind === 'cold'\) earlyKept = true;\s+else if \(early\) \{\s+await releaseCapacity\(early\.id,[^;]+;\s+early = undefined;/);
   // ...and the finally returns it only before downstream transaction work

@@ -68,17 +68,40 @@ export function isBuildOp(op?: string | null): boolean {
  * the text of a command that was about to run.
  */
 function stripEchoedDockerfile(logs: string): string {
+  const echoed = new RegExp(ECHOED_STEP, 'i');
   return logs
     .split('\n')
-    .filter((line) => !/^STEP\s+\d+\/\d+:/i.test(line.trimStart()))
+    .filter((line) => !echoed.test(line))
     .join('\n');
 }
+/** How such a line begins, in a build of several stages too, in the syntax JavaScript and Postgres share: scripts/alert-cron.ts leaves the same lines out. */
+export const ECHOED_STEP = '^[ \\t]*(?:\\[\\d+/\\d+\\][ \\t]+)?STEP[ \\t]+\\d+/\\d+:';
 
 // A build context that is not a .tar.gz: tar -xzf fails before podman runs
 // (host-agent templates.go). Terminal (bad_build_context) and the tenant's
 // input (isTenantBuildFault).
+// The host now gunzips in process and says "gzip: invalid header"; a /from-patch
+// file that is not gzip says the same after its stage prefix.
 const BAD_BUILD_CONTEXT =
-  /extract build context:[\s\S]{0,400}?(invalid compressed data|not in gzip format|unexpected end of file|unexpected eof in archive|does not look like a tar archive)/i;
+  /template\.patch: stage files\[\d+\] \([^)]{0,300}\): gunzip \S{1,300}: gzip: invalid header|extract build context:[\s\S]{0,400}?(gzip: invalid header|invalid compressed data|not in gzip format|unexpected end of file|unexpected eof in archive|does not look like a tar archive)/i;
+
+/**
+ * What podman prints when the registry wants a login, or refuses the one it got: the forms host-agent registry_login.go
+ * lists (pullStatus, pullFailures). A registry says it of an image that does not exist, too.
+ *
+ * It is looked for in a whole build log, which holds what the owner's own steps print. So a bare "denied:" or "401" is not
+ * enough: it has to follow what podman was doing. In lower case, and in the syntax that JavaScript and Postgres share, as
+ * the build_failed alert matches it too (scripts/alert-cron.ts).
+ */
+const REFUSED_STATUS = '(?:invalid status code from registry|(?:received )?unexpected http status:|(?:received )?unexpected status code|statuscode:) 40[13]';
+export const WANTS_LOGIN = [
+  'unauthorized: authentication required',
+  'requested access to the resource is denied',
+  'unable to retrieve auth token: invalid username/password',
+  `requesting bearer token: ${REFUSED_STATUS}`,
+  `(?:reading manifest \\S+ in|pinging container registry) \\S+: (?:${REFUSED_STATUS}|(?:errors:\\s+)?(?:unauthorized|denied|authentication required)(?::|\\s|$))`,
+].join('|');
+export const LOGIN_WANTED = new RegExp(WANTS_LOGIN, 'i');
 
 /**
  * The denylist, as DATA rather than a wall of `||`.
@@ -102,7 +125,7 @@ const BAD_BUILD_CONTEXT =
  */
 export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string; host?: true }> = [
   { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test', host: true },
-  { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|repository name must be lowercase/, sample: 'invalid reference format' },
+  { name: 'bad_image_ref', re: new RegExp(`invalid reference format|manifest unknown|name unknown|${WANTS_LOGIN}|repository name must be lowercase`), sample: 'invalid reference format' },
   { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted', host: true },
   { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device', host: true },
   { name: 'rootfs_size_cap', re: /built image needs \d+ mb[^\n]*template size cap is \d+ mb/, sample: 'ERROR: built image needs 27620 MB (image 19546 MB + headroom) but the template size cap is 20480 MB. Shrink the image or raise the cap.' },
@@ -133,6 +156,19 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // containerfile_guard.go, specLineField). The same file is refused the same
   // way on every attempt and every host.
   { name: 'containerfile_refused', re: /containerfile refused( at line \d+)?: /, sample: 'Containerfile refused: line 4: RUN --mount=type=cache: id "../x" has a ".." path component' },
+  // A Railpack build (host-agent build_railpack.go) whose own step failed, or
+  // whose source could not be planned. It keeps no layers, so another attempt
+  // is the whole build again.
+  { name: 'railpack_failed', re: /railpack build failed: /, sample: 'Railpack build failed: a step exited with status 1' },
+  // A build that needs more memory than a host lets one build use (host-agent
+  // build_memory.go): another attempt needs as much.
+  { name: 'build_memory', re: /the build needed more memory than the \d+ gib a build may use/, sample: 'the build needed more memory than the 32 GiB a build may use' },
+  // A build with a store of its own (host-agent build_store.go) that needs more
+  // disk than the store has, which is the same on every host. What follows can
+  // say "no space left on device", which alone would be one host's full disk.
+  { name: 'own_store_full', re: /the build ran out of disk space, of which it can use \d+ gib: /, sample: 'the build ran out of disk space, of which it can use 64 GiB: podman build: exit status 125' },
+  // The same registry, image and login on every host (IMAGE_NOT_GIVEN below).
+  { name: 'image_not_given', re: /the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app/, sample: 'the registry refused the login for registry.example.com/acme/web:1' },
 ];
 
 /**
@@ -267,7 +303,7 @@ export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
  * reference and their credentials; we own the host's registry configuration.
  */
 const TENANT_INPUT_UNUSABLE =
-  /requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
+  /manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
 
 /**
  * The host killed the tenant's `podman build` because it ran past the
@@ -317,14 +353,79 @@ export function isTenantBuildTimeout(errorMessage?: string | null): boolean {
 // read from build output, where a tenant's step could print it.
 const CONTAINERFILE_REFUSED = /^Containerfile refused( at line \d+)?: /;
 
+// The same for a Railpack build (host-agent build_railpack.go).
+const RAILPACK_FAILED = /^Railpack build failed: /;
+
+// And for one that needs more disk than its own store has (own_store_full above).
+const OWN_STORE_FULL = /^the build ran out of disk space, of which it can use \d+ GiB: /;
+
+// And for one that needs more memory than a build may use (build_memory above).
+const BUILD_MEMORY = /^the build needed more memory than the \d+ GiB a build may use$/;
+
+/**
+ * What a build says when its host cannot build an app without a Dockerfile: one that
+ * was not rolled yet, or was rolled back. Put in place of the host's own words
+ * (hostRefusal), so it is the platform's fault wherever it is judged: not
+ * billed, and retried on a host that can.
+ */
+export const NO_RAILPACK_HOST = 'The host that took this build cannot build an app without a Dockerfile yet';
+/** The same of a build that must have a store of its own, on a host that gives none. */
+export const NO_OWN_STORE_HOST = 'The host that took this build cannot give it a store of its own';
+/** The same of an image that is pulled with a login, on a host that cannot. */
+export const NO_LOGIN_HOST = 'The host that took this build cannot pull an image with a login yet';
+/** And on a host with too little free disk for one. How much it has is not for the tenant to read. */
+export const NO_ROOM_HOST = 'The host that took this build has no room for it';
+/** And on a host whose builds run in VMs, which cannot start one now (host-agent build_vm_room.go). */
+export const NO_VM_HOST = 'The host that took this build cannot run one now, try again';
+
+/**
+ * Whether a host refused an app's build because it has no Railpack. The command says
+ * the app names no Dockerfile: for one that does, the same words are the tenant's
+ * mistake. The second form is an older agent's of a build Railpack was to do, which
+ * names a path no source has (api/templates.ts RAILPACK_FENCE).
+ */
+const hostLacksRailpack = (payload: unknown, errorMessage?: string | null): boolean =>
+  (payload as { noDockerfile?: unknown } | null)?.noDockerfile === true
+  && /^Containerfile refused: there is no "[^"]*" in the (repository|uploaded context)|^dockerfile "[^"]*this-host-agent-cannot-build/.test(errorMessage ?? '');
+
+/**
+ * Why a host refused a build that another host may take, in the words kept of it, or null.
+ *
+ * An agent older than such stores refuses the path of a build that must have its own
+ * (api/templates.ts OWN_STORE_FENCE). It quotes the path resolved, where nothing of the
+ * fence may be left, so the whole sentence is what tells. It is never about a path of the
+ * tenant's: the API takes none that leaves the source (buildPaths.ts).
+ */
+export function hostRefusal(payload: unknown, errorMessage?: string | null, buildLogs?: string | null): string | null {
+  const said = errorMessage ?? '';
+  // Each older agent in its own words. One from before a build had a store of its own gives the whole reference to podman,
+  // which quotes it.
+  if ((payload as { login?: unknown } | null)?.login === true
+    && (/^this host cannot (pull an image with a login|give a build a store of its own)|^only a git or a context build can have a store of its own/.test(said) || `${said}\n${buildLogs ?? ''}`.includes('this-host-agent-cannot-give-a-build-its-own-store'))) return NO_LOGIN_HOST;
+  if (/^this host (cannot build in a VM now: |builds in VMs, and cannot do this build)/.test(said)) return NO_VM_HOST;
+  if (/^no room on this host for a build: /.test(said)) return NO_ROOM_HOST;
+  if ((payload as { store?: unknown } | null)?.store === 'own') {
+    if (/^no room on this host for a build with a store of its own: /.test(said)) return NO_ROOM_HOST;
+    if (/^this host cannot give a build a store of its own: |^dockerfile ".*" escapes the build context$/.test(said)) return NO_OWN_STORE_HOST;
+  }
+  return hostLacksRailpack(payload, said) ? NO_RAILPACK_HOST : null;
+}
+
+// An image that its registry does not give (host-agent registry_login.go; apps/imageLogin.ts loginGone): the
+// host's own words, at the start.
+const IMAGE_NOT_GIVEN = /^(the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app)/;
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
   // Their RUN step exited non-zero or hung past the active ceiling, their
   // image/repo reference was unusable, the build context they uploaded is not
-  // a .tar.gz, or the host refused their Containerfile before podman ran.
-  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
-    || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '');
+  // a .tar.gz, the host refused their Containerfile before podman ran, or the
+  // build outgrew its own store or the memory a build may use, or the registry
+  // did not give the image.
+  return TENANT_RUN_STEP_FAILURE.test(both) || LOGIN_WANTED.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
+    || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '')
+    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '') || BUILD_MEMORY.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
@@ -377,6 +478,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'volume.index') return true;
   // A conversion that failed is reported to whoever asked for it, and started again by them.
   if (op === 'volume.gateway.convert') return true;
+  // A redaction that failed is recorded on the redaction and answered to its caller (vol/redact.ts).
+  if (op === 'volume.gateway.redact') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 
@@ -550,7 +653,8 @@ export function isVolOpOfEndedSandbox(op: string | null | undefined, sandbox: { 
 }
 
 /**
- * The host refused a delete because another command still owns that sandbox.
+ * The host refused a delete because another command still owns that sandbox, or
+ * because its VM has not ended yet: the host goes on ending that one itself.
  * This is expected safety behaviour, but it is intentionally NOT part of
  * isBenignCommandFailure: callers use that predicate to suppress retries for a
  * subject that has already gone away. A deferred delete still needs delivery
@@ -571,8 +675,22 @@ export function isVanishedJailResume(op?: string | null, errorMessage?: string |
 }
 
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
-  return op === 'sandbox.delete'
-    && /deferred: another command is still executing/i.test(errorMessage ?? '');
+  return (op === 'sandbox.delete'
+    && /deferred: another command is still executing|deferred: its VM has not ended/i.test(errorMessage ?? ''))
+    || (op === 'template.evict' && (errorMessage ?? '').includes('template.evict deferred: materialize in flight'));
+}
+
+/**
+ * A template.evict the host reports done after waiting for a CAS materialization
+ * that was writing its directory (flags.template_eviction_serialized, KRTX-4556):
+ * how long it waited and the template dir. null for any other command, or for an
+ * eviction whose directory was idle (the host reports no deferredMs then).
+ */
+export function templateEvictDeferral(op?: string | null, result?: unknown): { deferredMs: number; name: string } | null {
+  if (op !== 'template.evict' || !result || typeof result !== 'object') return null;
+  const { deferredMs, evicted } = result as { deferredMs?: unknown; evicted?: unknown };
+  if (typeof deferredMs !== 'number' || !Number.isFinite(deferredMs) || deferredMs <= 0) return null;
+  return { deferredMs: Math.max(1, Math.round(deferredMs)), name: typeof evicted === 'string' ? evicted : '' };
 }
 
 /**
@@ -588,6 +706,13 @@ const MERGE_REQUEUED_CONFLICT = 'the head moved while the merge ran; the jobs we
 export function isRequeuedMergeConflict(op?: string | null, errorMessage?: string | null): boolean {
   return op === 'volume.gateway.merge' && (errorMessage ?? '').includes(MERGE_REQUEUED_CONFLICT);
 }
+
+/** Most of a build's output kept in templates.build_logs, and most of a log a host sends when it ends. */
+export const BUILD_LOG_WINDOW = 32 * 1024;
+/** The first line of a log that has lost its beginning (host-agent templates.go). */
+export const BUILD_LOG_CUT = '…(truncated)…\n';
+/** How a line begins that the control plane adds at the end of an ended build's log: why it failed, or who ended it. */
+export const BUILD_LOG_NOTE = /(?<![^\n])\[(?:build failed|cancel|reconcile|ratify)[\]: ]/g;
 
 // What a template's build_logs column must contain after a build COMPLETES.
 //
@@ -606,12 +731,19 @@ export function isRequeuedMergeConflict(op?: string | null, errorMessage?: strin
 //   - failure, no log    → the error alone
 //   - failure, nothing   → a sentence that still tells an operator where to look
 // A failed template can therefore never again reach a customer with no reason.
+//
+// A log the host cut says so in its first line, but not when podman failed: that
+// one is only its last BUILD_LOG_WINDOW bytes. It is marked here, where its length
+// is still what the host sent. A whole one of that length begins with the host's
+// own heading.
 export function buildLogsForCompletion(
   isDone: boolean,
   rawBuildLogs?: unknown,
   errorMessage?: string | null,
 ): string | null {
-  const raw = typeof rawBuildLogs === 'string' ? rawBuildLogs : '';
+  const sent = typeof rawBuildLogs === 'string' ? rawBuildLogs : '';
+  const cut = Buffer.byteLength(sent) >= BUILD_LOG_WINDOW && !sent.startsWith(BUILD_LOG_CUT) && !sent.startsWith('---- ');
+  const raw = cut ? BUILD_LOG_CUT + sent : sent;
   if (isDone) return raw || null;
   const reason = (errorMessage ?? '').trim()
     || 'build failed with no error message and no output — check the host agent journal for this command id';

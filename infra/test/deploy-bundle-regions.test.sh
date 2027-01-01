@@ -20,7 +20,11 @@
 #      rolls end to end after the first one swapped,
 #   9. a run that fails puts the proven tree back (infra/cp-tree.sh restore) on
 #      every node it prepared, after every region has ended; a green run asks
-#      no node to.
+#      no node to,
+#  10. each region's first node builds the release's browser templates
+#      (scripts/prebuild-browser-templates.ts) after every region migrated and
+#      before any swap; a prebuild that fails never stops the swap, and
+#      PT_DEPLOY_PREBUILD_TEMPLATES=0 skips it.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -46,6 +50,7 @@ case "$body" in
   *'cp-swap.sh; then'*) phase=swap ;;
   *'putting the proven tree back'*) phase=restore ;;
   *'installing control-plane dependencies'*) phase=install ;;
+  *'prebuild-browser-templates.ts'*) phase=prebuild ;;
   *) echo "stub ssh: unrecognised session for $host" >&2; exit 97 ;;
 esac
 echo "$host $phase start" >> "$EVENTS"
@@ -183,4 +188,35 @@ before "eu-node swap end" "eu-node restore start"
 before "eu-node swap end" "us-node restore start"
 grep -q "us-node: this run did not finish; putting back the tree" "$TMP/out" || fail "the restore was not announced"
 
-echo "deploy-bundle regions: every region migrates before any swaps, subscribers first, sequential fallback"
+echo "== 10. the release's browser templates are built after every region migrated and before any swap =="
+printf 'eu-node|eu-west|\nus-node|us-east|eu-west\n' > "$TMP/fix/regions"
+reset_fix
+echo 1.0 > "$TMP/fix/eu-node.migrate.sleep"
+run eu-node us-node || fail "the two-region roll failed"
+for n in eu-node us-node; do
+  before "eu-node migrate end" "$n prebuild start"
+  before "us-node migrate end" "$n prebuild start"
+  before "$n prebuild end" "eu-node swap start"
+  before "$n prebuild end" "us-node swap start"
+done
+grep -q 'eu-node: browser template prebuild [0-9]*s' "$TMP/out" || fail "the prebuild's time was not reported"
+# One region, one node (Dev): migrate, prebuild, swap.
+printf 'one|eu-west|\n' > "$TMP/fix/regions"
+reset_fix
+run one || fail "the one-node roll failed"
+before "one migrate end" "one prebuild start"
+before "one prebuild end" "one swap start"
+# A prebuild that fails is a warning: the node still swaps and the run is green.
+reset_fix
+: > "$TMP/fix/one.prebuild.fail"
+run one || fail "a failed prebuild failed the deploy"
+before "one prebuild fail" "one swap start"
+[ -n "$(at "one swap end")" ] || fail "a failed prebuild stopped the swap"
+grep -q 'WARNING: one: the browser template prebuild could not run' "$TMP/out" || fail "the failed prebuild was not reported"
+# Skipped on request.
+reset_fix
+PT_DEPLOY_PREBUILD_TEMPLATES=0 run one || fail "the roll without prebuild failed"
+[ -z "$(at "one prebuild start")" ] || fail "PT_DEPLOY_PREBUILD_TEMPLATES=0 still ran the prebuild"
+[ -n "$(at "one swap end")" ] || fail "the roll without prebuild never swapped"
+
+echo "deploy-bundle regions: every region migrates before any swaps, subscribers first, sequential fallback, templates prebuilt before the swap"

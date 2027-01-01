@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-new-app-port",
+  "pr": 5258,
+  "commit": "7d4136d42b4772fea929b8522486f439fa12ca26",
+  "claim": "The form for a new app from a repository asks for no port: left empty, none is sent and the app takes its Dockerfile's. Main's form always sends one.",
+  "metrics": [
+    {
+      "name": "ports that the form sends for a repository when the owner types none",
+      "unit": "ports",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "the new test in apps/web/test/apps-pages.test.tsx, which reads the one request that makes the app. Before: main 9b7b341c0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 9b7b341c0: the dashboard lacks 'From the Dockerfile'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's pages: 87 pass, 1 fail. A port is sent for a repository, typed or not"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7d4136d42b4772fea929b8522486f439fa12ca26",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "creating an app from the browser against a real API",
+      "why": "the unit test covers what is sent; the live check apps.port_from_dockerfile of the API's change covers an app that is made without a port"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The form asks for a port again, and apps keep theirs."
+}

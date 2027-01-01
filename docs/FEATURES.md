@@ -106,7 +106,7 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 - **Host events**: structured timeline (`failed_start`, `ch_died`, `phantom_reap`, `disk_pressure_archive`, `warm_pool_fail`, `host_lost/recovered`), 7-day retention.
 - **Snapshot-compatibility family**: `<vendor>-<microarch>-<region>` (family.go) — `/restore` requires a CPUID subset; CP refuses cross-family migration up front (migration.ts:42).
 - **Providers**: `cloud_providers` holds AES-256-GCM-encrypted creds; `provision-host` decrypts in-process, mints a bootstrap token, forks `infra/scripts/providers/{aws,scaleway,hetzner}.sh`. **No terminate API** (delete the cloud instance manually; host falls off as `lost`).
-- **GPU**: VFIO pool detected at host start; atomic all-or-nothing `claimGPUs`; device reset (vfio unbind/rebind) on release clears CUDA context (NVRM Xid 140). CP gates `gpus>0` on org `gpu_enabled` + cluster capacity; the hypervisor gets `--device path=…,iommu=on`.
+- **GPU (EXPERIMENTAL)**: off by default via the admin-managed org `gpuEnabled` grant (no global GPU switch or hosted offering). Whole-device VFIO passthrough (host-agent `gpu.go`; DEPLOY.md, GPU support). A released device is reset, with the result checked, before anyone else can claim it; one that cannot be reset is quarantined and leaves the capacity. CP gates `gpus>0` on org `gpuEnabled` + `gpu_total - gpu_allocated`; what needs a memory image answers `409 gpu_unsupported`.
 
 ---
 
@@ -141,7 +141,7 @@ State: `running → migrating → starting → running` (migration.ts).
 
 ## 8. Host agent — VM runtime, networking, isolation
 
-- **Command loop**: long-poll `commands/poll?max=4` → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
+- **Command loop**: long-poll `commands/poll?max=4` (the control plane claims up to `hosts.poll_claim_max` instead, when set) → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
 - **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (`shared=on` is what snapshot/restore needs; the memory is not marked mergeable, so there is no KSM dedup), network interface, guest transport, `--device …iommu=on` per GPU.
 - **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `pt-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
 - **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent network-interface setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
@@ -157,7 +157,7 @@ State: `running → migrating → starting → running` (migration.ts).
 - **zstd v2 codec** (`codec.go`): 4-byte magic `0xCA5F0002`, auto-detect v1/v2, hash-stable; `PT_CAS_COMPRESS=zstd` on producers (readers always handle both). ~4.5× on guest memory dumps.
 - **Materialize**: idempotent (size + manifest-ETag sidecar); singleflight per template; parallelism 64 (`PT_CAS_PARALLELISM`); 256 MiB disk-space safety margin; filesystem clone (~0 ms).
 - **Upload**: HEAD-dedup; per-sandbox pause→S3 mutex (kills rapid stop/resume races); manifest signed by CP.
-- **Snapshots**: `snapshotVM` (pause→snapshot→resume, domain-separated manifest hash); `snapshotTemplate` (pool builder, clones the rootfs-template); `prepGuestForSnapshot` (sync+drop_caches+zero free RAM → more mergeable zero pages).
+- **Snapshots**: `snapshotVM` (pause→snapshot→resume, domain-separated manifest hash); `snapshotTemplate` (pool builder, clones the rootfs-template); `prepGuestForSnapshot` (sync+drop_caches+zero free RAM → more mergeable zero pages); a browser template's snapshot (`keepPageCache`) only syncs, so its image keeps Chromium's files in the guest page cache.
 - **Restore**: **on-demand memory restore** lazy-faults memory → resume in ~700–900 ms vs ~9 s memcpy; `waitForUFFDPrefault` drains before pause (pausing mid-fault crashed the VM). Restore-mode history flip-flopped 5× in git log; the real culprit was the reaper, now fixed by tri-state `pingInvm`. Copy-mode restore is the fallback.
 - **S3 stop-snap** (`PT_STOP_SNAP_S3`): async upload of rootfs+memory CAS after pause; `SnapRefs` only persisted if fully uploaded; cross-host fetch unpacks sidecar then materializes in parallel. `snap_version` bumped on upload; family-peer warm-chunk dispatch (≤2 peers).
 - **Chunk warmer** (`warmer.go`): drains CP-pushed warm targets; parallelism 2; throttled by `PT_WARMER_CPU_LIMIT_PCT` (70).
@@ -210,15 +210,16 @@ State: `running → migrating → starting → running` (migration.ts).
 | `PT_CAS_COMPRESS` / `PT_CAS_PARALLELISM` | off / 64 | CAS |
 | `PT_STOP_SNAP_S3` | on (if S3) | cross-host resume |
 | `PT_WARMER_CPU_LIMIT_PCT` / `PT_TEMPLATE_EVICT_AFTER_HOURS` | 70 / 72 | host-agent |
-| `PT_CH_PRIVDROP` | off | host-agent: `1` execs every cloud-hypervisor through `setpriv --no-new-privs` with no capabilities (VFIO launches keep `ipc_lock`); see `ch_privdrop.go` |
+| `PT_VM_NET_MBPS` / `PT_VM_DISK_MBPS` / `PT_VM_DISK_IOPS` / `PT_VM_DISK_BURST_S` | off / off / off / 1 | host-agent: per-sandbox Cloud Hypervisor token buckets (fleet profile 500 / 200 / 10000). NIC Mb/s each way; each guest disk MB/s and IOPS. `PT_VM_DISK_BURST_S=N` makes each disk bucket N seconds deep and refill over N seconds: the sustained rate is unchanged, a quiet disk can spend N seconds of it at device speed; see `vm_ratelimit.go`. An org's own `vmDiskMBps` / `vmDiskIOPS` / `vmNetMbps` (limits.org_overrides) replace them for its sandboxes; see `vm_disklimits.go` |
+| `PT_CH_PRIVDROP` | off | host-agent: `1` execs every cloud-hypervisor through `setpriv --no-new-privs` with no capabilities; see `ch_privdrop.go` |
 | `PT_CH_UID` | off | host-agent: a user name (installers create `platinum-vmm`) every cloud-hypervisor runs as instead of uid 0; see `ch_uid.go` |
-| `PT_CH_UID_PER_VM` | off | host-agent: `1` runs every non-VFIO cloud-hypervisor as its own uid from `1610612736:65536` (gid = uid), its jail `0700` and owned by it, restore sources read through per-uid ACL entries; layered on the two above, unset falls back to them for the next launch; needs `infra/scripts/ensure-ch-uid-range.sh`; see `ch_pervm_uid.go` |
+| `PT_CH_UID_PER_VM` | off | host-agent: `1` runs every cloud-hypervisor as its own uid from `1610612736:65536` (gid = uid), its jail `0700` and owned by it, restore sources read through per-uid ACL entries; layered on the two above, unset falls back to them for the next launch; needs `infra/scripts/ensure-ch-uid-range.sh`; a host offers GPUs only with it; see `ch_pervm_uid.go` |
 | `PT_BUILD_USERNS` | off | host-agent: `1` runs `template-from-docker.sh`'s package-install chroot in its own user and PID namespace (`--userns`); needs `infra/scripts/ensure-build-userns.sh`; see `build_userns.go` |
 | `PT_BUILD_ROOTLESS` | off | host-agent: `1` runs spec, context and git builds' `podman build` rootless as `pt-builder` (`infra/scripts/pt-builder-podman.sh`, wrapper `--rootless`); needs `infra/scripts/ensure-build-rootless.sh`; see `build_rootless.go` |
 | `EDGE_HMAC_SECRET` / `EDGE_HINT_SECRET` / `AUTO_RESUME_MS` | — / — / 30000 | edge |
 | `PT_SIG_PRIVATE_KEY` / `PT_SIG_REQUIRED` / `PT_SIG_RETIRED_KEYS` | — / prod=1 | snapshot signing |
 | `PT_ADMIN_IP_ALLOWLIST` / `PT_SIGNUP_MODE` | — / open | auth |
-| `PT_S3_*`, `PT_VSOCK_RPC_*`, `GPU_PCIS`, `IP_OFFSET`, `IP_SLICE_SIZE` | — | host-agent |
+| `PT_S3_*`, `PT_VSOCK_RPC_*`, `GPU_PCIS`, `PT_GPU_SCRUB_CMD`, `IP_OFFSET`, `IP_SLICE_SIZE` | — | host-agent |
 
 ---
 

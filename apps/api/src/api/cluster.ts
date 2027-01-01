@@ -12,10 +12,12 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
+import { metadataByOperator } from '../buildVmHosts';
 import { db } from '../db/client';
 import { inGlobalHalf, type DbTx } from '../db/global';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
+import { metadataWithPresence } from '../hostTemplatePresence';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -27,6 +29,8 @@ import { audit } from '../audit';
 import { adminHostRegion } from '../adminHostRegion';
 import { publicRegionForDatacenter } from '../regions';
 import { GENERAL_POOL, isDedicatedPool, poolNameSchema } from '../hostPools';
+import { hostGpus } from '../gpuModels';
+import { REGION_SHAPE } from '../installRegion';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -44,6 +48,11 @@ function b32(n: number): string {
   const buf = new Uint8Array(n);
   crypto.getRandomValues(buf);
   return Array.from(buf, b => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[b & 31]).join('');
+}
+
+/** One shell word: as is when it is plainly safe, else single-quoted. */
+function shellArg(s: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll(`'`, `'\\''`)}'`;
 }
 
 function requireAdmin(c: any) {
@@ -358,25 +367,28 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     // Joined with sandbox count + live freshness so the panel shows
     // everything an operator needs without N round-trips.
-    const rows = await db.execute(sql`
+    const rows = (await db.execute(sql`
       SELECT h.*,
              (SELECT count(*)::int FROM ${sandboxes} s
                 WHERE s.host_id = h.id AND s.deleted_at IS NULL AND s.state <> 'deleted') AS sandbox_count,
              extract(epoch from now() - h.last_heartbeat)::int AS hb_age_s
         FROM ${hosts} h
        ORDER BY h.region, h.zone, h.created_at
-    `);
+    `) as any[]).map(({ template_presence, ...h }) => ({
+      // metadata.templatePresence as before, wherever the host's last presence beat put it (hostTemplatePresence.ts).
+      ...h, metadata: metadataWithPresence(h.metadata, template_presence), gpus: hostGpus(h.metadata),
+    }));
     // ?regions=all — the whole fleet, not just this region's hosts. `hosts` is
     // a regional table, so without this an operator on one control plane is
     // looking at part of the fleet and cannot tell (regionFanout.ts). Regions
     // that do not answer are named in the response rather than dropped.
     if (wantsAllRegions(c) && fanoutPossible()) {
       const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
-      const merged = mergeRows(rows as any[], replies, { sortKey: 'region' });
+      const merged = mergeRows(rows, replies, { sortKey: 'region' });
       if (merged.unavailable.length === 0) return c.json(merged.rows);
       return c.json({ rows: merged.rows, regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable } });
     }
-    return c.json(rows as any[]);
+    return c.json(rows);
   })
 
   // Operator uncordon. The host_reset cordon is derived every cycle from the
@@ -456,7 +468,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // An operator's state is the operator's: drop the host's self-quarantine
     // mark so the agent cannot lift a quarantine set (or kept) here.
     const r = await db.update(hosts)
-      .set({ state: body.state, metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'selfQuarantined'` })
+      .set({ state: body.state, metadata: metadataByOperator(body.state) })
       .where(eq(hosts.id, id)).returning({ id: hosts.id, state: hosts.state });
     if (!r[0]) return c.json({ error: 'host not found' }, 404);
     // Un-draining cancels any scheduled maintenance — clear the notice so the
@@ -599,7 +611,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         note: targets.length ? 'set draining to begin; stopped sandboxes evacuate automatically (reconciler)' : 'NO compatible ready target — host cannot be drained yet' });
     }
 
-    await db.update(hosts).set({ state: 'draining', metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'selfQuarantined'` }).where(eq(hosts.id, id));
+    await db.update(hosts).set({ state: 'draining', metadata: metadataByOperator('draining') }).where(eq(hosts.id, id));
 
     const forced: string[] = [];
     const notified: string[] = [];
@@ -913,9 +925,15 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // would keep the revoked key authenticating for the full 30s TTL — the
       // exact window the agent's 1s command poll would land in.
       for (const pfx of outcome.prefixes) evict(authCacheKey.apiKey(pfx));
+      // Its direct-routing name goes before the answer does, then its certificate row
+      // (directCert.ts): the record first, retried, within 20 s in all (the API's idle limit is 60 s,
+      // Cloudflare's proxy 100 s). 'kept' (no DNS configuration, Cloudflare failing, or out of time)
+      // keeps the row, and the region leader's reconciler removes both; the answer says so.
+      const directDns = await import('../directCert').then(({ forgetDirectHost }) => forgetDirectHost(id, { deadlineMs: 20_000 }))
+        .catch((e) => { console.error(`[direct-cert] ${id}: not forgotten: ${(e as Error).message}`); return 'kept' as const; });
       await audit(c, 'host.deleted', { resourceType: 'host', resourceId: id,
-        metadata: { revoked_api_keys: outcome.prefixes.length } });
-      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length });
+        metadata: { revoked_api_keys: outcome.prefixes.length, direct_dns: directDns } });
+      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length, direct_dns: directDns });
     } catch (e: any) {
       // FK violation from a table we didn't account for — surface the
       // actual reason instead of a generic 500.
@@ -928,17 +946,24 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     const body = z.object({
       label:        z.string().min(1).max(120).optional(),
-      region:       z.string().min(1).max(64).optional(),
+      // Both land as positional args of the install command: the installer's
+      // shape (lowercase, digits, dashes), so neither can be an option like
+      // --gpu or carry shell syntax.
+      region:       z.string().regex(REGION_SHAPE, 'region: lowercase letters, digits and dashes').optional(),
       // Zone is a separate axis from region on this fleet (eu-west / nl-ams-2).
       // Without it the command lands the host in "<region> <region>", which
       // registers a real machine under a zone that exists nowhere else.
-      zone:         z.string().min(1).max(64).optional(),
+      zone:         z.string().regex(REGION_SHAPE, 'zone: lowercase letters, digits and dashes').optional(),
       // Host pool the new host joins (src/hostPools.ts). Omitted/'general' =
       // the shared fleet; anything else is a DEDICATED pool that only creates
       // naming it are placed into (e.g. 'fast' for the CI-runner hosts).
       pool:         poolNameSchema.optional(),
       ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
+      // GPU host: the install command carries --gpu, which binds the host's
+      // GPUs to vfio-pci before its reboot (infra/scripts/prep-gpu-vfio.sh).
+      gpu:          z.boolean().optional(),
     }).parse(await c.req.json().catch(() => ({})));
+    const gpu = body.gpu === true;
     const pool = body.pool && body.pool !== GENERAL_POOL ? body.pool : null;
     const id = `htok_${ulid()}`;
     // 16 bytes of entropy → 26 base32 chars. Prefix lets log scrapers spot
@@ -967,15 +992,16 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and access logs.
     const apiUrl = publicApiUrlForHost(c.req.header('host'));
     const rgnSuffix = body.region
-      ? ` ${body.region} ${body.zone ?? body.region}` // zone defaults to the region name (waw-3 → waw-3 in scaleway's flat naming)
+      ? ` ${shellArg(body.region)} ${shellArg(body.zone ?? body.region)}` // zone defaults to the region name (waw-3 → waw-3 in scaleway's flat naming)
       : '';
-    const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
+    const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${shellArg(`${apiUrl}/install.sh`)} | sudo bash -s -- ${shellArg(secret)} ${shellArg(apiUrl)}${rgnSuffix}${gpu ? ' --gpu' : ''}`;
     await audit(c, 'host.bootstrap_token_created', { resourceType: 'host', resourceId: id,
-      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, pool, expires_at: expiresAt.toISOString() } });
+      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, pool, gpu, expires_at: expiresAt.toISOString() } });
     return c.json({
       id, expires_at: expiresAt.toISOString(),
       label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null,
       pool: pool ?? GENERAL_POOL,
+      gpu,
       // ONLY chance to see plaintext — same posture as POST /v1/auth/api-keys.
       token_returned_once: secret,
       install_command: installCmd,

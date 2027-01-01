@@ -1,69 +1,69 @@
 ---
 title: "Firecracker vs Cloud Hypervisor for agent sandboxes"
-description: "Firecracker vs Cloud Hypervisor for agent sandboxes: device models, memory snapshots, live resizing, and why the provider's API matters more than the monitor."
+description: "Cloud Hypervisor vs Firecracker for agent sandboxes: compare boot paths, devices, snapshots, memory overcommit, GPU passthrough, and provider APIs."
 date: "2026-11-18"
 author: "Platinum team"
 tags: [microvm, infrastructure, agents]
 ---
 
-Firecracker is a deliberately small microVM monitor built for functions and containers. Cloud Hypervisor is a cloud VM monitor with CPU, memory and device hotplug. Both snapshot memory. For an agent sandbox, what matters is which of those features the provider's API actually gives you.
+Choose **Firecracker** for a focused function runner; choose **Cloud Hypervisor** for cloud VMs needing firmware boot, x86 CPU hotplug, or broader device integration. For agent sandboxes, neither universally wins: both support RAM snapshots on KVM, and Firecracker now includes virtio-mem and developer-preview GPU passthrough.
 
-E2B and Vercel Sandbox run on Firecracker. Platinum runs on Cloud Hypervisor.
-
-![Firecracker (minimal devices, a balloon within boot RAM, memory snapshots) and Cloud Hypervisor (CPU, memory and PCI hotplug, virtio-mem, snapshot and restore) both power a provider API, which decides whether stop keeps RAM, fork copies RAM and resize is live.](/blog/firecracker-vs-cloud-hypervisor/firecracker-vs-cloud-hypervisor.svg)
-
-## The two designs
-
-| | Firecracker | Cloud Hypervisor |
+| Capability | Firecracker v1.19.0, KVM backend | Cloud Hypervisor v55.0 |
 | --- | --- | --- |
-| Built for | Lambda- and Fargate-style workloads (AWS) | Modern cloud VMs (started at Intel, now a Linux Foundation project) |
-| Devices | Minimal: virtio block, net and vsock | Virtio, plus PCI hotplug and passthrough |
-| Memory snapshots | Guest RAM and device state | VM snapshot and restore |
-| Memory changes while running | Balloon, within the boot allocation | Hotplug or virtio-mem, within reserved headroom |
-| CPU changes while running | Not documented | Hotplug on x86, up to a boot-time maximum |
+| Boot model | [Direct Linux kernel boot](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/getting-started.md), with a supplied root filesystem | [Direct kernel or firmware boot](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/README.md#booting-linux), including UEFI |
+| Device model | [Virtio block, network, vsock, and vhost-user block](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/device-api.md); [MMIO or optional PCI transport](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/getting-started.md) | [Virtio-pci; vhost-user block, network, and filesystem backends; VFIO](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/device_model.md) |
+| Snapshot/restore | [RAM and device state; operator manages disks; demand-paged restore](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/snapshotting/snapshot-support.md) | [RAM, configuration, and device state; eager-copy, on-demand, or copy-on-write restore with constraints](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/snapshot_restore.md) |
+| Memory overcommit | [Host memory oversubscription supported](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/design.md#features); [balloon reclamation depends on the guest](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/ballooning.md#security-disclaimer) | [Balloon reclamation and free-page reporting](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/balloon.md); [configurable backing-memory reservation](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/memory.md) |
+| Live resource changes | [Virtio-mem pool configured before boot](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/memory-hotplug.md); [block, pmem, network, and VFIO PCI hotplug in developer preview](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/device-hotplug.md); [no documented live vCPU resize](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml) | [CPU hotplug on x86, memory resizing, and PCI hotplug](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/hotplug.md) |
+| GPU/VFIO | [Developer-preview VFIO, including GPUs](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/device-passthrough.md); attached VFIO blocks snapshots and pins guest RAM | [VFIO with NVIDIA GPU configuration](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/vfio.md); [VFIO snapshots need migration-v2 support; no on-demand restore](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/snapshot_restore.md#vfio-devices) |
+| Who uses each | [AWS Lambda and Fargate](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/README.md); [E2B](https://github.com/e2b-dev/infra); [Vercel Sandbox](https://vercel.com/docs/sandbox) | [Platinum](https://www.platinum.dev/docs/compare/agent-sandboxes) |
 
-Sources, checked November 2026: Firecracker [design](https://github.com/firecracker-microvm/firecracker/blob/main/docs/design.md), [ballooning](https://github.com/firecracker-microvm/firecracker/blob/main/docs/ballooning.md) and [snapshots](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/snapshot-support.md); Cloud Hypervisor [hotplug](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/hotplug.md) and [snapshot/restore](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/snapshot_restore.md).
+Sources checked December 2026: monitor features use the release-tagged project docs linked above. Firecracker's Nitro backend excludes [snapshots](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/snapshotting/snapshot-support.md), [virtio-mem](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/memory-hotplug.md), and [ballooning](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/ballooning.md).
 
-A small device model is not security on its own. Firecracker's design also relies on seccomp and its jailer, and leaves network filtering to the host.
+[Platinum (platinum.dev)](/docs/sandboxes) provides hosted agent sandboxes with their own kernels. Its [rates](/docs/billing) are $0.0324/vCPU-hour and $0.0108/GiB-hour for running compute, plus disk and egress. Its [status page](/status) reports sub-second median sandbox create and resume operations.
+
+![KVM monitor capabilities flow through a provider API; Platinum reports memory_saved after stop and restore after start, while fork and resize follow separate contracts.](/blog/firecracker-vs-cloud-hypervisor/firecracker-vs-cloud-hypervisor.svg)
+
+## Choose snapshots, density, or GPUs
+
+Choose Firecracker when demand-paged RAM restore is enough for a focused runner; choose Cloud Hypervisor when you need eager-copy restore or explicit restore-mode selection. Both can share snapshot-backed pages with copy-on-write under compatible configurations. For overcommit, Firecracker supports host oversubscription, but balloon reclamation is guest-cooperative; Cloud Hypervisor adds an explicit backing-memory reservation policy. Reserve backing memory when you prefer allocation failure at setup to runtime pressure.
+
+Choose Cloud Hypervisor for its documented NVIDIA passthrough path, but VFIO snapshots require a migration-v2-capable device and driver and exclude on-demand restore. Firecracker's preview VFIO disables snapshots and overcommit while attached.
+
+Firecracker's [jailer and seccomp](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/design.md#sandboxing) complement its small device model. Network filtering remains the host's responsibility.
 
 ## Memory snapshots are not disk copies
 
-Firecracker saves guest memory and device state; the operator manages disks separately. Restored pages load on demand. Network connections may not survive a restore, and open vsock connections close. Cloud Hypervisor restores need coordinated storage and matching configuration.
-
-For an agent, separate three operations:
+[Firecracker](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/snapshotting/snapshot-support.md) restores can lose network connections; open vsock connections close. Keep disk images consistent with saved RAM. [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/snapshot_restore.md) likewise needs coordinated storage and compatible configuration.
 
 | Operation | What comes back | Plan for |
 | --- | --- | --- |
-| Stop and resume with memory | Heap, processes and disk | Reconnecting sockets, renewing tokens |
+| Stop and resume with memory | Heap, processes, and disk | Reconnecting sockets, renewing tokens |
 | Disk snapshot, then boot | Files | Restarting processes |
 | Fork | Whatever the provider documents | A filesystem branch is not a process branch |
 
-On Platinum, [stop saves memory when it can](/blog/stop-keeps-memory) and says so in `memory_saved` and `restore`. [Snapshots, clones and forks](/docs/snapshots) are disk-only. Cloud Hypervisor's RAM snapshots do not change that API.
+On Platinum, check `memory_saved` after a [waited stop](/docs/sandboxes-lifecycle#check-what-a-stop-kept), then confirm `restore: "memory"` on completed start. A saved image can still fail to restore. [Snapshots, clones, and forks](/docs/snapshots) are disk-only: write in-memory agent state to files before forking. See [Stop keeps memory](/blog/stop-keeps-memory).
 
 ## Ballooning is not hotplug
 
-Firecracker's balloon takes memory back from the guest and returns it, but only within the boot allocation. It never adds RAM, and a compromised guest driver can ignore it.
+A [Firecracker balloon](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/ballooning.md) reclaims and returns RAM within the boot allocation; a compromised guest driver can ignore it. Its separate [virtio-mem device](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/memory-hotplug.md) adds or removes memory from a pool configured before boot.
 
-Cloud Hypervisor can add memory into headroom reserved at boot. With virtio-mem it can also remove memory, partially if the guest cannot free enough. CPU hotplug needs a boot-time maximum and a guest that brings the new CPUs online.
+[Cloud Hypervisor's virtio-mem](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/hotplug.md) also uses reserved headroom; removal can be partial when the guest cannot free enough. CPU hotplug needs a boot-time maximum and a guest that brings new CPUs online.
 
-Platinum exposes [live CPU and memory resize](/docs/sandboxes#live-cpu-and-memory-resize) within the headroom set at boot. A shrink can return `partial: true`. An unsupported change returns `409 sandbox_not_resizable`. A `202` means pending: read the new size back before starting the bigger job.
+Platinum [changes vCPU and memory while stopped](/docs/sandboxes-resize#change-vcpu-and-memory), then boots at the new size. It [grows disk while running](/docs/sandboxes-resize#grow-the-disk-of-a-running-sandbox).
 
 ## The provider's API decides
 
 | Provider | Monitor | What the docs promise |
 | --- | --- | --- |
-| [E2B](https://e2b.dev/docs/sandbox) | Firecracker | Pause and resume with full state |
-| [Vercel Sandbox](https://vercel.com/docs/sandbox) | Firecracker | Persistent sandboxes that save on stop |
-| [Platinum](/docs/sandboxes) | Cloud Hypervisor | Its own kernel per sandbox; stop reports whether memory was saved; forks are disk-only |
+| [E2B](https://e2b.dev/docs/sandbox/persistence) | [Firecracker](https://github.com/e2b-dev/infra) | Pause saves RAM and filesystem by default, with filesystem-only and recovery exceptions; [fork includes memory](https://e2b.dev/docs/sandbox/fork) |
+| [Vercel Sandbox](https://vercel.com/docs/sandbox/concepts/persistent-sandboxes) | [Firecracker](https://vercel.com/docs/sandbox) | Persistent by default: stop snapshots the filesystem; resume boots a new session without the old processes |
+| [Platinum](/docs/compare/agent-sandboxes) | Cloud Hypervisor | Stop can save memory; start reports actual restoration; forks are disk-only |
 
-Two Firecracker services make different promises. The monitor alone tells you nothing about persistence.
+Before buying a service, test recovery from a failed memory restore, socket reconnection, and whether a fork inherits running processes. Compare [agent sandboxes](/docs/compare/agent-sandboxes), [E2B](/docs/compare/e2b-alternative), and [Daytona](/docs/compare/daytona-alternative).
 
 ## Compare boot paths, not boot claims
 
-A monitor's boot time is not your agent's wait. A create can include placement, image fetch, guest init and a network round trip. A restore skips init but pays later in page faults. Compare the same endpoint (first command completed) on the same path (cold boot or restore). Platinum's sub-second starts are measured on its [status page](/status).
+A monitor's boot time is not your agent's wait. Create can include placement, image fetch, guest initialization, and network latency. RAM restore skips initialization but can defer work to page faults; disk-only restore cold-boots. Compare first command completed on the same path, cold boot or RAM restore, rather than treating provider create medians as command latency.
 
-## Which to pick
-
-- **Building your own function runner with fixed resource shapes:** Firecracker. The small device model, jailer and snapshots are a focused base.
-- **Operating cloud VMs that need hotplug:** Cloud Hypervisor.
-- **Buying a sandbox service:** ask what survives stop, what survives fork, what can change live, and what happens when recovery falls back to a fresh boot. See [agent sandboxes compared](/docs/compare/agent-sandboxes), and the [E2B](/docs/compare/e2b-alternative) and [Daytona](/docs/compare/daytona-alternative) pages.
+Related: [A sandbox for reinforcement learning, cloned per rollout](/blog/rl-environments-fork), [AI agent security: three controls a sandbox gives you](/blog/ai-agent-security-sandbox), [NVIDIA OpenShell alternatives: where each agent sandbox runs](/blog/nvidia-openshell-alternatives).

@@ -62,6 +62,7 @@ func (c *Client) recoverStream(head string) {
 		if err == nil {
 			c.k.stamp.Store(head)
 			c.setApplied(head)
+			c.setDone(head)
 			c.setCaught(head)
 			c.resyncing.Store(false)
 			c.stats.catchups.Add(1)
@@ -82,7 +83,7 @@ func (c *Client) recoverStream(head string) {
 func (c *Client) catchUp(from, head string, capBytes int64) (int, error) {
 	addrs := wire.Addrs(c.cfg.Metad)
 	addr := addrs[int(c.k.ai.Load()%int64(len(addrs)))]
-	nc, err := wire.DialTuned(addr, 5*time.Second)
+	nc, err := wire.Dial(addr, 5*time.Second, c.cfg.TLS)
 	if err != nil {
 		return 0, err
 	}
@@ -143,6 +144,9 @@ func (c *Client) catchUp(from, head string, capBytes int64) (int, error) {
 				c.fillMu.Lock()
 				c.applyEvent(e)
 				c.setApplied(e.Stamp)
+				if lastOfStamp(mine, i) {
+					c.setDone(e.Stamp)
+				}
 				c.fillMu.Unlock()
 				n++
 			}

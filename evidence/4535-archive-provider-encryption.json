@@ -1,0 +1,58 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "archive-provider-encryption",
+  "pr": 4535,
+  "commit": "172b02745b9ea457df6e7b91e5b459ebdfcaaedc",
+  "claim": "A locked archive whose objects use the provider's own encryption is readable with the server's existing key: 1 of 1 reads answered 200, against 0 of 1 under a customer key.",
+  "metrics": [
+    {
+      "name": "Archive objects the server's existing key can read",
+      "unit": "objects",
+      "n": 1,
+      "before": 0,
+      "after": 1,
+      "where": "prod",
+      "source": "On the production server, GET one object from the archive bucket with the server's own storage key: first an object under a customer key, then one under the provider's encryption"
+    }
+  ],
+  "tests": [
+    {
+      "id": "volumeS3.objectStore.int.test.ts archive versions and independent Object Lock survive live file changes",
+      "kind": "integration",
+      "command": "cd apps/api && PT_TEST_MINIO=/usr/local/bin/minio DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum bun test src/api/volumeS3.objectStore.int.test.ts -t 'archive versions'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the s3Archive.ts of main the binding was refused, so the write did not reach the storage probe and the expected 403 from it never came."
+    },
+    {
+      "id": "s3Archive.test.ts missing or foreign key fails closed",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/s3Archive.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.archive_boundary",
+      "kind": "giga",
+      "command": "Run checks_volume_s3.archive_boundary(ctx) against a local HTTP API with isolated Postgres and sharedfs metad.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "172b02745b9ea457df6e7b91e5b459ebdfcaaedc",
+      "result": "pass",
+      "source": "cd apps/api && PT_TEST_MINIO=/usr/local/bin/minio DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum bun test src/api/volumeS3.objectStore.int.test.ts -t 'archive versions'",
+      "detail": "Local Postgres 16, sharedfs metad and an object store that enforces locks: 46 assertions passed. The provider request carried AES256 and no key id."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the provider encryption setting on the lane",
+      "why": "The lane has no archive binding, which needs a locked bucket at the storage provider. The archive boundary check runs there and covers an unbound bucket only."
+    }
+  ],
+  "rollback": "Revert the commit. A binding that names a customer key is unaffected. No schema or stored data change."
+}

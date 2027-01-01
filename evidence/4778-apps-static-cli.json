@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-static-cli",
+  "pr": 4778,
+  "commit": "5a37941b988f5faca005305e49741b595498d256",
+  "claim": "pt app deploy with --static puts a folder with no Dockerfile online: 2 of 2 deploys served it, where main's CLI refuses the option.",
+  "metrics": [
+    {
+      "name": "deploys of a folder with no Dockerfile after which its files were served",
+      "unit": "deploys",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "apps_cli_static_deploys of apps.cli_static; before is main's CLI at 90353d463 with the same check"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_static.py::apps.cli_static",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_static",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI at 90353d463: pt app deploy --static --wait exited 1: unknown flag --static"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5a37941b988f5faca005305e49741b595498d256",
+      "result": "pass",
+      "detail": "apps.cli_static passed with this commit's CLI on a local stack of 5a37941b9 with real VMs and a real browser, 2026-12-21 10:41 to 10:49 UTC: 2 deploys, each served.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_static"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "files that grow while they are packed, in the test suite",
+      "why": "it is a race; a script did it once: six files grew to 45 MiB each after the folder was looked at, and the deploy was refused"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit; the CLI is not released until a version is published. Static apps keep running."
+}

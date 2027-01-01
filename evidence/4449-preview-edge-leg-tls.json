@@ -1,0 +1,196 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "preview-edge-leg-tls",
+  "pr": 4449,
+  "commit": "347d6ff28f8c5dc2b4e97ba0a388c5025fdac611",
+  "claim": "With flags.edge_tls on, the CP's preview leg to a host edge is TLS pinned to that host's own certificate; off is unchanged (0.568 vs 0.572 ms p50), TLS adds one RTT per new connection.",
+  "metrics": [
+    {
+      "name": "preview_ttfb_p50_rtt0_tls_vs_main",
+      "unit": "ms",
+      "before": 0.568,
+      "after": 1.214,
+      "n_before": 2000,
+      "n_after": 2000,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 2000 rtt0-veth (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 0 ms each way, ping RTT 0.04 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "preview_ttfb_p95_rtt0_tls_vs_main",
+      "unit": "ms",
+      "before": 0.681,
+      "after": 1.404,
+      "n_before": 2000,
+      "n_after": 2000,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 2000 rtt0-veth (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 0 ms each way, ping RTT 0.04 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "preview_ttfb_p50_rtt0_flag_off_vs_main",
+      "unit": "ms",
+      "before": 0.568,
+      "after": 0.572,
+      "n_before": 2000,
+      "n_after": 2000,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 2000 rtt0-veth (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 0 ms each way, ping RTT 0.04 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "preview_ttfb_p50_rtt10_tls_vs_main",
+      "unit": "ms",
+      "before": 20.898,
+      "after": 31.767,
+      "n_before": 500,
+      "n_after": 500,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 500 rtt10-netem (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 5 ms each way, ping RTT 10.06 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "preview_ttfb_p95_rtt10_tls_vs_main",
+      "unit": "ms",
+      "before": 21.07,
+      "after": 32.057,
+      "n_before": 500,
+      "n_after": 500,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 500 rtt10-netem (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 5 ms each way, ping RTT 10.06 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "preview_ttfb_p50_rtt10_flag_off_vs_main",
+      "unit": "ms",
+      "before": 20.898,
+      "after": 20.907,
+      "n_before": 500,
+      "n_after": 500,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 500 rtt10-netem (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 5 ms each way, ping RTT 10.06 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "preview_ttfb_p50_rtt30_tls_vs_main",
+      "unit": "ms",
+      "before": 61.293,
+      "after": 92.336,
+      "n_before": 300,
+      "n_after": 300,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 300 rtt30-netem (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 15 ms each way, ping RTT 30.08 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "preview_ttfb_p95_rtt30_tls_vs_main",
+      "unit": "ms",
+      "before": 61.474,
+      "after": 92.553,
+      "n_before": 300,
+      "n_after": 300,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 300 rtt30-netem (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 15 ms each way, ping RTT 30.08 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "preview_ttfb_p50_rtt30_flag_off_vs_main",
+      "unit": "ms",
+      "before": 61.293,
+      "after": 61.296,
+      "n_before": 300,
+      "n_after": 300,
+      "where": "local",
+      "source": "bun bench.ts MAIN_WORKTREE BRANCH_WORKTREE 10.250.7.2 8081 18443 EDGE_CERT_PEM 300 rtt30-netem (Bun 1.4.2): the real sandboxProxy.ts forwardOverTcp (gh/main effc832a8 and this commit) to this branch's apps/edge/src/server.ts in a network namespace (veth, tc netem 15 ms each way, ping RTT 30.08 ms), then a 2 KiB page from a guest on 10.42.0.7; three arms interleaved request by request, one request at a time; scripts in the PR body"
+    },
+    {
+      "name": "request_bytes_seen_by_an_edge_whose_certificate_is_not_the_pin",
+      "unit": "requests",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/sandboxProxy.edgetls.test.ts 'a certificate that does not match the pin': on the reverted leg code the POST reached the listener (200), with this change 502 edge-tls-unverified and the edge saw 0 requests"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxProxy.edgetls.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/sandboxProxy.edgetls.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With sandboxProxy.ts, tcpIngress.ts and edge server.ts at gh/main: 7 of 7 fail. prefer with a published certificate: expected body tls:0:, received plain:0: (the request went in clear); a certificate that is not the pin: expected 502, received 200 (the request was delivered); the WebSocket upstream was ws:// to :80, not wss:// to the pinned port."
+    },
+    {
+      "id": "apps/edge/src/server.cptls.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/edge && bun test src/server.cptls.test.ts (Bun 1.4.2, spawns the real server.ts)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/edge/src/server.ts at gh/main the edge never logs [edge-cp-tls] listening: beforeAll times out at 5000 ms, nothing listens on EDGE_CP_TLS_PORT and nothing is published."
+    },
+    {
+      "id": "apps/edge/src/cpTls.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun test src/cpTls.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With guestWebSocket.ts at gh/main the module does not load (no EdgeTlsUnverified export, no tls target): the WebSocket leg cannot be pinned."
+    },
+    {
+      "id": "apps/api/src/edgeTls.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/edgeTls.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/edgeTls.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres-16-migrated bun test src/edgeTls.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With verifyEdgeTlsReachable not closing its socket on a timeout (the round-2 review's leak): 'a peer that accepts TCP and never answers the handshake' fails, expected 0 open dial-back connections, received 1."
+    },
+    {
+      "id": "infra/test/ensure-edge-cp-tls-firewall.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/ensure-edge-cp-tls-firewall.test.sh",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_edge_tls.py::network.preview_edge_leg_tls",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check network.preview_edge_leg_tls (light, serial; runs in the pre-prod gate with the admin token). On Dev, run 20261211T140929-ab454b against main: 20 of 20 public previews served the marker, then the leg assertion skipped because the Dev runner has no admin token for /metrics.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "347d6ff28f8c5dc2b4e97ba0a388c5025fdac611",
+      "result": "pass",
+      "detail": "Local CI-equivalent run on this commit with Bun 1.4.2: cpTls 9, server.cptls 5, guestWebSocket 18, sandboxProxy.edgetls 7, edgeTls 4, tcpIngress 24 and edgeTls.int 4 (Postgres 16, migrated) pass, 0 fail; the firewall shell test passes; tsc --noEmit is clean in apps/api and apps/edge.",
+      "source": "cd apps/edge && bun test src/cpTls.test.ts; bun test src/server.cptls.test.ts; bun test src/guestWebSocket.test.ts; cd ../api && bun test src/sandboxProxy.edgetls.test.ts; bun test src/edgeTls.test.ts; bun test src/tcpIngress.test.ts; DATABASE_URL=postgres-16-migrated bun test src/edgeTls.int.test.ts; bash infra/test/ensure-edge-cp-tls-firewall.test.sh"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the TLS leg on Development or another live lane",
+      "why": "it needs this PR's CP and edge deployed and a host roll with EDGE_CP_TLS_PORT; development agents do not deploy or roll hosts, so it was measured on a local real-edge stack with emulated RTT."
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "PR heads do not run on the load lane; the gate runs network.preview_edge_leg_tls in its flag-off contract once the change is in a release."
+    },
+    {
+      "what": "production CP-to-host round trip times",
+      "why": "no Production access from this task; the added cost is one RTT per new connection, measured at 10 and 30 ms RTT above."
+    },
+    {
+      "what": "the giga check's leg assertion on a live CP running this code",
+      "why": "Dev runs main and its runner has no admin token for /metrics, so the Dev run skipped it; the lane and the pre-prod gate run it with the admin token (flag off: every leg plain-off, none TLS, none failed)."
+    }
+  ],
+  "rollback": "Set flags.edge_tls=off (runtime config, every CP process, no deploy): every leg is in clear as before. Or unset EDGE_CP_TLS_PORT on a host and roll it. Or git revert this PR; it has no migration.",
+  "links": [
+    "apps/api/src/edgeTls.ts",
+    "apps/edge/src/cpTls.ts",
+    "infra/scripts/ensure-edge-cp-tls-firewall.sh"
+  ]
+}

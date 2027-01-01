@@ -1,34 +1,24 @@
 package main
 
-// Reapers + emergency-kill primitives. Three concerns in this file:
+// Reapers. Two concerns in this file:
 //
-//   1. sweepOrphanCH — finds Cloud Hypervisor processes whose sandboxID
-//      isn't in our vms[] map and SIGKILLs them. Runs at startup +
-//      every 60 s. Catches CHs that survived a host-agent crash or a
-//      DB-side delete that didn't propagate.
+//   1. sweepOrphanCH — finds Cloud Hypervisor processes that are on none of
+//      our books and ends their VMs. Runs at startup + every 60 s. Catches CHs
+//      that survived a host-agent crash or a DB-side delete that didn't
+//      propagate.
 //
 //   2. sweepOrphanTaps — finds pt-{tap,clo,fork}-* tuntap devices that no live
 //      process has open (via /proc/<pid>/fdinfo iff: lines — bulletproof
 //      against pgrep's 15-char cmdline cap). Runs at startup + every 5 min.
 //      Catches TAPs leaked when setupTAP succeeded but CH failed to start.
 //
-//   3. killCHAndWait + killCHForJailVerified — the careful stop sequence:
-//      SIGTERM the process group, wait up to 2 s, SIGKILL if needed.
-//      ALSO sweeps any second CH process whose --api-socket points into
-//      the same jailDir (ghost from prior botched pause). Then polls
-//      the rootfs flock until released — without that, the next CH on
-//      the same jail hits AlreadyLocked → failed-start.
-//
-//      The kill is CONFIRMED, and survivors are returned to the caller.
-//      SIGKILL cannot be caught, which is why it read as proof — but it is
-//      not acted on while a task sits in uninterruptible sleep, and these
-//      hosts wedge there for tens of minutes. Releasing a guest IP behind an
-//      unconfirmed kill is how two VMs end up on one address.
+// How a VM is ended is in vm_end.go.
 
 import (
 	"context"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,75 +28,72 @@ import (
 	"time"
 )
 
-// sweepOrphanCH SIGKILLs every Cloud Hypervisor process whose sandboxID
-// isn't in our vms[] map. Called at startup, after recoverRunningVMs has
-// populated vms[].
+// sweepOrphanCH ends every VM of this host that is on none of the agent's books, and
+// every tracked one that has lost its jail. Called at startup, after recoverRunningVMs
+// has populated vms[], and every 60 s.
 func sweepOrphanCH() {
-	// scanCHProcs is the SAME /proc walk, gated on the SAME isCHArgv0
-	// predicate, that reserveIPsFromLiveCH uses to decide a process is a
-	// hypervisor. This used to match the literal "/usr/local/bin/cloud-hypervisor"
-	// out of `pgrep -af`, which made the reaper blind to any hypervisor started
-	// from another path while the IP-reservation scan still counted it — the
-	// killer seeing fewer VMs than the scanner is how a live VM's address gets
-	// released. One predicate, so the two cannot drift apart again.
-	sockIdx, ok := scanCHProcs()
-	if !ok {
-		return
+	byVM, _ := scanVMs() // one that it cannot place is there again in a minute
+	reap := map[string]reportedVM{}
+	vmsMu.Lock()
+	tracked := maps.Clone(vms)
+	for id, pids := range byVM {
+		switch now := reportedVMLocked(id); {
+		case now.vm != nil || endingVMs[id] != nil:
+		case now.pending != nil:
+			// Held for re-adoption: recovery proved this hypervisor is alive, its
+			// probe just failed. Killing it here is exactly the bug this check
+			// exists to stop. Adoption and escalation both live in the retry loop
+			// (recovery_pending.go), never here.
+			log.Printf("[host-agent] sweepOrphanCH: sparing pid=%d sbx=%s (recovery pending)", pids[0], id)
+		default:
+			// Not in DB / not recovered — reap it.
+			log.Printf("[host-agent] sweepOrphanCH: killing pid=%d sbx=%s (not tracked)", pids[0], id)
+			reap[id] = now
+		}
 	}
-	reaped := 0
-	for apiSock, pid := range sockIdx {
-		// Map socket back to sandboxID: /var/platinum/data/vms/<sandboxID>/api.sock
-		parts := strings.Split(apiSock, "/")
-		if len(parts) < 2 {
-			continue
-		}
-		sandboxID := parts[len(parts)-2]
-		vmsMu.Lock()
-		_, tracked := vms[sandboxID]
-		vmsMu.Unlock()
-		if tracked {
-			continue
-		}
-		// Held for re-adoption: recovery proved this hypervisor is alive, its
-		// probe just failed. Killing it here is exactly the bug this check
-		// exists to stop. Adoption and escalation both live in the retry loop
-		// (recovery_pending.go), never here.
-		if isPendingRecovery(sandboxID) {
-			log.Printf("[host-agent] sweepOrphanCH: sparing pid=%d sbx=%s (recovery pending)", pid, sandboxID)
-			continue
-		}
-		// Mid UFFD prefault: hold it back a round rather than block the sweep
-		// (chkill_prefault.go).
-		if deferOrphanKill(pid, filepath.Dir(apiSock), time.Now()) {
-			continue
-		}
-		// Not in DB / not recovered — reap it.
-		log.Printf("[host-agent] sweepOrphanCH: killing pid=%d sbx=%s (not tracked)", pid, sandboxID)
-		_ = killPid(pid)
-		reaped++
-	}
-	if reaped > 0 {
-		log.Printf("[host-agent] sweepOrphanCH reaped %d orphan CH processes", reaped)
-	}
+	vmsMu.Unlock()
 
 	// Inverse direction: a TRACKED VM whose jailDir vanished (manual rm, disk
 	// cleanup gone wrong) is unmanageable — its vsock/api sockets are gone, the
 	// 30s keepalive ensurer dials ENOENT forever, and no other reaper frees the
-	// CH (it's tracked, so the orphan sweep above skips it). Reap it like a
-	// stale VM: kill CH, drop the entry, tear down the TAP.
-	vmsMu.Lock()
-	tracked := make(map[string]string, len(vms))
-	for id, v := range vms {
-		tracked[id] = v.jailDir
-	}
-	vmsMu.Unlock()
-	for id, dir := range tracked {
-		if dir == "" {
+	// CH (it's tracked, so the orphan sweep above skips it).
+	for id, v := range tracked {
+		if v.jailDir == "" {
 			continue
 		}
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
-			log.Printf("[host-agent] sweepOrphanCH: jailDir %s vanished for tracked %s → reaping", dir, id)
-			reapStaleVM(id)
+		if _, err := os.Stat(v.jailDir); os.IsNotExist(err) {
+			vmsMu.Lock()
+			now := reportedVMLocked(id)
+			vmsMu.Unlock()
+			if now.vm == v {
+				log.Printf("[host-agent] sweepOrphanCH: jailDir %s vanished for tracked %s → reaping", v.jailDir, id)
+				reap[id] = now
+			}
+		}
+	}
+
+	ended := make(chan struct{}, len(reap))
+	for id, seen := range reap {
+		go func() {
+			defer guard("sweepOrphanCH")
+			defer func() { ended <- struct{}{} }()
+			unlock, ok := staleReapFence(id)
+			if !ok {
+				return // somebody works on that sandbox: the next sweep looks again
+			}
+			defer unlock()
+			if err := reapStaleVM(id, seen); err != nil {
+				log.Printf("[host-agent] sweepOrphanCH: %s: %v", id, err)
+			}
+		}()
+	}
+	// One that is slow to end does not hold up the agent's start.
+	limit := time.After(5 * time.Second)
+	for range reap {
+		select {
+		case <-ended:
+		case <-limit:
+			return
 		}
 	}
 }
@@ -125,35 +112,9 @@ func sweepOrphanCH() {
 // Race guard: a freshly-created tap exists for ~200ms before CH opens it.
 // Skip taps younger than 60s by checking /sys/class/net/<name> mtime.
 func sweepOrphanTaps() {
-	inUse := map[string]bool{}
-	procs, err := os.ReadDir("/proc")
-	if err != nil {
+	inUse, ok := tapsInUse()
+	if !ok {
 		return
-	}
-	for _, p := range procs {
-		if _, err := strconv.Atoi(p.Name()); err != nil {
-			continue
-		}
-		fdinfoDir := filepath.Join("/proc", p.Name(), "fdinfo")
-		fds, err := os.ReadDir(fdinfoDir)
-		if err != nil {
-			continue
-		}
-		for _, fd := range fds {
-			data, err := os.ReadFile(filepath.Join(fdinfoDir, fd.Name()))
-			if err != nil {
-				continue
-			}
-			for _, line := range strings.Split(string(data), "\n") {
-				if !strings.HasPrefix(line, "iff:") {
-					continue
-				}
-				name := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
-				if name != "" {
-					inUse[name] = true
-				}
-			}
-		}
 	}
 	out, err := exec.Command("ip", "tuntap", "show").Output()
 	if err != nil {
@@ -177,6 +138,11 @@ func sweepOrphanTaps() {
 			continue
 		}
 		if inUse[name] {
+			continue
+		}
+		// A deleted VM's TAP whose teardown a burst held back: its queue owns it
+		// (teardown_yield.go).
+		if deferredTeardownPending(name) {
 			continue
 		}
 		if st, err := os.Stat(filepath.Join("/sys/class/net", name)); err == nil {
@@ -205,143 +171,6 @@ func sweepOrphanTaps() {
 		// proven; recompute immediately after its state is fully released.
 		ensureAntispoof()
 	}
-}
-
-// killCHAndWait kills the CH process group and BLOCKS until reaped + the
-// rootfs flock is released. The previous flow (SIGTERM → 3s → SIGKILL → return)
-// raced loadAndResume's CH spawn against the kernel actually freeing CH's
-// disk lock + api.sock — the new CH would then fail with
-// `Failed to get Write lock for disk image` and die silently → failed-start.
-//
-// Returns the pids of any hypervisor on this jail that OUTLIVED the kill. The
-// caller owns what that means: an address whose process is still running must
-// not go back in the pool.
-// How long killCHAndWait gives a hypervisor to exit after SIGTERM, and then to
-// be reaped after SIGKILL. A healthy exit, even unmapping a large guest, takes
-// well under a second; the reap timeout only has to outlast the slowest of
-// those, not a wedged exit, which never ends. Vars so tests need not wait.
-var (
-	chTermGrace   = 2 * time.Second
-	chReapTimeout = 60 * time.Second
-	// Injected so a test can stand in a reap that never returns.
-	chProcessWait = func(p *os.Process) { _, _ = p.Wait() }
-)
-
-func containsPid(pids []int, pid int) bool {
-	for _, p := range pids {
-		if p == pid {
-			return true
-		}
-	}
-	return false
-}
-
-func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
-	// Before ANY signal (SIGTERM ends CH just as surely): an ondemand restore
-	// still prefaulting is paused and waited for, bounded (chkill_prefault.go).
-	// This one gate covers every teardownVM caller (stop, delete, failed
-	// resume/restore, guest-not-ready, boot watchdog) and reapStaleVM.
-	awaitUFFDPrefaultBeforeKill(jailDir, func() bool {
-		if cmd != nil && cmd.Process != nil {
-			return chPidAlive(cmd.Process.Pid)
-		}
-		return len(liveCHPidsForJail(jailDir)) > 0
-	})
-	defer func() {
-		if len(survivors) == 0 {
-			clearUFFDSessionMarker(jailDir) // the session is over
-		}
-	}()
-	if cmd != nil && cmd.Process != nil {
-		pid := cmd.Process.Pid
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		done := make(chan struct{})
-		// Captured here: the reap goroutine can outlive this call (a wedged
-		// exit is abandoned below), and must not load the package var after a
-		// test restores it.
-		wait := chProcessWait
-		go func() { wait(cmd.Process); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(chTermGrace):
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-			// Followed off this path (ch_stuck_exit.go): one still here
-			// chStuckExitAfter from now is reported and alerted, even if the
-			// agent restarts meanwhile (its start scan finds it again).
-			watchKilledCHExit(filepath.Base(jailDir), pid)
-			// Wait for the reap, but not forever. A hypervisor restored with
-			// memory_restore_mode=ondemand can deadlock in its OWN exit: every
-			// thread parks in exit_mm waiting for mmap_lock to read, uffd-handler
-			// parks in userfaultfd_release waiting for it to write, and KVM's
-			// async-PF kworkers fault on the uffd-registered RAM. SIGKILL is
-			// already delivered; only a reboot ends such a process (procread.go
-			// has the 2026-09-24 incident). Prod 2026-10-16: 8 of them across 4
-			// hosts, 24-82 h old. An unbounded wait here parked the stop that
-			// issued it, and with it the sandbox's snapshot-lifecycle fence the
-			// stop holds (pauseAndSave), so every later /start of that box
-			// blocked at lockSnapLifecycle without a log line until the control
-			// plane timed it out: two Kortix boxes, a start every ~45 min, each
-			// a 5-minute hang, for over a day.
-			//
-			// The process still holds its TAP, guest IP, vsock CID and rootfs
-			// lock, so it is reported as a SURVIVOR: both callers then hold the
-			// address and keep the TAP and disk, exactly as for any hypervisor
-			// that outlived the kill. The reap is left running so the entry
-			// clears itself if the kernel ever lets go.
-			select {
-			case <-done:
-			case <-time.After(chReapTimeout):
-				log.Printf("[host-agent] killCHAndWait: cloud-hypervisor pid %d (jail %s) was SIGKILLed %s ago and is still not reaped: "+
-					"it is wedged in its own exit (uninterruptible, cleared only by a reboot). Holding its address, TAP and disk; "+
-					"not waiting for it any longer.", pid, jailDir, chReapTimeout)
-				survivors = append(survivors, pid)
-			}
-		}
-	}
-
-	// Belt-and-braces: also kill any OTHER cloud-hypervisor processes whose
-	// --api-socket points into this jailDir. The vms[] entry might track only
-	// one Cmd handle, but a restart/recovery cycle (or a previous botched
-	// pause) can leave a second CH running on the same jail — that ghost
-	// holds the rootfs flock and a subsequent --restore hits AlreadyLocked
-	// → failed-start. The scan is cheap; ~5 ms.
-	//
-	// Survivors are RETURNED rather than logged and dropped. For a tracked
-	// child the Wait above is already proof of death, but a recovery-rebuilt
-	// entry has cmd == nil and never reaches it, so this is the only proof
-	// those paths get — and teardownVM must not release an address on a
-	// process that is still running.
-	for _, pid := range killCHForJailPids(jailDir) { // gated above already
-		watchKilledCHExit(filepath.Base(jailDir), pid)
-		if !containsPid(survivors, pid) {
-			survivors = append(survivors, pid)
-		}
-	}
-
-	// CH may release the flock asynchronously (kernel close-on-exit). Poll the
-	// rootfs file with a non-blocking exclusive flock until it succeeds, capped
-	// at 10s. Without this, the next CH on the SAME jail dir hits
-	// `AlreadyLocked` and exits → failed-start.
-	rootfs := filepath.Join(jailDir, "rootfs.ext4")
-	if _, err := os.Stat(rootfs); err == nil {
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			f, err := os.OpenFile(rootfs, os.O_RDWR, 0)
-			if err != nil {
-				time.Sleep(50 * time.Millisecond)
-				continue
-			}
-			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-				f.Close()
-				return survivors
-			}
-			f.Close()
-			time.Sleep(50 * time.Millisecond)
-		}
-		log.Printf("[host-agent] killCHAndWait: rootfs %s still locked after 10s; resume may fail with AlreadyLocked", rootfs)
-	}
-	return survivors
 }
 
 // sweepUnusedTemplateRootfs deletes /var/platinum/data/templates/<name>/rootfs.ext4
@@ -531,6 +360,8 @@ func sweepUnusedSnapshotTemplates() {
 	}
 	if evicted > 0 {
 		log.Printf("[snapshot-evict] freed %d orphaned snapshot-template dir(s)", evicted)
+		// Their baked addresses go back to the pool (template_ip_claims.go).
+		refreshTemplateIPClaims()
 	}
 }
 
@@ -570,111 +401,38 @@ func snapshotLastTouched(dir string) time.Time {
 	return newest
 }
 
-// killPid is the process-kill primitive, indirected ONLY so a test can simulate
-// the one case that matters and cannot be manufactured: a task in
-// uninterruptible sleep, where SIGKILL is delivered and nothing happens. There
-// is no signal handler to fake — SIGKILL has none — so the seam has to be here.
-var killPid = func(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }
-
-// chKillVerifyTimeout bounds the wait for a SIGKILL to take effect. Anything
-// runnable dies in milliseconds; what outlasts this is a task parked in
-// uninterruptible (D) sleep, where the signal is delivered but cannot be acted
-// on until the task leaves the kernel. For that case 5 s and 5 min give the
-// same answer, and the caller must not block a command handler to find out.
-const chKillVerifyTimeout = 5 * time.Second
-
-// liveCHPidsForJail returns the pids of every LIVE cloud-hypervisor whose argv
-// references jailDir.
-//
-// It reads /proc directly and gates on isCHArgv0, the SAME predicate
-// reserveIPsFromLiveCH uses to decide a process is a hypervisor. The previous
-// implementation matched the literal string "/usr/local/bin/cloud-hypervisor"
-// out of `pgrep -af` output, while isCHArgv0 accepts any argv0 whose basename is
-// cloud-hypervisor — so the scanner's population was a strict SUPERSET of the
-// killer's, and callers released the addresses of the difference. One predicate
-// for both is the only way that asymmetry stays fixed.
-//
-// A zombie has an EMPTY /proc/<pid>/cmdline, so a process that has been killed
-// and is merely awaiting its parent's reap is correctly reported as gone rather
-// than as a survivor.
-func liveCHPidsForJail(jailDir string) []int {
-	ents, err := os.ReadDir("/proc")
+// tapsInUse is every TAP name some process holds open (its fdinfo's iff: line),
+// and false when /proc cannot be read.
+func tapsInUse() (map[string]bool, bool) {
+	inUse := map[string]bool{}
+	procs, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	var pids []int
-	for _, e := range ents {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 0 {
+	for _, p := range procs {
+		if _, err := strconv.Atoi(p.Name()); err != nil {
 			continue
 		}
-		if !procMayBeCH("/proc", e.Name()) {
-			continue // comm rules it out without touching its memory (procread.go)
-		}
-		b, err := procCmdline(e.Name())
-		if err != nil || len(b) == 0 {
-			continue // exited mid-scan, a zombie awaiting reap, or wedged inside its own exit (procread.go)
-		}
-		raw := string(b)
-		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")
-		if len(fields) == 0 || !isCHArgv0(fields[0]) {
+		fdinfoDir := filepath.Join("/proc", p.Name(), "fdinfo")
+		fds, err := os.ReadDir(fdinfoDir)
+		if err != nil {
 			continue
 		}
-		if !strings.Contains(raw, jailDir) {
-			continue
+		for _, fd := range fds {
+			data, err := os.ReadFile(filepath.Join(fdinfoDir, fd.Name()))
+			if err != nil {
+				continue
+			}
+			for _, line := range strings.Split(string(data), "\n") {
+				if !strings.HasPrefix(line, "iff:") {
+					continue
+				}
+				name := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
+				if name != "" {
+					inUse[name] = true
+				}
+			}
 		}
-		pids = append(pids, pid)
 	}
-	return pids
-}
-
-// killCHForJailVerified SIGKILLs every cloud-hypervisor bound to jailDir and
-// then CONFIRMS they are gone, returning the pids that are still alive.
-//
-// The confirmation is the whole point. Its predecessor sent the signal and
-// returned immediately, and every caller went on to tear down the TAP and
-// release the guest IP of a process it had not checked was dead. SIGKILL cannot
-// be caught, so that reads as safe — but it does not take effect on a task in D
-// state, and these hosts have a documented, recurring D-state wedge (cp
-// --reflink parked in XFS AGF buffer-lock contention for tens of minutes). The
-// result is an address returned to the free pool while a live VM is still using
-// it, which allocIP then hands to a second VM: DNS resolves, TCP dies.
-//
-// Returns nil when everything died, which is the overwhelmingly common case.
-func killCHForJailVerified(jailDir string) []int {
-	if len(liveCHPidsForJail(jailDir)) == 0 {
-		return nil
-	}
-	awaitUFFDPrefaultBeforeKill(jailDir, func() bool { return len(liveCHPidsForJail(jailDir)) > 0 })
-	survivors := killCHForJailPids(jailDir)
-	if len(survivors) == 0 {
-		clearUFFDSessionMarker(jailDir)
-	}
-	return survivors
-}
-
-// killCHForJailPids is killCHForJailVerified without the prefault gate, for a
-// caller that has already passed it.
-func killCHForJailPids(jailDir string) []int {
-	pids := liveCHPidsForJail(jailDir)
-	if len(pids) == 0 {
-		return nil
-	}
-	for _, pid := range pids {
-		// Best-effort reap is the parent's job (systemd, or a previous
-		// host-agent); you cannot waitpid on someone else's child. All we need
-		// is the process gone, which is what the poll below checks.
-		_ = killPid(pid)
-	}
-	deadline := time.Now().Add(chKillVerifyTimeout)
-	for {
-		survivors := liveCHPidsForJail(jailDir)
-		if len(survivors) == 0 {
-			return nil
-		}
-		if !time.Now().Before(deadline) {
-			return survivors
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	return inUse, true
 }

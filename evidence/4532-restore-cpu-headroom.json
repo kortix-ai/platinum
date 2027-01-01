@@ -1,0 +1,154 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restore-cpu-headroom",
+  "pr": 4532,
+  "commit": "ee45a6e2157aedcaecc93f248649d244453743ce",
+  "claim": "With flags.restore_cpu_headroom a restoring VM's scope gets 2 more CPUs until its prefault is done: on a Dev E5 host a fresh browser's first CDP client waited 759 ms, not 1335.",
+  "metrics": [
+    {
+      "name": "fresh browser: proxy release to first client let through (cdp-proxy timing injector=), Prod us-node1 EPYC 7452",
+      "unit": "ms p50",
+      "before": 1031,
+      "n": 17,
+      "where": "prod",
+      "source": "scratch probe.py: POST https://us-east.api.platinum.dev/v1/browsers {\"region\":\"us-east\"} as the bench-lab org, two raw WebSocket upgrades to the answer's cdp_url timed to their 101, then POST /v1/sandboxes/SANDBOX_ID/exec \"grep -a '[cdp-proxy] timing' /var/log/pt-app.log; grep -m1 'model name' /proc/cpuinfo\", then DELETE; 2026-12-14 01:40-02:05Z; range 974-1074"
+    },
+    {
+      "name": "the same on the Prod OVH US host (Ryzen 9 9950X3D), for comparison",
+      "unit": "ms p50",
+      "before": 317,
+      "n": 19,
+      "where": "prod",
+      "source": "scratch probe.py: POST https://us-east.api.platinum.dev/v1/browsers {\"region\":\"us-east\"} as the bench-lab org, two raw WebSocket upgrades to the answer's cdp_url timed to their 101, then POST /v1/sandboxes/SANDBOX_ID/exec \"grep -a '[cdp-proxy] timing' /var/log/pt-app.log; grep -m1 'model name' /proc/cpuinfo\", then DELETE; 2026-12-14 01:40-02:05Z; range 268-345"
+    },
+    {
+      "name": "fresh browser: first CDP upgrade minus second upgrade to the same browser, Prod us-node1 (client ~90 ms RTT away)",
+      "unit": "ms p50",
+      "before": 540,
+      "n": 17,
+      "where": "prod",
+      "source": "scratch probe.py: POST https://us-east.api.platinum.dev/v1/browsers {\"region\":\"us-east\"} as the bench-lab org, two raw WebSocket upgrades to the answer's cdp_url timed to their 101, then POST /v1/sandboxes/SANDBOX_ID/exec \"grep -a '[cdp-proxy] timing' /var/log/pt-app.log; grep -m1 'model name' /proc/cpuinfo\", then DELETE; 2026-12-14 01:40-02:05Z; range 507-646 (OVH host: 32 ms p50, n=19)"
+    },
+    {
+      "name": "VM scope CFS periods throttled during a browser restore's first 1.4 s (prefault done in 1.283 s), Prod us-node1",
+      "unit": "periods of 14",
+      "before": 13,
+      "n": 1,
+      "where": "prod",
+      "source": "read-only on us-node1: a watcher waited for the new cloud-hypervisor pid, then sampled /sys/fs/cgroup/pt.slice/pt-vms.slice/pt-vm-SANDBOX_ID-NANOS.scope/cpu.stat every 55 ms (cpu.max 200000 100000; throttled_usec 1454 ms) while one bench-lab create landed there; ch.log 'UFFD handler: prefault done in 1.283s'"
+    },
+    {
+      "name": "vCPU share of wall time during the prefault window (CH thread schedstat), Prod us-node1",
+      "unit": "% per vCPU",
+      "before": 40,
+      "n": 2,
+      "where": "prod",
+      "source": "read-only on us-node1: /proc/CH_PID/task/*/schedstat sampled ~95 ms apart for 3 s after a bench-lab browser restore: vcpu0/vcpu1 ran 22-62% per window until prefault done (1.3 s), uffd-prefault ~65% and uffd-handler ~60% of a CPU in the same scope"
+    },
+    {
+      "name": "Chromium restarted in the same guest after the prefault: kill to a client's first answer, Prod us-node1",
+      "unit": "ms p50",
+      "before": 298,
+      "n": 5,
+      "where": "prod",
+      "source": "scratch trest.js run as root in one kept bench-lab browser's guest via /v1/sandboxes/SANDBOX_ID/exec: KILL_CHROMIUM, a raw WebSocket upgrade to 127.0.0.1:3000 sent 30 ms later, Browser.getVersion answered; with Chromium's outbound TCP rejected (iptables) 296 ms, so its startup network requests are not the cause"
+    },
+    {
+      "name": "fresh browser: proxy release to first client, Dev E5-2640 v3 host, scope at 2 CPUs (before) vs 2 + 2 (after)",
+      "unit": "ms p50",
+      "before": 1335,
+      "after": 759,
+      "n_before": 5,
+      "n_after": 3,
+      "where": "dev",
+      "source": "scratch devround.sh: a watcher on each Dev host (ptxp local exec -> ssh, sudo) finds the new cloud-hypervisor, writes its scope's cpu.max to '200000 100000' (capped arm) or leaves Dev's '400000 100000' (headroom arm) until ch.log says prefault done; POST https://api-dev.platinum.dev/v1/browsers {} then exec grep '[cdp-proxy] timing'; 2026-12-14 02:10-02:30Z; before 1173,1193,1335,1366,1514; after 736,759,761; throttled periods 14-18 vs 5-6"
+    },
+    {
+      "name": "the same on the Dev Xeon E3-1231 v3 host",
+      "unit": "ms p50",
+      "before": 746,
+      "after": 562,
+      "n_before": 4,
+      "n_after": 8,
+      "where": "dev",
+      "source": "scratch devround.sh: a watcher on each Dev host (ptxp local exec -> ssh, sudo) finds the new cloud-hypervisor, writes its scope's cpu.max to '200000 100000' (capped arm) or leaves Dev's '400000 100000' (headroom arm) until ch.log says prefault done; POST https://api-dev.platinum.dev/v1/browsers {} then exec grep '[cdp-proxy] timing'; 2026-12-14 02:10-02:30Z; before 723,735,758,833; after 486,508,547,547,578,605,627,722"
+    },
+    {
+      "name": "giga first_cdp_open measurement: first minus second CDP open, Dev E5 host, 2-CPU cap (before) vs 2 + 2 (after)",
+      "unit": "ms median",
+      "before": 955,
+      "after": 574,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "dev",
+      "source": "scratch devcheck_one.py (imports verify/giga/checks_browsers_first_cdp: _open twice, gap_verdict) under devcheck_round.sh's cap2/none watcher; before first 1002,1065,1621 second 122,110,121 (gap_verdict FAIL, > 700); after first 662,716,686 second 127,116,112 (PASS)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/restore_cpu_headroom_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -run 'RestoreCPUHeadroom|BoostedCPUMax|VMScopeCgroupPath|CloneHygiene|LiveResize|Resize' -count=3 ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With startRestoreCPUHeadroom a no-op and its call removed from restoreCloneFrom: 4 FAIL, TestRestoreCPUHeadroomBoostsUntilPrefaultDone 'no boost with cpuHeadroom 2 on a capped scope', KeepsACapChangedMeanwhile and EndsBeforeALiveResize 'no boost', TestRestoreCPUHeadroomWiring 'restoreCloneFrom must boost after CH answers and before the resume (ready=11613 boost=-1 resume=12922)'."
+    },
+    {
+      "id": "apps/api/src/restoreCpuHeadroom.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/restoreCpuHeadroom.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the payload line removed from api/sandboxes.ts: (fail) the create sends it on the restore_clone payload, beside fastNet (3 pass, 1 fail); on main the file does not load (restoreCpuHeadroomFor is not exported by config.ts)."
+    },
+    {
+      "id": "verify/giga/test_browsers_first_cdp.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_first_cdp",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main: the check module does not exist, and test_line_is_the_agents cannot find restore_cpu_headroom.go's log format."
+    },
+    {
+      "id": "verify/giga/checks_browsers_first_cdp.py::browsers.first_cdp_open",
+      "kind": "giga",
+      "command": "scratch devcheck_one.py on Dev: the check's own _open (first and second CDP WebSocket of fresh console_events browsers) and gap_verdict, on the E5 host with the scope lifted by 2 CPUs through the prefault (Dev's 4 vCPU cap over a 2-CPU one)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same restores held at a 2-CPU scope cap through the prefault, as on Prod without the headroom: gap_verdict 'a fresh browser's first CDP WebSocket opened 955 ms after its second at the median (first [1002, 1065, 1621], second [122, 110, 121] ms; at most 700 ms)'."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ee45a6e2157aedcaecc93f248649d244453743ce",
+      "result": "pass",
+      "detail": "On this commit: host-agent restore headroom and clone hygiene tests pass under go1.26.10; apps/api restoreCpuHeadroom, stopKeepsForkMemory and config.validate tests 41 pass; tsc --noEmit exit 0; giga unit tests test_browsers_first_cdp and test_serial_pool pass; gofmt clean.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.first_cdp_open end to end on a control plane and hosts running this head",
+      "why": "Dev's control plane and host agents run main until this merges (deploy-hosts rolls Dev hosts from main); its measuring half ran on Dev above, the org-override grant and the agent's restore-cpu-headroom line run at the pre-prod gate and on Dev after merge"
+    },
+    {
+      "what": "the effect on Prod us-node1",
+      "why": "needs a host roll of this agent and the flag on, both Production changes for the owner; the Prod numbers above are the before"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not run by hand; the gate runs at release on the candidate"
+    },
+    {
+      "what": "resume of a stopped or paused sandbox (loadAndResume), which also restores ondemand",
+      "why": "this change covers restore_clone (browser creates, warm forks) only"
+    }
+  ],
+  "rollback": "flags.restore_cpu_headroom false (the default) or limits.org_overrides[org].restoreCpuHeadroom false: restore_clone payloads carry no cpuHeadroom and the agent leaves every scope's cpu.max as launched; or revert the commit (no migration).",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/restore_cpu_headroom.go",
+    "verify/giga/checks_browsers_first_cdp.py",
+    "apps/api/src/config.ts"
+  ]
+}

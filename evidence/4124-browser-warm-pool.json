@@ -1,0 +1,185 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-warm-pool",
+  "pr": 4124,
+  "commit": "8d0ff06d7884ab2a3969a30163b1d618b22cd890",
+  "claim": "A granted org's plain create claims a ready pooled browser: POST to CDP connected p50 3323-3846 ms cold, 247-270 ms with a claim (Dev, emulated, n 21-22 per variant).",
+  "rollback": "Unset limits.org_overrides[org].browserWarmPool or set browsers.warm_pool_size to 0: no create claims, and the keeper retires every pooled browser within a minute. Revert the PR only after that, since the reverted code would no longer hide pooled rows.",
+  "metrics": [
+    {
+      "name": "headless direct: POST /v1/browsers to CDP connected (connectOverCDP), p50",
+      "unit": "ms",
+      "before": 3323,
+      "after": 247,
+      "n_before": 22,
+      "n_after": 22,
+      "where": "dev",
+      "source": "before: ~/.cache/browser-warm-pool/bench.mjs (cold creates, Dev main de7a4fd7e, 2026-12-05 20:08-20:21 UTC); after: bench-after.mjs (emulated claim of a ready browser: cdp-url rotate, connectOverCDP, goto example.com; 20:31-20:43 UTC); 22 rounds x 4 variants, one at a time, every browser deleted; python3 beforeafter.py data/dev-before.jsonl data/dev-after.jsonl"
+    },
+    {
+      "name": "headless managed US: POST /v1/browsers to CDP connected, p50",
+      "unit": "ms",
+      "before": 3406,
+      "after": 250,
+      "n_before": 20,
+      "n_after": 22,
+      "where": "dev",
+      "source": "before: ~/.cache/browser-warm-pool/bench.mjs (cold creates, Dev main de7a4fd7e, 2026-12-05 20:08-20:21 UTC); after: bench-after.mjs (emulated claim of a ready browser: cdp-url rotate, connectOverCDP, goto example.com; 20:31-20:43 UTC); 22 rounds x 4 variants, one at a time, every browser deleted; python3 beforeafter.py data/dev-before.jsonl data/dev-after.jsonl"
+    },
+    {
+      "name": "headful direct: POST /v1/browsers to CDP connected, p50",
+      "unit": "ms",
+      "before": 3778,
+      "after": 250,
+      "n_before": 22,
+      "n_after": 22,
+      "where": "dev",
+      "source": "before: ~/.cache/browser-warm-pool/bench.mjs (cold creates, Dev main de7a4fd7e, 2026-12-05 20:08-20:21 UTC); after: bench-after.mjs (emulated claim of a ready browser: cdp-url rotate, connectOverCDP, goto example.com; 20:31-20:43 UTC); 22 rounds x 4 variants, one at a time, every browser deleted; python3 beforeafter.py data/dev-before.jsonl data/dev-after.jsonl"
+    },
+    {
+      "name": "headful managed US: POST /v1/browsers to CDP connected, p50",
+      "unit": "ms",
+      "before": 3846,
+      "after": 270,
+      "n_before": 22,
+      "n_after": 21,
+      "where": "dev",
+      "source": "before: ~/.cache/browser-warm-pool/bench.mjs (cold creates, Dev main de7a4fd7e, 2026-12-05 20:08-20:21 UTC); after: bench-after.mjs (emulated claim of a ready browser: cdp-url rotate, connectOverCDP, goto example.com; 20:31-20:43 UTC); 22 rounds x 4 variants, one at a time, every browser deleted; python3 beforeafter.py data/dev-before.jsonl data/dev-after.jsonl"
+    },
+    {
+      "name": "headful managed US: POST /v1/browsers to CDP connected, p90",
+      "unit": "ms",
+      "before": 6946,
+      "after": 328,
+      "n_before": 22,
+      "n_after": 21,
+      "where": "dev",
+      "source": "before: ~/.cache/browser-warm-pool/bench.mjs (cold creates, Dev main de7a4fd7e, 2026-12-05 20:08-20:21 UTC); after: bench-after.mjs (emulated claim of a ready browser: cdp-url rotate, connectOverCDP, goto example.com; 20:31-20:43 UTC); 22 rounds x 4 variants, one at a time, every browser deleted; python3 beforeafter.py data/dev-before.jsonl data/dev-after.jsonl"
+    },
+    {
+      "name": "headless managed US: POST /v1/browsers to first navigation committed (example.com), p50",
+      "unit": "ms",
+      "before": 4722,
+      "after": 1236,
+      "n_before": 20,
+      "n_after": 22,
+      "where": "dev",
+      "source": "before: ~/.cache/browser-warm-pool/bench.mjs (cold creates, Dev main de7a4fd7e, 2026-12-05 20:08-20:21 UTC); after: bench-after.mjs (emulated claim of a ready browser: cdp-url rotate, connectOverCDP, goto example.com; 20:31-20:43 UTC); 22 rounds x 4 variants, one at a time, every browser deleted; python3 beforeafter.py data/dev-before.jsonl data/dev-after.jsonl"
+    },
+    {
+      "name": "headless direct: POST /v1/browsers to first navigation committed (example.com), p50",
+      "unit": "ms",
+      "before": 3448,
+      "after": 358,
+      "n_before": 22,
+      "n_after": 22,
+      "where": "dev",
+      "source": "before: ~/.cache/browser-warm-pool/bench.mjs (cold creates, Dev main de7a4fd7e, 2026-12-05 20:08-20:21 UTC); after: bench-after.mjs (emulated claim of a ready browser: cdp-url rotate, connectOverCDP, goto example.com; 20:31-20:43 UTC); 22 rounds x 4 variants, one at a time, every browser deleted; python3 beforeafter.py data/dev-before.jsonl data/dev-after.jsonl"
+    },
+    {
+      "name": "Prod (own org, eu-west) headless managed US: POST /v1/browsers to CDP connected, p50, cold",
+      "unit": "ms",
+      "before": 3313,
+      "n": 5,
+      "where": "prod",
+      "source": "PT_BASE=https://api.platinum.dev node ~/.cache/browser-warm-pool/bench.mjs data/prod-before.jsonl 6 hl,hlm,hf,hfm with the prod CLI key in our own org, 2026-12-05 20:26-20:29 UTC, every browser deleted; python3 analyze.py data/prod-before.jsonl"
+    },
+    {
+      "name": "Dev cold create: Chromium answering CDP (DevTools port, guest tracer), headless direct, p50",
+      "unit": "ms",
+      "before": 2287,
+      "n": 22,
+      "where": "dev",
+      "source": "node ~/.cache/browser-warm-pool/bench.mjs data/dev-before.jsonl 22 hl,hlm,hf,hfm against https://api-dev.platinum.dev (main de7a4fd7e), 2026-12-05 20:08-20:21 UTC, one create at a time, every browser deleted; python3 analyze.py data/dev-before.jsonl"
+    },
+    {
+      "name": "Dev cold create: guest exit lookup through the managed exit (fwd.js probe), headful managed US, p90",
+      "unit": "ms",
+      "before": 5431,
+      "n": 22,
+      "where": "dev",
+      "source": "node ~/.cache/browser-warm-pool/bench.mjs data/dev-before.jsonl 22 hl,hlm,hf,hfm against https://api-dev.platinum.dev (main de7a4fd7e), 2026-12-05 20:08-20:21 UTC, one create at a time, every browser deleted; python3 analyze.py data/dev-before.jsonl"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/warmPool.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool2_906952_1796508423 mise exec bun@1.4.2 -- bun test src/browsers/warmPool.int.test.ts (8 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without listBrowsers' pool_key filter and the claim's watermark move: the org's list showed the pooled row, and billed_through stayed an hour back. Without the pool predicate in orgPoolUsage and the meter's pool skip: 2 of 8 fail (pooled sandbox counted; 50,000 pooled bytes billed)."
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.route.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool2_906952_1796508423 mise exec bun@1.4.2 -- bun test src/browsers/warmPool.route.int.test.ts (4 pass, 0 fail): POST /v1/browsers served from the pool, 402 at zero balance from the regular path, a stopped pooled sandbox falls back, the keeper drains at size 0",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the claim's admission (poolAdmits) taken out, the same run: 1 of 4 fails; an org at zero balance with billing enforced was handed the pooled browser (201) instead of the regular path's 402."
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/warmPool.guard.test.ts (3 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With browserCamoWave taken out of poolClass: fails, org settings the create path reads that the warm pool key does not hash: browserCamoWave."
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/warmPool.test.ts (9 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_warm_pool.py::browsers.warm_pool_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=~/.cache/browser-warm-pool/giga/targets.json python3 -I giga.py run --target local --check browsers.warm_pool_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261205T204614-7f50c0",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/config.ts put back to #3994's head (84eaa64c0), the same run: FAIL, PATCH org-overrides {set: {browserWarmPool: true}} -> 400 (field not patchable), run 20261205T204632-5756a5."
+    },
+    {
+      "id": "verify/giga/test_browsers_warm_pool.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_warm_pool: 3 tests OK",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.sealedBrowser.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool2_906952_1796508423 mise exec bun@1.4.2 -- bun test src/api/sandboxes.sealedBrowser.int.test.ts (9 pass, 0 fail): a pooled sandbox's exec, files, expose and fork answer 404 until claimed",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "de7a4fd7e307",
+      "result": "pass",
+      "detail": "Dev main phase table (88 cold creates, 4 variants, managed residential US for the managed ones) and the emulated claim (88 runs); every bench browser was deleted.",
+      "source": "~/.cache/browser-warm-pool/bench.mjs, bench-after.mjs, analyze.py, beforeafter.py against https://api-dev.platinum.dev, 2026-12-05 20:08-20:43 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.warm_pool (heavy: real browsers, the operator credential) on the load lane",
+      "why": "It needs browser hosts and a deployed build, and Dev runs main. It runs on this PR's lane pass; until then only the light browsers.warm_pool_switch has run."
+    },
+    {
+      "what": "a real claim on a deployed build (the after column is an emulated claim)",
+      "why": "Dev deploys main only. The emulation times the claim's API round trip with the cdp-url rotate route; the claim's own transaction and two event inserts are not in it."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "The gate runs on the bench lane once this PR's turn comes; the size is 0 there, so it measures the pool-off path."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4124"
+  ]
+}

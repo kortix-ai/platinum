@@ -15,6 +15,7 @@
 // fights Lenis's rAF and lands wherever the tug-of-war ends, which is why
 // clicks used to "not stick".
 
+import GitHubStar from '@/components/github-star';
 import { useEffect, useRef, useState } from 'react';
 import { getLenis } from './journey-store';
 
@@ -150,6 +151,10 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
       {/* spacer pushes the primary CTA to the right edge of the bar (desktop);
           hidden on mobile where the four tabs fill the width instead */}
       <div className="pt-tabbar-spacer" style={{ flex: '1 1 auto' }} />
+      <GitHubStar
+        className="pt-tab pt-tab-wide pt-frame-l inline-flex items-center gap-2"
+        style={{ flex: '0 0 auto', padding: '0 22px', borderLeft: '1px solid var(--pt-800)' }}
+      />
       {cta && (
         <a
           id={cta.id}

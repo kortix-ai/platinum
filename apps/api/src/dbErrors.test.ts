@@ -7,7 +7,7 @@
 // is why the message fallback is anchored rather than a substring search.
 
 import { test, expect, describe } from 'bun:test';
-import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint, isDroppedConnectionError } from './dbErrors';
+import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint, isDroppedConnectionError, isDbOutcomeUnknownError, isPostgresClientFailure } from './dbErrors';
 
 const pgErr = (code: string, message: string) => Object.assign(new Error(message), { code });
 
@@ -111,4 +111,15 @@ describe('grouping one incident into one alert', () => {
     expect(infraFingerprint(new Error('Cannot read properties of undefined'))).toBeNull();
     expect(infraFingerprint(pgErr('23505', 'duplicate key'))).toBeNull();
   });
+});
+
+test('a write the breaker gave up on after it was sent is outcome-unknown, not transient', () => {
+  const unknown = Object.assign(new Error('global database did not answer within 10000ms after the statement was sent; it was cancelled, but it may have been applied'),
+    { code: 'DB_OUTCOME_UNKNOWN', ptCallTimeout: true, ptOutcomeUnknown: true });
+  expect(isDbOutcomeUnknownError(unknown)).toBe(true);
+  expect(isDbOutcomeUnknownError(new Error('wrapped', { cause: unknown }))).toBe(true);
+  expect(isTransientDbConnectionError(unknown)).toBe(false);
+  expect(isPostgresClientFailure(unknown)).toBe(false);
+  expect(infraFingerprint(unknown)).toBe('db-outcome-unknown');
+  expect(isDbOutcomeUnknownError(Object.assign(new Error('x'), { code: 'CONNECT_TIMEOUT', ptCallTimeout: true }))).toBe(false);
 });

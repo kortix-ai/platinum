@@ -57,7 +57,7 @@ memory
       5
 ```
 
-Check `restore` on every start, because some stops save disk only ([what a stop saved](/docs/sandboxes#what-a-stop-saved)).
+Check `restore` on every start, because some stops save disk only ([what a stop saved](/docs/sandboxes-lifecycle#check-what-a-stop-kept)).
 
 ## Run the same agents
 

@@ -19,7 +19,7 @@ import { parseArgs } from 'node:util';
 export type Price = { input: number; cachedInput: number; output: number }; // USD per 1M tokens
 type Model = { id: string; morph: string; orSlug: string; zenPrice: Price; morphPrice: Price; platinumPrice: Price };
 export const MODELS: Model[] = [
-  { id: 'deepseek-v4.1-flash', morph: 'morph-dsv41flash-1017', orSlug: 'deepseek/deepseek-v4.1-flash-1017',
+  { id: 'deepseek-v4.1-flash', morph: 'morph-dsv41flash-1214', orSlug: 'deepseek/deepseek-v4.1-flash-1214',
     morphPrice: { input: 0.15, cachedInput: 0.003, output: 0.6 }, zenPrice: { input: 0.3, cachedInput: 0.006, output: 1.2 },
     platinumPrice: { input: 0.3, cachedInput: 0.006, output: 1.2 } },
   { id: 'glm-5.3-flash', morph: 'morph-glm53flash', orSlug: 'z-ai/glm-5.3-flash',

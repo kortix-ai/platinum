@@ -78,6 +78,39 @@ export function bundle(files: BundleFile[]): Bundle {
   return { gz, identity: `sha256:${createHash('sha256').update(raw).digest('hex')}`, files };
 }
 
+/**
+ * A shell script as the image ships it: whole-line comments and blank lines
+ * dropped. The source files keep their comments; the image only runs the
+ * commands, and the comments were most of the bundle. Kept as written: a
+ * shebang on line 1, every line of a here-document body (up to its
+ * terminator), and the line after one ending in a backslash (a continuation).
+ * Comments after a command stay. A '#' line inside a multi-line quoted string
+ * would be data, not a comment: bundle.test.ts checks that bash parses every
+ * shipped script to the same commands as its source, which catches that.
+ */
+export function stripShellComments(src: string): string {
+  const out: string[] = [];
+  const heredocs: Array<{ tag: string; tabs: boolean }> = [];
+  let body: { tag: string; tabs: boolean } | undefined;
+  const nl = src.endsWith('\n');
+  (nl ? src.slice(0, -1) : src).split('\n').forEach((line, i) => {
+    if (body) {
+      out.push(line);
+      if ((body.tabs ? line.replace(/^\t+/, '') : line) === body.tag) body = heredocs.shift();
+      return;
+    }
+    const continued = /(^|[^\\])(\\\\)*\\$/.test(out.at(-1) ?? '');
+    const shebang = i === 0 && line.startsWith('#!');
+    if (!continued && !shebang && /^\s*(#.*)?$/.test(line)) return;
+    out.push(line);
+    // <<TAG, <<-TAG, <<'TAG', <<"TAG", <<\TAG; not <<< (a here-string).
+    // A false match (an arithmetic shift, a '<<' in a string) only keeps more lines.
+    for (const m of line.matchAll(/(?<!<)<<(-?)\s*\\?(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/g)) heredocs.push({ tag: m[3]!, tabs: m[1] === '-' });
+    body = heredocs.shift();
+  });
+  return out.join('\n') + (nl ? '\n' : '');
+}
+
 /** The unpack step: preserves modes, owner root, mtime now; removes the bundle. */
 export const unpackCmd = (dst = BUNDLE_DST) => `tar -xzf ${dst} -C / --no-same-owner -m && rm -f ${dst}`;
 

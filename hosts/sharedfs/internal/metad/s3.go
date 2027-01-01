@@ -39,8 +39,8 @@ func NewS3(endpoint, region, bucket, prefix, access, secret string) (*S3, error)
 	}
 	tr := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		MaxIdleConns:        256,
-		MaxIdleConnsPerHost: 128,
+		MaxIdleConns:        2 * s3PutSlots,
+		MaxIdleConnsPerHost: s3PutSlots, // the upload's PUTs reuse theirs
 		IdleConnTimeout:     90 * time.Second,
 	}
 	return &S3{Endpoint: strings.TrimRight(endpoint, "/"), Region: region, Bucket: bucket, Prefix: prefix,

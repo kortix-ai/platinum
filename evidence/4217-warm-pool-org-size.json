@@ -1,0 +1,80 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "warm-pool-org-size",
+  "pr": 4217,
+  "commit": "5cd8d06541d5",
+  "claim": "One org can be given its own warm pool size up to 64 per bucket: the keeper fills an org asking 26 to 26 ready browsers, where main fills every org to at most 8.",
+  "rollback": "Unset limits.org_overrides[org].browserWarmPoolSize (the org gets browsers.warm_pool_size again; the excess is given back in one keeper pass), or revert. browsers.warm_pool_size 0 still stops every pool.",
+  "metrics": [
+    {
+      "name": "ready browsers the keeper fills an org to per bucket, org asking browserWarmPoolSize 26, nothing pooled",
+      "unit": "browsers",
+      "before": 8,
+      "after": 26,
+      "n": 1,
+      "where": "local",
+      "source": "bun /tmp/claude-1000/filltarget.ts <apps/api> main|branch: browsers.warm_pool_size 8, the org's override {browserWarmPool: true, browserWarmPoolSize: 26}, fillsNeeded with the size each keeper passes (main poolSize(), the branch browserWarmPoolSizeFor): n 8 on main's code, 26 on 5cd8d0654"
+    },
+    {
+      "name": "fills a keeper pass starts for an org asking 30, browsers.warm_pool_fills 8 (real Postgres)",
+      "unit": "fills",
+      "after": 8,
+      "n_after": 1,
+      "where": "local",
+      "source": "apps/api/src/browsers/warmPool.keeper.int.test.ts against postgres://127.0.0.1:55433/wp_warmpool6_292150_1796575575: 8 in the first pass, 0 in the second while they run: the burst size never raises fills at once past warm_pool_fills"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browserWarmPoolSize.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browserWarmPoolSize.test.ts (3 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's config.ts the file does not load: no export BROWSER_WARM_POOL_ORG_SIZE_MAX or browserWarmPoolSizeFor, and the PATCH takes no browserWarmPoolSize."
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.keeper.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool6_292150_1796575575 mise exec bun@1.4.2 -- bun test src/browsers/warmPool.keeper.int.test.ts (5 pass, 0 fail), twice",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's warmPool.ts and config.ts an org asking 30 gets the platform's size 2 (2 fills, not 8), and a pool of 4 set to 1 gives back nothing until its TTL."
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/warmPool.test.ts (16 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's warmPool.ts the file does not load: no export excessRows."
+    },
+    {
+      "id": "verify/giga/checks_browsers_warm_pool.py::browsers.warm_pool_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=~/.cache/browser-warm-pool/giga/targets.json python3 -I giga.py run --target local --check browsers.warm_pool_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261206T232535-1fd9f7",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against an API without the field (a593a1963's admin route): FAIL, run 20261206T232544-e95647, the PATCH {set: {browserWarmPoolSize: 26}} answered 400."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5cd8d06541d5",
+      "result": "pass",
+      "detail": "Local CI-equivalent run on 5cd8d0654: the unit, keeper and pool integration suites above, warmPool.int 9, warmPool.route.int 4, orgOverridePatch.int 7, restrictedCdp.int 20, guards, tsc 0 errors.",
+      "source": "bun 1.4.2 (CI-pinned) in .worktrees/warm-pool-org-size, real Postgres on 127.0.0.1:55433, 2026-12-06 23:20-23:30 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a burst of creates against an org with its own size on a deployed build (claims in a c26 or c50 burst)",
+      "why": "Dev runs main and is out of capacity (7 of 24 single creates answered no capacity on 2026-12-06); 26 pooled browsers hold 52 GiB. Measured on Dev once deployed, with the size and the burst agreed with the owner."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4217",
+    "evidence/4124-browser-warm-pool.json"
+  ]
+}

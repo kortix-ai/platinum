@@ -19,7 +19,10 @@ Type=simple
 #   METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster
 #              -listen <ip>:7600 -http <ip>:7601 -files <ip>:7602
 #              -chunks /var/platinum/data/sharedfs/chunks -cache-max <size>
-#              and the current metad's -allow, -durability, -s3-*, -vol-root, -gc-*
+#              [-peer http://<other box>:7601] (--peer: the pair, runbook "Pair the metads";
+#              https:// when the kept flags have -tls-pins)
+#              and the current metad's -allow, -durability, -s3-*, -vol-root, -gc-*, -tls*
+#              (TLS: docs/internal/sharedfs-deploy.md, "Encryption in transit")
 #   SFS_FILES_TOKEN, S3_ACCESS_KEY, S3_SECRET_KEY as the current metad has them
 EnvironmentFile=/etc/platinum/sharedfs-metad-fdb.env
 # metad must not serve this cluster before the store was copied into it

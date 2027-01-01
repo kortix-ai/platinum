@@ -1,0 +1,28 @@
+# /etc/gitlab-runner/config.toml: one GitLab runner whose every job runs in
+# its own Platinum runner VM. Register the runner in GitLab first (Settings ->
+# CI/CD -> Runners -> New project runner), then paste its token below.
+
+concurrent = 20          # jobs at once; each is one VM, bounded by your org's runner cap
+
+[[runners]]
+  name = "platinum"
+  url = "https://gitlab.com"
+  token = "glrt-REPLACE_ME"
+  executor = "custom"
+  shell = "bash"
+
+  [runners.custom]
+    config_exec  = "/usr/local/bin/platinum-gitlab-executor"
+    config_args  = ["--config", "/etc/platinum/gitlab-executor.conf", "config"]
+    prepare_exec = "/usr/local/bin/platinum-gitlab-executor"
+    prepare_args = ["--config", "/etc/platinum/gitlab-executor.conf", "prepare"]
+    run_exec     = "/usr/local/bin/platinum-gitlab-executor"
+    run_args     = ["--config", "/etc/platinum/gitlab-executor.conf", "run"]
+    cleanup_exec = "/usr/local/bin/platinum-gitlab-executor"
+    cleanup_args = ["--config", "/etc/platinum/gitlab-executor.conf", "cleanup"]
+    # Creating the VM can wait on your org's concurrency cap; give it room.
+    prepare_exec_timeout = 900
+    cleanup_exec_timeout = 300
+    # On cancel/timeout gitlab-runner sends SIGTERM, then SIGKILL after this.
+    graceful_kill_timeout = "30s"
+    force_kill_timeout = "60s"

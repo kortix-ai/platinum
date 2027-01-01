@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -300,6 +301,7 @@ func TestResidentialCountersReportUnderTheirOwnEpochAndSpoolAFinal(t *testing.T)
 	t.Cleanup(func() { dataRoot = prevRoot })
 	const sbx = "sbx_resi_meter"
 	residentialCounter(sbx).Add(4096)
+	epoch := residentialCounter(sbx).epoch
 	now := time.Now()
 	var got *meterRecord
 	for _, r := range residentialLiveRecords(map[meterKey]meterAck{}, now) {
@@ -308,21 +310,27 @@ func TestResidentialCountersReportUnderTheirOwnEpochAndSpoolAFinal(t *testing.T)
 			got = &r
 		}
 	}
-	if got == nil || got.Epoch != resiEpoch || got.ResidentialBytes != 4096 || got.EgressBytes != 0 {
-		t.Fatalf("live record = %+v, want 4096 residential bytes under %s", got, resiEpoch)
+	if got == nil || got.Epoch != epoch || got.ResidentialBytes != 4096 || got.EgressBytes != 0 {
+		t.Fatalf("live record = %+v, want 4096 residential bytes under %s", got, epoch)
 	}
-	acked := map[meterKey]meterAck{{sbx, resiEpoch}: {bytes: 4096, at: now}}
+	acked := map[meterKey]meterAck{{sbx, epoch}: {bytes: 4096, at: now}}
 	for _, r := range residentialLiveRecords(acked, now) {
 		if r.SandboxID == sbx {
 			t.Fatal("an acked, unchanged counter was resent")
 		}
 	}
-	if len(resiEpoch) == 8 || meterEpochRe.MatchString(resiEpoch) {
-		t.Fatalf("resiEpoch %q could collide with an nft counter epoch", resiEpoch)
+	if !isResiEpoch(epoch) || meterEpochRe.MatchString(epoch) || isResiEpoch(newMeterEpoch()) {
+		t.Fatalf("residential epoch %q could collide with an nft counter epoch", epoch)
+	}
+	if len(epoch) > 64 {
+		t.Fatalf("residential epoch %q is longer than the control plane accepts (64)", epoch)
+	}
+	if !residentialEpochLive(sbx, epoch) || residentialEpochLive(sbx, "rp0000000000000000") {
+		t.Fatal("residentialEpochLive does not name exactly the live counter's epoch")
 	}
 
 	finalizeResidential(sbx)
-	if residentialCounterLive(sbx) {
+	if residentialCounterLive(sbx) || residentialEpochLive(sbx, epoch) {
 		t.Fatal("counter survived finalize")
 	}
 	var final *meterRecord
@@ -332,9 +340,14 @@ func TestResidentialCountersReportUnderTheirOwnEpochAndSpoolAFinal(t *testing.T)
 			final = &r
 		}
 	}
-	if final == nil || !final.Final || final.ResidentialBytes != 4096 || final.Epoch != resiEpoch {
+	if final == nil || !final.Final || final.ResidentialBytes != 4096 || final.Epoch != epoch {
 		t.Fatalf("spooled final = %+v, want the last count", final)
 	}
+	// The next life is a new counter under a new epoch.
+	if next := residentialCounter(sbx); next.Load() != 0 || next.epoch == epoch {
+		t.Fatalf("counter after finalize = %d bytes under %s, want 0 under a new epoch", next.Load(), next.epoch)
+	}
+	finalizeResidential(sbx)
 }
 
 func TestPolicyReapplyDropsTheCachedGrant(t *testing.T) {
@@ -357,4 +370,393 @@ func TestPolicyReapplyDropsTheCachedGrant(t *testing.T) {
 	if got, _ := upstreamURLFor(sbx); got != de {
 		t.Fatalf("grant after a policy re-apply = %v, want the new de grant at once, not after the cache TTL", got)
 	}
+}
+
+// residentialCounterLive is whether the sandbox holds a counter at all.
+func residentialCounterLive(sandboxID string) bool {
+	resiCounters.Lock()
+	defer resiCounters.Unlock()
+	return resiCounters.m[sandboxID] != nil
+}
+
+// cpResidentialCursor applies meter records the way the control plane does
+// (apps/api/src/egressMetering.ts, ingestNetUsage): per (sandbox, epoch) it
+// keeps the highest residential count seen and bills only the increase past it.
+type cpResidentialCursor struct {
+	last   map[meterKey]uint64
+	billed uint64
+}
+
+func (c *cpResidentialCursor) apply(recs []meterRecord, sandboxID string) {
+	for _, r := range recs {
+		if r.SandboxID != sandboxID {
+			continue
+		}
+		k := meterKey{r.SandboxID, r.Epoch}
+		if r.ResidentialBytes > c.last[k] {
+			c.billed += r.ResidentialBytes - c.last[k]
+			c.last[k] = r.ResidentialBytes
+		}
+	}
+}
+
+// A browser stopped and resumed on the same host, under the same agent
+// process, starts a new residential counter at 0. Reported under the epoch its
+// earlier life already raised, nothing it moves is billed until it passes that
+// life's total. Every life must be billed in full.
+func TestResidentialBytesOfEveryLifeOnOneHostAreBilled(t *testing.T) {
+	prevRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = prevRoot })
+	const sbx, ip, tap = "sbx_resi_lives", "10.42.200.9", "tap-resi-lives"
+	const resiMiB = 1 << 20
+	t.Cleanup(func() { proxyUnregister(ip) })
+	cp := &cpResidentialCursor{last: map[meterKey]uint64{}}
+	now := time.Now()
+	var spent uint64
+	epochs := map[string]bool{}
+	// One life: the create or resume applies the policy, the guest moves bytes
+	// with a 30 s report after each burst, and the stop's teardownTAP drops the
+	// proxy entry.
+	life := func(bursts ...uint64) {
+		proxyRegister(ip, tap, sbx, upstreamPolicy(t), nil, false)
+		for i, b := range bursts {
+			if i == 1 {
+				// A policy re-push mid-life is the same life: nothing is
+				// lost or billed twice.
+				proxyRegister(ip, tap, sbx, upstreamPolicy(t), nil, false)
+			}
+			residentialCounter(sbx).Add(b)
+			spent += b
+			recs := residentialLiveRecords(map[meterKey]meterAck{}, now)
+			for _, r := range recs {
+				if r.SandboxID == sbx {
+					epochs[r.Epoch] = true
+				}
+			}
+			cp.apply(recs, sbx)
+		}
+		proxyUnregister(ip)
+	}
+	life(30*resiMiB, 10*resiMiB) // first life: 40 MiB
+	life(25 * resiMiB)           // resumed on the same host: 25 MiB
+	life(5*resiMiB, 20*resiMiB)  // and again: 25 MiB
+	cp.apply(meterSpoolPending(now), sbx)
+	if cp.billed != spent {
+		t.Fatalf("billed %d MiB of the %d MiB three lives moved: %d MiB never billed (epochs used: %d)",
+			cp.billed/resiMiB, spent/resiMiB, (spent-cp.billed)/resiMiB, len(epochs))
+	}
+	if len(epochs) != 3 {
+		t.Fatalf("three lives reported under %d epoch(s), want one each", len(epochs))
+	}
+}
+
+// The agent's residential counters live in its memory. A graceful shutdown
+// spools them, so the bytes since the last 30 s report are billed by the next
+// process instead of dying with this one.
+func TestResidentialCountersAreSpooledOnShutdown(t *testing.T) {
+	prevRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = prevRoot })
+	const a, b = "sbx_resi_shut_a", "sbx_resi_shut_b"
+	t.Cleanup(func() {
+		resiCounters.Lock()
+		delete(resiCounters.m, a)
+		delete(resiCounters.m, b)
+		resiCounters.Unlock()
+	})
+	residentialCounter(a).Add(7000)
+	residentialCounter(b).Add(9000)
+	finalizeAllResidential()
+	got := map[string]uint64{}
+	for _, r := range meterSpoolPending(time.Now()) {
+		if r.Final && (r.SandboxID == a || r.SandboxID == b) {
+			got[r.SandboxID] = r.ResidentialBytes
+		}
+	}
+	if got[a] != 7000 || got[b] != 9000 {
+		t.Fatalf("spooled finals after shutdown = %v, want every live counter's count", got)
+	}
+	if residentialCounterLive(a) || residentialCounterLive(b) {
+		t.Fatal("a counter survived the shutdown flush")
+	}
+}
+
+// The spool keeps one record per key, the largest. A residential record's
+// EgressBytes is always 0, so comparing that kept whichever line came first.
+func TestMeterSpoolKeepsTheLargestResidentialFinal(t *testing.T) {
+	prevRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = prevRoot })
+	at := time.Now().Unix()
+	for _, n := range []uint64{4096, 9000, 5000} {
+		if err := meterSpoolAppend(meterRecord{SandboxID: "sbx_resi_spool", Epoch: "rpfeedface00", ResidentialBytes: n, Final: true, At: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recs := meterSpoolPending(time.Now())
+	if len(recs) != 1 || recs[0].ResidentialBytes != 9000 {
+		t.Fatalf("spool = %+v, want the one 9000-byte final", recs)
+	}
+}
+
+// tcpEchoOrigin is a TCP server that writes back whatever it reads.
+func tcpEchoOrigin(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); io.Copy(c, c) }()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// echoThrough sends n bytes on c and reads them back.
+func echoThrough(t *testing.T, c net.Conn, n int) {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write(make([]byte, n)); err != nil {
+		t.Fatalf("write through the residential tunnel: %v", err)
+	}
+	if _, err := io.ReadFull(c, make([]byte, n)); err != nil {
+		t.Fatalf("read back through the residential tunnel: %v", err)
+	}
+}
+
+var resiTestDst = netip.MustParseAddrPort("203.0.113.40:443")
+
+// A handler holds the proxy entry it looked up. Its dial can finish after the
+// stop removed that entry and finalized the counter (a restore can follow on
+// another host). It must not open a new counter: that epoch would never get a
+// final, the control plane refuses a live record of a new epoch for a sandbox
+// placed elsewhere, and the host would resend it every report. The connection
+// is refused afterwards anyway, so it must not reach the provider either.
+func TestADialFinishingAfterTheStopOpensNoCounter(t *testing.T) {
+	prevRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = prevRoot })
+	proxy := newFakeConnectProxy(t, tcpEchoOrigin(t))
+	for _, superseded := range []bool{false, true} {
+		sbx, ip, tap := "sbx_resi_straggler", "10.42.200.12", "tap-resi-straggler"
+		if superseded {
+			sbx, ip, tap = "sbx_resi_straggler2", "10.42.200.13", "tap-resi-straggler2"
+		}
+		useFakeUpstream(t, sbx, proxy, nil)
+		proxyRegister(ip, tap, sbx, upstreamPolicy(t), nil, false)
+		held := proxyLookup(ip)
+		if superseded {
+			// The handler's entry was replaced by a policy re-push before the stop.
+			proxyRegister(ip, tap, sbx, upstreamPolicy(t), nil, false)
+		}
+		before, _ := proxy.seen()
+		proxyUnregister(ip)
+		c, err := dialForEntry(held, egresspolicy.VerdictAllowByDomain, "echo.example", resiTestDst, 443)
+		if err == nil {
+			c.Close()
+			t.Fatalf("superseded=%v: a dial on the stopped sandbox's entry succeeded", superseded)
+		}
+		if residentialCounterLive(sbx) {
+			t.Fatalf("superseded=%v: a dial after the stop opened a counter no stop will finalize", superseded)
+		}
+		if after, _ := proxy.seen(); len(after) != len(before) {
+			t.Fatalf("superseded=%v: a dial after the stop reached the provider", superseded)
+		}
+	}
+}
+
+// Bytes a connection moves after the stop's final (a splice draining after
+// closeAll, a dial that held the counter) are counted on the finalized counter.
+// When its last connection closes, a larger final for the same epoch is spooled;
+// the control plane bills only past what it already applied.
+func TestBytesMovedAfterTheFinalAreSpooledWhenTheLastConnectionCloses(t *testing.T) {
+	prevRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = prevRoot })
+	proxy := newFakeConnectProxy(t, tcpEchoOrigin(t))
+	const sbx, ip, tap = "sbx_resi_late", "10.42.200.14", "tap-resi-late"
+	useFakeUpstream(t, sbx, proxy, nil)
+	proxyRegister(ip, tap, sbx, upstreamPolicy(t), nil, false)
+	t.Cleanup(func() { proxyUnregister(ip) })
+	up, err := dialForEntry(proxyLookup(ip), egresspolicy.VerdictAllowByDomain, "echo.example", resiTestDst, 443)
+	if err != nil {
+		t.Fatalf("dial through the residential upstream: %v", err)
+	}
+	echoThrough(t, up, 1000)
+	resiCounters.Lock()
+	rc := resiCounters.m[sbx]
+	resiCounters.Unlock()
+	proxyUnregister(ip) // the stop: spools what was counted so far
+	echoThrough(t, up, 5000)
+	up.Close()
+
+	cp := &cpResidentialCursor{last: map[meterKey]uint64{}}
+	var finals []uint64
+	for _, r := range meterSpoolPending(time.Now()) {
+		if r.SandboxID == sbx && r.Final {
+			finals = append(finals, r.ResidentialBytes)
+		}
+	}
+	cp.apply(meterSpoolPending(time.Now()), sbx)
+	if total := rc.Load(); total < 12000 || cp.billed != total {
+		t.Fatalf("spooled finals %v bill %d of the %d bytes counted: %d moved after the stop's final never billed",
+			finals, cp.billed, total, total-cp.billed)
+	}
+}
+
+// A larger final for a key can be spooled while the report carrying the
+// smaller one is in flight. The ack of the smaller value must not delete it.
+func TestMeterSpoolAckKeepsALargerFinalSpooledDuringTheReport(t *testing.T) {
+	prevData, prevURL, prevHost, prevNft := dataRoot, cpURL, hostID, meterNft
+	dataRoot = t.TempDir()
+	hostID = "host_test"
+	t.Cleanup(func() { dataRoot, cpURL, hostID, meterNft = prevData, prevURL, prevHost, prevNft })
+	meterNft = func(stdin string, args ...string) ([]byte, error) { return []byte(`{"nftables":[]}`), nil }
+	meterLastAcked = map[meterKey]meterAck{}
+	const sbx, epoch = "sbx_resi_ackrace", "rp00000000000000c1"
+	now := time.Now()
+	if err := meterSpoolAppend(meterRecord{SandboxID: sbx, Epoch: epoch, ResidentialBytes: 1000, Final: true, At: now.Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	var sent []uint64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Records []meterRecord `json:"records"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var acked []map[string]string
+		for _, rec := range body.Records {
+			if rec.SandboxID != sbx {
+				continue
+			}
+			sent = append(sent, rec.ResidentialBytes)
+			if len(sent) == 1 {
+				// The last connection closed while this report was in flight.
+				if err := meterSpoolAppend(meterRecord{SandboxID: sbx, Epoch: epoch, ResidentialBytes: 2500, Final: true, At: now.Unix()}); err != nil {
+					t.Error(err)
+				}
+			}
+			acked = append(acked, map[string]string{"sandboxId": rec.SandboxID, "epoch": rec.Epoch})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"acked": acked})
+	}))
+	defer srv.Close()
+	cpURL = srv.URL
+
+	meterReportOnce(now)
+	meterReportOnce(now)
+	if len(sent) != 2 || sent[0] != 1000 || sent[1] != 2500 {
+		t.Fatalf("finals sent = %v, want 1000 then the larger 2500", sent)
+	}
+	for _, r := range meterSpoolPending(now) {
+		if r.SandboxID == sbx {
+			t.Fatalf("spool still holds %+v after both were acked", r)
+		}
+	}
+}
+
+// The stop's final can come before the last byte; the last connection to close
+// spools a larger final for the same epoch. The counter has left resiCounters
+// by then, so when the spool cannot take that final nothing else carries it:
+// it is tried again, a bounded number of times (adversarial review of #4063).
+func TestResidentialLateFinalIsRetriedWhenTheSpoolFails(t *testing.T) {
+	prevRoot, prevRetry, prevAppend := dataRoot, resiFinalRetry, resiSpoolAppend
+	dataRoot = t.TempDir()
+	resiFinalRetry = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
+	// Every write the counters ask for, and how many of the next ones fail.
+	var mu sync.Mutex
+	var tries []uint64
+	failNext := 0
+	resiSpoolAppend = func(r meterRecord) error {
+		mu.Lock()
+		defer mu.Unlock()
+		tries = append(tries, r.ResidentialBytes)
+		if failNext > 0 {
+			failNext--
+			return errors.New("no space left on device")
+		}
+		return meterSpoolAppend(r)
+	}
+	// Waits until n writes were asked for, then a little longer for any that should not come.
+	settle := func(n int) []uint64 {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			mu.Lock()
+			k := len(tries)
+			mu.Unlock()
+			if k >= n {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]uint64(nil), tries...)
+	}
+	t.Cleanup(func() {
+		settle(0)
+		dataRoot, resiFinalRetry, resiSpoolAppend = prevRoot, prevRetry, prevAppend
+	})
+	finals := func(sbx, epoch string) (got uint64) {
+		for _, r := range meterSpoolPending(time.Now()) {
+			if r.SandboxID == sbx && r.Epoch == epoch && r.Final && r.ResidentialBytes > got {
+				got = r.ResidentialBytes
+			}
+		}
+		return got
+	}
+
+	// One connection held across the stop: 1000 bytes before it, 500 after.
+	const sbx = "sbx_resi_late_retry"
+	ent := &proxyEntry{sandboxID: sbx}
+	rc := residentialCounterFor(ent)
+	rc.Add(1000)
+	finalizeResidential(sbx)
+	if got := finals(sbx, rc.epoch); got != 1000 {
+		t.Fatalf("the stop's final = %d, want 1000", got)
+	}
+	rc.Add(500)
+	// The late final fails twice, then the spool takes it.
+	mu.Lock()
+	tries, failNext = nil, 2
+	mu.Unlock()
+	rc.release()
+	if got := settle(3); len(got) != 3 || got[2] != 1500 {
+		t.Fatalf("writes of the late final = %v, want three tries of 1500", got)
+	}
+	if got := finals(sbx, rc.epoch); got != 1500 {
+		t.Fatalf("spooled final = %d, want 1500: the bytes after the stop were lost", got)
+	}
+
+	// A spool that never takes it: the first write and len(resiFinalRetry) more, then given up.
+	const sbx2 = "sbx_resi_late_given_up"
+	ent2 := &proxyEntry{sandboxID: sbx2}
+	rc2 := residentialCounterFor(ent2)
+	rc2.Add(700)
+	finalizeResidential(sbx2)
+	rc2.Add(300)
+	mu.Lock()
+	tries, failNext = nil, 1<<30
+	mu.Unlock()
+	rc2.release()
+	if got := settle(1 + len(resiFinalRetry)); len(got) != 1+len(resiFinalRetry) {
+		t.Fatalf("writes of a final the spool never takes = %v, want %d", got, 1+len(resiFinalRetry))
+	}
+	rc2.mu.Lock()
+	armed := rc2.retryArmed
+	rc2.mu.Unlock()
+	if armed {
+		t.Fatal("a try is still armed after the tries were spent")
+	}
+	mu.Lock()
+	failNext = 0
+	mu.Unlock()
 }

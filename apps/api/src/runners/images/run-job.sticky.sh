@@ -25,7 +25,8 @@
 #
 # Two kinds of job skip all of that, since the sweep would throw their copy
 # away anyway: one that never used Docker (nothing on the disk changed that is
-# worth a version) and a pull request from a fork. Their marker says so and
+# worth a version) and one the sweep never promotes: a pull request (from a
+# fork or not), or any job not on the default branch. Their marker says so and
 # nothing is committed. Skipping can only lose a cache, never poison one; the
 # sweep still decides what is promoted, on its own records.
 #
@@ -272,11 +273,12 @@ ci_sticky_used() {
 # (refusal() in runners/sticky.ts) and is the real gate: this only saves the
 # commit work when they agree. Unknown is never a skip.
 ci_sticky_never_kept() {
-  local f="${RUN_JOB_ROOT:-}$CI_STICKY_JOB_DIR/job" k v repo="" repo_id="" head_repo="" head_repo_id=""
+  local f="${RUN_JOB_ROOT:-}$CI_STICKY_JOB_DIR/job" k v repo="" repo_id="" head_repo="" head_repo_id="" event="" ref="" def=""
   [ -f "$f" ] || return 0
   while IFS='=' read -r k v; do
     case "$k" in
       repo) repo="$v" ;; repo_id) repo_id="$v" ;; head_repo) head_repo="$v" ;; head_repo_id) head_repo_id="$v" ;;
+      event) event="$v" ;; ref) ref="$v" ;; default_branch) def="$v" ;;
     esac
   done < "$f"
   # A pull request from a fork: its head repository is not this one. By
@@ -291,6 +293,19 @@ ci_sticky_never_kept() {
   elif [ -n "$head_repo" ] && [ -n "$repo" ] \
     && [ "$(printf '%s' "$head_repo" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')" ]; then
     echo "a pull request from a fork ($head_repo)"
+    return 0
+  fi
+  # Only code already on the default branch writes the disk: a trusted event
+  # (sticky.ts TRUSTED_EVENTS) on that branch. Any other job's copy is
+  # discarded however it ends, so a pull request of the repository's own
+  # branches, or a push to another branch, skips the prune, the Docker stop
+  # and the commit too.
+  case "$event" in
+    ''|push|schedule|workflow_dispatch|merge_group|repository_dispatch|release) ;;
+    *) echo "a job of event $event, which never writes the disk"; return 0 ;;
+  esac
+  if [ -n "$event" ] && [ -n "$ref" ] && [ -n "$def" ] && [ "$ref" != "refs/heads/$def" ]; then
+    echo "a job on ${ref#refs/heads/}, not the default branch $def"
     return 0
   fi
   return 0

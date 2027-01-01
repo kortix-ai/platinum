@@ -13,9 +13,9 @@ package main
 // exactly the bounding set (nothing), and no_new_privs keeps any setuid binary
 // from giving one back. Unset is byte-for-byte today's command line.
 //
-// CH needs no capability for what Platinum asks of it, apart from the two cases
-// below. Proven on a Dev host (6.8.0-88, util-linux 2.39.3) by running each
-// operation as uid 0 under this exact setpriv:
+// CH needs no capability for what Platinum asks of it, given what is done for the
+// two cases below. Proven on a Dev host (6.8.0-88, util-linux 2.39.3) by running
+// each operation as uid 0 under this exact setpriv:
 //   - /dev/kvm (root:kvm 0660) and /dev/userfaultfd (root 0600, which CH v52
 //     prefers for memory_restore_mode=ondemand) open through the owner bits;
 //     userfaultfd(2) also works (vm.unprivileged_userfaultfd=1, 01-bootstrap.sh);
@@ -59,8 +59,9 @@ package main
 //     rewriteSnapConfigForRestore deletes host_mac, exactly as the clone and
 //     restore paths' patchSnapshotConfig always has.
 //   - VFIO GPU passthrough pins all guest RAM for DMA, which the 8 MiB
-//     RLIMIT_MEMLOCK refuses without CAP_IPC_LOCK. A launch carrying --device
-//     keeps that one capability. Dev has no GPU host: this case is untested.
+//     RLIMIT_MEMLOCK refuses without CAP_IPC_LOCK. Rather than keep that
+//     capability, which a non-root exec cannot hold, a launch with GPUs gets a
+//     limit that covers its own guest RAM (withPinLimit).
 
 import (
 	"fmt"
@@ -75,8 +76,11 @@ import (
 
 const chPrivDropEnv = "PT_CH_PRIVDROP"
 
-// setprivBinary is util-linux's setpriv on Ubuntu hosts.
-var setprivBinary = "/usr/bin/setpriv"
+// setprivBinary is util-linux's setpriv on Ubuntu hosts, prlimitBinary its prlimit.
+var (
+	setprivBinary = "/usr/bin/setpriv"
+	prlimitBinary = "/usr/bin/prlimit"
+)
 
 func chPrivDropEnabled() bool { return os.Getenv(chPrivDropEnv) == "1" }
 
@@ -87,52 +91,50 @@ func chPrivDropEnabled() bool { return os.Getenv(chPrivDropEnv) == "1" }
 // the capability-free copy, the readiness self-test — so one switch gates them.
 func chDropEnabled() bool { return chPrivDropEnabled() || chUIDEnabled() || chPerVMEnabled() }
 
-// chKeepCaps is the capability set CH keeps for a launch with these args: none,
-// except CAP_IPC_LOCK for VFIO passthrough (see the file header).
-func chKeepCaps(chArgs []string) []string {
-	for _, a := range chArgs {
-		if a == "--device" {
-			return []string{"ipc_lock"}
-		}
+// chPinSlackMb goes on top of guest RAM in a GPU VM's RLIMIT_MEMLOCK. VFIO counts
+// exactly the guest's RAM against it (vfio_iommu_type1.c vfio_pin_pages_remote;
+// device BARs are not counted), so this is only headroom.
+const chPinSlackMb = 64
+
+// withPinLimit puts a prlimit in front of a dropped launch with GPUs, so CH may
+// pin its guest's RAM without CAP_IPC_LOCK. In front of setpriv, which is still
+// root and may raise the hard limit, and before CH: it pins within milliseconds
+// of its start, too soon for a prlimit(2) on the running process. Every other
+// launch is returned as it came.
+func withPinLimit(exe, chArgs []string, ramMb int) []string {
+	if exe[0] != setprivBinary || len(gpuArgs(chArgs)) == 0 {
+		return exe
 	}
-	return nil
+	return append([]string{prlimitBinary, fmt.Sprintf("--memlock=%d", (int64(ramMb)+chPinSlackMb)<<20)}, exe...)
 }
 
 // chPrivDropPrefix is what goes in front of chBinary in a launch: the setpriv
 // argv through its own "--", or nil when neither PT_CH_PRIVDROP, PT_CH_UID nor
 // PT_CH_UID_PER_VM is set (chDropEnabled).
-func chPrivDropPrefix(chArgs []string) []string { return chPrivDropPrefixAs(chArgs, nil) }
+func chPrivDropPrefix() []string { return chPrivDropPrefixAs(nil) }
 
 // chPrivDropPrefixAs is chPrivDropPrefix for a launch that was given its own
 // uid (id, from chPerVMPrepareLaunch); a nil id is every other launch.
-func chPrivDropPrefixAs(chArgs []string, id *chVMIdentity) []string {
+func chPrivDropPrefixAs(id *chVMIdentity) []string {
 	if !chDropEnabled() && id == nil {
 		return nil
-	}
-	keep := chKeepCaps(chArgs)
-	vfio := len(keep) > 0
-	bset := "-all"
-	for _, c := range keep {
-		bset += ",+" + c
 	}
 	out := []string{setprivBinary}
 	// A dedicated unprivileged uid (PT_CH_UID) is the strongest confinement, so
 	// prefer it: CH runs as that user and --init-groups gives it exactly its
-	// kvm + platinum memberships. A VFIO launch cannot (CAP_IPC_LOCK needs a
-	// capability a non-root exec cannot hold), so it stays on the uid-0 path with
-	// the platinum group for /var/platinum traversal (see ch_uid.go).
+	// kvm + platinum memberships.
 	//
 	// A uid of its own (PT_CH_UID_PER_VM) is stronger still: no other VM holds
 	// it. It has no /etc/passwd entry, so its kvm + platinum groups are passed
 	// explicitly (--groups), never --init-groups.
-	if id != nil && !vfio {
+	if id != nil {
 		out = append(out, id.setprivArgs()...)
-	} else if uid, gid, ok := chUIDForDrop(); ok && !vfio {
+	} else if uid, gid, ok := chUIDForDrop(); ok {
 		out = append(out, fmt.Sprintf("--reuid=%d", uid), fmt.Sprintf("--regid=%d", gid), "--init-groups")
 	} else if gid, ok := chPrivDropGroup(); ok {
 		out = append(out, "--groups="+gid)
 	}
-	return append(out, "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set="+bset, "--")
+	return append(out, "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--")
 }
 
 // chPrivDropGroup is the numeric gid of the platinum group (see the header), or
@@ -225,8 +227,8 @@ func capFreeCH() (string, error) {
 // that was just handed to the uid. Without the copy it keeps setpriv in front of
 // the installed binary, which the kernel refuses to exec (file capabilities
 // under an empty bounding set), so the launch fails instead.
-func chExecArgvAs(chArgs []string, id *chVMIdentity) []string {
-	drop := chPrivDropPrefixAs(chArgs, id)
+func chExecArgvAs(id *chVMIdentity) []string {
+	drop := chPrivDropPrefixAs(id)
 	if drop == nil {
 		return []string{chBinary}
 	}
@@ -258,20 +260,20 @@ func logCHPrivDrop() {
 		log.Printf("[host-agent] CH privilege drop OFF (%s unset): cloud-hypervisor runs as root with every capability", chPrivDropEnv)
 		return
 	}
-	p := chPrivDropPrefix(nil)
+	p := chPrivDropPrefix()
 	if chPerVMEnabled() {
 		probe := chPerVMIdentityFor(chPerVMProbeUID)
-		log.Printf("[host-agent] CH uid PER VM ENABLED (%s=1): every non-VFIO launch runs as its own uid from %d-%d, gid = uid, groups %v (%s ... -- %s); its jail is 0700 and owned by it; restore sources are read through per-uid ACL entries; VFIO launches stay uid 0 + ipc_lock",
+		log.Printf("[host-agent] CH uid PER VM ENABLED (%s=1): every launch runs as its own uid from %d-%d, gid = uid, groups %v (%s ... -- %s); its jail is 0700 and owned by it; restore sources are read through per-uid ACL entries",
 			chUIDPerVMEnv, chPerVMUIDBase, chPerVMUIDBase+chPerVMSlots-1, probe.Groups, setprivBinary, chPrivDropBinary)
 	}
 	if uid, gid, ok := chUIDForDrop(); ok {
-		log.Printf("[host-agent] CH dedicated user ENABLED (%s=%q → uid %d gid %d): %s %s (a capability-free copy of %s; the jail is chowned to it per launch; VFIO launches stay uid 0 + ipc_lock)",
+		log.Printf("[host-agent] CH dedicated user ENABLED (%s=%q → uid %d gid %d): %s %s (a capability-free copy of %s; the jail is chowned to it per launch)",
 			chUIDEnv, chUIDValue(), uid, gid, strings.Join(p, " "), chPrivDropBinary, chPrivDropSource)
 		return
 	}
 	if chUIDEnabled() {
 		log.Printf("[host-agent] WARNING: %s=%q is set but this host has no such user — launches fall back to uid 0; readiness refuses this host until the user exists", chUIDEnv, chUIDValue())
 	}
-	log.Printf("[host-agent] CH privilege drop ENABLED (%s=1): %s %s (a capability-free copy of %s; VFIO launches keep ipc_lock)",
+	log.Printf("[host-agent] CH privilege drop ENABLED (%s=1): %s %s (a capability-free copy of %s)",
 		chPrivDropEnv, strings.Join(p, " "), chPrivDropBinary, chPrivDropSource)
 }

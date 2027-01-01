@@ -23,7 +23,7 @@ C
 main; cp "$T/Caddyfile" "$T/orig"
 OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east 2>&1); RC=$?
 [ $RC -eq 0 ] && pass "installs and validates against a real caddy, with a main file that has NO snippets to import ($(echo "$OUT" | tail -1 | cut -c1-70))" || fail "installer exit $RC: $OUT"
-grep -q '^\*\.sbx-dev\.example, \*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" && pass "the site block names the bare domain and one wildcard per region" || fail "site block: $(head -2 "$T/conf.d/sbx.caddy")"
+grep -q '^\*\.sbx-dev\.example, \*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example, \*\.apps\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" && pass "the site block names the bare domain and one wildcard per region" || fail "site block: $(head -2 "$T/conf.d/sbx.caddy")"
 grep -q 'on_demand' "$T/conf.d/sbx.caddy" && grep -q 'ask http://127.0.0.1:3000/internal/tls-ask' "$T/Caddyfile" && pass "on-demand TLS with the CP's ask endpoint in the global block" || fail "on_demand/ask missing"
 [ "$(grep -c '^import .*conf.d/\*\.caddy' "$T/Caddyfile")" = "1" ] && pass "the import line is present once" || fail "import lines: $(grep -c 'conf.d' "$T/Caddyfile")"
 # A client must never supply the CP→host-edge route hint. The block drops it
@@ -43,12 +43,12 @@ OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/
 # *.<region>.sbx-staging.platinum.dev answered "tlsv1 alert internal error".
 main; printf '*.sbx-dev.example {\n\trespond "prod wildcard"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
 OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east 2>&1); RC=$?
-[ $RC -eq 0 ] && grep -q '^\*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" \
+[ $RC -eq 0 ] && grep -q '^\*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example, \*\.apps\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" \
   && pass "a main file serving the bare wildcard still gets the region wildcards it does not serve" \
   || fail "region blocks missing when the main file serves the bare wildcard: exit $RC, block=$(head -2 "$T/conf.d/sbx.caddy" 2>/dev/null): $OUT"
 grep -qE '^\*\.sbx-dev\.example[ ,{]' "$T/conf.d/sbx.caddy" 2>/dev/null && fail "re-declared the bare wildcard the main file already serves" || pass "the bare wildcard the main file already serves is not re-declared"
 # and when the main file serves every name there is genuinely nothing to do
-main; printf '*.sbx-dev.example, *.eu-west.sbx-dev.example, *.us-east.sbx-dev.example {\n\trespond "all"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
+main; printf '*.sbx-dev.example, *.eu-west.sbx-dev.example, *.us-east.sbx-dev.example, *.apps.sbx-dev.example {\n\trespond "all"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
 OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east 2>&1)
 echo "$OUT" | grep -q "already serves" && [ ! -f "$T/conf.d/sbx.caddy" ] && pass "a main file serving the bare wildcard AND every region wildcard is left alone" || fail "touched a file that already had every block: $OUT"
 main; cp "$T/Caddyfile" "$T/orig"; rm -rf "$T/conf.d"; cp "$T/Caddyfile" "$T/before"

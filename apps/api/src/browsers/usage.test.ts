@@ -13,7 +13,7 @@ const CPU_PRICE = 9;
 const RAM_PRICE = 3;
 
 /** What getSandboxUsage reports for `seconds` of a browser sandbox running at the default prices. */
-function billedFor(seconds: number, extra: { storage?: number; requests?: number } = {}) {
+function billedFor(seconds: number, extra: { storage?: number; requests?: number; residential?: number } = {}) {
   const cpuSeconds = seconds * BROWSER_SANDBOX.cpu;
   const ramGibSeconds = seconds * (BROWSER_SANDBOX.ram_mb / 1024);
   return {
@@ -21,7 +21,7 @@ function billedFor(seconds: number, extra: { storage?: number; requests?: number
     cpu_seconds: cpuSeconds,
     cost_breakdown_usd: {
       cpu: (cpuSeconds * CPU_PRICE) / 1e6, ram: (ramGibSeconds * RAM_PRICE) / 1e6,
-      storage: extra.storage ?? 0, requests: extra.requests ?? 0,
+      storage: extra.storage ?? 0, requests: extra.requests ?? 0, residential: extra.residential ?? 0,
     },
   };
 }
@@ -64,4 +64,13 @@ test('a price of 0 charges nothing, and a sandbox with no vCPU count reports no 
   expect(u.running_seconds).toBe(0);
   expect(u.breakdown_usd.egress).toBe(0);
   expect(u.breakdown_usd.residential).toBe(0);
+});
+
+test('the proxy is counted once: from the bytes, never again from the settled residential charge getSandboxUsage reports', () => {
+  // getSandboxUsage carries the settled sandbox.residential_proxy charge (billing.ts) for the per-sandbox
+  // views; the estimate prices every metered byte itself, settled or not, so it must not add both.
+  const bytes = 30_114_701; // browser B on Dev 2026-12-05: 224,372 µ$ settled
+  const u = usageEstimate(billedFor(483, { residential: 0.224372 }), BROWSER_SANDBOX.cpu, { egress: 0, residential: bytes }, PRICES);
+  expect(u.breakdown_usd.residential).toBe(0.224372);
+  expect(u.estimated_cost_usd).toBe(+(0.011592 + 0.224372).toFixed(6));
 });

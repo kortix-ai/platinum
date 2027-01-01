@@ -137,7 +137,7 @@ test('the measured RAM refuse gates NEW placement only, never the pinned-host pa
   // "can the source take its own box back" decision. Same shape: the raw line
   // first, the measured guard only on the overcommit alternative.
   const fits = code.slice(code.indexOf('export function residentStartFits'), code.indexOf('\nexport ', code.indexOf('export function residentStartFits') + 1));
-  expect(fits).toMatch(/h\.ramTotalMb - h\.ramAllocatedMb >= box\.ramMb\s*\n\s*\|\| \(h\.ramTotalMb \* ramAllocRatioFor\(h\.pool\) - h\.ramAllocatedMb >= box\.ramMb && memUsedPct < hostRamRefusePct\(\)\)/);
+  expect(fits).toMatch(/h\.ramTotalMb - h\.ramAllocatedMb >= box\.ramMb\s*\n\s*\|\| \(h\.ramTotalMb \* ramAllocRatioFor\(h\.pool, h\.gpuTotal\) - h\.ramAllocatedMb >= box\.ramMb && memUsedPct < hostRamRefusePct\(\)\)/);
 });
 
 // Same contract as the load1 test below, for the memory key. This is the bug

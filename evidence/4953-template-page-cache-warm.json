@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "template-page-cache-warm",
+  "pr": 4953,
+  "commit": "0c0e0c6e4f138fbd3e22df297354a798be676c76",
+  "claim": "A listed template is captured with its runtime in a kept page cache: a clone's first node -v stops reading ~22 MB from disk (74-195 ms before, 5 ms warm).",
+  "metrics": [
+    {
+      "name": "template.snapshot payloads carrying keepPageCache for a template listed in templates.page_cache_warm",
+      "unit": "count",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/seedBaker.pageCacheWarm.test.ts (bun 1.4.2): on gh/main a stateful node22-us capture's payload is {sandboxId, templateName}; with it listed, the payload adds keepPageCache: true (also for its 8 vCPU / 16 GiB burst capture), and needsPageCacheRebake turns true for an unmarked copy on a host with templatePageCacheV."
+    },
+    {
+      "name": "in-guest wall time of the first node -v in a fresh node22-us clone (cache dropped at capture)",
+      "unit": "ms",
+      "before": 78,
+      "after": null,
+      "n_before": 3,
+      "where": "prod",
+      "source": "2026-12-24 ~17:25Z, bench org, three creates (1 vCPU / 1 GiB) and one exec each timing two node -v runs with date +%s%N: 78, 74, 195 ms first; 5, 5, 5 ms second."
+    },
+    {
+      "name": "guest major faults during that first node -v",
+      "unit": "count",
+      "before": 188,
+      "after": null,
+      "n_before": 3,
+      "where": "prod",
+      "source": "Same probes: /proc/vmstat pgmajfault 1135 -> 1323 and pgpgin 171058 -> 193134 KiB (~22 MB) in all three clones; the second node -v added 0 and 0."
+    },
+    {
+      "name": "first exec of node -v, server time with the client RTT subtracted, p50",
+      "unit": "ms",
+      "before": 96,
+      "after": null,
+      "n_before": 11,
+      "where": "prod",
+      "source": "2026-12-24 ~17:15-17:25Z, us-east API from a box with an 80 ms RTT floor: first node -v 75-158 ms (11 creates), later node -v on the same clones 10-27 ms, a first true exec 21-22 ms, so the cost is node's pages, not the exec path."
+    },
+    {
+      "name": "host-side first exec (exec-priority held) in a 100-create burst on one us-east host, p50",
+      "unit": "ms",
+      "before": 104,
+      "after": null,
+      "n_before": 50,
+      "where": "prod",
+      "source": "host-agent journal [perf] exec-priority held= for the 50 creates the OVH host took in the 2026-12-24 09:02Z burst: p50 104, p90 170, p99 218 ms (12-22: 97/194/235)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/seedBaker.pageCacheWarm.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/seedBaker.pageCacheWarm.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main warmPageCache, warmsPageCache, templatePageCacheWarmCmd and validatePageCacheWarm do not exist, and a listed template's payload has no keepPageCache."
+    },
+    {
+      "id": "verify/giga/checks_stateful_template.py::template.stateful_page_cache_warm",
+      "kind": "giga",
+      "command": "python3 -m unittest discover -s verify/giga (registers the check; it is serial on the platform chain); live on the lane by the PR's dynamic run",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "0c0e0c6e4f138fbd3e22df297354a798be676c76",
+      "result": "pass",
+      "detail": "On this commit: apps/api tsc --noEmit exit 0 and the seed-baker, page-cache, zero-holes, densify, compact, burst-vcpus and config suites pass on bun 1.4.2; the giga unit tests pass.",
+      "source": "local runs in the PR worktree, 2026-12-24"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "after numbers on prod: first node -v and the burst's exec-priority held",
+      "why": "they need this CP release, the key set for node22-us and its re-bake on both us-east hosts; the prod numbers above are the before"
+    },
+    {
+      "what": "the restore prefault with the warmed pages",
+      "why": "the image grows by what the command reads (~22 MB for node -v); with the recommended drop and zero prefix nothing else is added; to be read from the burst's restoreClone lines after the re-bake"
+    }
+  ],
+  "rollback": "PUT templates.page_cache_warm {} (or DELETE the key): new captures drop the page cache as before. Images already re-baked keep their warmed cache until their next capture; they behave like a browser template's. Reverting the commit needs no migration."
+}

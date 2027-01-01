@@ -153,16 +153,16 @@ dbTest('the headless browser template reaches its row and its host command whole
   expect([hc.payload.baseImage, hc.payload.steps, hc.payload.entrypoint]).toEqual([build.base_image, build.steps, build.entrypoint]);
 });
 
-dbTest('the headful browser template still builds from its image', async () => {
+dbTest('the headful browser template is a spec build too: its display server and live-view files in its steps', async () => {
   const { route, build: { global: _, ...build } } = BROWSER_KINDS.headful;
+  expect(route).toBe('/from-spec');
   const r = await asOperator(route, { ...build, name: 'capture-browser-headful' });
   expect(r.status).toBe(202);
   const { t, hc } = await templateOf(r.body.id);
   expect(t.org_id).toBeNull();
-  // Its capture is whatever its recipe says, under either name from-image reads.
-  const b: Record<string, unknown> = build;
-  expect([t.capture, t.capture_condition, t.capture_env]).toEqual([b.capture ?? 'none', b.capture_condition ?? b.captureCondition ?? null, b.capture_env ?? null]);
-  expect([t.image, t.entrypoint]).toEqual([build.image, build.entrypoint]);
-  expect(hc.op).toBe('template.build_from_image');
-  expect([hc.payload.image, hc.payload.entrypoint]).toEqual([build.image, build.entrypoint]);
+  // from-spec reads the capture condition as capture_condition: the recipe's, as it is.
+  expect([t.capture, t.capture_condition, t.capture_env]).toEqual(['stateful', build.capture_condition, build.capture_env]);
+  expect([t.image, t.entrypoint]).toEqual([build.base_image, build.entrypoint]);
+  expect(hc.op).toBe('template.build_from_spec');
+  expect([hc.payload.baseImage, hc.payload.steps, hc.payload.entrypoint]).toEqual([build.base_image, build.steps, build.entrypoint]);
 });

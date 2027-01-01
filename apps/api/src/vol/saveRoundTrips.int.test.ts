@@ -36,7 +36,6 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
-  await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
   await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;

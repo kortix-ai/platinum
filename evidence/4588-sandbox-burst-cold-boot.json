@@ -1,0 +1,77 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-burst-cold-boot",
+  "pr": 4588,
+  "commit": "935ff6483e3af4c47b531848ecd3cbc0cdc55146",
+  "claim": "With sandboxBurstVcpus 4 a granted org's 1 vCPU cold boot boots with 4 vCPUs charged as 1; a 4 vCPU cold boot on Dev measured create to first exec p50 1334 ms vs 1382.",
+  "metrics": [
+    {
+      "name": "cold boot create to first exec, 1 vCPU vs 4 vCPU (the guest a burst cold boot gets), Dev stand-in",
+      "unit": "ms p50",
+      "before": 1382,
+      "after": 1334,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "dev",
+      "source": "scratchpad burstbench.py on Dev 2026-12-15 ~02:5xZ: template bench-node22-warm (1 vCPU, 512 MB default) created at ram_mb 2048, so every create cold-boots; cpu 1 vs cpu 4, 3 alternating pairs of 2 sequential creates; nproc 1 vs 4; p90 1422 vs 1506 ms; first exec p50 112 vs 88 ms. Dev runs main until merge, so the stand-in is weighted 400 where the feature weighs 100, which an idle host does not see"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.burstVcpus.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/api/sandboxes.burstVcpus.int.test.ts (bun 1.4.2): 3 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the two cpuMax: coldBurstN lines removed from api/sandboxes.ts: the cold-boot case fails, cpuMax 4 received undefined on the granted cold sandbox.create (cpu 1 and cpu 2) and on the plain restore's coldFallback"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/cpu_burst_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && umask 022 && GOTOOLCHAIN=go1.26.10 go test -count=1 -run 'Burst|ColdBurst|ResizeLive|LiveResize|StartVM|NativeScope|VMScopeArgs' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main: TestResizeLiveOfABurstVMKeepsItsVcpus and TestResizeLiveOfABurstVMPastItsThreads fail on the refusal 'resize_live unsupported: this VM runs 4 vCPU threads charged as 1'; TestColdBurstFloor and TestBurstLanded do not build (coldBurstFloor, burstLanded undefined); TestBurstIsDecidedBeforeEveryLaunch fails, startVMAt clears the burst"
+    },
+    {
+      "id": "apps/api/src/sandboxBurstVcpus.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxBurstVcpus.test.ts (bun 1.4.2): 9 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the payload test fails: the coldFallback holds no cpuMax and the cold sandbox.create payload has no coldBurstN"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_burst_vcpus.py::sandbox.burst_vcpus",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_vcpus: 8 pass (the registered burst check, end to end against a fake control plane). Live: the lane's per-PR dynamic run.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "935ff6483e3af4c47b531848ecd3cbc0cdc55146",
+      "result": "pass",
+      "detail": "On this commit: host-agent go vet and gofmt clean and the burst, live-resize and startVM tests pass under go1.26.10; apps/api tsc --noEmit exits 0, 9 unit and the burst (3), fewer-round-trips (11), restore-cold-fallback (4), org override PATCH (9) and seedBaker retention (8) integration tests pass on a migrated Postgres 16.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bun x tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the feature itself on Dev: a granted 1 vCPU / 2048 MB cold boot with nproc 4, an ungranted one with nproc 1, and cold create to first exec with and without the grant",
+      "why": "Dev's hosts and control plane run main until this merges (deploy-hosts rolls Dev from main); measured on Dev right after merge and posted on the PR"
+    },
+    {
+      "what": "the effect on the Production cpu-burst score",
+      "why": "needs a host roll of this agent, a Production change for the owner"
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].sandboxBurstVcpus with the admin PATCH, or revert the PR. An agent without this change ignores cpuMax and boots the asked cpu.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4588",
+    "https://github.com/kortix-ai/platinum/pull/4583",
+    "hosts/host-agent/cmd/host-agent/cpu_burst.go"
+  ]
+}

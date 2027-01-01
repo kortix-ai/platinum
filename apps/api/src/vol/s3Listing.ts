@@ -33,6 +33,8 @@ export type Lister = {
   list(dir: string, after: string | undefined, limit: number): Promise<{ entries: DirEntry[]; more: boolean }>;
   /** Is `path` (no trailing "/") a folder? */
   isDir(path: string): Promise<boolean>;
+  /** The folders the walk will list next, before any it named earlier (readAhead). */
+  ahead?(dirs: string[]): void;
 };
 
 export type ListItem = { key: string; entry: DirEntry } | { key: string; entry: null };
@@ -56,6 +58,56 @@ const SLASH = 0x2f;
 /** The longest name a folder can have, in UTF-8 bytes. */
 const NAME_MAX = 255;
 export const LIST_CALLS_MAX = 1000;
+
+/** Folder listings read ahead at once, and kept unread a folder of the walk. */
+export const LIST_AHEAD = 8;
+/** Listings read ahead and not yet asked for, at most, whatever the depth. */
+const LIST_AHEAD_HELD_MAX = 64;
+
+/**
+ * `l`, reading folders ahead of the walk. A recursive listing lists one folder
+ * after another, so a tree of small folders waits one round trip a folder;
+ * here up to LIST_AHEAD of the folders the walk comes to next are listed
+ * beside the one it waits for, the nearest first. Which folders are listed,
+ * and the order they are given in, stay the walk's: a listing read ahead is
+ * an answer kept until it is asked for. How far it reads ahead starts at one
+ * and doubles as folders are taken, so a page that ends early (max-keys=1)
+ * has read little for nothing. `l` must read one state: the first listing,
+ * which pins it (a commit or stamp), is never read ahead.
+ */
+export function readAhead(l: Lister, width = LIST_AHEAD): Lister {
+  type Page = ReturnType<Lister['list']>;
+  // One group of folders to come per listing the walk took them from, the nearest first.
+  let groups: Array<{ dirs: string[]; kept: number }> = [];
+  const held = new Map<string, { page: Page; group: { kept: number } }>();
+  let window = 0, inFlight = 0;
+  const fill = () => {
+    for (const g of groups) {
+      while (g.dirs.length && g.kept < window && inFlight < width && held.size < LIST_AHEAD_HELD_MAX) {
+        const dir = g.dirs.shift()!;
+        g.kept++; inFlight++;
+        const page = l.list(dir, undefined, PAGE);
+        held.set(dir, { page, group: g });
+        page.catch(() => {}).finally(() => { inFlight--; fill(); }); // a failure is thrown where the walk asks for it
+      }
+    }
+  };
+  return {
+    ...l,
+    list(dir, after, limit) {
+      if (after !== undefined || limit !== PAGE) return l.list(dir, after, limit);
+      const h = held.get(dir);
+      if (h) { held.delete(dir); h.group.kept--; }
+      else for (const g of groups) { const i = g.dirs.indexOf(dir); if (i >= 0) { g.dirs.splice(i, 1); break; } }
+      groups = groups.filter((g) => g.dirs.length || g.kept);
+      const page = h ? h.page : l.list(dir, after, limit);
+      window = Math.min(width, Math.max(1, window * 2));
+      fill();
+      return page;
+    },
+    ahead(dirs) { groups.unshift({ dirs, kept: 0 }); fill(); },
+  };
+}
 
 /** S3's order: the UTF-8 bytes. JS string order is UTF-16 units, which differs past U+D7FF. */
 export function keyCmp(a: string, b: string): number {
@@ -125,6 +177,10 @@ async function* walk(l: Lister, q: ListQuery, budget: Budget): AsyncGenerator<Li
       const r = await l.list(L.pre, L.after, PAGE);
       L.buf = r.entries;
       if (!r.more || !r.entries.length) L.done = true;
+      if (l.ahead && !q.delimiter) {
+        const dirs = r.entries.filter((e) => e.type === 'dir' && e.name.startsWith(L.tail) && (L.floor === undefined || keyCmp(keyOf(e), L.floor) > 0));
+        if (dirs.length) l.ahead(dirs.map((e) => `${L.pre}${e.name}/`));
+      }
     }
     let c: DirEntry | undefined = L.buf[0];
     if (c && L.tail && !c.name.startsWith(L.tail)) {

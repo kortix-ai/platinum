@@ -1,6 +1,6 @@
 // ── A CAP ON LONG-HELD GUEST CALLS, PER SANDBOX AND PER ORG ─────────────────
 //
-// Four calls hold something for far longer than a request:
+// Five calls hold something for far longer than a request:
 //
 //   proc_wait    GET /:id/processes/:h?wait_ms=N   one outbound fetch, up to ~57 s
 //   proc_stream  GET /:id/processes/:h/stream      an SSE poll loop, up to 1,800 s
@@ -8,6 +8,8 @@
 //   terminal     the /terminal WebSocket           a TLS socket to the host agent
 //                                                  and a guest `bash -l`, for as
 //                                                  long as the tab stays open
+//   exec_stream  POST /:id/exec, streamed          one guest RPC, up to 290 s
+//                (an org with long commands on)
 //
 // The rate buckets (execFlood, sbxFileReadFlood) meter how OFTEN a sandbox asks;
 // nothing bounded how MANY of these are open at once. Every guest RPC is a Bun
@@ -48,8 +50,8 @@
 
 import { brakeShed, spreadRetryAfterSeconds } from './sheddingBrake';
 
-export type SandboxHoldKind = 'proc_wait' | 'proc_stream' | 'files_watch' | 'terminal';
-export const SANDBOX_HOLD_KINDS: readonly SandboxHoldKind[] = ['proc_wait', 'proc_stream', 'files_watch', 'terminal'];
+export type SandboxHoldKind = 'proc_wait' | 'proc_stream' | 'files_watch' | 'terminal' | 'exec_stream';
+export const SANDBOX_HOLD_KINDS: readonly SandboxHoldKind[] = ['proc_wait', 'proc_stream', 'files_watch', 'terminal', 'exec_stream'];
 
 export const SANDBOX_HOLDS_DEFAULT_PER_SANDBOX = 32;
 export const SANDBOX_HOLDS_DEFAULT_PER_ORG = 256;
@@ -78,7 +80,7 @@ export type SandboxHoldOwner = { role?: string | null; orgId?: string | null };
 // number of open holds, never by how many sandboxes or orgs were ever seen.
 const perSandbox = new Map<string, number>();
 const perOrg = new Map<string, number>();
-const active: Record<SandboxHoldKind, number> = { proc_wait: 0, proc_stream: 0, files_watch: 0, terminal: 0 };
+const active: Record<SandboxHoldKind, number> = { proc_wait: 0, proc_stream: 0, files_watch: 0, terminal: 0, exec_stream: 0 };
 const refused = { sandbox: 0, org: 0 };
 let expired = 0;
 

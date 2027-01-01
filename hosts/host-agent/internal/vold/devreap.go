@@ -346,3 +346,58 @@ func reapStopDevice(id int) error {
 		return fmt.Errorf("dev %d: %w (left to finish in the kernel)", id, ublk.ErrStopTimeout)
 	}
 }
+
+// StopStuckDevice sends STOP_DEV alone to a device whose server cannot exit
+// (the host agent's recovery of a zombie daemon), bounded by reapStopWait,
+// and never again while an earlier stop or delete of it is in the kernel
+// (reapKernelBusy). owner is the server pid the caller proved stuck: the
+// device is read again inside the single-flight slot, right before the stop,
+// and left alone unless its server is still owner (a device the zombie let
+// go, or one a new daemon now serves, is never stopped). Not DEL_DEV: that
+// waits for the last opener, and a node replica's host mount is one, so the
+// device would be left half deleted and the next daemon would find it
+// unreadable and give the mount up (its overlays with it). Stopped, the
+// device is DEAD: the next daemon replaces it with a fresh one and keeps the
+// mount and its overlays (Mount.startDevice).
+func StopStuckDevice(id, owner int) error {
+	if _, busy := reapKernelBusy.LoadOrStore(id, true); busy {
+		return fmt.Errorf("dev %d: an earlier stop or delete of it is still in the kernel", id)
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer reapKernelBusy.Delete(id)
+		st, err := reapInfo(id)
+		if errors.Is(err, errNoDev) {
+			done <- fmt.Errorf("dev %d: gone: %w", id, ErrStuckOwnerGone)
+			return
+		}
+		if err != nil {
+			done <- fmt.Errorf("dev %d: reading it before the stop: %w", id, err)
+			return
+		}
+		if owner <= 0 || int(st.SrvPid) != owner {
+			done <- fmt.Errorf("dev %d: server is now pid %d, not %d: %w", id, st.SrvPid, owner, ErrStuckOwnerGone)
+			return
+		}
+		err = stuckStopDev(id)
+		if errors.Is(err, ublk.ErrNoDevice) {
+			err = nil
+		}
+		done <- err
+	}()
+	t := time.NewTimer(reapStopWait)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-t.C:
+		return fmt.Errorf("dev %d: STOP_DEV still in the kernel after %s", id, reapStopWait)
+	}
+}
+
+// ErrStuckOwnerGone: StopStuckDevice found the device gone or no longer
+// served by the stuck pid, and sent nothing.
+var ErrStuckOwnerGone = errors.New("device no longer served by the stuck daemon; not stopped")
+
+// stuckStopDev is StopStuckDevice's kernel call (a test fakes it).
+var stuckStopDev = ublk.StopDev

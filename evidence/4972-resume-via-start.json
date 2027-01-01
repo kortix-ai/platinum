@@ -1,0 +1,115 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resume-via-start",
+  "pr": 4972,
+  "commit": "8b71abca65cc5d82e4862712f127b39f6a461e0d",
+  "claim": "With flags.resume_via_start an API key's POST /resume runs /start's handler: 2+1 database round trips instead of 14+5, a waited resume 186 to 41 ms p50 at 7 ms to the database.",
+  "metrics": [
+    {
+      "name": "POST /resume control-plane time before the host, prod us-east, same box 1 s after a pause",
+      "unit": "ms",
+      "before": 190,
+      "n": 3,
+      "where": "prod",
+      "source": "operator trace 2026-12-25 from a runner near us-east, OVH host: /resume 174-207 ms before the host + 67-77 after (whole call 327-329 ms), /start 96-107 + 32-38 (181-194 ms) on the same box"
+    },
+    {
+      "name": "sequential database round trips of a waited POST /resume before its host command is visible",
+      "unit": "round trips",
+      "before": 14,
+      "after": 2,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && for a in false true; do DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32877/platinum_test NODE_ENV=test CPRT_ONLY=resume,start CPRT_ITERATIONS=3 CPRT_APP_CONFIG=\"{\\\"flags.resume_via_start\\\": $a}\" bun scripts/cp-roundtrips.ts; done (the flag explicit in both arms: the script leaves app_config rows behind): resume_pre_enqueue_db_rt 14 off, 2 on; start 2 in both; 3 iterations agree, at 8b71abca6"
+    },
+    {
+      "name": "sequential database round trips of the host's running report of that resume, before the waiter wakes",
+      "unit": "round trips",
+      "before": 5,
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "same command, both arms explicit: resume_complete_db_rt 5 off (the old handler notes no boot, so hosts.complete_pipelined never applies), 1 on (start_complete_db_rt 1 in both)"
+    },
+    {
+      "name": "waited POST /resume?wait_for_state=running, database 7 ms away, stand-in host reporting at once",
+      "unit": "ms p50",
+      "before": 186.3,
+      "after": 41.2,
+      "n_before": 30,
+      "n_after": 30,
+      "where": "local",
+      "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55491 32877 3.5 & ; cd apps/api && cp $SCRATCH/measure/resume_ms_measure.test.ts src/api/zz-resume-ms-measure.test.ts && API_SRC=$PWD/src DATABASE_URL=postgres://...@127.0.0.1:55491/platinum_test DIRECT_URL=postgres://...@127.0.0.1:32877/platinum_test N=30 bun test src/api/zz-resume-ms-measure.test.ts (real routes and hosts route in process, hosts.complete_pipelined on, the flag set explicitly per round in the test process, off/on in alternating rounds of 10): p95 224.6 vs 57.9; before the host 135.7 vs 26.5, after it 50.0 vs 13.5"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.resume-via-start.int.test.ts: twin flag off/on fixtures leave the same answers, commands, rows and audit rows; round trips; refusals, hand-backs and who never takes the path",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... NODE_ENV=test bun test ./src/api/sandboxes.resume-via-start.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sandboxes.ts and sandboxStartOpening.ts at the base: both round-trip tests fail (Received: 14, wanted <= 3) and the memory-fork test fails. Mutations one at a time: no resumeStateRefusal 4 fail; no relocation hand-back, host-role guard, cross-org guard, root-volume hand-back, null-join re-read or re-judgement 1 each; no pre-claim judgement 2"
+    },
+    {
+      "id": "apps/api/src/sandboxStartOpening.test.ts: POST /:id/resume opens the start wave only for an org with the setting",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxStartOpening.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "base sandboxStartOpening.ts: the resume test fails (Received: 0 reads, the path never matched)"
+    },
+    {
+      "id": "apps/api/src/resumeViaStartFlag.test.ts: off by default, per-org override both ways, patchable and boolean",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/resumeViaStartFlag.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_resume_via_start.py: the giga check takes its org override back after a failure, a lane deadline or stop during the settle wait (real client and case guard), or a lost set answer; never skips",
+      "kind": "unit",
+      "command": "python3 -c \"import sys,unittest; sys.path.insert(0,'verify/giga'); unittest.TextTestRunner().run(unittest.defaultTestLoader.discover('verify/giga', pattern='test_resume_via_start.py'))\"",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the cleanup-phase put-back: the real-client lane test fails (deadline and stop send only the set) and the stub lane test fails; as of d06509220 the lost-answer test fails too"
+    },
+    {
+      "id": "verify/giga/checks_resume_via_start.py::sandbox.resume_via_start_contract",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check sandbox.resume_via_start_contract",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "440af898bfea11f371769a0fb3a2c1817bd0c8b7",
+      "result": "pass",
+      "detail": "sandbox.resume_via_start_contract on Development (main: the setting is not there yet and no operator key here, so the contract was asserted on /resume's own handler, as the check notes): waited pause then waited resume 200 running with host_id and restore memory, the process from before the pause alive, the file kept, resume of a running box 200, pause and resume back to back 200 running, 404 for no such box; runs 20261225T164235-a35749 (15.3 s) and 20261225T170417-3e80b4 (5.4 s)",
+      "source": "GIGA_TARGETS=$SCRATCH/giga/targets.json GIGA_DEV_KEY=(read from ~/.config/pt-climb/dev.key) python3 verify/giga/giga.py run --target dev --check sandbox.resume_via_start_contract"
+    },
+    {
+      "kind": "ci",
+      "commit": "440af898bfea11f371769a0fb3a2c1817bd0c8b7",
+      "result": "pass",
+      "detail": "local CI-equivalent on this commit (Bun 1.4.2, Postgres 16 as api-int, a fresh clone per file): the new int file 17 pass; resumeViaStartFlag, sandboxStartOpening, createPhaseClock and browser-lifetime unit files pass; the 87 int files that drive /start or /resume pass 87/87 with the flag off and 87/87 forced on; tsc clean; two independent review rounds (round 1 blockers fixed in d06509220, round 2 PASS, its should-fix fixed in 440af898b)",
+      "source": "cd apps/api && find src -name '*.int.test.ts' | xargs grep -lE '/resume|/start' | TEST_DATABASE_TEMPLATE_URL=... TEST_SLOT_DATABASE_URL=..._w{slot} bash scripts/test-files.sh /work/dev/tmp-cptrips/intA-off 4"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head with every merged change; this PR is admitted on CI and gated with the next release, where the lane's operator key turns resumeViaStart on for the giga check's org"
+    },
+    {
+      "what": "the prod ms effect with the setting on",
+      "why": "off by default; measured after the release with resumeViaStart on for the Kortix org, the same /resume vs /start trace as the before number"
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].resumeViaStart or PUT /internal/admin/config/flags.resume_via_start {\"value\": false}: the next /resume runs its own handler. Or revert this PR. No migration, no host roll.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4972"
+  ]
+}

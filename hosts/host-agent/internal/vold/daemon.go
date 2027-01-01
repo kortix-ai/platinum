@@ -23,6 +23,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Config configures the daemon.
@@ -32,8 +33,11 @@ type Config struct {
 	// quarter of it is backpressure's usable floor when that is more than
 	// 64 MiB/s (backpressure.go bpUsable).
 	GuestDiskBps int64
-	L1Dir        string // /var/platinum/data/vol-blocks
-	L1MaxBytes   int64
+	// GuestDiskBpsFor, when set, is one sandbox's guest disk rate in place of
+	// GuestDiskBps (an org with its own disk limits): 0 is unknown.
+	GuestDiskBpsFor func(sandboxID string) int64
+	L1Dir           string // /var/platinum/data/vol-blocks
+	L1MaxBytes      int64
 	// L1MaxFn, when set, derives the L1 limit instead of L1MaxBytes: it is
 	// asked every 30 s, once the start scan has run, with the cache's current
 	// size (first: this is the first answer). Until then the cache is unbounded.
@@ -194,6 +198,9 @@ type Daemon struct {
 	// segc: the decoded map segments, shared by the maps that loaded them
 	// (lazymap.go).
 	segc segCache
+	// mapGCSegs: the segments each cached image names, as the last map
+	// cache pass parsed them (mapgc.go). Only that pass touches it.
+	mapGCSegs map[string][]string
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
@@ -538,6 +545,11 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 			release()
 		}
 	}()
+	if !spec.ReadOnly && (spec.Replay != nil || policyDurability(spec.Policy) == DurabilityPeer) {
+		if _, ok := d.cfg.Store.(volimg.FlushChainStore); !ok {
+			return nil, nil, ErrNoFlushChain
+		}
+	}
 	d.mu.Lock()
 	old := d.mounts[key]
 	if old != nil && !old.closed.Load() {
@@ -894,10 +906,17 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		return nil, err
 	}
 	openTimingFrom(ctx).mark("image")
+	if spec.Replay != nil {
+		// What a replay that did not finish left: this one starts over.
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, err
+		}
+	}
 	if err := mkdirGeneration(dir); err != nil {
 		return nil, err
 	}
 	m := d.newMount(dir)
+	m.replaying.Store(spec.Replay != nil)
 	m.st = mountState{
 		MountID: spec.MountID, VolumeID: spec.VolumeID, OrgID: spec.OrgID, SandboxID: spec.SandboxID,
 		JailDir: spec.JailDir, MountPath: spec.MountPath, Generation: spec.Generation, ReadOnly: spec.ReadOnly,
@@ -933,6 +952,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 			}
 			return nil, err
 		}
+		e.unsure.Store(spec.Replay != nil)
 		ls.active = e
 		m.st.Epochs = []epochRec{{E: 1, State: epActive}}
 		m.st.NextEpoch = 2
@@ -943,15 +963,17 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		m.closeFiles()
 		return nil, err
 	}
-	if err := m.saveState(); err != nil {
-		m.closeFiles()
-		return nil, err
-	}
 	if spec.Replay != nil {
 		if _, err := m.replayLostGeneration(ctx, spec.Replay); err != nil {
 			m.closeFiles()
+			_ = os.RemoveAll(dir)
 			return nil, err
 		}
+		m.replaying.Store(false)
+	}
+	if err := m.saveState(); err != nil {
+		m.closeFiles()
+		return nil, err
 	}
 	m.fillBase()
 	return m, nil
@@ -988,6 +1010,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 			return nil, fmt.Errorf("%s epoch %d: %w", dir, r.E, err)
 		}
 		e.commitID = r.CommitID
+		e.unsure.Store(true)
 		e.crash = r.Crash || r.LiveCrash
 		e.live.Store(r.LiveCrash)
 		fw, future := recordStamp(r.FirstWrite)
@@ -1118,14 +1141,19 @@ func (d *Daemon) loadImageLazy(ctx context.Context, org, volumeID string, ref Co
 	}
 	cachePath := filepath.Join(d.cfg.DataDir, "images", ref.ImageSha)
 	raw, err := os.ReadFile(cachePath)
+	if err == nil {
+		touchCached(cachePath, time.Now()) // a use: kept imageKeepAge from now (mapgc.go)
+	}
 	if err != nil || sum(raw).String() != ref.ImageSha {
 		if d.cfg.Objects == nil {
 			return nil, nil, ErrStoreDisabled
 		}
 		raw, err = d.cfg.Objects.GetRefFile(ctx, org, volumeID, ref, "image.json")
-		if err != nil && ctx.Err() == nil && ref.SubPath == "" {
+		if (err != nil || sum(raw).String() != ref.ImageSha) && ctx.Err() == nil && ref.SubPath == "" {
 			// A commit acknowledged moments ago whose metadata is not in S3
-			// yet: the control plane still holds it.
+			// yet, or a kept commit a redaction gave a new image.json that S3
+			// does not have yet (it has the old one under the same key): the
+			// control plane still holds it.
 			if b, ferr := d.metaFallback(ctx, MetaImage, org, volumeID, ref.ImageSha); ferr == nil {
 				raw, err = b, nil
 			} else {

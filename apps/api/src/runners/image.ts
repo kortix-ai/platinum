@@ -10,11 +10,12 @@
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
 import { templates } from '../db/schema';
-import { K, cfgString, orgMayUsePool } from '../config';
+import { K, cfgBool, cfgString, orgMayUsePool } from '../config';
 import { normalizePool } from '../hostPools';
 import { RUN_JOB, runnerTemplateName } from './images/recipe';
 import { IMAGES, type Label } from './labels';
 import { poolDenyCidrs } from './blocklist';
+import { MAX_VM_MS } from './vm';
 import { promotedTemplates } from './images/store';
 import { warmConfig, warmDiskGb, warmKey } from './images/warmConfig';
 
@@ -38,9 +39,12 @@ export const RUNNER_NAME_KEY = 'runner_name';
 /**
  * The sandbox create body for one runner of `label`. The controller owns the
  * lifecycle: no auto-stop or archive, no recovery backups (the VM is thrown
- * away after its job), no wake on a preview request. The one-day delete is a
- * backstop for a controller that is gone for good. `pool` (runnerPool) is
- * asked for first, the general fleet taking the VM when it has no room.
+ * away after its job), no wake on a preview request. Its ttl (MAX_VM_MS, the
+ * controller's own age limit) deletes it if the controller is gone for good:
+ * auto_delete_days only ever deleted an archived sandbox, and a runner VM is
+ * never archived. `pool` (runnerPool) is
+ * asked for first; the general fleet takes the VM when it has no room unless
+ * runners.host_pool_fallback is off (runnerPoolFallback).
  * `volumes` mounts the VM's sticky disk lease (runners/sticky.ts), optional.
  * `extraDiskGb`: a warm template's store and images on top of the label's
  * disk (warmTemplateFor), so the job keeps its free space.
@@ -51,9 +55,11 @@ export function sandboxSpec(templateId: string, l: Label, runnerName: string, re
     template: templateId,
     cpu: l.size.vcpu, ram_mb: l.size.ramMb, disk_gb: l.size.diskGb + extraDiskGb,
     metadata: { [RUNNER_NAME_KEY]: runnerName, runner_repo: repo, runner_label: l.label },
-    auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
+    auto_stop_minutes: 0, auto_archive_days: 0,
+    // The hard lifetime (sandboxTtl.ts): the sandbox is deleted past it even if the controller is gone for good.
+    ttl_seconds: MAX_VM_MS / 1000,
     backup_interval_min: 0, auto_resume: false,
-    ...(pool ? { pool, pool_fallback: 'any' as const } : {}),
+    ...(pool ? { pool, pool_fallback: runnerPoolFallback() } : {}),
     ...(volumes ? { volumes } : {}),
     ...runnerNetwork(),
   };
@@ -81,6 +87,15 @@ export function runnerNetwork(): { network?: { deny_out: string[] } } {
 export function runnerPool(orgId: string): string | null {
   const pool = normalizePool(cfgString(K.RUNNERS_HOST_POOL));
   return pool && orgMayUsePool(orgId, pool) ? pool : null;
+}
+
+/**
+ * Whether a runner VM asking for runnerPool may spill onto the general fleet
+ * (runners.host_pool_fallback). 'none': a full pool answers the create with
+ * the no-capacity 503, which the controller paces, so the job waits queued.
+ */
+export function runnerPoolFallback(): 'any' | 'none' {
+  return cfgBool(K.RUNNERS_HOST_POOL_FALLBACK) ? 'any' : 'none';
 }
 
 /**

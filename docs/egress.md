@@ -7,7 +7,7 @@ description: Control which addresses and hostnames a sandbox can reach, see what
 
 A network policy controls where a sandbox can connect. Use it to block the internet, allow only some hosts, or add headers to requests to one host.
 
-Edit the policy in the **Network** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). A new sandbox has no policy, so it can reach the whole internet.
+A new sandbox has no policy, so it can reach the whole internet. Edit the policy in the **Network** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). To send web traffic out through a home-network IP address, see [Residential proxy](residential-proxy.md).
 
 ## Quickstart
 
@@ -160,13 +160,13 @@ A policy that cannot be enforced is refused whole, and the old policy stays.
 List what the policy refused by reading the blocked connections, newest first.
 
 ```ts
-// published SDK: no method yet. Call GET /v1/sandboxes/:id/network/blocked.
+const blocked = await sbx.getBlockedConnections();
 ```
 ```python
-# published SDK: no method yet. Call GET /v1/sandboxes/:id/network/blocked.
+blocked = sbx.get_blocked_connections()
 ```
 ```bash
-pt api /v1/sandboxes/$ID/network/blocked
+pt sandbox network $ID --blocked
 ```
 ```curl
 curl "$PT_API_URL/v1/sandboxes/$ID/network/blocked" -H "Authorization: Bearer $PT_TOKEN"
@@ -189,7 +189,7 @@ curl "$PT_API_URL/v1/sandboxes/$ID/network/blocked" -H "Authorization: Bearer $P
 | `firewall` | A packet to a refused address, at most 10 records a second per rule |
 | `dns` | A name lookup under an allow-list |
 
-Entries group by destination, port and protocol. A sandbox keeps 200, and `evicted` counts the oldest ones dropped. No path, header or body is recorded. The list empties when the sandbox restarts.
+Entries group by destination, port and protocol. A sandbox keeps 200, and `evicted` counts the oldest ones dropped. No path, header or body is recorded. The list is kept only while the sandbox runs: a sandbox that is not running answers `live: false` with no entries.
 
 ### Recognise a blocked connection
 

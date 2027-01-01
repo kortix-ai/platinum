@@ -21,6 +21,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -67,6 +68,9 @@ type Config struct {
 	FuseDebug bool
 	Verbose   bool
 	NoLeases  bool // P3 delegations off (pure shared mode)
+	// NoLockDeleg: every lock op goes to metad, none is served under a
+	// directory lease (dlocks.go). A/B and tests.
+	NoLockDeleg bool
 	// AppendPublish: O_APPEND data is published as before the hot-file
 	// change (conditional publish of the whole file, rebase on ESTALE,
 	// one publish per close under the file lock). A/B only.
@@ -102,6 +106,11 @@ type Config struct {
 	Cred     func() string
 	CredPoll time.Duration
 	OnCred   func(nonce string)
+
+	// TLS: the metads' pins (sfstls.OpenPins). Set, every leg to metad
+	// (ops, catch-up, chunks) is TLS verified against them and never falls
+	// back to plaintext; nil = plaintext.
+	TLS *sfstls.Pins
 }
 
 func (c *Config) defaults() {
@@ -189,6 +198,12 @@ type Client struct {
 	log     *log.Logger
 	dataDir string
 
+	// selfSyncs: kernelSync calls in flight per inode (kernelsync.go);
+	// relLater: releases waiting for one, per inode (releaseLater)
+	selfMu    sync.Mutex
+	selfSyncs map[uint64]int
+	relLater  map[uint64]*relLater
+
 	mu     sync.Mutex // inodes, dirs, files, knodes
 	inodes map[uint64]*wire2.Inode
 	dirs   map[uint64]*dirc
@@ -223,9 +238,16 @@ type Client struct {
 	smu          sync.Mutex
 	scond        *sync.Cond
 	appliedStamp string
-	unsettled    string        // highest acked stamp a settle gave up on (smu)
-	caught       string        // the stream has applied the log through here (smu; proof.go)
-	evGen        atomic.Uint64 // bumped per applied event: reads that raced one are not cached
+	// doneStamp: the highest stamp ALL of whose events the stream has
+	// applied. A shared group (metad/sgroup.go) commits many ops under one
+	// stamp and its events apply one by one: appliedStamp reaches the stamp
+	// at the group's first event, doneStamp after its last. An op settles
+	// (its result is in the caches) only when its stamp is done.
+	doneStamp string
+	unsettled string        // highest acked stamp a settle gave up on (smu)
+	acked     string        // highest commit stamp metad answered this client with (smu; Head)
+	caught    string        // the stream has applied the log through here (smu; proof.go)
+	evGen     atomic.Uint64 // bumped per applied event: reads that raced one are not cached
 	// fillMu orders cache fills against event application: the applier
 	// holds it (W) while it applies an event and advances the applied
 	// stamp; a fill holds it (R) from its evGen / applied-stamp check
@@ -235,6 +257,9 @@ type Client struct {
 	// fill never waits for it (TryRLock): while an event is being applied
 	// the read is simply not cached, so a stuck applier never blocks reads.
 	fillMu sync.RWMutex
+	// rootList: closed once the mount's read of the root's listing
+	// (prefetchRoot) is done; nil before it starts
+	rootList atomic.Pointer[chan struct{}]
 	// lostNames: names this client created under a lease it then lost
 	// (the creates were reported lost) -> the inode it believed they name.
 	// Its own later unlink or rename of such a name goes out conditional
@@ -252,6 +277,8 @@ type Client struct {
 	noAppendOp      atomic.Bool                       // metad answered OAppend "unknown op": publish O_APPEND data instead
 	noChunkAppend   atomic.Bool                       // metad places appends only in inline files: publish O_APPEND data to a file with chunks
 	noMerge         atomic.Bool                       // metad refused a merge publish (EINVAL): classic publishes only (merge.go)
+	noChunkWait     atomic.Bool                       // tests: never name in-flight chunks in a batch (wait for uploads first)
+	noDelta         atomic.Bool                       // metad answered a delta PUT 400 (it predates them): whole chunks only
 	noCreateData    atomic.Bool                       // metad took no content on a create: create, then publish (ops.go createEntryWith)
 	testDropPublish atomic.Bool                       // tests: the next publish commits but its response is dropped
 	testAfterBatch  atomic.Pointer[func([]wire2.Req)] // tests: called by the flusher after a lease batch committed
@@ -273,6 +300,7 @@ type Client struct {
 	names   nameMap      // last seen names (notify.go)
 	lockTTL atomic.Int64 // metad's lock lease (ns): RespL.LockTTL, else measured from Expires
 	locks   lockTable    // advisory locks held through metad (locks.go)
+	dlocks  dlockTable   // locks served under a directory lease (dlocks.go)
 	exps    expSet       // fastfuse experiments (exps.go)
 
 	reclaimOnce sync.Once
@@ -286,6 +314,7 @@ type Client struct {
 	stats  stats
 	q      quota // quota.go
 	stop   chan struct{}
+	sw     subWake // recalls of subleased leases (sublease.go)
 	gmu    sync.Mutex
 	gone   goneState // the volume was deleted (gone.go)
 
@@ -306,6 +335,12 @@ type stats struct {
 	publishes      atomic.Int64
 	createData     atomic.Int64 // shared creates that carried the file's content (one transaction, no publish)
 	patches        atomic.Int64 // publishes sent as a patch on the base list
+	deltaPuts      atomic.Int64 // chunks PUT as a delta on their base chunk (wire2/delta.go)
+	needBatches    atomic.Int64 // lease batches sent naming chunks still being PUT (ReqL.Needs)
+	wbNamed        atomic.Int64 // write-behind PUTs named in a batch instead of waited for (wbOpen)
+	dlockOps       atomic.Int64 // lock ops served under a directory lease (dlocks.go)
+	dlockFiles     atomic.Int64 // files whose locks started being served under a lease
+	dlockRefused   atomic.Int64 // of the starts asked of metad, refused
 	patchStale     atomic.Int64 // patches refused (another writer's version): rebased and resent
 	merges         atomic.Int64 // merge publishes (merge.go)
 	fills          atomic.Int64 // unfilled chunks completed from their base (merge.go)
@@ -326,11 +361,16 @@ type stats struct {
 	kernDrops      atomic.Int64 // dentries of evicted records the kernel was asked to drop (cachebudget.go)
 	catchupBytes   atomic.Int64
 	keepCache      atomic.Int64
+	pageRuns       atomic.Int64 // write-back runs sent (pagebase.go)
+	c1Known        atomic.Int64 // merge publishes whose answer named the list (merge.go c1Keep)
+	c1Kept         atomic.Int64 // ... whose cached chunk hashed to it and stayed present
 	openGetattr    atomic.Int64
 	replacedAttr   atomic.Int64 // GETATTRs of a renamed-over node answered with its last attrs (fs.go)
+	mtimeFolded    atomic.Int64 // utimes of a file being written here carried by its publish (foldMtime)
 	leases         atomic.Int64
 	releases       atomic.Int64
 	recalls        atomic.Int64
+	subleases      atomic.Int64 // sublease terms given (sublease.go)
 	localOps       atomic.Int64
 	batches        atomic.Int64
 	batchFails     atomic.Int64
@@ -368,6 +408,7 @@ type stats struct {
 	rd             [rdN]atomic.Int64 // where lookups / getattrs were answered (rd* below)
 	frameWait      samples           // event frame received -> taken by the applier
 	readBarriers   atomic.Int64      // server reads that waited for this client's own unacked lease ops
+	readLoads      atomic.Int64      // dirs loaded under our lease because this mount read them busily (readLoad)
 }
 
 // read-path sources (Stats "reads"): cache hits and why a read went to metad.
@@ -406,12 +447,14 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg:       cfg,
 		epoch:     newEpoch(),
-		st:        newStore(cfg.HTTP, cfg.Vol, cfg.Org, cfg.ID),
+		st:        newStoreTLS(cfg.HTTP, cfg.Vol, cfg.Org, cfg.ID, cfg.TLS),
 		log:       log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
 		dataDir:   filepath.Join(cfg.Cache, "data"),
 		inodes:    map[uint64]*wire2.Inode{},
 		dirs:      map[uint64]*dirc{},
 		files:     map[uint64]*fileData{},
+		selfSyncs: map[uint64]int{},
+		relLater:  map[uint64]*relLater{},
 		openFiles: map[*fileData]struct{}{},
 		knodes:    map[uint64]*node{},
 		stop:      make(chan struct{}),
@@ -475,6 +518,7 @@ func (c *Client) Start() error {
 	}
 	c.putInode(&root)
 	c.setApplied(c.k.stamp.Load().(string))
+	c.setDone(c.k.stamp.Load().(string))
 	c.setCaught(c.k.stamp.Load().(string))
 	go c.k.loop(c.stop)
 	go c.decoder()
@@ -581,7 +625,7 @@ func (c *Client) fresh() bool {
 		return false // received, not even decoded yet
 	}
 	c.smu.Lock()
-	behind := c.unsettled != "" && c.appliedStamp < c.unsettled
+	behind := c.unsettled != "" && c.doneStamp < c.unsettled
 	c.smu.Unlock()
 	return !behind
 }
@@ -754,9 +798,41 @@ func (c *Client) setApplied(st string) {
 	c.smu.Unlock()
 }
 
+// setDone: the stream has applied every event of st (and of every stamp
+// before it).
+func (c *Client) setDone(st string) {
+	c.smu.Lock()
+	if st > c.doneStamp {
+		c.doneStamp = st
+	}
+	c.scond.Broadcast()
+	c.smu.Unlock()
+}
+
+// noteAcked records the commit stamp of an answered request.
+func (c *Client) noteAcked(st string) {
+	c.smu.Lock()
+	if st > c.acked {
+		c.acked = st
+	}
+	c.smu.Unlock()
+}
+
+// Head is a stamp of the volume at least as new as every commit metad has
+// answered this client for and every event its stream has applied ("" when
+// there is neither): a reply to a write can name the volume's state after
+// it without asking metad again.
+func (c *Client) Head() string {
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	return max(c.acked, c.doneStamp)
+}
+
 // settle waits until the stream applied the event of our own mutation (and
 // therefore every commit before it): the caches then reflect the commit in
-// order. false = stream not there in time (caller applies the result itself).
+// order. It waits for every event of the stamp (doneStamp), not the first:
+// ops of one shared group share a stamp, and ours may be its last event.
+// false = stream not there in time (caller applies the result itself).
 func (c *Client) settle(stamp string) bool {
 	if stamp == "" {
 		return false
@@ -766,9 +842,9 @@ func (c *Client) settle(stamp string) bool {
 	defer t.Stop()
 	c.smu.Lock()
 	defer c.smu.Unlock()
-	for c.appliedStamp < stamp {
+	for c.doneStamp < stamp {
 		if time.Now().After(deadline) {
-			c.logf("settle: stream did not reach %s (at %s)", stamp, c.appliedStamp)
+			c.logf("settle: stream did not reach %s (at %s)", stamp, c.doneStamp)
 			// the caches are now known to be older than an acknowledged
 			// commit: nothing may be served from them until the stream has
 			// applied it (else a read after this op can see a state from
@@ -833,6 +909,9 @@ func (c *Client) getattr(ino uint64, force bool) (*wire2.Inode, syscall.Errno) {
 // getattrAt: getattr; cto marks an open's check (Req.CTO: metad first
 // recalls another client's lease over the file).
 func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.Errno) {
+	if cto && !c.inoLoaded(ino) && !c.isLoaded(ino) {
+		c.readLoad(c.parentOf(ino)) // an open in a dir we read busily under our lease
+	}
 	if c.inoLoaded(ino) || c.isLoaded(ino) { // authoritative under our lease
 		if in := c.cachedInode(ino); in != nil {
 			c.stats.rd[rdAttrLeased].Add(1)
@@ -876,6 +955,9 @@ func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.E
 	c.pinRead(0, "", ino, r.At)
 	if fd := c.fileIf(ino); fd != nil {
 		fd.observe(r.Inode)
+	}
+	if cto {
+		c.noteRead(c.parentOf(ino))
 	}
 	return r.Inode, 0
 }
@@ -925,6 +1007,12 @@ func (c *Client) lookupSrc(parent uint64, name string, server bool) (*wire2.Inod
 }
 
 func (c *Client) lookupSrc1(parent uint64, name string, server bool) (*wire2.Inode, bool, syscall.Errno) {
+	if !server {
+		c.awaitRootList(parent)
+	}
+	if !server && !c.isLoaded(parent) {
+		c.readLoad(parent) // a lookup in a dir we read busily under our lease
+	}
 	if c.isLoaded(parent) {
 		c.mu.Lock()
 		e, in, ok := c.dirent(parent, name)
@@ -1004,6 +1092,7 @@ func (c *Client) lookupSrc1(parent uint64, name string, server bool) (*wire2.Ino
 	if fd := c.fileIf(r.Inode.Ino); fd != nil {
 		fd.observe(r.Inode)
 	}
+	c.noteRead(parent)
 	return r.Inode, true, 0
 }
 
@@ -1018,6 +1107,48 @@ func (c *Client) readdir(ino uint64) ([]wire2.Dirent, syscall.Errno) {
 // readdirC is readdir; src, ver: the answer is the content of the dirc src
 // at ver (cached or just installed), nil if it was not cached.
 func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, _ syscall.Errno) {
+	c.awaitRootList(ino)
+	return c.readdirC1(ino, 0)
+}
+
+// rootListPages: the most pages of the root's listing the mount reads
+// ahead (prefetchRoot). A larger root is not read ahead at all.
+const rootListPages = 1
+
+// prefetchRoot reads the root's listing, with its entries' attrs, right
+// after the hello, while the kernel mount is set up (Mount): the first readdir of
+// the root and the first lookups in it (every path walk starts there) are
+// then answered from the cache instead of each waiting for a round trip.
+// The listing is installed as any fetched one is (readdirC1: not when an
+// event raced it), so it is no staler than one the first readdir fetches.
+// A root of more than rootListPages pages is left to the readdir that wants it.
+func (c *Client) prefetchRoot() {
+	done := make(chan struct{})
+	c.rootList.Store(&done)
+	go func() {
+		defer close(done)
+		c.readdirC1(wire2.RootIno, rootListPages)
+	}()
+}
+
+// awaitRootList: a readdir or lookup in the root while the mount's read of
+// the root's listing (prefetchRoot) is in flight waits for it, then
+// answers from what it installed (or asks metad itself, as without it).
+func (c *Client) awaitRootList(dir uint64) {
+	if dir != wire2.RootIno {
+		return
+	}
+	if p := c.rootList.Load(); p != nil {
+		select {
+		case <-*p:
+		case <-c.stop:
+		}
+	}
+}
+
+// readdirC1: readdirC; maxPages > 0 reads at most that many pages and
+// answers ENOSPC, caching nothing, if the listing has more.
+func (c *Client) readdirC1(ino uint64, maxPages int) (_ []wire2.Dirent, src *dirc, ver uint64, _ syscall.Errno) {
 	if l := c.leaseFor(ino); l != nil && l.usableNow() && !c.isLoaded(ino) {
 		c.loadDir(l, ino) // our subtree: load it authoritatively (flushes first)
 	}
@@ -1039,7 +1170,7 @@ func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, 
 		return nil, nil, 0, errno
 	}
 	gen := c.evGen.Load()
-	all, plus, noXa, errno := c.readdirPlus(ino)
+	all, plus, noXa, errno := c.readdirPlusN(ino, maxPages)
 	if errno != 0 {
 		return nil, nil, 0, errno
 	}
@@ -1087,10 +1218,19 @@ func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, 
 // comes with its inode (plus[i] nil when the server didn't send one), and
 // noXa lists the entries metad says have no xattrs.
 func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inode, noXa []uint64, _ syscall.Errno) {
+	return c.readdirPlusN(ino, 0)
+}
+
+// readdirPlusN: readdirPlus; maxPages > 0: a listing of more pages than
+// that answers ENOSPC.
+func (c *Client) readdirPlusN(ino uint64, maxPages int) (all []wire2.Dirent, plus []*wire2.Inode, noXa []uint64, _ syscall.Errno) {
 	cursor := ""
-	for {
-		r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: ino, Cursor: cursor, Limit: 1000}, Plus: true})
+	for page := 1; ; page++ {
+		r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: ino, Cursor: cursor, Limit: 1000}, Plus: true, PlusRaw: true})
 		if errno != 0 {
+			return nil, nil, nil, errno
+		}
+		if errno := takeInline(r); errno != 0 {
 			return nil, nil, nil, errno
 		}
 		all = append(all, r.Dirents...)
@@ -1110,9 +1250,39 @@ func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inod
 		if r.Cursor == "" || r.Cursor <= cursor {
 			break
 		}
+		if page == maxPages {
+			return nil, nil, nil, syscall.ENOSPC
+		}
 		cursor = r.Cursor
 	}
 	return all, plus, noXa, 0
+}
+
+// takeInline puts the inline bytes a readdirplus answer carried in its
+// payload (RespL.InlineLens) back into its inodes. An answer whose lengths
+// do not match its payload is refused (EIO): an inode left without the
+// bytes it names would read as zeros.
+func takeInline(r *wire2.RespL) syscall.Errno {
+	if r.InlineLens == nil {
+		return 0
+	}
+	if len(r.InlineLens) != len(r.Inodes) {
+		return syscall.EIO
+	}
+	off := 0
+	for i, n := range r.InlineLens {
+		if n < 0 || n > wire2.InlineMax || off+n > len(r.Data) {
+			return syscall.EIO
+		}
+		if n > 0 {
+			r.Inodes[i].Inline = r.Data[off : off+n : off+n]
+		}
+		off += n
+	}
+	if off != len(r.Data) {
+		return syscall.EIO
+	}
+	return 0
 }
 
 func (c *Client) prefetchAttrs(inos []uint64) {

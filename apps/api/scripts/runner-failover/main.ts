@@ -38,11 +38,25 @@ async function notify(url: string | undefined, text: string) {
   }
 }
 
+// Why a tick has nothing to do, or null when it should run. A repo that has not
+// set up the token is not an error while the watchdog is off; once
+// RUNNERS_FAILOVER_ENABLED=true a missing token is, so it throws.
+export function skipReason(env: Record<string, string | undefined>): string | null {
+  if (env.GH_TOKEN && env.GITHUB_REPOSITORY) return null;
+  const missing = env.GH_TOKEN ? 'GITHUB_REPOSITORY' : 'a token (secret RUNNERS_FAILOVER_TOKEN, or RUNNERS_FAILOVER_APP_ID + RUNNERS_FAILOVER_APP_PRIVATE_KEY)';
+  if (env.RUNNERS_FAILOVER_ENABLED === 'true') throw new Error(`RUNNERS_FAILOVER_ENABLED=true but ${missing} is missing`);
+  return `runner failover watchdog not configured: ${missing} is missing; skipping`;
+}
+
 async function main() {
   const env = process.env;
-  const token = env.GH_TOKEN;
-  const self = env.GITHUB_REPOSITORY;
-  if (!token || !self) throw new Error('GH_TOKEN and GITHUB_REPOSITORY are required');
+  const skip = skipReason(env);
+  if (skip) {
+    console.log(skip);
+    return;
+  }
+  const token = env.GH_TOKEN!;
+  const self = env.GITHUB_REPOSITORY!;
   const cfg = loadConfig(env);
   const enabled = env.RUNNERS_FAILOVER_ENABLED === 'true';
   const dryRun = env.RUNNERS_FAILOVER_DRY_RUN !== 'false';

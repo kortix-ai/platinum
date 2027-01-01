@@ -1,9 +1,30 @@
 {
   "title": "Compare",
   "pages": [
-    "daytona-alternative",
+    "---Sandboxes---",
+    "agent-sandboxes",
     "e2b-alternative",
     "modal-alternative",
-    "agent-sandboxes"
+    "daytona-alternative",
+    "vercel-sandbox-alternative",
+    "cloudflare-sandbox-alternative",
+    "fly-sprites-alternative",
+    "northflank-alternative",
+    "---Volumes---",
+    "agent-file-systems",
+    "archil-alternative",
+    "flashdrive-alternative",
+    "---Browsers---",
+    "agent-browsers",
+    "browserbase-alternative",
+    "steel-alternative",
+    "kernel-alternative",
+    "hyperbrowser-alternative",
+    "---CI runners---",
+    "github-actions-runners",
+    "blacksmith-alternative",
+    "depot-alternative",
+    "namespace-alternative",
+    "ubicloud-alternative"
   ]
 }

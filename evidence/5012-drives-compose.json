@@ -1,0 +1,81 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drives-compose",
+  "pr": 5012,
+  "commit": "59c63757883e05357c2b6b927459e774bb4193c2",
+  "claim": "Drives work on a self-hosted control plane after setup.sh runs again: on one install upgraded in place, the live Drive checks that pass went from 0 to 2 of 2.",
+  "metrics": [
+    {
+      "name": "live Drive checks that pass on a self-hosted install",
+      "unit": "checks",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "volume.shared.chunked_files_round_trip in run 20261226T225907-3e4c78 on 6e1a992f4 (before: the create answers 503 sharedfs_unavailable), it and volume.shared.format2_files_round_trip in run 20261226T230548-73ee09 (after) on the same two Ubuntu 24.04 VMs"
+    },
+    {
+      "name": "create of a Drive through the API",
+      "unit": "ms",
+      "after": 31,
+      "n": 1,
+      "where": "local",
+      "source": "timing shared_volume_create of volume.shared.chunked_files_round_trip, run 20261226T230548-73ee09"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.chunked_files_round_trip",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target after-drives --cost light --check volume.shared.chunked_files_round_trip,volume.shared.format2_files_round_trip",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the same install at 6e1a992f4 the Drive cannot be created: POST /v1/volumes answers 503 sharedfs_unavailable, so the check reports no host that serves shared volumes"
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.format2_files_round_trip",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target after-drives --cost light --check volume.shared.chunked_files_round_trip,volume.shared.format2_files_round_trip",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/compose-install.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/compose-install.test.sh",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/compose-single-server.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/compose-single-server.test.sh",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "59c63757883e05357c2b6b927459e774bb4193c2",
+      "result": "pass",
+      "detail": "Run 20261226T230548-73ee09 against a self-hosted install upgraded in place from 6e1a992f4 to this commit, its host re-installed with a fresh command: files of 1 byte to 4 MB written through a Drive read back byte for byte, overwritten files too, and the listing names every size.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target after-drives --cost light --check volume.shared.chunked_files_round_trip,volume.shared.format2_files_round_trip"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "two hosts serving one Drive, and everything on one machine",
+      "why": "the test install had one control plane VM and one host VM"
+    },
+    {
+      "what": "Dev, staging and the pre-prod gate",
+      "why": "they do not run the Compose stack or its metad service"
+    }
+  ],
+  "rollback": "Remove drives from COMPOSE_PROFILES and empty PT_SHAREDFS_FILES_TOKEN, or revert the PR. Drives made meanwhile stay in Postgres and the object store.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5012",
+    "https://github.com/kortix-ai/platinum/pull/5011"
+  ]
+}

@@ -112,9 +112,17 @@ func TestAFileOverwrittenInPlaceWhileOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.sess.hub.Changed(root, []string{"f"})
+	// The change's invalidation reaches the guest asynchronously, and an
+	// open that found the guest's attributes current left them: an fstat
+	// sees the change within statBound, as a stat without an open does.
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil || st.Size != 8 {
-		t.Fatalf("fstat after an in-place rewrite: size %d, %v", st.Size, err)
+	for deadline := time.Now().Add(statBound); ; {
+		if err := unix.Fstat(fd, &st); err == nil && st.Size == 8 {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("fstat after an in-place rewrite, %v on: size %d, %v", statBound, st.Size, err)
+		}
+		time.Sleep(100 * time.Microsecond)
 	}
 	buf := make([]byte, 16)
 	if n, err := unix.Pread(fd, buf, 0); err != nil || string(buf[:n]) != "bbbbbbbb" {

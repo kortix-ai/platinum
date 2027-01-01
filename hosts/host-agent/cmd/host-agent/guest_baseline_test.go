@@ -10,7 +10,7 @@ import (
 
 // platinum#1444 items 13-16: what a normal Linux VM has.
 func TestGuestSysctlArgsAreTheVMFloors(t *testing.T) {
-	got := guestSysctlArgs()
+	got := guestSysctlArgs(vmRateLimitsFromEnv())
 	for _, want := range []string{
 		" sysctl.fs.inotify.max_user_watches=524288",
 		" sysctl.fs.inotify.max_user_instances=8192",
@@ -18,7 +18,7 @@ func TestGuestSysctlArgsAreTheVMFloors(t *testing.T) {
 		" sysctl.kernel.pid_max=4194304",
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("guestSysctlArgs() = %q, missing %q", got, want)
+			t.Errorf("guestSysctlArgs(vmRateLimitsFromEnv()) = %q, missing %q", got, want)
 		}
 	}
 	// The kernel reads one token per parameter, and the whole command line
@@ -26,7 +26,7 @@ func TestGuestSysctlArgsAreTheVMFloors(t *testing.T) {
 	// settings and any operator extras.
 	// 512 with the writeback limits (guest_writeback.go).
 	if len(got) > 512 {
-		t.Errorf("guestSysctlArgs() is %d bytes", len(got))
+		t.Errorf("guestSysctlArgs(vmRateLimitsFromEnv()) is %d bytes", len(got))
 	}
 	for _, tok := range strings.Fields(got) {
 		if !strings.HasPrefix(tok, "sysctl.") || strings.Count(tok, "=") != 1 {
@@ -59,7 +59,7 @@ func TestGuestBaselineRaisesOnlyWhatABootLacked(t *testing.T) {
 			write("proc/sys/"+k, v+"\n", 0o644)
 		}
 		write("dev/fuse", "", fuseMode)
-		cmd := exec.Command("sh", "-c", guestBaselineScript())
+		cmd := exec.Command("sh", "-c", guestBaselineScript(""))
 		cmd.Env = append(os.Environ(), "PT_BASELINE_ROOT="+root)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -103,7 +103,7 @@ func TestGuestBaselineRaisesOnlyWhatABootLacked(t *testing.T) {
 
 	t.Run("a boot that carried them keeps what the image set", func(t *testing.T) {
 		lowered := map[string]string{"vm/max_map_count": "262144"} // the image's sysctl.d
-		out, after, fuse := run(t, "console=ttyS0"+guestSysctlArgs(), "#!/bin/sh\n# >>> pt-vm-baseline\n", lowered, 0o600)
+		out, after, fuse := run(t, "console=ttyS0"+guestSysctlArgs(vmRateLimitsFromEnv()), "#!/bin/sh\n# >>> pt-vm-baseline\n", lowered, 0o600)
 		if after["vm/max_map_count"] != "262144" {
 			t.Errorf("overrode the image's value: %s", after["vm/max_map_count"])
 		}

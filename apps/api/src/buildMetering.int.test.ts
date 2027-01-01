@@ -129,6 +129,39 @@ dbTest('a tenant fault bills; a platform fault is forgiven', async () => {
   expect(await billedSecs(platform.tpl)).toEqual([]);
 });
 
+// The app's owner did nothing wrong: no host that can build their app took it.
+dbTest('a build its host refused for want of Railpack is not billed; a Dockerfile the app names and lacks is', async () => {
+  const said = 'Containerfile refused: there is no "Dockerfile" in the repository';
+  const report = async (noDockerfile: boolean) => {
+    const b = await build();
+    if (noDockerfile) await pg!`UPDATE host_commands SET payload = payload || '{"noDockerfile":true}'::jsonb WHERE id = ${b.cmd}`;
+    await complete({ commandId: b.cmd, status: 'failed', errorMessage: said, result: { templateId: b.tpl, buildLogs: said } });
+    const [t] = await pg!`SELECT state, build_logs FROM templates WHERE id = ${b.tpl}`;
+    return { ...b, state: t.state, logs: t.build_logs as string };
+  };
+  const ours = await report(true), theirs = await report(false);
+  await settled(theirs.cmd); // the later one: the other had its time
+  expect([ours.state, theirs.state]).toEqual(['failed', 'failed']);
+  expect([(await billedSecs(ours.tpl)).length, (await billedSecs(theirs.tpl)).length]).toEqual([0, 1]);
+  expect(ours.logs).not.toContain('refused');
+  expect(theirs.logs).toContain(said);
+});
+
+dbTest('a build its host had no room for is not billed; one that needed more disk than its own store has is', async () => {
+  const report = async (said: string) => {
+    const b = await build();
+    await pg!`UPDATE host_commands SET payload = payload || '{"store":"own"}'::jsonb WHERE id = ${b.cmd}`;
+    await complete({ commandId: b.cmd, status: 'failed', errorMessage: said, result: { templateId: b.tpl, buildLogs: said } });
+    const [t] = await pg!`SELECT state FROM templates WHERE id = ${b.tpl}`;
+    expect(t.state).toBe('failed');
+    return b;
+  };
+  const ours = await report('no room on this host for a build with a store of its own: it and its template take up to 79 GiB, and of the 90 GiB free, 40 GiB are kept');
+  const theirs = await report('the build ran out of disk space, of which it can use 64 GiB: podman build: exit status 125');
+  await settled(theirs.cmd); // the later one: the other had its time
+  expect([(await billedSecs(ours.tpl)).length, (await billedSecs(theirs.tpl)).length]).toEqual([0, 1]);
+});
+
 dbTest('the wait for a build slot is not billed', async () => {
   // Picked up 90 s ago, but the agent ran the build for 30 s of it.
   const { tpl, cmd } = await build();

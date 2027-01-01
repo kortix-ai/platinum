@@ -139,6 +139,24 @@ dbTest('enqueues a materialize command for a host missing a hot template', async
   expect(cmds[0].payload.rootfsPath).toBe(ROOTFS_PATH);
 });
 
+// A host whose data disk is at or above PREWARM_DISK_MAX_PCT (80%) is left alone: prod us-east 2026-12-22, this pass
+// filled the 1.7 TB host past the 90% placement cordon with one org's template generations. Below the line it still warms.
+const diskAt = (usedPct: number) => ({ fsTotalBytes: 1_000_000_000_000, fsAvailBytes: (100 - usedPct) * 10_000_000_000 });
+dbTest('skips a host whose data disk is 85% used', async () => {
+  await pg!`UPDATE hosts SET metadata = ${pg!.json({ ...presence([]), diskUsage: diskAt(85) })} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(0);
+});
+dbTest('still warms a host at 79% used, and one with no disk report', async () => {
+  await pg!`UPDATE hosts SET metadata = ${pg!.json({ ...presence([]), diskUsage: diskAt(79) })} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(1);
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST_ID}`;
+  await pg!`UPDATE hosts SET metadata = ${pg!.json(presence([]))} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(1);
+});
+
 // The cast must not change what the containment check MEANS. A false negative
 // here re-enqueues every cycle and fights the host's template reaper (the
 // 2026-08-06 incident), which is worse than warming nothing.
@@ -211,4 +229,32 @@ dbTest('a template that keeps failing everywhere is not prewarmed anywhere', asy
      WHERE op = 'template.materialize' AND status <> 'failed'
        AND payload->>'templateId' = ${TEMPLATE_ID}`;
   expect(open).toHaveLength(0);
+});
+
+// CPU-FIRST (templatePrewarm.ts cpuFirstSql): creates without a GPU go to hosts
+// without one, so a GPU host is not warmed while one of those runs the
+// template's kernel, even when that host already has the rootfs (it is then no
+// candidate, but it still serves every create). With none left, the GPU host is.
+dbTest('a GPU host is not warmed while a host without one runs the kernel; it is once none does', async () => {
+  const K = `k-cpufirst-${SUFFIX}`;
+  const CPU_HOST = `host_prewarm_cpu_${SUFFIX}`;
+  await pg!`UPDATE templates SET guest_kernel = ${K} WHERE id = ${TEMPLATE_ID}`;
+  await pg!`UPDATE hosts SET gpu_total = 1, guest_kernel = ${K} WHERE id = ${HOST_ID}`;
+  await pg!`
+    INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                       cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata, guest_kernel)
+    VALUES (${CPU_HOST}, ${REGION}, 'test-zone', '203.0.113.95', 'ready', 64, 16384, 1000, 0, 0, 0, now(),
+            ${pg!.json(presence([{ name: TEMPLATE_NAME, hasRootfs: true }]))}, ${K})`;
+  try {
+    await prewarmTemplates();
+    expect(await commandsForHost()).toHaveLength(0);
+    await pg!`UPDATE hosts SET state = 'draining' WHERE id = ${CPU_HOST}`;
+    await prewarmTemplates();
+    expect(await commandsForHost()).toHaveLength(1);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE host_id = ${CPU_HOST}`;
+    await pg!`DELETE FROM hosts WHERE id = ${CPU_HOST}`;
+    await pg!`UPDATE hosts SET gpu_total = 0, guest_kernel = NULL WHERE id = ${HOST_ID}`;
+    await pg!`UPDATE templates SET guest_kernel = NULL WHERE id = ${TEMPLATE_ID}`;
+  }
 });

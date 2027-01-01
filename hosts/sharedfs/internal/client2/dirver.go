@@ -18,7 +18,11 @@ package client2
 //
 // The dir's mtime/ctime as served are also raised to the wall time of the
 // latest entry change this mount saw (writer clock), so tools that compare
-// stamps see changes too; the xattr is the exact signal.
+// stamps see changes too; the xattr is the exact signal. An explicit mtime
+// set on the dir (utimes: tar restoring it after its children) is the
+// newer word: it drops the raise, and entry changes captured before it
+// (this mount's own ops echoed back by the stream, a remote op that
+// raced it) never raise the dir again; only later ones do.
 
 import (
 	"strconv"
@@ -33,17 +37,18 @@ type dirVers struct {
 	clock uint64
 	v     map[uint64]uint64
 	wall  map[uint64]int64
+	set   map[uint64]int64 // dir → wall time of its last explicit mtime set (setTime)
 }
 
 func (dv *dirVers) bump(dir uint64, wall int64) {
 	dv.mu.Lock()
 	if dv.v == nil || len(dv.v) > 1<<20 {
 		// forget everything: every dir gets a new (higher) value when read
-		dv.v, dv.wall = map[uint64]uint64{}, map[uint64]int64{}
+		dv.v, dv.wall, dv.set = map[uint64]uint64{}, map[uint64]int64{}, nil
 	}
 	dv.clock++
 	dv.v[dir] = dv.clock
-	if wall > dv.wall[dir] {
+	if wall > dv.wall[dir] && wall > dv.set[dir] {
 		dv.wall[dir] = wall
 	}
 	dv.mu.Unlock()
@@ -66,6 +71,18 @@ func (dv *dirVers) get(dir uint64) uint64 {
 	return n
 }
 
+// setTime: dir's mtime was set explicitly at wall: entry changes up to
+// wall no longer raise it.
+func (dv *dirVers) setTime(dir uint64, wall int64) {
+	dv.mu.Lock()
+	if dv.set == nil || len(dv.set) > 1<<20 {
+		dv.set = map[uint64]int64{}
+	}
+	dv.set[dir] = wall
+	delete(dv.wall, dir)
+	dv.mu.Unlock()
+}
+
 func (dv *dirVers) lastWall(dir uint64) int64 {
 	dv.mu.Lock()
 	defer dv.mu.Unlock()
@@ -76,7 +93,7 @@ func (dv *dirVers) lastWall(dir uint64) int64 {
 func (dv *dirVers) all() {
 	dv.mu.Lock()
 	dv.clock++
-	dv.v, dv.wall = map[uint64]uint64{}, map[uint64]int64{}
+	dv.v, dv.wall, dv.set = map[uint64]uint64{}, map[uint64]int64{}, nil
 	dv.mu.Unlock()
 }
 

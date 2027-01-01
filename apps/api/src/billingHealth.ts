@@ -69,7 +69,9 @@ export async function readBillingHealth(
             -- Warm-pool VMs are platform inventory the sampler never bills
             -- (billing.ts candidate query), so their watermark stays at
             -- creation; counting them reports the pool's age, not a backlog.
-            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true') AS oldest_unsettled_compute_s,
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+            -- Nor a starting browser's (billingHold.ts): not billed until it is handed out.
+            AND w.held IS NOT TRUE) AS oldest_unsettled_compute_s,
         -- The storage half (oldest_unsettled_storage_s) is not read here: it
         -- walks every archived sandbox's watermark, ~9 s on prod, so the uptime
         -- sampler computes it once per cycle (billingCycleGauges.ts).

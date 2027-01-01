@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-sdk-ts-volumes",
+  "pr": 4767,
+  "commit": "603e8d4e9fe188923e74348b2851a60bafff043c",
+  "claim": "The TypeScript SDK sends an edit that changes only an app's volumes, 1 request where it refused it and sent 0, and types the volumes of an app.",
+  "metrics": [
+    {
+      "name": "requests sent for an edit of only an app's volumes",
+      "unit": "requests",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "packages/sdk-ts/test/apps-volumes.test.ts, apps.update('app_1', { volumes }) with a counting fetch, on main 80de611cb and on this commit"
+    },
+    {
+      "name": "mounts of the volume in the app's VM, after it was added and after volumes: null",
+      "unit": "mounts",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps.sdk_ts_volumes: grep -c ' /data ' /proc/mounts through apps.exec, after each waited release"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.sdk_ts_volumes",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.sdk_ts_volumes",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK from before this change the script exits 1 after the app is live with its volume: apps.update({ volumes: null }) is refused before it is sent"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-volumes.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-volumes.test.ts: 2 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 80de611cb both tests fail: an edit of only volumes is refused as naming no field, and a Map of volumes is not"
+    },
+    {
+      "id": "packages/sdk-ts (whole suite) and verify/giga unit tests",
+      "kind": "unit",
+      "command": "bun test, one process per file: 35 files, 578 pass, 2 skip; unittest over verify/giga: 198 files, 1824 pass; 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "603e8d4e9fe188923e74348b2851a60bafff043c",
+      "result": "pass",
+      "detail": "apps.sdk_ts_volumes passed on a local stack with a real host agent in a KVM VM: a writable mount of a volume that is not shared refused with volume_not_shared, the same volume mounted read-only, a write in the VM refused by the file system, the mount taken out by an edit. apps.sdk_ts, whose helper this change shares, passed in the same run.",
+      "source": "the giga command in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a writable shared volume in an app",
+      "why": "no host on the local stack serves shared volumes; apps.volumes drives one through the API where a host does"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "Apps is off there and no organization is granted it"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored and no server code changes."
+}

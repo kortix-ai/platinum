@@ -249,7 +249,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var err error
 	switch {
-	case r.Method == http.MethodGet && (rest == "ls" || rest == "stat" || rest == "read"):
+	case r.Method == http.MethodGet && (rest == "ls" || rest == "stat" || rest == "read" || rest == "pieces"):
 		if org, vol, err = g.authorize(r, org, vol, "read"); err != nil {
 			break
 		}
@@ -282,6 +282,12 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				return
 			}
+		case "pieces":
+			var res *PiecesResult
+			if res, err = g.Pieces(ctx, org, vol, ref, p); err == nil {
+				writeJSON(w, 200, res)
+				return
+			}
 		}
 	case r.Method == http.MethodGet && rest == "health":
 		// The volume's lock and its upload plans here, for GET
@@ -309,7 +315,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		var res *DiffResult
-		if res, err = g.Diff(ctx, org, vol, from, to, p, limit, q.Get("cursor")); err == nil {
+		if res, err = g.Diff(ctx, org, vol, from, to, p, limit, q.Get("cursor"), q.Get("conversion") == "1"); err == nil {
 			writeJSON(w, 200, res)
 			return
 		}

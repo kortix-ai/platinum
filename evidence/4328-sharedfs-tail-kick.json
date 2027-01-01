@@ -1,0 +1,97 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-tail-kick",
+  "pr": 4328,
+  "commit": "0ebfc3ba2e010fc53882d88a42996ebab5e3dd60",
+  "claim": "A shared-mode create on a shared volume over FDB takes 2237 us at p50 instead of 3160 us, and unlink 2036 us instead of 2821 us; leased ops stay at 935-940 us.",
+  "metrics": [
+    {
+      "name": "shared-mode create (open O_CREAT|O_EXCL) p50, FDB 7.3 on the same box",
+      "unit": "us",
+      "before": 3160.1,
+      "after": 2237.0,
+      "n": 2000,
+      "where": "bench",
+      "source": "jang, /srv/sfsperf/fdbtrips/run.sh TAG BIN MOUNTFLAGS 2000: own metad on 127.0.0.1:7780 (FDB key prefix sfstripTAG), one FUSE mount, opbench.py. Shared mode (no leases): TAG nbase1 with bin/sharedfs-base (built at 5a5c9822) vs TAG nwaiter1 with bin/sharedfs-waiter (stream.go and ops.go identical to 0ebfc3ba2, md5 checked); value = phases.create.parts.open_creat.p50_us in res/ops-nbase1.json and res/ops-nwaiter1.json. Round 2 (nbase2, nwaiter2): 3157.7 vs 2236.5"
+    },
+    {
+      "name": "shared-mode 4 KiB write + fsync, fsync p50",
+      "unit": "us",
+      "before": 2816.8,
+      "after": 1914.2,
+      "n": 2000,
+      "where": "bench",
+      "source": "Same jang runs, phases.write4k_fsync.parts.fsync.p50_us in res/ops-nbase1.json vs res/ops-nwaiter1.json. Round 2 (nbase2, nwaiter2): 2810.1 vs 1917.9"
+    },
+    {
+      "name": "shared-mode unlink p50",
+      "unit": "us",
+      "before": 2821.4,
+      "after": 2035.7,
+      "n": 2000,
+      "where": "bench",
+      "source": "Same jang runs, phases.unlink.parts.unlink.p50_us in res/ops-nbase1.json vs res/ops-nwaiter1.json. Round 2 (nbase2, nwaiter2): 2823.3 vs 2042.1"
+    },
+    {
+      "name": "leased 4 KiB write + fsync, fsync p50 (batch commits keep the pause)",
+      "unit": "us",
+      "before": 938.3,
+      "after": 935.4,
+      "n": 2000,
+      "where": "bench",
+      "source": "Same jang harness in the default lease mode: TAG lbase1 (sharedfs-base) vs lwaiter1 (sharedfs-waiter), phases.write4k_fsync.parts.fsync.p50_us in res/ops-lbase1.json vs res/ops-lwaiter1.json. Round 2: 934.4 vs 940.2"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/tailkick_test.go::TestTailKickEndsPollPause",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -count=1 -run TestTailKickEndsPollPause -v ./internal/metad/ on 1c9db7a80 (PASS, 0.02s)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With DoAt's t.kickWaiter() put back to t.kickNow() (ops.go) on 1c9db7a80: FAIL, tailkick_test.go:41: event for b not delivered within 1s (the 5 s poll pause ignored the commit's kick)"
+    },
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "DB=postgres://127.0.0.1:5432/pt_evidence_sfs_4328 (scratch, both migration lanes) clients/ptfs/e2e/start.sh on 1c9db7a80, which builds metad from this tree (memory store), then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1c9db7a80fdb809650d7c5353b632ec3e55fa53a",
+      "detail": "volume.mount_ops PASS (run 20261209T012948-dc9529) on the local ptfs e2e stack: files-API writes, listing versions, symlink, attrs and If-Match through a metad built from this head. The block-volume refusal step was not reached: no block host in that stack",
+      "source": "clients/ptfs/e2e/start.sh then python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    },
+    {
+      "kind": "ci",
+      "commit": "1c9db7a80fdb809650d7c5353b632ec3e55fa53a",
+      "detail": "Tests run 48189715131 on this head (Linux): go-sharedfs metad-a, metad-b, client2-a, client2-b success. go (hosts/sharedfs) failed on hostd TestCatchupHandoffRingMovedOn only; it passed 10 of 10 and 30 of 30 under -race on this head locally",
+      "source": "gh run view 48189715131 --json jobs (GitHub Actions workflow tests.yml on 1c9db7a80fdb)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run for this PR. The lane's giga suite drives shared volumes through sandboxes, which do not report per-op latency of a shared-mode mount, so the 2237 vs 3160 us number comes from the jang bench above"
+    },
+    {
+      "what": "a giga check that fails without the change",
+      "why": "The change moves when the tailer's next log read starts, by about 0.9 ms per shared op on FDB; no API response differs, so a giga check cannot tell the two apart. TestTailKickEndsPollPause is the discriminating test"
+    },
+    {
+      "what": "concurrent multi-client load and the FDB read rate per op under load",
+      "why": "Only the sequential single-client harness (n=2000 per op, 2 rounds) was run"
+    }
+  ],
+  "rollback": "Revert the PR: DoAt goes back to kickNow and the tailer keeps its full 2 ms pause. No key, format or schema change.",
+  "links": [
+    "hosts/sharedfs/internal/metad/stream.go",
+    "hosts/sharedfs/internal/metad/tailkick_test.go"
+  ]
+}

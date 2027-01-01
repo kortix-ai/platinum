@@ -76,9 +76,11 @@ func TestFreshMountPrefetchesTheBlocksItsCommitWrote(t *testing.T) {
 		}
 		return true
 	})
-	// One at a time they would take wrote x lat (2 s); the prefetch takes
-	// a few rounds of lat.
-	if el := time.Since(t0); el > wrote*lat/3 {
+	// One at a time they would take at least wrote x lat (2 s): every fetch
+	// sleeps lat. Idle, the prefetch takes a few rounds of lat; a loaded CI
+	// runner took 833 ms. Half the serial floor still proves the fetches
+	// overlapped without failing on a busy runner.
+	if el := time.Since(t0); el > wrote*lat/2 {
 		t.Fatalf("prefetch took %s: not parallel", el)
 	}
 	for blk, want := range data {

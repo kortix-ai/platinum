@@ -1,4 +1,4 @@
-import { test } from 'bun:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -8,7 +8,7 @@ import remarkSandboxMotion from '../lib/remark-sandbox-motion';
 import { SCENES } from '../components/sandbox-motion/scene-names';
 import { SandboxMotion } from '../components/sandbox-motion/scenes';
 
-const DOCS = join(import.meta.dir, '../../../docs');
+const DOCS = join(import.meta.dirname, '../../../docs');
 
 test('a sandbox-motion fence becomes the component; an unknown scene stays a code block', () => {
   const tree = {

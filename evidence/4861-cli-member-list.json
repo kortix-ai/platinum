@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-member-list",
+  "pr": 4861,
+  "commit": "cdbf7c92a3c832fdb99c3c4e7028cf0787034b76",
+  "claim": "pt member list shows the members of an organization: 1 of 1 on Dev, with role and user id, and pt member invites list shows no invitation id. The CLI before it has no such command.",
+  "metrics": [
+    {
+      "name": "members of the Dev organization that pt member list showed with their role and user id",
+      "unit": "members",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "cli_members_listed of cli.member_list, run 20261223T111356-45c779; before is run 20261223T111403-159c55, with the CLI source of main at 9c8e91062: unknown command \"member\" for \"pt\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_member.py::cli.member_list",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.member_list",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the CLI source of main at 9c8e91062: unknown command \"member\" for \"pt\""
+    },
+    {
+      "id": "packages/cli/test/member.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/member.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "cdbf7c92a3c832fdb99c3c4e7028cf0787034b76",
+      "result": "pass",
+      "detail": "read-only: the JSON equalled the API's answer, the table had a row for the one member, and the one invitation was listed in table, JSON and YAML without its id",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.member_list, run 20261223T111356-45c779"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an organization with more than one member on a live API",
+      "why": "the Dev key's organization has one; the unit tests list two against a mock API"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. The API and the dashboard list members as before."
+}

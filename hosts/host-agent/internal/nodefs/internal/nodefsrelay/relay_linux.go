@@ -24,9 +24,18 @@
 // IOCTL gets ENOTTY (the server refuses all of them; isatty(3), which
 // stdio and Python run on every file they open, is one).
 //
+// It also answers a GETATTR of a directory it holds a lease on, and a
+// LOOKUP of a name such a directory does not have (ENOENT), from what the
+// lease tells it (lease_linux.go, nodefswire.FeatureDirLease).
+//
+// And it answers a small WRITE before the server has it, and sends it on
+// joined to the ones that follow it (writebehind_linux.go,
+// nodefswire.FeatureWriteBehind).
+//
 // Notifications are written to the kernel from a goroutine of their own,
-// except one that only invalidates an inode's attributes, which is written
-// in line, before any reply after it (nodefswire.FeatureOrderedAttrInval).
+// except one that only invalidates an inode's attributes and a store of a
+// file's bytes, which are written in line, before any reply after them
+// (nodefswire.FeatureOrderedAttrInval, FeatureOrderedStore).
 package nodefsrelay
 
 import (
@@ -49,14 +58,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// MaxWrite matches the host server's nodefs.MaxWrite. The server picks
-// max_write in INIT; mounting with max_read=MaxWrite bounds READ replies.
-const MaxWrite = 128 << 10
+// MaxWrite is the largest transfer the relay takes (nodefswire.BigIO; it
+// offers nodefswire.FeatureBigIO). The server picks max_write in INIT: BigIO,
+// or 128 KiB if it does not take the feature. Mounting with
+// max_read=MaxWrite bounds READ replies.
+const MaxWrite = nodefswire.BigIO
 
 // bufSize holds the largest request (a WRITE: 80 bytes of headers plus
 // MaxWrite) and the kernel's minimum read size for /dev/fuse, with room
 // to spare.
 const bufSize = MaxWrite + 64<<10
+
+// smallSize: a request read from the kernel that fits is copied out of its
+// bufSize buffer before it is kept for a resume, so the requests in flight
+// (most are a few hundred bytes) hold no MiB each.
+const smallSize = 4 << 10
 
 // Options say where and how to mount.
 type Options struct {
@@ -81,6 +97,9 @@ type Options struct {
 	// HandshakeTimeout bounds one dial plus HELLO/WELCOME. Zero means 10
 	// seconds.
 	HandshakeTimeout time.Duration
+	// FlushBehindHook, for tests, is called when the relay has taken a
+	// FLUSH to answer itself, before it sends it on.
+	FlushBehindHook func()
 }
 
 // Relay is one mounted node share.
@@ -116,7 +135,20 @@ type Relay struct {
 	// notesQ / notesW count notifications queued and written to the kernel;
 	// lockReqs holds the unique ids of the lock requests out (lockReply).
 	notesQ, notesW atomic.Uint64
+	notesErr       atomic.Uint64 // written but refused by the kernel (ENOENT aside)
 	lockReqs       sync.Map
+
+	// Directory leases (lease_linux.go).
+	lmu          sync.Mutex
+	ls           leaseState
+	noteOut      chan nodefswire.NoteMsg
+	leaseGrants  atomic.Uint64
+	leaseDrops   atomic.Uint64
+	localAnswers atomic.Uint64
+	flushBehinds atomic.Uint64
+	behindOK     atomic.Bool // the server takes FLUSHes answered here (WelcomeMsg.FlushBehind)
+
+	wb writeBehind // small WRITEs answered here (writebehind_linux.go)
 
 	wg       sync.WaitGroup
 	failOnce sync.Once
@@ -170,6 +202,8 @@ func Mount(opts Options) (*Relay, error) {
 		notes:   make(chan []byte, 1024),
 		ackKick: make(chan struct{}, 1),
 	}
+	r.leaseInit()
+	r.wb.init()
 	conn, w, err := r.connect()
 	if err != nil {
 		return nil, err
@@ -204,7 +238,10 @@ func Mount(opts Options) (*Relay, error) {
 	r.connID = connIDOf(r.target)
 	r.conn = conn
 
-	r.wg.Add(3)
+	r.wg.Add(6)
+	go r.writeSender()
+	go r.invalidator()
+	go r.leaser()
 	go r.notifications()
 	go r.acker()
 	go r.supervise(conn)
@@ -227,7 +264,8 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
 	hello := nodefswire.HelloMsg{Session: r.session, Token: r.token, Recv: r.recvSeq.Load(), Attachment: r.opts.Attachment,
-		Features: nodefswire.FeatureOrderedAttrInval}
+		Features: nodefswire.FeatureOrderedAttrInval | nodefswire.FeatureOrderedStore | nodefswire.FeatureDirLease |
+			nodefswire.FeatureLeaseNames | nodefswire.FeatureFlushBehind | nodefswire.FeatureBigIO | nodefswire.FeatureWriteBehind}
 	if _, err := conn.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, hello.Encode())); err != nil {
 		conn.Close()
 		return nil, nodefswire.WelcomeMsg{}, fmt.Errorf("nodefsrelay: hello: %w", err)
@@ -255,6 +293,8 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	}
 	conn.SetDeadline(time.Time{})
 	conn = nodefswire.Blocking(conn)
+	r.behindOK.Store(w.FlushBehind)
+	r.wb.on.Store(w.WriteBehind)
 	// Everything up to h.Ack reached the server.
 	r.trim(h.Ack)
 	return conn, w, nil
@@ -267,6 +307,9 @@ func (r *Relay) supervise(conn net.Conn) {
 	for {
 		err := r.readLoop(conn)
 		r.dropConn(conn)
+		// Nothing the server sends from here on reaches us: a revoke may
+		// be lost, so no lease is used again (lease_linux.go).
+		r.dropAllLeases()
 		var rej *RejectedError
 		if errors.As(err, &rej) || r.stopped() {
 			r.fail(err)
@@ -328,10 +371,14 @@ func (r *Relay) reconnect() net.Conn {
 
 // attach makes conn current, first resending every request the server did
 // not acknowledge, in order. Writers are held off meanwhile, so nothing new
-// overtakes them.
+// overtakes them. Not once the relay has failed: nobody would close conn
+// (fail), and Close would wait for its reader for ever.
 func (r *Relay) attach(conn net.Conn) bool {
 	r.wmu.Lock()
 	defer r.wmu.Unlock()
+	if r.stopped() {
+		return false
+	}
 	r.rmu.Lock()
 	pending := make([]retainedReq, len(r.retained))
 	copy(pending, r.retained)
@@ -362,8 +409,9 @@ func (r *Relay) trim(ack uint64) {
 	r.rmu.Lock()
 	i := 0
 	for i < len(r.retained) && r.retained[i].seq <= ack {
-		b := r.retained[i].msg[:cap(r.retained[i].msg)]
-		bufPool.Put(&b)
+		if b := r.retained[i].msg[:cap(r.retained[i].msg)]; len(b) == bufSize {
+			bufPool.Put(&b)
+		}
 		r.retained[i] = retainedReq{}
 		i++
 	}
@@ -457,15 +505,37 @@ func (r *Relay) toServer() {
 			return
 		}
 		msg := buf[:n]
-		if len(msg) >= nodefswire.FuseInHeaderLen {
-			if op := binary.LittleEndian.Uint32(msg[4:]); op == opSetlk || op == opSetlkw {
-				r.lockReqs.Store(binary.LittleEndian.Uint64(msg[8:]), struct{}{})
-			}
-		}
-		if r.answerLocally(msg) {
+		if r.writeLocally(msg) {
 			bufPool.Put(bp)
 			continue
 		}
+		if len(msg) >= nodefswire.FuseInHeaderLen {
+			if op := binary.LittleEndian.Uint32(msg[4:]); op == opSetlk || op == opSetlkw {
+				r.lockReqs.Store(binary.LittleEndian.Uint64(msg[8:]), struct{}{})
+				r.noteLock(binary.LittleEndian.Uint64(msg[16:]))
+			} else if op == opGetlk {
+				r.noteLock(binary.LittleEndian.Uint64(msg[16:]))
+			}
+		}
+		// A small request is copied out of its big buffer first, so what is
+		// kept for a resume (a FLUSH sent behind included) holds no more
+		// than it needs.
+		if len(msg) <= smallSize {
+			msg = append(make([]byte, 0, len(msg)), msg...)
+			bufPool.Put(bp)
+			bp = nil
+		}
+		r.writeBarrier(msg)
+		if r.flushBehind(msg) {
+			continue // sent: the message is retained
+		}
+		if r.leaseAnswer(msg) || r.answerLocally(msg) {
+			if bp != nil {
+				bufPool.Put(bp)
+			}
+			continue
+		}
+		r.leaseTrack(msg)
 		r.send(msg)
 	}
 }
@@ -548,6 +618,9 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		case nodefswire.Reply:
 		case nodefswire.Ack:
 			continue
+		case nodefswire.Note:
+			r.onNote(p) // in line: ahead of the replies after it
+			continue
 		case nodefswire.End:
 			code, msg := nodefswire.DecodeReject(p)
 			return &RejectedError{Code: code, Msg: msg}
@@ -555,7 +628,7 @@ func (r *Relay) readLoop(conn net.Conn) error {
 			return nodefswire.ErrMalformed
 		}
 		if h.Seq == 0 {
-			if nodefswire.AttrOnlyInval(p) {
+			if nodefswire.AttrOnlyInval(p) || nodefswire.IsStore(p) {
 				// In line, so it reaches the kernel before the reply the
 				// server sent after it (FeatureOrderedAttrInval), and after
 				// the notifications the server sent before it: one of
@@ -563,8 +636,11 @@ func (r *Relay) readLoop(conn net.Conn) error {
 				// discard the attributes its first GETATTR after the open
 				// brings (they raced an invalidation), and a read would use
 				// the size from before. Waiting is bounded as for a lock
-				// reply. It cannot block itself: it drops attributes only,
-				// no pages. ENOENT: the kernel no longer has the inode.
+				// reply. An invalidation cannot block itself: it drops
+				// attributes only, no pages. A store takes page locks, and
+				// the server sends one only for a file the guest has no
+				// handle open on (FeatureOrderedStore), so no READ or WRITE
+				// holds them. ENOENT: the kernel no longer has the inode.
 				r.waitNotes()
 				if writeDev(r.dev, p) == unix.ENODEV {
 					return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
@@ -581,9 +657,15 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		if h.Seq != last+1 || len(p) < nodefswire.FuseOutHeaderLen {
 			return &RejectedError{Code: nodefswire.RejectMalformed, Msg: fmt.Sprintf("reply %d after %d", h.Seq, last)}
 		}
+		if r.writeReply(p) || r.behindReply(p) {
+			r.recvSeq.Store(h.Seq)
+			r.kickAck()
+			continue
+		}
 		if _, ok := r.lockReqs.LoadAndDelete(binary.LittleEndian.Uint64(p[8:])); ok {
 			r.lockReply()
 		}
+		r.leaseReply(p)
 		err = writeDev(r.dev, p)
 		switch err {
 		case nil, unix.ENOENT:
@@ -715,7 +797,10 @@ func (r *Relay) notifications() {
 			return
 		case msg := <-r.notes:
 			err := writeDev(r.dev, msg)
-			r.notesW.Add(1)
+			r.notesW.Add(1) // handled: lockWait waits for it either way
+			if err != nil && err != unix.ENOENT {
+				r.notesErr.Add(1)
+			}
 			if err == unix.ENODEV {
 				r.fail(errors.New("nodefsrelay: fuse connection ended"))
 				return
@@ -731,6 +816,7 @@ func (r *Relay) fail(err error) {
 	r.failOnce.Do(func() {
 		r.err = err
 		close(r.done)
+		r.wb.wake()
 		r.abort()
 		r.wmu.Lock()
 		if r.conn != nil {
