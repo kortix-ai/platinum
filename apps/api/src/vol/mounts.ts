@@ -1643,6 +1643,9 @@ export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string
     readOnly: p.readOnly, generation: 1, baseCommitId: p.sharedfs ? null : p.baseCommitId, mountedCommitId: p.sharedfs ? null : p.commit.commitId, state: 'pending',
     pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
     ...(p.optional ? { required: false } : {}), ...(p.needsShared ? { needsShared: true } : {}), ...share,
+    // When it is written, not when its transaction began: that one may have hung while another sandbox
+    // had the volume to itself and was lost, whose last save then must see this one (commits.ts keptLateSave).
+    createdAt: sql`clock_timestamp()`,
   };
 }
 

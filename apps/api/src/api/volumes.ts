@@ -2606,7 +2606,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const nb = beside.queries.length;
       const nw = nb + release.length + (writers?.queries.length ?? 0);
       const writes = privateFull ? [] : [
-        tx.insert(volumeMounts).values(values).returning(),
+        // Dated behind the lock that lets a one-writer mount in only alone, as a create's (mounts.ts freshMountRow).
+        tx.insert(volumeMounts).values({ ...values, createdAt: sql`clock_timestamp()` }).returning(),
         enq.insert,
         tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, values.id)),
       ];
