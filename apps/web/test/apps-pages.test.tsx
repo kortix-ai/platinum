@@ -335,7 +335,7 @@ test('the health path an app gets with an address is the one the page shows, and
 });
 
 test('an app that nobody opens has an extra port only if it has one saved, and that is not held against a port it does not show', async () => {
-  const sent: any[] = []; let now: App = { ...APP, port: 8080, access_mode: 'none', url: '', healthPath: null, health_cmd: null, ports: null };
+  const sent: any[] = []; let now: App = { ...APP, port: 8080, access_mode: 'none', url: '', healthPath: null, health_cmd: null, ports: {} };
   const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
   await mount(api, page('settings'), async ({ text, press }) => {
     assert.doesNotMatch(text(), /Extra port/); await press(/^Public$/); assert.match(text(), /Extra port/);

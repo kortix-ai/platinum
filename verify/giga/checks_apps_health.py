@@ -7,7 +7,7 @@ SAYS_NO = ["sh", "-c", "echo not ready; exit 3"]
 
 @check("apps.health_cmd", "lifecycle", kind="correctness", cost="light", serial=True)
 def health_cmd(ctx):
-    """An app with no address and no port goes live, as its program runs. A release whose program ends fails and says so, and so does one whose health command says no; the one before goes on in the same VM. One whose command says yes goes live. An app with an address still needs a port."""
+    """An app with no address and no port goes live, as its program runs. A release whose program ends fails and says so, and so does one whose health command says no; the one before goes on in the same VM. One whose command says yes goes live, though it prints more than is read of it. An app with an address still needs a port."""
     with apps_on(ctx) as apps:
         done = 0
 
@@ -41,7 +41,7 @@ def health_cmd(ctx):
             if (seen["state"], seen["currentSandboxId"]) != ("running", vm):
                 raise Fail(f"after a release that failed the app is {seen['state']} in {seen['currentSandboxId']}, want running in {vm}")
             ok()
-        yes = ["sh", "-c", "exit 0"]
+        yes = ["sh", "-c", "yes | head -c 200000"]
         apps.live(a["id"], apps.call("PATCH", f"/{a['id']}", {"health_cmd": yes})["deployment"]["id"])
         seen = now()
         if seen["health_cmd"] != yes or seen["currentSandboxId"] == vm:
