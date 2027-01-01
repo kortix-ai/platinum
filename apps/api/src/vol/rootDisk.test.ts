@@ -16,13 +16,13 @@ describe('rootDiskWarning', () => {
     expect(w.message).toBe(
       "This box's disk is not being saved: the folder tree is too large to save; changes since 2026-10-27 00:43 UTC (14.6 GB) are not saved — delete files (node_modules, caches, docker data) or move them to a scratch path to recover.",
     );
-    expect(w.detail).toBe(TREE);
+    expect(w.detail).toStartWith('tree_too_large: the folder tree is too large to save');
   });
 
-  test('an error without a leading code is commit_failed, with the reason clause from the error', () => {
+  test("an error without a leading code is commit_failed, with a reason that is not the host's text", () => {
     const w = rootDiskWarning({ ...base, error: 'S3 PUT failed: 503 slow down; retrying' })!;
     expect(w.code).toBe('commit_failed');
-    expect(w.message).toStartWith("This box's disk is not being saved: S3 PUT failed: 503 slow down; changes since");
+    expect(w.message).toStartWith("This box's disk is not being saved: the last save did not complete on its host; changes since");
     // Never "do not stop the box": a stop keeps the unsaved writes (2026-11-04).
     expect(w.message).toContain('stopping or restarting the box is safe');
     expect(w.message).not.toContain('do not stop');

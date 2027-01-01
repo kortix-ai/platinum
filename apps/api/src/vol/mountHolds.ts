@@ -59,12 +59,12 @@ const DETERMINISTIC = new Set([
  * optional mount must not fail its request for any reason.
  */
 export function classifyMountFailure(e: unknown): HoldDecision {
-  const any = e as { status?: number; code?: unknown; message?: unknown; extra?: Record<string, unknown>; name?: string; [HOLD_CODE]?: string } | null;
+  const any = e as { status?: number; code?: unknown; message?: unknown; raw?: unknown; extra?: Record<string, unknown>; name?: string; [HOLD_CODE]?: string } | null;
   const tagged = any?.[HOLD_CODE];
   const raw = typeof any?.code === 'string' ? any.code : '';
   const gateway = any?.name === 'GatewayError';
   const code = tagged ?? (gateway ? 'gateway_unavailable' : raw || 'unavailable');
-  const error = String(any?.message ?? e ?? 'the mount could not be prepared').slice(0, 1000);
+  const error = String((gateway ? any?.raw : null) ?? any?.message ?? e ?? 'the mount could not be prepared').slice(0, 1000);
   const extra = any?.extra ?? {};
   const detail: Record<string, unknown> = {};
   if (typeof extra.retry_after === 'number') detail.retry_after = extra.retry_after;
