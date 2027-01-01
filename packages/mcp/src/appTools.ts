@@ -511,7 +511,7 @@ const SETTINGS = [
   'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd', 'start_timeout_minutes', 'release_timeout_minutes',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
-const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret', 'start_timeout_minutes', 'release_timeout_minutes']);
 
 const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
@@ -790,7 +790,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       target: z.enum(['runtime', 'build']).default('runtime').describe('runtime_env (the running app) or build_env (the build).'),
       set: envSet.optional(),
       unset: firstIssue(z.array(envKey).max(200)).optional().describe('Keys to remove.'),
-      wait: z.boolean().default(false).describe('Answer once the release has gone live; one that did not is an error. Up to 20 minutes.'),
+      wait: z.boolean().default(false).describe('Answer once the release has gone live; one that did not is an error. Up to 20 minutes, and longer with longer time limits.'),
     },
     outputSchema: {
       app_id: z.string(), target: z.string(), set: z.array(z.string()), unset: z.array(z.string()),
@@ -870,7 +870,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
       + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
-      + 'wait=true answers once the release is live (one that did not go live is an error; up to 20 minutes); '
+      + 'wait=true answers once the release is live (one that did not go live is an error; up to 20 minutes, and longer with longer time limits); '
       + 'otherwise follow it with app_status / app_logs.',
     inputSchema: {
       app_id: appIdSchema.optional(),

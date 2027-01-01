@@ -18,7 +18,12 @@ const deployment = { id: 'dpl_3', seq: 3, status: 'queued' };
 async function connect(shown: Record<string, unknown>, create: ReturnType<Route['respond']> = { status: 201, json: app({ ...shown, deployment }) }) {
   const m = routeMock([
     { method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: app(shown) }) },
-    { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ ...shown, redeploy_queued: true, deployment }) }) },
+    // As the API does: an edit of these alone queues no release, and its answer then names none.
+    { method: 'PATCH', path: `/v1/apps/${AID}`, respond: (c) => {
+      const queues = Object.keys(c.body as object).some((k) => !['name', 'start_timeout_minutes', 'release_timeout_minutes'].includes(k));
+      return { json: app({ ...shown, redeploy_queued: queues, ...(queues ? { deployment } : {}) }) };
+    } },
+    { method: 'POST', path: `/v1/apps/${AID}/deploy`, respond: () => ({ status: 202, json: { queued: true, deployment } }) },
     { method: 'POST', path: '/v1/apps', respond: () => create },
   ]);
   const c = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }), { permissions: [...ALL_PERMISSIONS], toolsets: ['apps'] });
@@ -32,9 +37,15 @@ const BOTH = { start_timeout_minutes: 10, release_timeout_minutes: 30 }, USUAL =
 describe('app tools: time limits', () => {
   it('app_deploy sends them on a create and on an edit, null is the usual time, and app_get shows them', async () => {
     const { client, sent, close } = await connect(BOTH);
-    for (const limits of [BOTH, USUAL]) expect((await callTool(client, 'app_deploy', { app_id: AID, ...limits })).isError).toBeFalsy();
+    // Alone they deploy nothing.
+    for (const limits of [BOTH, USUAL]) {
+      const r = await callTool(client, 'app_deploy', { app_id: AID, ...limits });
+      expect([r.isError ?? false, (r.structuredContent as any).deployment, r.text.includes('nothing was deployed')]).toEqual([false, null, true]);
+    }
     await callTool(client, 'app_deploy', { ...NEW, ...BOTH });
     expect(sent()).toEqual([BOTH, USUAL, { ...NEW, ...BOTH }]);
+    const both = await callTool(client, 'app_deploy', { app_id: AID, port: 81, start_timeout_minutes: 10 });
+    expect([(both.structuredContent as any).deployment.seq, sent().length]).toEqual([3, 4]);
     const r = await callTool(client, 'app_get', { app_id: AID });
     expect(r.structuredContent).toMatchObject(BOTH);
     expect(r.text).toContain('time to start: 10 min; for the release command: 30 min');
