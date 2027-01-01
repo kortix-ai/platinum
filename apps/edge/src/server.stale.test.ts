@@ -12,7 +12,7 @@
 // there, as nothing answered from the frozen guest. A fake control plane says
 // what the sandbox is now. No guest is dialled successfully.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { join } from 'node:path';
+import { EDGE_BOOT_LIMIT_MS, startEdge, stopEdges, type Edge } from './edgeProcess.fixture';
 
 const HINT_KEY = 'stale-test-hint-key';
 const HMAC_KEY = 'stale-test-edge-hmac-key-0123456789abcdef';
@@ -25,40 +25,19 @@ const sandbox = () => {
 };
 type Sbx = ReturnType<typeof sandbox>;
 
-type Edge = { port: number; proc: ReturnType<typeof Bun.spawn>; logs: () => string };
 let edge: Edge, off: Edge;
 let cp: ReturnType<typeof Bun.serve>;
 /** What GET /v1/sandboxes/:id answers, per sandbox: a row, or an HTTP status. */
 const now = new Map<string, Record<string, unknown> | number>();
 const asked: string[] = [];
 
-async function freePort(): Promise<number> {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const p = l.port; l.stop(true); return p;
-}
-
-async function spawnEdge(extra: Record<string, string>): Promise<Edge> {
-  const port = await freePort();
-  const proc = Bun.spawn([process.execPath, join(import.meta.dir, 'server.ts')], {
-    env: {
-      PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp',
-      EDGE_PORT: String(port),
-      DATABASE_URL: `postgres://edge:edge@127.0.0.1:${await freePort()}/none`,
-      EDGE_HINT_SECRET: HINT_KEY, EDGE_HMAC_SECRET: HMAC_KEY,
-      CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'stale-test-admin',
-      PT_DIRECT_TCP: '0', AUTO_RESUME_MS: '1000', EDGE_GUEST_RECHECK_MS: '200',
-      ...extra,
-    },
-    stdout: 'pipe', stderr: 'pipe',
-  });
-  let out = '';
-  for (const stream of [proc.stdout, proc.stderr] as ReadableStream<Uint8Array>[]) {
-    void (async () => { const d = new TextDecoder(); for await (const c of stream) out += d.decode(c); })();
-  }
-  for (let i = 0; i < 200 && !out.includes('[edge-proxy] listening on'); i++) await Bun.sleep(25);
-  if (!out.includes('[edge-proxy] listening on')) throw new Error(`edge did not start:\n${out}`);
-  return { port, proc, logs: () => out };
-}
+const spawnEdge = (name: string, extra: Record<string, string>) => startEdge(name, {
+  DATABASE_URL: 'postgres://edge:edge@127.0.0.1:9/none',   // nobody listens there
+  EDGE_HINT_SECRET: HINT_KEY, EDGE_HMAC_SECRET: HMAC_KEY,
+  CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'stale-test-admin',
+  AUTO_RESUME_MS: '1000', EDGE_GUEST_RECHECK_MS: '200',
+  ...extra,
+});
 
 beforeAll(async () => {
   cp = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
@@ -68,10 +47,9 @@ beforeAll(async () => {
     const answer = now.get(p.split('/')[3] ?? '') ?? 404;
     return typeof answer === 'number' ? new Response('{}', { status: answer }) : Response.json(answer);
   } });
-  edge = await spawnEdge({});
-  off = await spawnEdge({ EDGE_GUEST_RECHECK_MS: '0' });
-});
-afterAll(() => { edge?.proc.kill(); off?.proc.kill(); cp?.stop(true); });
+  [edge, off] = await Promise.all([spawnEdge('edge', {}), spawnEdge('off', { EDGE_GUEST_RECHECK_MS: '0' })]);
+}, EDGE_BOOT_LIMIT_MS);
+afterAll(() => { stopEdges(); cp?.stop(true); });
 
 const toB64u = (u: Uint8Array) => {
   let s = ''; for (const b of u) s += String.fromCharCode(b);

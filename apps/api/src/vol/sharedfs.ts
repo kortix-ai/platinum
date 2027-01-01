@@ -352,7 +352,7 @@ function shareAttachMounted(h: Pick<typeof db, 'update'>, mountId: string, final
 
 async function afterShareAttachMounted(mountId: string, got: typeof volumeMounts.$inferSelect | undefined): Promise<void> {
   notifyVol(mountKey(mountId));
-  if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+  if (got && (got.required === false || got.attempts)) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
 }
 
 /** onShareCommandComplete's write for a done share attach, for the completion's finalize batch (vol/hostApi.ts mountLandedStatements). */

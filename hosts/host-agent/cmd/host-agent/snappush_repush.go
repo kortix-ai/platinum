@@ -55,7 +55,7 @@ func repushStopSnap(sandboxID, token string) (bool, string, error) {
 	if running {
 		return false, "the sandbox is running: its next stop pushes", nil
 	}
-	if findCHPidForSock(filepath.Join(jail, "api.sock")) > 0 {
+	if !vmGone(sandboxID) {
 		return false, "a hypervisor still owns this jail", nil
 	}
 	// This request IS the retry for whatever was pending.
@@ -71,7 +71,7 @@ func repushStopSnap(sandboxID, token string) (bool, string, error) {
 		if running {
 			return false, "the sandbox is running: its next stop pushes"
 		}
-		if findCHPidForSock(filepath.Join(jail, "api.sock")) > 0 {
+		if !vmGone(sandboxID) {
 			return false, "a hypervisor still owns this jail"
 		}
 		return true, ""
