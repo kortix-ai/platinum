@@ -143,7 +143,10 @@ export function isTransientS3Error(e: any): boolean {
   // 5xx: the bare phrase "an unexpected error has occurred", or nothing)
   // into code UnknownError with that phrase and no status. A refusal with
   // a body (AccessDenied, NoSuchKey) keeps its own code and is not retried.
-  return !isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
+  // Two writes of one key at once (a content-addressed segment that the
+  // metadata flush and a fork both store) get a 409 OperationAborted: sent
+  // again once the other write is done.
+  return !isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|OperationAborted|conflicting conditional operation|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
 }
 
 /** `attempts` in all; more, or `throttled`, when the provider asks for a back-off. */
