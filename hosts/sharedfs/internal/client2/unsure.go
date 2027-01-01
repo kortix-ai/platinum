@@ -89,7 +89,7 @@ func (fd *fileData) resolveSave() syscall.Errno {
 	if e != 0 {
 		return e
 	}
-	s.req.HeldVer, s.req.HeldGen = fd.heldBy() // as it is now: the lock may be gone since the last try
+	fd.nameLock(&s.req) // as it is now: the lock may be gone since the last try
 	r, errno := c.call(s.req)
 	done()
 	switch {

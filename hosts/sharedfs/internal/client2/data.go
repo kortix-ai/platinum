@@ -2075,7 +2075,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			req.BaseVer = fd.ver
 		}
 		if !fd.appendOnly {
-			req.HeldVer, req.HeldGen = fd.heldBy()
+			fd.nameLock(&req)
 		}
 		r, errno = c.call(req)
 		done()

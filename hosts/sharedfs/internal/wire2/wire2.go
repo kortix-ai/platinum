@@ -138,6 +138,10 @@ type HelloOK struct {
 	// locks (ReqL.LockDeleg, client2 dlocks.go): another client's lock or
 	// lock test on that file recalls the lease first.
 	LockDeleg bool `json:"ld,omitempty"`
+	// Held: metad checks the lock a publish names (Req.HeldVer). Absent: it
+	// ignores it, and a client that may have that lock no more must not have
+	// it applied (client2 conn.go writeReq).
+	Held bool `json:"hv,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when
@@ -308,11 +312,14 @@ type Req struct {
 	// If that lease does not hold, the publish applies only if no other
 	// client has written the file since HeldVer or holds a lock on it, else
 	// ENOLCK carrying the current inode (nothing done). Older metads ignore
-	// both.
+	// both (HelloOK.Held).
 	HeldVer uint64 `json:"hv,omitempty"`
 	HeldGen int64  `json:"hg,omitempty"`
-	Cursor  string `json:"cur,omitempty"`
-	From    int    `json:"from,omitempty"`
+	// HeldTill (client-local, never on the wire): until when the client has
+	// that lock for sure, as Dl (0: it may be gone).
+	HeldTill int64  `json:"-"`
+	Cursor   string `json:"cur,omitempty"`
+	From     int    `json:"from,omitempty"`
 	// Leaves (getchunks): answer the names of the list's leaf blocks
 	// (clist.Fanout chunks each) instead of chunk names; empty for a
 	// version without a list tree. A client that holds an older list

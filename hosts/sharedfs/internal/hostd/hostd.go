@@ -234,6 +234,7 @@ type vol struct {
 	err       error
 	rootMu    sync.Mutex
 	batchMark atomic.Bool // upstream metad marks lease-batch events (HelloOK.BatchMark)
+	held      atomic.Bool // and checks the locks publishes name (HelloOK.Held)
 	// store: the store id the first upstream hello was given
 	// (HelloOK.Store), sent on later ones and handed to guests
 	store atomic.Pointer[string]
@@ -548,7 +549,7 @@ func (s *Server) serveGuest(nc net.Conn) {
 	g.catchOnly = h.Catchup
 	g.slot = int(s.st.mounts.Load())
 	head := v.ring.join(g, h.FromStamp, h.Interest, h.InterestDirs)
-	ok := wire2.HelloOK{Head: head, Root: v.getRoot(), BatchMark: v.batchMark.Load(), Filtered: g.filtered(), Store: v.storeID()}
+	ok := wire2.HelloOK{Head: head, Root: v.getRoot(), BatchMark: v.batchMark.Load(), Held: v.held.Load(), Filtered: g.filtered(), Store: v.storeID()}
 	g.ss = v.join(g)
 	s.gconns.Store(g, struct{}{})
 	s.st.guests.Add(1)
