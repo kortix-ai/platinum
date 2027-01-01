@@ -1,0 +1,55 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "disk-anchor-same-fleet",
+  "pr": 5659,
+  "commit": "3219de88e034298c2538d7d598cfd778e3f1be07",
+  "claim": "An added unchanged host produces 0 false disk-growth forecasts with the opt-in same-fleet guard.",
+  "metrics": [
+    {
+      "name": "false_forecasts",
+      "unit": "forecasts",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres:///platinum_test bun test src/disk-equilibrium.int.test.ts; red 12 pass 1 fail; green 13 pass 0 fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/disk-equilibrium.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres:///platinum_test bun test src/disk-equilibrium.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Added unchanged host: expected Infinity, received 2.34 days; 12 pass and 1 fail."
+    },
+    {
+      "id": "verify/giga/checks_disk_anchor.py::ops.disk_anchor_same_fleet",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=/workspace/giga-disk-targets.json python3 verify/giga/giga.py run --target dev --check ops.disk_anchor_same_fleet --max-sandboxes 1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "3219de88e034298c2538d7d598cfd778e3f1be07",
+      "detail": "Dev guest-local PostgreSQL ran candidate SQL: 13 regression passes; 1 giga pass, 0 failures; disposable sandbox deleted with HTTP 200. Shared CP flag remains off.",
+      "source": "Giga run 20270101T191128-f99da7, /workspace/giga-disk.jsonl",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Historical alert attribution and 24-hour absence",
+      "why": "Scoped Dev key receives 403 super-admin only on fleet inspection; no CP flag enablement or historical attribution is claimed."
+    },
+    {
+      "what": "Pre-prod load gate",
+      "why": "Development agent cannot deploy or promote; release lane runs candidate correctness checks before promotion."
+    }
+  ],
+  "rollback": "Disable flags.disk_anchor_same_fleet or revert this PR; anchor identity is backwards-compatible."
+}

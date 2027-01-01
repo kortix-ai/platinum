@@ -271,3 +271,12 @@ window remain unverified; this is the missing-evidence slice, not a capacity fix
   lazy query must return itself from every chainable method, and any single-flight
   permit needs an expiry. `src/db/breaker.test.ts` holds both (9 tests red without
   the fix). What broke the link the first time is unverified.
+
+- **Disk slopes need the same population of bytes** (KRTX-6367, 2027-01-01): a
+  daily aggregate anchor cannot distinguish writes from a newly ready host. A
+  synthetic added 10 TiB host with 4 TiB already used projected 2.34 days despite
+  unchanged original usage. `flags.disk_anchor_same_fleet` (off by default) compares
+  the ordered ready-host ID/capacity fingerprint; legacy or changed populations
+  return an unknown trend. `disk-equilibrium.int.test.ts` exercises the real SQL
+  through `rollDiskAnchor` and `gather`. Attribution of the historical Dev warning
+  is unverified: the scoped Dev key cannot inspect super-admin fleet/anchor data.
