@@ -16,6 +16,9 @@
   [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
 - `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
   `pt app preview deploy ID NUMBER` deploys one.
+- `--health-cmd "pg_isready -q"` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `health_cmd` in `platinum.toml`,
+  are asked whether an app is well in place of its health path; `--health-path none` asks only whether its program runs. An app with
+  `--access none` needs no port.
 - `--access none` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `access = "none"` in `platinum.toml`, give an app no
   address, for a worker, a bot or a database. `pt app open` says so instead of asking for a deploy.
 - `pt app log-target add --url URL [--format otlp|jsonl] [--app ID] [--header NAME]` sends the log lines of your apps, or of one, to a

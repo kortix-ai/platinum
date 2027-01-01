@@ -117,13 +117,14 @@ beforeAll(() => {
     if (req.method === 'PATCH' && body?.watch_paths) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { watch_paths: body.watch_paths }) });
     if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
     if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
+    if (req.method === 'PATCH' && body && ('health_cmd' in body || body.health_path === null)) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, ...body });
     if (req.method === 'PATCH' && body && 'start_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, start_cmd: body.start_cmd });
     if (req.method === 'PATCH' && body && 'ports' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, ...ported(body.ports) });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET' && noAddress) return Response.json({ id: 'app_1', slug: 'shop', url: '', access_mode: 'none' });
-    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, source, ...(old ? {} : { release_cmd: null, start_cmd: null, ...ported(), deploy_hook: hooked }) });
-    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd || body?.ports)) {
-      return Response.json({ id: 'app_1', slug: 'shop', url: body.access_mode === 'none' ? '' : 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...ported(body.ports), ...(body.source ? { deployment: d } : {}) }, { status: 201 });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, source, ...(old ? {} : { release_cmd: null, start_cmd: null, health_cmd: null, ...ported(), deploy_hook: hooked }) });
+    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd || body?.health_cmd || body?.ports)) {
+      return Response.json({ id: 'app_1', slug: 'shop', url: body.access_mode === 'none' ? '' : 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, health_cmd: body.health_cmd ?? null, ...ported(body.ports), ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
     if (req.method === 'DELETE' || u.pathname.endsWith('/stop')) return Response.json({ id: 'app_1', ...ran });
     return Response.json({ id: 'app_1', slug: 'shop', deployment: d, ...(body?.watch_paths && !old ? { watch_paths: body.watch_paths } : {}) }, { status: 202 });
@@ -360,6 +361,22 @@ describe('pt app', () => {
     noAddress = true;
     const open = await pt('open', 'app_1');
     expect([open.code, open.err.includes('the app has no address'), open.err.includes('--access public')]).toEqual([1, true, true]);
+  });
+
+  test('set --health-cmd is run by a shell, --clear-health-cmd takes it away, and --health-path none leaves it on, as the help says', async () => {
+    const help = await ptWith({ NODE_ENV: '' }, 'set', '--help');   // no help is printed in a test
+    expect((help.out + help.err).replace(/\s+/g, ' ')).toContain('A health command the app has is still what is asked; --clear-health-cmd takes it away');
+    for (const [flags, body] of [
+      [['--health-cmd', 'pg_isready -q'], { health_cmd: ['sh', '-c', 'pg_isready -q'] }], [['--clear-health-cmd'], { health_cmd: null }], [['--health-path', 'none'], { health_path: null }],
+    ] as const) {
+      expect((await pt('set', 'app_1', ...flags)).code).toBe(0);
+      expect(last('PATCH').body).toEqual(body);
+    }
+    calls = [];
+    for (const [flags, says] of [[['--health-cmd', 'x', '--clear-health-cmd'], 'give one'], [['--health-cmd', ' '], '--health-cmd needs a value']] as const) expect((await pt('set', 'app_1', ...flags)).err).toContain(says);
+    old = true;
+    expect((await pt('set', 'app_1', '--health-cmd', 'x')).err).toContain('does not support health commands');
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
   });
 
   test('set --access changes who can open the app; the secret comes from its flag or the variable', async () => {
@@ -880,6 +897,31 @@ describe('pt app deploy <folder>', () => {
       }
     }
   }, 60_000);
+
+  test('an app that nobody opens needs no port, on a create or from a folder, whatever its Dockerfile exposes', async () => {
+    const none = ['--access', 'none', '--health-cmd', 'pg_isready -q'], health_cmd = ['sh', '-c', 'pg_isready -q'];
+    expect((await pt('create', 'db', '--image', 'postgres:17', ...none)).code).toBe(0);
+    // In one request: an API from before asks for the port, and makes nothing.
+    expect(calls.map((c) => c.body)).toEqual([{ slug: 'db', access_mode: 'none', health_cmd, source: { kind: 'image', image: 'postgres:17' } }]);
+    calls = [];
+    expect((await pt('deploy', folder('db-folder', { Dockerfile: 'FROM postgres:17\nEXPOSE 5432\n' }), ...none)).code).toBe(0);
+    expect(last('POST')).toMatchObject({ path: '/v1/apps', body: { slug: 'db-folder', access_mode: 'none', health_cmd, source: { kind: 'source' } } });
+    expect(last('POST').body.port).toBeUndefined();
+    calls = [];
+    const open = await pt('create', 'shop', '--image', 'nginx:1.27');
+    expect([open.code, open.err.includes('which port does the app listen on?'), open.err.includes('--access none'), calls]).toEqual([1, true, true, []]);
+  });
+
+  test('a health path with neither an address nor a port is refused before anything is sent', async () => {
+    const asked = ['--access', 'none', '--health-path', '/up'], toml = folder('hp-toml', { ...APP, 'platinum.toml': 'access = "none"\nhealth_path = "/up"\n' });
+    for (const [args, says] of [[['create', 'bot', '--image', 'nginx:1.27', ...asked], '--health-path: which port'], [['deploy', folder('hp-folder', APP), ...asked], '--health-path: which port'], [['deploy', toml], 'platinum.toml']] as const) {
+      calls = []; uploaded = null;
+      const r = await pt(...args);
+      expect([r.code, r.err.includes(says), r.err.includes('which port does the app answer it on?'), calls.filter((c) => c.method !== 'GET'), uploaded]).toEqual([1, true, true, [], null]);
+    }
+    expect((await pt('create', 'bot', '--image', 'nginx:1.27', ...asked, '--port', '80')).code).toBe(0);
+    expect((await pt('create', 'bot', '--image', 'nginx:1.27', '--access', 'none', '--health-path', 'none')).code).toBe(0);
+  }, 30_000);
 
   test('a first deploy with --start-cmd sends its source only once the answer shows the command; any other API is left with no app', async () => {
     const dir = folder('sc-first', APP), start_cmd = ['sh', '-c', 'node worker.js'], source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' };

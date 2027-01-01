@@ -25,8 +25,8 @@ const WHY: Record<Why, string> = {
 const because = (why: Why): string => (Object.hasOwn(WHY, why) ? WHY[why] : WHY.internal);
 
 /** What was wrong with a VM that serves: what its health check was answered with, or why there was no answer. `silent`: its
- *  VM does not answer either, which may as well be the network, so it is not said to be the app's. */
-export type Wrong = number | 'no_answer' | 'ended' | 'told_to_end' | 'not_running' | 'cmd_failed' | 'silent' | 'gone' | 'down' | 'host_lost';
+ *  VM does not answer either, which may as well be the network, so it is not said to be the app's. `exit`: its health command's. */
+export type Wrong = number | { exit: number } | 'no_answer' | 'ended' | 'told_to_end' | 'not_running' | 'cmd_failed' | 'silent' | 'gone' | 'down' | 'host_lost';
 const WRONG = { no_answer: 'the app did not answer its health check', silent: 'neither the app nor its VM answered the health check', ended: 'the program ended', told_to_end: 'its program was told to end', not_running: 'the program did not run', cmd_failed: 'the health command did not succeed', gone: 'the VM no longer exists', down: 'the VM was down', host_lost: 'the host of the VM was lost' };
 const ASKED = { restart: 'a restart of its VM was requested', start: 'a start was requested', boot: 'a new one was requested' };
 const REFUSED = { restart: 'its VM could not be restarted now', start: 'it could not be started now', boot: 'a new one could not be made now' };
@@ -50,7 +50,7 @@ export function lineOf(e: AppEvent, release: number): string {
     case 'release_superseded': return `release ${release} was replaced by a newer one before it went live`;
     case 'vm_failed': return `a VM did not come up ${tried(e.try)}${e.why === 'boot_failed' ? '' : `: ${because(e.why)}`}`;
     case 'recovery': {
-      const wrong = typeof e.wrong === 'number' ? `the app answered its health check with ${e.wrong}` : WRONG[e.wrong];
+      const wrong = typeof e.wrong === 'number' ? `the app answered its health check with ${e.wrong}` : typeof e.wrong === 'object' ? `the health command exited ${e.wrong.exit}` : WRONG[e.wrong];
       return `${wrong}${e.asked ? `; ${ASKED[e.by]}` : `, and ${REFUSED[e.by]}`} ${tried(e.try)}`;
     }
     case 'recovered': return 'the health check passes again';

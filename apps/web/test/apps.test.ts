@@ -167,7 +167,18 @@ describe('start and release command', () => {
     }
     assert.equal(cmdWords('  '), null); assert.equal(cmdLine(null), '');
     assert.equal(cmdLine(['bash', '-c', "it's $1", '']), `bash -c 'it'\\''s $1' ''`);
-    assert.match(cmdProblem('start', 'x'.repeat(4097))!, /start command under 4,096/); assert.equal(cmdProblem('start', 'node server.js'), null);
+  });
+  test('a command is held to what the API takes: 4,096 characters an argument, and 16 KiB in all', () => {
+    const says = (line: string) => cmdProblem('start', cmdWords(line)), x = (n: number) => 'x'.repeat(n);
+    for (const line of ['', 'node server.js', x(4096), `${x(3000)} ${x(3000)}`, `a && ${x(4091)}`, [4096, 4096, 4096, 4096].map(x).join(' ')]) assert.equal(says(line), null);
+    assert.match(says(`run ${x(4097)}`)!, /^Keep each word of the start command under 4,096/);
+    assert.match(says(`a && ${x(4092)}`)!, /^Keep the start command under 4,096/);
+    assert.match(says([4096, 4096, 4096, 4096, 1].map(x).join(' '))!, /^Keep the start command under 16 KiB/);
+  });
+  test('healthy on 401 and 403 is sent only while the app is asked over HTTP', () => {
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, health_cmd: null, health_allow_auth: false }, ticked = { ...draftOf(app), allowAuth: true };
+    assert.deepEqual(settingsPatch(app, ticked).body, { health_allow_auth: true });
+    assert.deepEqual(settingsPatch(app, { ...ticked, health: 'pg_isready' }).body, { health_cmd: ['pg_isready'] });
   });
   test('changing it redeploys, clearing it sends null, and leaving it alone sends nothing', () => {
     const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, release_cmd: ['bash', '-c', 'a b'], start_cmd: ['node', 'a b'] };

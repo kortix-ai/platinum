@@ -100,3 +100,11 @@ dbTest('a port it has beside the main one is not taken for the main one', async 
   expect({ status: d.status, port: app.port, ports: app.ports, told: await ports(a.id, d), edit: [again.status, again.body.error ?? null] })
     .toEqual({ status: 'live', port: 8080, ports: { admin: 9000 }, told: [8080, 8080, 8080], edit: [200, null] });
 });
+
+dbTest('an app with no address is told the port its Dockerfile exposes, but is well while its program runs: a database exposes one too', async () => {
+  rig.builds.set(REPO, { log: step('5432') });
+  const a = await create({ access_mode: 'none' }), d = await rig.ended(a.deployment.id);
+  expect([d.status, d.config.health_path, await ports(a.id, d), rig.looks.at(-1)?.health]).toEqual(['live', null, [5432, 5432, 5432], { by: 'program' }]);
+  const b = await create({ access_mode: 'none', health_path: '/up' }), e = await rig.ended(b.deployment.id);
+  expect([e.status, e.config.health_path]).toEqual(['live', '/up']);
+});

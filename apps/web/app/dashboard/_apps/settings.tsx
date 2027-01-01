@@ -21,28 +21,41 @@ import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string;
   /** How many VMs run it. None from an API that does not say. */
   vms?: string };
-export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; watch: string; extra: PortForm; start: string; release: string };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; watch: string; extra: PortForm; start: string; release: string; health: string };
 
 export const draftOf = (a: App): SettingsDraft => ({
-  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), watch: (a.watch_paths ?? []).join('\n'), extra: portForm(a.ports), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd),
-  run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas) },
+  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), watch: (a.watch_paths ?? []).join('\n'), extra: portForm(a.ports), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd), health: cmdLine(a.health_cmd),
+  run: { port: String(a.port ?? ''), health: a.healthPath === null ? '' : a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas) },
 });
 
+/** The health path these edits come to. A blank one is `/`, or none at all: for an app that nobody opens, and for one that had an address and no path already. */
+export const pathOf = (d: SettingsDraft, typed = d.run.health): string | null =>
+  (typed.trim() ? healthPath(typed) : d.access.mode === 'none' || (d.from.healthPath === null && accessForm(d.from).mode !== 'none') ? null : '/');
+/** What of an app is asked for with these edits: its health path over HTTP, a port, which its address needs too, and another port, which is an address. */
+export const asksFor = (d: SettingsDraft): { http: boolean; port: boolean; extra: boolean } => {
+  const open = d.access.mode !== 'none', http = !d.health.trim() && pathOf(d) !== null;
+  return { http, port: open || http, extra: open || !!portForm(d.from.ports).name };
+};
+
+type SettingsBody = Record<string, unknown> & { start_cmd?: string[] | null; release_cmd?: string[] | null; health_cmd?: string[] | null };
 /** Whether the form still says the image the app had when it was opened. */
 const sameImage = (a: App, d: SettingsDraft) => d.source.kind === 'image' && a.source?.kind === 'image' && d.source.image.trim() === a.source.image;
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
  *  The rest does not: the API applies the name, the paths a push has to touch, the number of VMs, sleeping and who can open it to the running app as it is. */
-export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
-  const was = draftOf(a), body: Record<string, unknown> = {};
+export function settingsPatch(a: App, d: SettingsDraft): { body: SettingsBody; deploys: boolean } {
+  const was = draftOf(a), asks = asksFor(d), body: SettingsBody = {};
   if (!fromFolder(a.source) && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
   const num = (key: keyof RuntimeForm, to: string) => { if (d.run[key] !== was.run[key] && d.run[key] !== '') body[to] = Number(d.run[key]); };
-  num('port', 'port'); num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
-  if (d.run.health.trim() !== was.run.health) body.health_path = healthPath(d.run.health);
-  if (d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
-  if (a.ports !== undefined && JSON.stringify(d.extra) !== JSON.stringify(was.extra)) body.ports = portsValue(d.extra);
+  if (asks.port) num('port', 'port');
+  num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
+  // Not while a command is asked in its place. One that gets an address is asked for the path the form then shows.
+  if (!d.health.trim() && a.source?.kind !== 'static' && (d.run.health.trim() !== was.run.health || (a.healthPath === null && asks.http))) body.health_path = pathOf(d);
+  if (asks.http && d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
+  if (a.ports !== undefined && asks.extra && JSON.stringify(d.extra) !== JSON.stringify(was.extra)) body.ports = portsValue(d.extra);
   if (a.volumes !== undefined && volumesChanged(d.volumes, was.volumes)) body.volumes = volumesValue(d.volumes);
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
   if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = cmdWords(d.release);
+  if (a.health_cmd !== undefined && d.health.trim() !== was.health.trim()) body.health_cmd = cmdWords(d.health);
   // No release has the login of its image: with the same image, another login waits for the next deploy.
   const deploys = Object.keys(body).some((k) => k !== 'source' || !sameImage(a, d));
   num('vms', 'replicas');
@@ -67,14 +80,14 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
     const begun = next.volumes.length !== volumeRows(next.from.volumes).length || (next.access.secret !== null && !!next.from.has_access_secret) || (next.source.kind === 'image' && !!next.source.password);
     form.edit(begun || Object.keys(settingsPatch(next.from, next).body).length ? next : null);
   };
-  const { body, deploys } = settingsPatch(d.from, d);
+  const { body, deploys } = settingsPatch(d.from, d), asks = asksFor(d);
   // A static site's files are served with no VM: nothing listens, sleeps, mounts a volume or runs a command.
   const isGit = app.source?.kind === 'git', hasVm = app.source?.kind !== 'static';
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
     // A password without its user name is in no edit yet, and is not left out without a word.
-    const problem = (body.source || (d.source.kind === 'image' && d.source.password) ? sourceProblem(d.source) : null) || portProblem(d.run.port) || (hasVm && app.ports !== undefined ? extraPortProblem(d.extra, d.run.port, app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source || (d.source.kind === 'image' && d.source.password) ? sourceProblem(d.source) : null) || (asks.port ? portProblem(d.run.port) : null) || (hasVm && app.ports !== undefined && asks.extra ? extraPortProblem(d.extra, asks.port ? d.run.port : '', app.slug) : null) || cmdProblem('start', body.start_cmd) || cmdProblem('release', body.release_cmd) || cmdProblem('health', body.health_cmd) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     // A password is saved with its image, to be for no other. One that this form did not change must still be the app's: the
     // API would take it for a new one, and deploy the old image again.
@@ -130,12 +143,13 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
       {app.deploy_hook !== undefined && <DeployHook app={app} change={send} />}
-      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} usual={usualSize(app)} onChange={(p) => change({ run: { ...d.run, ...p } })} />
-        {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
-      {hasVm && app.ports !== undefined && <section><h2 className="ap-h">Extra port</h2>
+      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} port={asks.port} path={!d.health.trim()} noPath={pathOf(d, '') === null ? 'None: its program runs' : undefined} pathHelp={asks.http && pathOf(d, '') === null ? 'Leave it empty if the app answers no HTTP.' : undefined} usual={usualSize(app)} onChange={(p) => change({ run: { ...d.run, ...p } })} />
+        {asks.http && app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
+      {hasVm && app.ports !== undefined && asks.extra && <section><h2 className="ap-h">Extra port</h2>
         <PortFields app={app} value={d.extra} onChange={(extra) => change({ extra })} /></section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
       {hasVm && app.release_cmd !== undefined && <CommandField label="Release command" value={d.release} placeholder="npm run migrate" onChange={(release) => change({ release })} />}
+      {hasVm && app.health_cmd !== undefined && <CommandField label="Health command" value={d.health} placeholder="pg_isready -q" onChange={(health) => change({ health })} />}
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
         {isGit && body.volumes !== undefined && !app.git_webhook?.via_github_app && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
@@ -250,14 +264,15 @@ const MAX_VMS = 10;
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
-/** `anyPort`: it may be left to the Dockerfile. `usual`: what a field that is not set stands for, shown in it. */
-export function RuntimeFields({ form, onChange, anyPort = false, usual = {} }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; usual?: { cpu?: string; ram?: string; disk?: string } }) {
+/** `asked` false: nothing opens the app, so it needs neither a port nor a path; `port` or `path` false: not that one. `noPath`: what a blank path means, when that is not `/`.
+ *  `anyPort`: it may be left to the Dockerfile. `usual`: what a field that is not set stands for, shown in it. */
+export function RuntimeFields({ form, onChange, asked = true, port = true, path = true, noPath = '/', pathHelp, anyPort = false, usual = {} }: { form: RuntimeForm; asked?: boolean; port?: boolean; path?: boolean; noPath?: string; pathHelp?: string; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; usual?: { cpu?: string; ram?: string; disk?: string } }) {
   return (
     <>
-      <div className="ap-two ap-two-even">
-        <Field label="Port" error={(anyPort && !form.port ? null : portProblem(form.port)) ?? undefined}><Input value={form.port} placeholder={anyPort ? 'From the Dockerfile' : undefined} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
-        <Field label="Health path"><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
-      </div>
+      {asked && (port || path) && <div className={port && path ? 'ap-two ap-two-even' : undefined}>
+        {port && <Field label="Port" error={(anyPort && !form.port ? null : portProblem(form.port)) ?? undefined}><Input value={form.port} placeholder={anyPort ? 'From the Dockerfile' : undefined} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>}
+        {path && <Field label="Health path" help={pathHelp}><Input value={form.health} placeholder={noPath} spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>}
+      </div>}
       <div className={form.vms !== undefined ? 'ap-three ap-four' : 'ap-three'}>
         <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
           {!form.cpu && <option value="">{usual.cpu ?? 'Default'}</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
