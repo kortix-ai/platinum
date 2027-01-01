@@ -2256,6 +2256,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/computer/action": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdComputerAction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/computer/screenshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdComputerScreenshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/exec": {
         parameters: {
             query?: never;
@@ -4587,6 +4619,32 @@ export interface components {
             mounts_unavailable?: boolean;
             /** @description Present only when an optional mount (required: false) has no mount because its volume did not resolve. */
             volume_mount_failures?: components["schemas"]["VolumeMountFailure"][];
+        };
+        /** @description The state after the action. 409 desktop_unavailable when the sandbox has no X display (not created from the pt-desktop template); 422 computer_action_failed when xdotool refused the action; 502 screenshot_failed, computer_action_failed or exec_failed when the guest did not answer as expected. An action that was done but whose screenshot failed is a 200 with screenshot_error and no screenshot: do not repeat it. */
+        ComputerResult: {
+            /** @enum {string} */
+            action: "screenshot" | "cursor_position" | "mouse_move" | "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "left_click_drag" | "left_mouse_down" | "left_mouse_up" | "scroll" | "key" | "hold_key" | "type" | "wait";
+            /** @description The pointer, in screen pixels. */
+            cursor: {
+                x: number;
+                y: number;
+            };
+            /** @description The screen size, with a screenshot. */
+            display?: {
+                width: number;
+                height: number;
+            };
+            /** @description The screen after the action, unless screenshot was false (or the action was cursor_position). */
+            screenshot?: {
+                /** @enum {string} */
+                type: "image/png";
+                data: string;
+                bytes: number;
+            };
+            /** @description The action was done, but its screenshot failed. Take a new screenshot; do not repeat the action. */
+            screenshot_error?: string;
+            /** @description Time spent in the guest call, settle included. */
+            duration_ms: number;
         };
         ExecResponse: {
             result: components["schemas"]["ExecResult"];
@@ -14404,6 +14462,148 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdComputerAction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    action: "screenshot" | "cursor_position" | "mouse_move" | "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "left_click_drag" | "left_mouse_down" | "left_mouse_up" | "scroll" | "key" | "hold_key" | "type" | "wait";
+                    /** @description [x, y]. mouse_move and left_click_drag need it; clicks, mouse down/up and scroll move there first when given. */
+                    coordinate?: number[];
+                    /** @description left_click_drag: where the drag starts. */
+                    start_coordinate?: number[];
+                    /** @description type: the text (at most 4000 characters). key and hold_key: X keysym names joined by "+", space-separated for a sequence ("ctrl+l", "Return", "ctrl+a Delete"; at most 256 characters). Clicks and scroll: modifiers to hold (shift, ctrl, alt, super joined by "+"). */
+                    text?: string;
+                    /** @enum {string} */
+                    scroll_direction?: "up" | "down" | "left" | "right";
+                    /** @default 3 */
+                    scroll_amount?: number;
+                    /** @description Seconds: wait and hold_key. */
+                    duration?: number;
+                    /** @description Return a screenshot after the action (default true; cursor_position never does). */
+                    screenshot?: boolean;
+                    /**
+                     * @description Milliseconds between the action and its screenshot.
+                     * @default 300
+                     */
+                    settle_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComputerResult"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1SandboxesIdComputerScreenshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComputerResult"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

@@ -4899,6 +4899,102 @@
           "state"
         ]
       },
+      "ComputerResult": {
+        "type": "object",
+        "description": "The state after the action. 409 desktop_unavailable when the sandbox has no X display (not created from the pt-desktop template); 422 computer_action_failed when xdotool refused the action; 502 screenshot_failed, computer_action_failed or exec_failed when the guest did not answer as expected. An action that was done but whose screenshot failed is a 200 with screenshot_error and no screenshot: do not repeat it.",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "screenshot",
+              "cursor_position",
+              "mouse_move",
+              "left_click",
+              "right_click",
+              "middle_click",
+              "double_click",
+              "triple_click",
+              "left_click_drag",
+              "left_mouse_down",
+              "left_mouse_up",
+              "scroll",
+              "key",
+              "hold_key",
+              "type",
+              "wait"
+            ]
+          },
+          "cursor": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "integer"
+              },
+              "y": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y"
+            ],
+            "description": "The pointer, in screen pixels."
+          },
+          "display": {
+            "type": "object",
+            "properties": {
+              "width": {
+                "type": "integer"
+              },
+              "height": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "width",
+              "height"
+            ],
+            "description": "The screen size, with a screenshot."
+          },
+          "screenshot": {
+            "type": "object",
+            "description": "The screen after the action, unless screenshot was false (or the action was cursor_position).",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "image/png"
+                ]
+              },
+              "data": {
+                "type": "string",
+                "contentEncoding": "base64"
+              },
+              "bytes": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "type",
+              "data",
+              "bytes"
+            ]
+          },
+          "screenshot_error": {
+            "type": "string",
+            "description": "The action was done, but its screenshot failed. Take a new screenshot; do not repeat the action."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "description": "Time spent in the guest call, settle included."
+          }
+        },
+        "required": [
+          "action",
+          "cursor",
+          "duration_ms"
+        ]
+      },
       "ExecResponse": {
         "type": "object",
         "properties": {
@@ -23461,6 +23557,244 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/computer/action": {
+      "post": {
+        "operationId": "postV1SandboxesIdComputerAction",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "One computer-use action on the sandbox's desktop (the pt-desktop template), in the shape computer-use models emit as tool input: pass it through unchanged. Coordinates are screen pixels. Every action but cursor_position returns a screenshot taken settle_ms after it, unless screenshot is false.",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "screenshot",
+                      "cursor_position",
+                      "mouse_move",
+                      "left_click",
+                      "right_click",
+                      "middle_click",
+                      "double_click",
+                      "triple_click",
+                      "left_click_drag",
+                      "left_mouse_down",
+                      "left_mouse_up",
+                      "scroll",
+                      "key",
+                      "hold_key",
+                      "type",
+                      "wait"
+                    ]
+                  },
+                  "coordinate": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 7680
+                    },
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "[x, y]. mouse_move and left_click_drag need it; clicks, mouse down/up and scroll move there first when given."
+                  },
+                  "start_coordinate": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 7680
+                    },
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "left_click_drag: where the drag starts."
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "description": "type: the text (at most 4000 characters). key and hold_key: X keysym names joined by \"+\", space-separated for a sequence (\"ctrl+l\", \"Return\", \"ctrl+a Delete\"; at most 256 characters). Clicks and scroll: modifiers to hold (shift, ctrl, alt, super joined by \"+\")."
+                  },
+                  "scroll_direction": {
+                    "type": "string",
+                    "enum": [
+                      "up",
+                      "down",
+                      "left",
+                      "right"
+                    ]
+                  },
+                  "scroll_amount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 3
+                  },
+                  "duration": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 30,
+                    "description": "Seconds: wait and hold_key."
+                  },
+                  "screenshot": {
+                    "type": "boolean",
+                    "description": "Return a screenshot after the action (default true; cursor_position never does)."
+                  },
+                  "settle_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000,
+                    "default": 300,
+                    "description": "Milliseconds between the action and its screenshot."
+                  }
+                },
+                "required": [
+                  "action"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComputerResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/computer/screenshot": {
+      "post": {
+        "operationId": "postV1SandboxesIdComputerScreenshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "description": "A screenshot of the sandbox's desktop. The body may be empty."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComputerResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
