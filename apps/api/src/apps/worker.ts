@@ -845,7 +845,7 @@ async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'ht
   const printed = await on.appLog(v.sandboxId!);
   const asked = health.by === 'cmd' && seen.is === 'cmd_failed' ? { asked: { cmd: health.cmd, stdout: '', stderr: '', ...seen.printed, how: seen.detail } } : {};
   const hint = seen.is === 'ended' ? 'It has to keep running, in the foreground: a program that puts itself in the background counts as ended. What it printed is below the build log.'
-    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : seen.is === 'cmd_failed' ? "What the command printed is at the end of the build log, and the app's own log below it." : "The app's own log is below the build log.";
+    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : seen.is === 'cmd_failed' ? "How the health command went is at the end of the build log, and the app's own log below it." : "The app's own log is below the build log.";
   return { v, failed: { code: 'health_failed', message: seen.is === 'unreachable' ? `the app could not be checked (${seen.detail})` : seen.detail,
     hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...asked, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
 }
