@@ -536,6 +536,10 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		for _, c := range valid {
 			inDiff[c.Path] = true
 		}
+		removed := make(map[string][16]byte, len(o.Removed))
+		for _, r := range o.Removed {
+			removed[r.Path] = r.Vid
+		}
 		for _, r := range o.Removed {
 			plan.key = r.Path
 			if r.Path == "" || !ValidIndexPath(r.Path) || IsTransient(r.Path) || inDiff[r.Path] || r.Vid == ([16]byte{}) {
@@ -554,6 +558,11 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			}
 			if !ok || cur.Type == TypeDir || cur.Vid != r.Vid {
 				continue // gone already, or head moved on: that change stays
+			}
+			if saw, err := o.sawDatabase(ctx, h, m, r.Path, cur, pre, removed); err != nil {
+				return nil, err
+			} else if !saw {
+				continue // head's database moved on in another of its files
 			}
 			h.remove(p) // R7
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
@@ -861,6 +870,51 @@ func dirUnchangedSince(ctx context.Context, o PlanOpts, p string, cur, b *Entry)
 		}
 	}
 	return !madeAfter(cur, b), nil
+}
+
+// sawDatabase reports whether a job's mount saw all of the SQLite database that
+// head has the removed copy cur of (rel in the job): each part is among the
+// copies it removed (removed, by path), or m has it. The newest rows can be in
+// a -wal it never saw, and are lost without the database file.
+func (o *PlanOpts) sawDatabase(ctx context.Context, h *HeadView, m Tree, rel string, cur *Entry, pre func(string) string, removed map[string][16]byte) (bool, error) {
+	dbs := []string{rel}
+	if db, ok := SQLiteSidecar(rel); ok {
+		dbs = append(dbs, db)
+	}
+	for _, db := range dbs {
+		if e, ok, err := h.Lookup(ctx, pre(db)); err != nil {
+			return false, err
+		} else if !ok || e.Type != TypeFile {
+			continue // no database: rel is a file as any other
+		}
+		names := SQLiteMembers(db)
+		for i, name := range names[:3] {
+			e, ok, err := h.Lookup(ctx, pre(name))
+			if err != nil {
+				return false, err
+			}
+			if !ok || e.Vid == removed[name] {
+				continue
+			}
+			if mine, ok, err := m.Lookup(ctx, name); err != nil {
+				return false, err
+			} else if ok && mine.Vid == e.Vid {
+				continue
+			}
+			// It did not see this one. Is it of one database with rel?
+			one := true
+			if i > 0 {
+				one, err = o.isLog(ctx, FileRef{E: e})
+			}
+			if one && err == nil && db != rel {
+				one, err = o.isLog(ctx, FileRef{E: cur})
+			}
+			if err != nil || one {
+				return false, err
+			}
+		}
+	}
+	return true, nil
 }
 
 // dirTimesOnly reports whether m is the folder b was, changed only in what
