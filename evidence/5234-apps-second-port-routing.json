@@ -1,0 +1,81 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-second-port-routing",
+  "pr": 5234,
+  "commit": "547599392910fbdbc24213b3d4b7ab2748afe22c",
+  "claim": "The proxy answers on a second port of an app at its own address. While that port is closed on one of two healthy VMs, the main address uses both; one skip for both ports left it 1.",
+  "metrics": [
+    {
+      "name": "healthy VMs, of two, that visitors of the main address reach while the second port of one of them is closed",
+      "unit": "VMs",
+      "before": 1,
+      "after": 2,
+      "n": 40,
+      "where": "local",
+      "source": "40 visits in apps/api/src/sandboxProxy.appports.test.ts, over the real proxy with stand-ins for the host edge and the database; before: the same test with main's one skip for the whole VM put back into this code"
+    },
+    {
+      "name": "route queries for 50 visits to the main address and 50 to the second port while the route is cached",
+      "unit": "queries",
+      "before": 2,
+      "after": 1,
+      "n": 100,
+      "where": "local",
+      "source": "the same file, with a database that counts; the 50 visits to the main address alone cost 1 on main and with this change. Before: with a lookup of the second address by its own name put in, as a route of its own would need"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_ports.py::apps.port_names",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.port_names",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 978c51f8699c: an app named giga-6cbe5e-095082--admin got HTTP 201, want 400"
+    },
+    {
+      "id": "apps/api/src/sandboxProxy.appports.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/sandboxProxy.appports.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 2 pass, 8 fail. With only main's skip for the whole VM: 8 pass, 2 fail, and the main address no longer reaches the healthy VM whose second port is closed. Without the look for an app of the whole name, the test of an app with -- in its slug fails."
+    },
+    {
+      "id": "apps/api/src/apps/ports.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/ports.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 0 pass, 3 fail. The second address is a 404, a create with ports is taken without a word, and so is a slug with --"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "547599392910fbdbc24213b3d4b7ab2748afe22c",
+      "result": "pass",
+      "detail": "apps.port_names passed once, in 53.1 s, of which most is switching Apps on and off: 4 of 4 requests were refused with a 400 and the reason, and no app or release was made by them.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.port_names, on a control plane of this commit on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a second port of an app on a real VM, through a real host edge",
+      "why": "the API refuses ports until the next change, and the build machine has no VM host. The stand-in for the edge reads the signed route with the edge's own code"
+    },
+    {
+      "what": "this control plane beside one of main on one database",
+      "why": "one from before this answers 404 on the second address, which is why the API takes ports a release later"
+    },
+    {
+      "what": "numbers from production",
+      "why": "no app there can have a second port yet"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The column of migration 0295 can stay: no app has a value in it until the API takes one."
+}

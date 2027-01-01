@@ -41,6 +41,7 @@ package main
 // nowhere to land. See the report; do not rely on ionice alone while single-homed.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -157,6 +158,21 @@ func unregisterBuildPG(pgid int, templateID string) {
 	}
 }
 
+// buildWaits maps a template id to what ends the wait of its build for an answer of the
+// control plane. A build that waits has no process that a cancel could kill.
+var buildWaits sync.Map
+
+// cancellableWait is ctx until cancelTemplateBuild is called for templateID. Taken before
+// the build waits for its slot, so that a cancel that comes then counts too.
+func cancellableWait(ctx context.Context, templateID string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	buildWaits.Store(templateID, &cancel)
+	return ctx, func() {
+		buildWaits.CompareAndDelete(templateID, &cancel)
+		cancel()
+	}
+}
+
 // cancelTemplateBuild SIGKILLs every live build for a templateId. Returns how many
 // build roots it targeted; 0 means no build is currently running for that template
 // (already finished, never started here, or a stale/duplicate cancel) — a SUCCESS
@@ -180,6 +196,10 @@ func unregisterBuildPG(pgid int, templateID string) {
 func cancelTemplateBuild(templateID string) int {
 	if templateID == "" {
 		return 0
+	}
+	cancelRailpack(templateID)
+	if cancel, ok := buildWaits.Load(templateID); ok {
+		(*cancel.(*context.CancelFunc))()
 	}
 	buildPGMu.Lock()
 	roots := make([]int, 0, len(buildTplPGs[templateID]))
@@ -398,8 +418,12 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 	buildPGMu.Unlock()
 	var s buildResSample
 	seen := map[int]bool{}
+	trees := [][]int{railpackPIDs(templateID)}
 	for _, root := range roots {
-		for _, pid := range descendantPIDs(root) {
+		trees = append(trees, descendantPIDs(root))
+	}
+	for _, tree := range trees {
+		for _, pid := range tree {
 			if seen[pid] {
 				continue
 			}
@@ -1025,9 +1049,14 @@ func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 // tail of combined stdout+stderr, cut on LINE boundaries (except the final flush) so
 // per-chunk redaction + phase-detection never split a secret or a marker mid-token.
 func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd) ([]byte, error) {
+	if railpackCancelled(templateID) {
+		return nil, errBuildCancelled
+	}
 	buf := &syncBuffer{cap: buildOutputRingBytes}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
+	leaf := buildLeaf(cmd.Args)
+	limitBuildMemory(leaf)
 	if err := cmd.Start(); err != nil {
 		return buf.Bytes(), err
 	}
@@ -1035,6 +1064,10 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 	pgid := cmd.Process.Pid
 	registerBuildPG(pgid, templateID)
 	defer unregisterBuildPG(pgid, templateID)
+	// A cancel between the check above and registering did not see this one.
+	if railpackCancelled(templateID) {
+		cancelTemplateBuild(templateID)
+	}
 
 	start := time.Now()
 	done := make(chan struct{})
@@ -1143,7 +1176,7 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 		return buf.Bytes(), fmt.Errorf("build killed: exceeded active-time ceiling %s (active≈%s, wall=%s, paused excluded) — treated as hung; %w",
 			buildActiveCeiling.Round(time.Minute), active.Round(time.Second), time.Since(start).Round(time.Second), err)
 	}
-	return buf.Bytes(), err
+	return buf.Bytes(), explainBuildMemory(leaf, err)
 }
 
 // lastNewline returns the index of the last '\n' in b, or -1 if there is none.
@@ -1362,7 +1395,7 @@ func (b *atomicBool) get() bool { return atomic.LoadInt32(&b.v) == 1 }
 const (
 	buildOutputRingBytes = 1 << 20  // 1 MiB retained tail
 	maxIncompleteLine    = 64 << 10 // 64 KiB force-ship cap for an unbroken line
-	redactCarryBytes     = 1 << 10  // 1 KiB redaction carry (must exceed any secret token)
+	redactCarryBytes     = 8 << 10  // 8 KiB redaction carry (must exceed any secret token: a git token has up to 4096 characters, 5.5 KB as a Basic header)
 )
 
 // syncBuffer is a mutex-guarded, MEMORY-BOUNDED sink for a build's combined

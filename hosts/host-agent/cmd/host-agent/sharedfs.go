@@ -72,6 +72,13 @@ var (
 	sharedfsKickC = make(chan struct{}, 1)
 )
 
+// sharedfsTLSPins: a pins file (PEM, the lane's metad certificates). Set,
+// every client this host starts speaks only TLS verified against it to
+// metad, and a client running without it (or with another file) is handed
+// over to one that has it (sharedfs_handover.go). Unset, clients speak
+// plaintext, as before.
+var sharedfsTLSPins = strings.TrimSpace(os.Getenv("PT_SHAREDFS_TLS_PINS"))
+
 // sharedfsDefaultCacheMB: each client's metadata cache budget when
 // PT_SHAREDFS_CACHE_MB is unset: 1/64 of the host's memory, at least 256
 // MiB and at most 4 GiB. One client serves every sandbox of its volume on
@@ -228,24 +235,61 @@ func sharedfsReady(ctx context.Context, volumeID string) error {
 	if sharedfsRefused(volumeID) && sharedfsBinTakesCred() {
 		// The client would be refused at its hello and exit: say why now
 		// instead of waiting out the mount.
-		return &vold.CodedError{Code: "sharedfs_not_vouched", Msg: fmt.Sprintf("the control plane issued this host no credential for %s (it sees no attachment of it here)", volumeID), Retryable: true}
+		return sharedfsNotVouched(volumeID)
 	}
-	if err := sharedfsStart(volumeID, true); err != nil {
+	// Watched from before the start, so the client's mount wakes the wait
+	// the moment it lands: an attach that starts the client waits for its
+	// mount, not for a poll tick after it (a 50 ms tick doubling to 1 s
+	// added up to as long again as the mount took).
+	w := newMountWatch()
+	defer w.close()
+	_, statErr := os.Stat(sharedfsCredFile(volumeID))
+	sharedfsReadyGap()
+	err := sharedfsStartCred(volumeID, true, statErr == nil)
+	if errors.Is(err, errSharedfsCredGone) {
+		// The stop of the volume's previous client removed the credential
+		// ensured above: ensure it again, then start (once).
+		sharedfsEnsureCred(volumeID)
+		if sharedfsRefused(volumeID) && sharedfsBinTakesCred() {
+			return sharedfsNotVouched(volumeID)
+		}
+		err = sharedfsStartCred(volumeID, true, false)
+	}
+	if err != nil {
 		return err
 	}
-	delay := 50 * time.Millisecond
 	for !sharedfsMounted(sharedfsRoot(volumeID)) {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return &vold.CodedError{Code: "sharedfs_not_mounted", Msg: fmt.Sprintf("the shared-volume client of %s did not mount on this host", volumeID), Retryable: true}
-		case <-time.After(delay):
 		}
-		if delay *= 2; delay > time.Second {
-			delay = time.Second
-		}
+		w.wait(ctx, sharedfsMountRecheck)
 	}
 	return nil
 }
+
+// sharedfsNotVouched: the control plane issued this host no credential for
+// the volume, so its client would be refused at its hello.
+func sharedfsNotVouched(volumeID string) error {
+	return &vold.CodedError{Code: "sharedfs_not_vouched", Msg: fmt.Sprintf("the control plane issued this host no credential for %s (it sees no attachment of it here)", volumeID), Retryable: true}
+}
+
+// errSharedfsCredGone: the volume's credential file, there when the attach
+// ensured it, was gone when its client was about to start. The stop of the
+// volume's previous client removes it (sharedfsStop), and an attach that
+// ensured it just before that stop, and then waited for sharedfsMu, started
+// a client with no credential: refused at its hello, it exited, and the
+// attach waited for the supervisor's next start, after its backoff.
+var errSharedfsCredGone = errors.New("the shared volume's credential was removed before its client started")
+
+// sharedfsReadyGap runs between sharedfsReady's look at the credential and
+// its start; tests remove the file there, as a stop would.
+var sharedfsReadyGap = func() {}
+
+// sharedfsMountRecheck bounds one wait for a client's mount: the mount table
+// is looked at again after it even with no change seen (a slot switched by
+// a handover meanwhile mounts at another path, which is a change too, but
+// the bound keeps any missed one to a tick).
+const sharedfsMountRecheck = 100 * time.Millisecond
 
 // sharedfsStart starts the volume's client in its current slot unless it
 // is mounted or its process is alive (still mounting). A client that exits
@@ -258,6 +302,15 @@ func sharedfsReady(ctx context.Context, volumeID string) error {
 // sessions on that root are moved onto the new mount so guests see the
 // volume again without restarting.
 func sharedfsStart(volumeID string, now bool) error {
+	return sharedfsStartCred(volumeID, now, false)
+}
+
+// sharedfsStartCred is sharedfsStart. With needCred (the attach saw the
+// volume's credential file before it waited for sharedfsMu), a client it
+// would start finds the file there, or nothing starts: errSharedfsCredGone.
+// Without it a client starts with no file, as it does while the control
+// plane issues none (sharedfsRenewCreds: clients run without one).
+func sharedfsStartCred(volumeID string, now, needCred bool) error {
 	sharedfsMu.Lock()
 	defer sharedfsMu.Unlock()
 	slot := sharedfsCurrent(volumeID)
@@ -266,13 +319,19 @@ func sharedfsStart(volumeID string, now bool) error {
 		sharedfsNoteServing(volumeID)
 		return nil
 	}
-	dead := false
-	if sharedfsMounted(root) {
-		if !sharedfsDeadMount(root) {
-			sharedfsNoteServing(volumeID)
-			delete(sharedfsBackoffs, volumeID) // it mounted
-			return nil
+	mounted := sharedfsMounted(root)
+	if mounted && !sharedfsDeadMount(root) {
+		sharedfsNoteServing(volumeID)
+		delete(sharedfsBackoffs, volumeID) // it mounted
+		return nil
+	}
+	if needCred && sharedfsBinTakesCred() {
+		if _, err := os.Stat(sharedfsCredFile(volumeID)); os.IsNotExist(err) {
+			return errSharedfsCredGone
 		}
+	}
+	dead := false
+	if mounted {
 		log.Printf("[host-agent] sharedfs: the client of %s in slot %s is gone and its mount %s is dead (ENOTCONN): detaching it and restarting the client", volumeID, slot, root)
 		if out, err := exec.Command("umount", "-l", root).CombinedOutput(); err != nil {
 			return fmt.Errorf("detach the dead mount %s: %v %s", root, err, strings.TrimSpace(string(out)))
@@ -418,7 +477,11 @@ func sharedfsStartSlot(volumeID, slot string) error {
 		"-cache", cache,
 		"-id", id,
 		"-cache-mb", strconv.Itoa(sharedfsCacheMB)}
-	args = append(append(args, sharedfsCredArgs(volumeID)...), root)
+	tlsArgs, err := sharedfsTLSArgs()
+	if err != nil {
+		return err
+	}
+	args = append(append(append(args, sharedfsCredArgs(volumeID)...), tlsArgs...), root)
 	cmd := exec.Command(sharedfsBin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// Its own session: an agent restart (KillMode=process) leaves it serving.
@@ -474,6 +537,33 @@ func sharedfsIsClientExe(exe string) bool {
 func sharedfsStop(volumeID string) {
 	sharedfsMu.Lock()
 	defer sharedfsMu.Unlock()
+	sharedfsStopLocked(volumeID)
+}
+
+// sharedfsStopIfUnwanted stops the volume's client unless an attachment names
+// it by the time the stop holds sharedfsMu, and reports whether it stopped.
+// The reconcile reads what is wanted before it stops anything. An attachment
+// registered in between (a sandbox created on this host just as the volume's
+// last one was deleted) found the client still mounted, mounted its share on
+// it, and then had its session ended and its client killed under it: its
+// /data answered "Transport endpoint is not connected", so a reader saw a
+// dead share and a writer's write went nowhere (prod us-east 2026-12-22,
+// issue #4823: 9 of 20 write-delete-read trials, every one with a stop
+// 90-150 ms after a sandbox mounted, while it ran). An attachment
+// that registers after this check waits for sharedfsMu in sharedfsStart, and
+// starts a client of its own once the stop is done.
+func sharedfsStopIfUnwanted(volumeID string) bool {
+	sharedfsMu.Lock()
+	defer sharedfsMu.Unlock()
+	if sharedfsWanted()[volumeID] {
+		return false
+	}
+	sharedfsStopLocked(volumeID)
+	return true
+}
+
+// sharedfsStopLocked is sharedfsStop's body; the caller holds sharedfsMu.
+func sharedfsStopLocked(volumeID string) {
 	volShareEnd(vold.ShareCloseReq{Root: sharedfsRoot(volumeID)})
 	for _, slot := range []string{sharedfsSlotA, sharedfsSlotB} {
 		root := sharedfsSlotRoot(volumeID, slot)
@@ -496,6 +586,7 @@ func sharedfsStop(volumeID string) {
 	sharedfsForgetRefusal(volumeID)
 	delete(sharedfsBackoffs, volumeID)
 	delete(sharedfsRefusedNoted, volumeID)
+	delete(sharedfsIdleSince, volumeID)
 	sharedfsNoteStopped(volumeID)
 	log.Printf("[host-agent] sharedfs: stopped the client of %s", volumeID)
 }
@@ -542,7 +633,8 @@ func sharedfsRunning() []string {
 var sharedfsRefusedNoted = map[string]bool{}
 
 // sharedfsReconcile starts the client of every wanted volume that is down
-// and stops every client no attachment names any more. Only after the
+// and stops every client no attachment names any more (after
+// PT_SHAREDFS_KEEP_S when it is set, sharedfs_keep.go). Only after the
 // registry was read: before that every client would look unwanted.
 //
 // A volume is wanted while an attachment of a sandbox that still lives on
@@ -556,10 +648,15 @@ func sharedfsReconcile() {
 	}
 	volSharePruneGone()
 	want := sharedfsWanted()
+	now := time.Now()
+	sharedfsReconcileGap()
 	for _, v := range sharedfsRunning() {
-		if !want[v] {
-			sharedfsStop(v)
+		if !want[v] && !sharedfsKeeps(v, now) {
+			sharedfsStopIfUnwanted(v) // wanted again since `want` was read: left running
 		}
+	}
+	for v := range want {
+		sharedfsWantedAgain(v)
 	}
 	if !sharedfsEnabled() {
 		return
@@ -593,6 +690,10 @@ func sharedfsReconcile() {
 	}
 	sharedfsMeasure(want)
 }
+
+// sharedfsReconcileGap runs between the reconcile's read of what is wanted
+// and its stops; tests put an attachment there.
+var sharedfsReconcileGap = func() {}
 
 // sharedfsKick asks the supervisor to reconcile soon (a registry change).
 func sharedfsKick() {

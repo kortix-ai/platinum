@@ -1,0 +1,121 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-proxy-prestart",
+  "pr": 4447,
+  "commit": "62bb536fedc1f50eaec927bfe77b83551784a0c4",
+  "claim": "A restored browser's CDP proxy is booted in the template image and listens 26 ms after release instead of starting node (52 ms idle, ~350 ms busy); after release it draws only from the kernel pool.",
+  "metrics": [
+    {
+      "name": "Prod us-east, restore end to the guest's CDP proxy listening, no-pool bench-lab browser creates",
+      "unit": "ms",
+      "before": 350,
+      "n_before": 207,
+      "where": "prod",
+      "source": "us-node1 + us-cp journals 2026-12-11 12:52-12:56 UTC (no-pool EPYC run): restoreClone TOTAL end per sandbox vs the create's proxyListening return; p50 of the gap the CP waited in proxyListening (browsers/service.ts), read-only"
+    },
+    {
+      "name": "Dev [browser-timing] ready= (box running to its CDP proxy listening), restored browsers",
+      "unit": "ms",
+      "before": 296,
+      "n_before": 13,
+      "where": "dev",
+      "source": "~/dev/sbx-bench/bin/dev_browser_timing.py 2026-12-11 13:39 UTC (5 one at a time, 8 at once), [browser-timing] lines from the Dev CP journal (#4441): ready= 218-309 one at a time, 370-603 in the burst; p50 296"
+    },
+    {
+      "name": "CDP proxy start to listening: cold start vs released from prestart",
+      "unit": "ms",
+      "before": 52,
+      "after": 26,
+      "n": 10,
+      "where": "local",
+      "source": "python3 prestart_bench.py apps/api/src/browsers/guest/cdp-proxy.cjs on the 16-core PTXP box (load 7-12), 2026-12-11 14:12 UTC: node started cold vs started with PT_PROXY_PRESTART_FIFO, parked, then released; time to a TCP connect on PT_PROXY_PORT; p50 of 10 each (max 60 vs 44)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browserProxyPrestartEnv.test.ts::on: both browser kinds prestart their proxy; an org template and a non-browser template do not",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts: 11 pass; with image.test.ts and warmPageCache.test.ts 75 pass; bunx tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "seedBaker.ts from gh/main: the file fails (no templateSnapshotBuilderEnv export)"
+    },
+    {
+      "id": "verify/giga/checks_browsers_proxy_prestart.py::browsers.proxy_prestart",
+      "kind": "giga",
+      "command": "giga.py list registers it (correctness, browsers, heavy); the 4 check-scanning giga guards pass (24). Live it turns the flag on, recaptures the browser template on every target host and requires a fresh browser's proxy log line from the prestart. Runs at the pre-prod gate",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-proxy-prestart.test.ts::a prestarted proxy listens only once its hold releases it",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "cdp-proxy.cjs and cdp-filter.cjs from gh/main, branch tests, each test alone, 2026-12-11 14:52 UTC: (fail) it listened before the release"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-proxy-prestart.test.ts::after its release every random value the proxy draws comes from the kernel pool",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "cdp-proxy.cjs from gh/main, branch tests, 2026-12-11 14:52 UTC: (fail) no kernelRandom in the proxy: Math.random, randomBytes, randomUUID, getRandomValues and the proof's EC key stay node's and OpenSSL's generators"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-proxy-prestart.test.ts::the release replaces the random sources before anything reads the create's env",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "cdp-proxy.cjs and cdp-filter.cjs from gh/main, branch tests, each test alone, 2026-12-11 14:52 UTC: (fail)"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-proxy-prestart.test.ts::no module the proxy loads draws from OpenSSL where kernelRandom cannot replace it",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/proxyPrestart.test.ts::headless: a builder whose proxy never parks takes its image without the prestart",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "f93e95eefebfc08dfa81159d06e9567a21a6e621",
+      "result": "pass",
+      "detail": "The PR's Tests run on this commit: api-unit 1-3 (cdp-proxy-prestart, proxyPrestart, browserProxyPrestartEnv and restrictedCdp among them), api-int 1-2, edge, infra-sh, native-runtime and runner-cache passed; test-guards failed only on this file's missing eval, which this entry adds.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/48812441640"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "A live run of browsers.proxy_prestart",
+      "why": "It needs this release on hosts with browser templates and recaptures them; the pre-prod gate runs it on the lane for the release"
+    },
+    {
+      "what": "Prod create time after the change",
+      "why": "Needs the release, the flag on and the browser templates recaptured; the prod and Dev before numbers above are the baseline"
+    },
+    {
+      "what": "src/browsers/extensions.e2e.test.ts M2 and src/browsers/fingerprint.test.ts country zones fail on the PTXP box",
+      "why": "Both fail the same with gh/main's cdp-proxy.cjs and cdp-filter.cjs (2026-12-11 14:40 UTC); fingerprint.test.ts imports nothing this PR changes. CI runs them"
+    }
+  ],
+  "rollback": "Turn flags.browser_proxy_prestart off: captures made after that start the proxy after the release again; images captured with it on keep working (the supervisor releases their parked proxy). Revert for the supervisor and proxy code.",
+  "links": [
+    "apps/api/src/browsers/image.ts",
+    "apps/api/src/browsers/guest/cdp-proxy.cjs",
+    "apps/api/src/seedBaker.ts",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_browsers_proxy_prestart.py",
+    "apps/api/src/browsers/restrictedCdp.test.ts"
+  ]
+}

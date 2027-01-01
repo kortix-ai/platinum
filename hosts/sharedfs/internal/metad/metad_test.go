@@ -22,8 +22,13 @@ import (
 )
 
 // Backend: memKV by default; real FoundationDB with -tags fdb and SFS_FDB=1
-// (keys under a random "sfstest-*" prefix, wiped afterwards).
+// (keys under a random "sfstest-*" prefix, wiped afterwards;
+// SFS_TEST_PREFIX replaces "sfstest" on a store others use too).
 func testKV(t *testing.T) (KV, string) {
+	base := "sfstest"
+	if p := os.Getenv("SFS_TEST_PREFIX"); p != "" {
+		base = p
+	}
 	if dsn := os.Getenv("SFS_PG"); dsn != "" { // -tags pg: real PostgreSQL
 		kv, err := OpenKV("pg", dsn)
 		if err != nil {
@@ -31,7 +36,7 @@ func testKV(t *testing.T) (KV, string) {
 		}
 		var b [6]byte
 		rand.Read(b[:])
-		return kv, "sfstest-" + hex.EncodeToString(b[:])
+		return kv, base + "-" + hex.EncodeToString(b[:])
 	}
 	if os.Getenv("SFS_FDB") != "" {
 		kv, err := OpenKV("fdb", os.Getenv("SFS_FDB_CLUSTER"))
@@ -40,7 +45,7 @@ func testKV(t *testing.T) (KV, string) {
 		}
 		var b [6]byte
 		rand.Read(b[:])
-		return kv, "sfstest-" + hex.EncodeToString(b[:])
+		return kv, base + "-" + hex.EncodeToString(b[:])
 	}
 	return NewMemKV(), "sfstest"
 }

@@ -58,7 +58,7 @@ func TestStopCancelsTheRequestsBeforeStopDev(t *testing.T) {
 // is answered with EIO by the queue, and the handler's late answer dropped.
 func TestStopFailsTheTagsAHandlerStillHolds(t *testing.T) {
 	fastStop(t, 20*time.Millisecond, 2*time.Second, time.Second)
-	q := &queue{id: 0}
+	q := &queue{id: 0, pending: make([]uint64, 4)}
 	d := testDevice(func(op uint32, h ctrlCmd) error {
 		if op != iowrCtrl(cmdStopDev) {
 			return nil
@@ -142,7 +142,7 @@ func TestStopNeverWaitsForGoodOnDelDev(t *testing.T) {
 // An answer for a tag dispatched again later is never taken for the new
 // request's.
 func TestLateAnswerOfAFailedTagIsDropped(t *testing.T) {
-	q := &queue{}
+	q := &queue{pending: make([]uint64, 6)}
 	old := q.take(5)
 	if n := q.failPending(); n != 1 {
 		t.Fatalf("failPending = %d, want 1", n)
@@ -155,5 +155,48 @@ func TestLateAnswerOfAFailedTagIsDropped(t *testing.T) {
 	}
 	if n := q.failPending(); n != 0 {
 		t.Fatalf("failPending after every tag was answered = %d", n)
+	}
+}
+
+// Dispatch two waves of flushes through the same queue. All sequence
+// slots must be reusable, and each tag must receive exactly one completion.
+func TestDispatchTagReuse(t *testing.T) {
+	const depth = 32
+	d := testDevice(nil)
+	defer d.cancel()
+	d.h = func(r *Request) int32 { return int32(r.Tag + 1) }
+	q := &queue{dev: d, depth: depth, pending: make([]uint64, depth), descs: make([]byte, depth*descSize)}
+	for wave := 0; wave < 100; wave++ {
+		for tag := 0; tag < depth; tag++ {
+			q.descs[tag*descSize] = OpFlush
+			q.dispatch(tag)
+		}
+		q.inflight.Wait()
+		if len(q.done) != depth {
+			t.Fatalf("wave %d got %d completions", wave, len(q.done))
+		}
+		seen := [depth]bool{}
+		for _, c := range q.done {
+			if seen[c.tag] || c.res != int32(c.tag+1) || q.pending[c.tag] != 0 {
+				t.Fatalf("wave %d bad completion %+v", wave, c)
+			}
+			seen[c.tag] = true
+		}
+		q.done = q.done[:0]
+	}
+}
+
+// Sequence zero bypasses late-answer filtering, so it must never be issued
+// for a dispatched tag, even when the counter wraps.
+func TestDispatchSequenceWrap(t *testing.T) {
+	q := &queue{pending: make([]uint64, 1), seq: ^uint64(0)}
+	seq := q.take(0)
+	if seq == 0 {
+		t.Fatal("issued untracked sequence zero")
+	}
+	q.failPending()
+	q.complete(0, 1, seq)
+	if len(q.done) != 1 || q.done[0].res != -int32(syscall.EIO) {
+		t.Fatalf("late answer accepted: %v", q.done)
 	}
 }

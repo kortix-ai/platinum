@@ -155,6 +155,33 @@ class WebCmQrLink(unittest.TestCase):
             self.assertEqual(len(set(out)), 1)
             self.assertEqual(builds, ["--frozen-lockfile", "build"])   # installed and built once
 
+    def test_a_build_with_its_own_environment_is_built_apart_and_gets_it(self):
+        # web.home_phone_header needs NEXT_PUBLIC_SITE_PHONE_NAV=1 in the build the lane serves; the default build keeps
+        # its key and is not rebuilt.
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d) / "repo"
+            (repo / "apps/web").mkdir(parents=True); (repo / "apps/web/package.json").write_text("{}")
+            envs = []
+            def fake_run(cmd, cwd=None, env=None, **kw):
+                if cmd[-1] == "build":
+                    envs.append((env or {}).get("NEXT_PUBLIC_SITE_PHONE_NAV"))
+                    (pathlib.Path(cwd) / ".next").mkdir(exist_ok=True); (pathlib.Path(cwd) / ".next/BUILD_ID").write_text("x")
+                return Mock(returncode=0, stdout="", stderr="")
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(pathlib.Path(d) / "cache")}), \
+                    patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                    patch.object(c.subprocess, "run", side_effect=fake_run):
+                plain = c._built(repo)
+                on = c._built(repo, build_env={"NEXT_PUBLIC_SITE_PHONE_NAV": "1"})
+                again = c._built(repo)
+            self.assertEqual(plain, again)
+            self.assertNotEqual(plain, on)
+            self.assertEqual(plain.parent.parent.name, c._web_key(repo))
+            self.assertEqual(envs, [None, "1"])   # two builds, each with its own environment; the third reused
+        self.assertEqual(c._env_key(None), "")
+        self.assertEqual(c._env_key({"A": "1", "B": "2"}), c._env_key({"B": "2", "A": "1"}))
+        self.assertNotEqual(c._env_key({"A": "1"}), c._env_key({"A": "0"}))
+
     # Next 16 / Turbopack's output for a missing module, then the import trace: the trace alone is longer than the
     # 300 characters the old message kept, so that message held only the docs link (gate on 3d4bf8355, 2026-11-14).
     TURBO_FAIL = ("$ node scripts/sync-docs.mjs\nsynced 41 docs\n\x1b[1m> Build error occurred\x1b[0m\n"
@@ -187,6 +214,36 @@ class WebCmQrLink(unittest.TestCase):
             except Fail as e:
                 res = e
         return res, cmds, notes, pathlib.Path(d) / "cache"
+
+    def test_a_build_cut_short_is_built_again_not_reused(self):
+        # 2026-12-06: a gate stopped mid-build left .next/BUILD_ID but no .next/server/preview-props.json; the next
+        # gate on the same web inputs reused it and every web.* check failed (next start: ENOENT on each request).
+        import os
+        res, cmds, _, cache = self.build_in_cache([None])
+        top = res.parents[1]
+        self.assertTrue((top / c.BUILT_MARK).exists())
+        (top / c.BUILT_MARK).unlink()                       # as a build cut short leaves it: BUILD_ID, no mark
+        self.assertTrue((res / ".next/BUILD_ID").exists())
+        repo = top.parents[2] / "repo"
+        again = []
+        def fake_run(cmd, cwd=None, **kw):
+            again.append(cmd[-1])
+            if cmd[-1] == "build":
+                (pathlib.Path(cwd) / ".next").mkdir(exist_ok=True); (pathlib.Path(cwd) / ".next/BUILD_ID").write_text("x")
+            return Mock(returncode=0, stdout="", stderr="")
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache.parent / "cache")}), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            res2 = c._built(repo)
+        self.assertEqual(again, ["--frozen-lockfile", "build"])   # rebuilt from a fresh copy, not reused
+        self.assertTrue((res2.parents[1] / c.BUILT_MARK).exists())
+        # A finished build is reused with no command run.
+        again.clear()
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache.parent / "cache")}), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            c._built(repo)
+        self.assertEqual(again, [])
 
     def test_a_build_that_fails_once_is_built_again_and_said(self):
         res, cmds, notes, cache = self.build_in_cache([self.TURBO_FAIL, None])
@@ -377,3 +434,55 @@ class WebChecksNeverCountAsAScan(unittest.TestCase):
             c._get("https://platinum.dev/cm/gs9yr6")
         self.assertEqual(seen, [c.UA])
 
+
+
+class LocalOriginStart(unittest.TestCase):
+    """2026-12-06 (gate on d41fa8081): two of 14 web checks' next start lost the port picked by bind(0) to another
+    process's outgoing connection, exited "Is port in use?" into /dev/null, and the check probed a dead port 60 s."""
+
+    def _servers(self, exits):
+        """Fake Popen: the i-th server exits at once with exits[i] (printing why) or, for None, stays up."""
+        import io
+        made = []
+        def popen(cmd, cwd=None, env=None, stdout=None, stderr=None, start_new_session=None):
+            rc = exits[len(made)]
+            if rc is not None and stdout is not None and hasattr(stdout, "write"):
+                stdout.write(b"Error: Failed to start server. Is port in use?\n"); stdout.flush()
+            p = Mock(pid=4242 + len(made))
+            p.poll = Mock(return_value=rc)
+            p.returncode = rc
+            p.wait = Mock(return_value=rc)
+            made.append((int(cmd[cmd.index("-p") + 1]), p))
+            return p
+        return popen, made
+
+    def run_origin(self, exits):
+        popen, made = self._servers(exits)
+        notes = []
+        with patch.object(c, "_built", return_value=pathlib.Path("/x/apps/web")), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c, "_node_env", return_value={}), \
+                patch.object(c.subprocess, "Popen", side_effect=popen), \
+                patch.object(c, "_get", side_effect=lambda url, timeout=5: (404, {}, "")), \
+                patch.object(c.os, "killpg"), patch.object(c.time, "sleep"):
+            try:
+                with c._local_origin(notes.append) as origin:
+                    return origin, made, notes, None
+            except Fail as e:
+                return None, made, notes, e
+
+    def test_a_server_that_cannot_listen_is_started_again_on_another_low_port(self):
+        origin, made, notes, err = self.run_origin([1, None])
+        self.assertIsNone(err)
+        self.assertEqual(len(made), 2)
+        self.assertEqual(origin, f"http://127.0.0.1:{made[1][0]}")
+        self.assertTrue(all(c.LOW_PORTS[0] <= port <= c.LOW_PORTS[1] < 32768 for port, _ in made))
+        self.assertEqual(len(notes), 1)
+        self.assertIn("exited 1", notes[0]); self.assertIn("Is port in use?", notes[0])
+
+    def test_every_try_failing_says_why_at_once(self):
+        origin, made, notes, err = self.run_origin([1, 1, 1])
+        self.assertIsNotNone(err)
+        self.assertEqual(len(made), c.START_TRIES)
+        self.assertIn("Is port in use?", str(err))
+        self.assertIn("exited 1", str(err))

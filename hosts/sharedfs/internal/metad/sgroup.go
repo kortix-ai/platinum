@@ -68,6 +68,10 @@ var testSharedWindow atomic.Int64
 // (0: the adaptive window).
 func SetTestSharedWindow(d time.Duration) { testSharedWindow.Store(int64(d)) }
 
+// testSharedHold: tests only: runs in each shared group transaction's slot
+// (a slow store's commit).
+var testSharedHold atomic.Pointer[func(vol string)]
+
 // testNoCasSolo: tests of the hot-file queue: every conditional publish
 // goes to it, a lone one too.
 var testNoCasSolo atomic.Bool
@@ -248,7 +252,8 @@ func (v *Volume) sharedRunner(cb *sgComb) {
 func (v *Volume) runShared(os []*sgOp) {
 	l := &v.srv.live
 	t0 := time.Now()
-	ok := l.shared.acquire(sharedMaxWait)
+	org := v.tenant()
+	ok := l.shared.acquire(org, sharedMaxWait)
 	l.sharedWaitUs.Add(time.Since(t0).Microseconds())
 	if !ok {
 		for _, o := range os {
@@ -256,7 +261,10 @@ func (v *Volume) runShared(os []*sgOp) {
 		}
 		return
 	}
-	defer l.shared.release()
+	defer l.shared.release(org)
+	if h := testSharedHold.Load(); h != nil {
+		(*h)(v.name) // a slow commit, holding the slot
+	}
 	// a request queued twice (resent on reconnect while the first copy
 	// waits): run it once, the copy gets its answer
 	run := os[:0:0]
@@ -353,6 +361,7 @@ func (v *Volume) sharedTxn(rtx Tx, os []*sgOp) (any, error) {
 	tx := newCacheTx(rtx)
 	now := time.Now().UnixNano()
 	outs := make(map[*sgOp]*sgOut, len(os))
+	fence := tx.Get(v.k.conversion()) // prefetch alongside operation records
 	recF := make([]Future, len(os))
 	for i, o := range os {
 		recF[i] = tx.Get(o.opKey)
@@ -366,7 +375,10 @@ func (v *Volume) sharedTxn(rtx Tx, os []*sgOp) (any, error) {
 	if len(os) > 1 {
 		lead.cid, lead.ep = os[0].cid, os[0].ep
 		lead.prefetchMany([][]wire2.Req{reqs}, nil)
+	} else {
+		lead.prefetchOne(reqs[0])
 	}
+	must(fence) // cache for roCheck
 	var headF Future
 	head := func() string {
 		if headF == nil {

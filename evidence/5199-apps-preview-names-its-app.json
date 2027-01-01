@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-preview-names-its-app",
+  "pr": 5199,
+  "commit": "8301b48710dba2e20419c745f178c864a32150d3",
+  "claim": "Asked for by its id, 1 of 1 previews says which app and pull request it is of; on main none does.",
+  "metrics": [
+    {
+      "name": "previews that say which app and pull request they are of",
+      "unit": "previews",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, on main (d8aced535) and on this commit (metric previews_that_name_their_app)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github_previews.py::apps.github_previews",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of main (d8aced535): asked for the preview, the API does not say which app and pull request it is of"
+    },
+    {
+      "id": "apps/api/src/api/apps.edit.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.edit.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the code of main 1 of its 6 tests fails: a preview's answer has no field preview_of"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8301b48710dba2e20419c745f178c864a32150d3",
+      "result": "pass",
+      "detail": "apps.github_previews passed in 54.9 s and again in 55.1 s on the same database, against a local control plane on Postgres with no real host, with GitHub stood in for: the preview it made was asked for by its id and named the app, its slug and pull request 7.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, runs 20261227T150924-31b13d and 20261227T151020-928ba6"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a preview that a real host runs",
+      "why": "nothing turns previews on yet; a run on a real host comes before the switch"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}

@@ -1,0 +1,109 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-captcha-recaptcha-field-wait",
+  "pr": 4463,
+  "commit": "4b20baed6e68e76974b61db822bd41b57ddf4e49",
+  "claim": "Every org's reCAPTCHA v2 solve that answers before the widget draws its field now lands in it: Google's demo on fresh Dev browsers, 0 of 4 filled before, 6 of 6 after.",
+  "metrics": [
+    {
+      "name": "Google's reCAPTCHA v2 demo on Prod us-east: visits whose field stayed empty to the client's 120 s deadline",
+      "unit": "visits",
+      "before": 5,
+      "n": 50,
+      "where": "prod",
+      "window": "2026-12-09 22:00Z to 2026-12-11 17:30Z",
+      "source": "read-only on the us-east regional DB: SELECT browser_id, status, error_code, latency_ms FROM browser_captcha_solves WHERE org_id = the benchmark org's id AND type = 'recaptcha_v2' AND created_at in the window (50 rows, all solved; the 5 misses each had a solve answered in under 1 s, none of the 45 passes did: 768/799/812/840/899 ms vs at least 1369 ms); misses = the benchmark's challenge outcomes, whose browsers lived the full 120 s (its api.jsonl create and delete times)"
+    },
+    {
+      "name": "Google's demo on a fresh Dev browser, answer 0.8 s after the ask: visits whose field got the token in 25 s",
+      "unit": "ratio",
+      "before": 0.0,
+      "after": 1.0,
+      "n_before": 4,
+      "n_after": 6,
+      "where": "dev",
+      "source": "scratch ab-dev.cjs via cold.sh: per visit a new Dev browser (captcha off, managed US exit), main's or this branch's captcha-agent.cjs run here over its CDP URL with a stand-in solve answering 800 ms after the ask, the client opens https://www.google.com/recaptcha/api2/demo and reads textarea#g-recaptcha-response; arms interleaved; field drawn 2.8 to 6.3 s after navigation; after = 4 at the pre-review build with the same wait plus 2 at this commit; ab.jsonl"
+    },
+    {
+      "name": "The same demo page on a warm Dev browser (field drawn before the answer): token in the field after navigation, p50",
+      "unit": "ms",
+      "before": 1671,
+      "after": 1681,
+      "n_before": 4,
+      "n_after": 5,
+      "where": "dev",
+      "source": "scratch ab-dev.cjs via run.sh, one Dev browser, tabs interleaved main/branch with the cache cleared; before [1557, 1643, 1699, 1700], after [1631, 1669, 1681, 1770, 1873]; no wait logged on this branch (the field was there at the answer); ab.jsonl"
+    },
+    {
+      "name": "The giga check's lane leg emulated on Dev: check verdict PASS",
+      "unit": "ratio",
+      "before": 0.0,
+      "after": 1.0,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "the field is drawn 6 or 8 s after load and must hold the stub-shaped token after one solve; scratch lane-emu.cjs via lane.sh: the check's own _serve command and page in a fresh Dev browser's guest, each tree's agent over CDP, a stand-in answering 1.6 s after the ask as the lane's stub (1.5 s) does, the check's lane assertion; the token waited 4.1 to 6.2 s for the field; lane.jsonl"
+    },
+    {
+      "name": "Real Chromium e2e (mock control plane answering in 0.1 s, field drawn 2.5 s after load): runs whose field got the token",
+      "unit": "ratio",
+      "before": 0.0,
+      "after": 1.0,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "cd apps/api && bun test src/browsers/guest/captcha-agent.e2e.test.ts -t 'before its widget drew its field' (bun 1.4.2, playwright chromium-1255), 5 runs with main's captcha-agent.cjs and 5 with this branch's"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent-carry.test.ts (off (the default): a reCAPTCHA v2 token that answers before its widget drew its field waits for it on its document)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-carry.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's captcha-agent.cjs 3 of the 4 new cases fail: the token was written with the field not drawn (drawnAtWrite [false]), written into the old document and reported solved when the page moved on, and written at 0 ms instead of after the hold (Expected >= 550, Received 0)"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent.e2e.test.ts (the carry off (the default): a reCAPTCHA v2 solve that answers before its widget drew its field goes into that field once it is drawn)",
+      "kind": "e2e",
+      "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.e2e.test.ts (real Chromium, mock control plane): 20 of 20 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's captcha-agent.cjs the new case fails 5 of 5: Expected \"RC-LATE-TOKEN-0123456789\", Received null (the field stayed empty for 15 s)"
+    },
+    {
+      "id": "verify/giga/checks_browsers_captcha_field.py::browsers.captcha_recaptcha_token_waits_for_field",
+      "kind": "giga",
+      "command": "lane leg emulated on Dev (scratch lane.sh + lane-emu.cjs): the check's own page and serve command in a Dev browser's guest, this commit's agent over CDP, a stand-in for the lane's 1.5 s stub solver, the check's lane assertion: PASS 2 of 2 at this commit (3 of 3 at the pre-review build with the field at 6 s)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's captcha-agent.cjs the same emulation FAILs 5 of 5: the field never got the token within 25 s"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "4b20baed6e68e76974b61db822bd41b57ddf4e49",
+      "detail": "This commit's agent over CDP on fresh Dev browsers: Google's real demo page filled 2 of 2 with a 0.8 s answer before the field (main 0 of 4); the giga check's page, emulated lane leg, PASS 2 of 2 (main 0 of 2 in the same interleaved run); 20 Dev browsers in all, each deleted",
+      "source": "scratch ab.jsonl and lane.jsonl (ab-dev.cjs, cold.sh, lane-emu.cjs, lane.sh)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on this head",
+      "why": "the load lane runs it on staging's head before promote-prod; the new check's lane leg was emulated on Dev with the check's own page and a stand-in for the stub"
+    },
+    {
+      "what": "the Prod miss rate on Google's demo after deploy",
+      "why": "needs this change on Prod and new benchmark rounds; before it was 5 of 50 visits, every one with a sub-second solve"
+    }
+  ],
+  "rollback": "Revert the PR. No flag, no migration, no config: the agent then writes an early token at once again, as before.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4463",
+    "https://github.com/kortix-ai/platinum/pull/4316",
+    "docs/browsers-captcha.md"
+  ]
+}

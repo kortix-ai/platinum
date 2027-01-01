@@ -1,0 +1,57 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-turnstile-render",
+ "pr": 4220,
+ "commit": "e72e44614de53093210a2b77c9dc8d3b6202df37",
+ "claim": "A Turnstile widget drawn by turnstile.render is now found by its frame: on Dev 0/3 to 5/5 passed by the browser's click, 3.3 s, $0.",
+ "metrics": [
+  {
+   "name": "turnstile.render widget (always-interactive test key), captchaClick: passed within 40 s, client never clicks",
+   "unit": "%",
+   "before": 0.0,
+   "after": 100.0,
+   "n_before": 3,
+   "n_after": 5,
+   "where": "dev",
+   "source": "python3 -I giga-flow-C.py (browsers.captcha_turnstile_render's steps through giga's Ctx on Dev, spend cap below one solve, the page served in the guest): #4216's agent (agent-4216.cjs) 0 of 3, never detected; this commit's agent (agent-c.cjs) 5 of 5 (3.3, 3.4, 3.3, 3.3, 3.3 s), totals.spend_usd 0"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-click.e2e.test.ts (a widget in a closed shadow root: found by its frame and clicked; with the click off, solved and the token in the response field)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-click.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With #4216's captcha-agent.cjs: 0 pass, 2 fail (the widget is never detected)"
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_click.py::browsers.captcha_turnstile_render",
+   "kind": "giga",
+   "command": "python3 -I giga-flow-C.py agent-c.cjs 5 1: the check's create, page and report reads through giga's Ctx against Dev, this commit's agent written into the guest with click on (the grant step needs an operator credential)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With #4216's agent: no pass within 40 s, 0 of 3"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "e72e44614de53093210a2b77c9dc8d3b6202df37",
+   "detail": "This commit's agent in Dev guests: the turnstile.render widget found by its frame and passed by click 5 of 5 at $0",
+   "source": "giga-flow-C.py on Dev",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test grant step end to end",
+   "why": "browsers.captcha_turnstile_render grants captchaClick with the target's operator credential, which the author does not hold; it runs on the lane from this PR's giga"
+  }
+ ],
+ "rollback": "Revert the PR. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4220",
+  "https://github.com/kortix-ai/platinum/pull/4216"
+ ]
+}

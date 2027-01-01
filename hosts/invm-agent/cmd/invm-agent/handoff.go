@@ -810,7 +810,7 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 	statePath := handoffStatePath()
 	var finalState *handoffState
 	var resumeOutputs func()
-	gateHeld, freezeHeld := false, false
+	gateHeld, freezeHeld, swapHeld := false, false, false
 	var undoOnce sync.Once
 	undo := func() {
 		undoOnce.Do(func() {
@@ -823,6 +823,10 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 			if freezeHeld {
 				freezeMu.Unlock()
 				freezeHeld = false
+			}
+			if swapHeld {
+				swapMu.Unlock()
+				swapHeld = false
 			}
 			if gateHeld {
 				procHandoffGate.Unlock()
@@ -887,6 +891,12 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		// costs 50ms once per upgrade.
 		time.Sleep(handoffReplyGrace)
 
+		// The files of a swap_files call are half way between two names.
+		if swapHeld = swapLock(2 * swapFor); !swapHeld {
+			log.Printf("[invm-agent] upgrade: a swap_files call does not end — continuing on the old image")
+			undo()
+			return
+		}
 		// No process may start or finish its group cleanup while descriptors are
 		// rotated and captured. Closing the old readers wakes their pumps; waiting
 		// for pumpWG proves every byte they consumed reached the rings. New output
@@ -929,12 +939,15 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		// execve. This removes the old 50ms window in which a tenant fork could
 		// inherit the listener or a managed process pipe.
 		finalState.clearCloexec()
+		// The image it becomes sets its own OOM protection (control.go).
+		oomExecFailed := oomBeforeExecve()
 		if err := syscall.Exec(self, argv, env); err != nil {
 			// Exec only returns on failure. The installed binary is already
 			// the new one, so the old image keeps serving until something
 			// restarts it — degraded, but alive, which is the right side to
 			// fail on inside a guest with no supervisor.
 			log.Printf("[invm-agent] execve %s failed: %v — continuing on the old image", self, err)
+			oomExecFailed()
 			undo()
 		}
 	}

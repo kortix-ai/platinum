@@ -1,4 +1,5 @@
-// A connected bucket's access key pair at rest: volume_sources.keys_enc.
+// A connected bucket's access key pair (and the session token of temporary
+// credentials, when given) at rest: volume_sources.keys_enc.
 //
 // Sealed with the org-secrets keyring (orgSecrets/crypto.ts: AES-256-GCM,
 // PT_SECRETS_ACTIVE_KID / PT_SECRETS_KEY_<KID>) under its own purpose, with
@@ -26,13 +27,13 @@ const ctxFor = (orgId: string, sourceId: string, endpoint: string): SecretCtx =>
 });
 
 export function sealSourceKeys(orgId: string, sourceId: string, endpoint: string, keys: SourceKeys): SecretEnvelopeV2 {
-  return sealSecret(JSON.stringify({ a: keys.accessKeyId, s: keys.secretAccessKey }), ctxFor(orgId, sourceId, endpoint));
+  return sealSecret(JSON.stringify({ a: keys.accessKeyId, s: keys.secretAccessKey, ...(keys.sessionToken ? { t: keys.sessionToken } : {}) }), ctxFor(orgId, sourceId, endpoint));
 }
 
 export function openSourceKeys(row: { orgId: string; id: string; endpoint: string; keysEnc: unknown }): SourceKeys {
   if (!row.keysEnc) throw new Error('the source has no keys (disconnected)');
   const o = JSON.parse(openSecret(row.keysEnc as SecretEnvelopeV2, ctxFor(row.orgId, row.id, row.endpoint)));
-  return { accessKeyId: String(o.a), secretAccessKey: String(o.s) };
+  return { accessKeyId: String(o.a), secretAccessKey: String(o.s), ...(typeof o.t === 'string' && o.t ? { sessionToken: o.t } : {}) };
 }
 
 /**

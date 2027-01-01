@@ -3,6 +3,7 @@ package fileapi
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -177,6 +178,18 @@ func TestPutListStatRead(t *testing.T) {
 		t.Fatalf("big size %v", got)
 	}
 
+	stamp := x.json(t)["stamp"].(string)
+	manifest := r.do("GET", "v1", "stat", url.Values{"path": {"/docs/big.bin"}, "at": {stamp}, "blocks": {"1"}}, nil).json(t)
+	blocks, ok := manifest["blocks"].([]any)
+	if !ok || len(blocks) != 4 || manifest["block_size"] != float64(wire2.ChunkSize) {
+		t.Fatalf("unexpected block manifest: %v", manifest)
+	}
+	for i, got := range blocks {
+		if want := fmt.Sprintf("%x", sha256.Sum256(big[i*wire2.ChunkSize:min(len(big), (i+1)*wire2.ChunkSize)])); got != want {
+			t.Fatalf("chunk %d: %v want %s", i, got, want)
+		}
+	}
+
 	all := entries(t, r.do("GET", "v1", "list", url.Values{"path": {"/"}, "recursive": {"1"}}, nil).json(t))
 	for _, p := range []string{"/docs", "/docs/a", "/docs/a/hello.txt", "/docs/big.bin"} {
 		if all[p] == nil {
@@ -213,7 +226,7 @@ func TestPutListStatRead(t *testing.T) {
 		t.Fatalf("read big: %d bytes, equal=%v", len(got.body), bytes.Equal(got.body, big))
 	}
 	// a range across a chunk boundary
-	off, n := wire2.ChunkSize-100, 300
+	off, n := 2*wire2.ChunkSize-100, 300
 	part := r.do("GET", "v1", "read", url.Values{"path": {"/docs/big.bin"}, "off": {fmt.Sprint(off)}, "len": {fmt.Sprint(n)}}, nil)
 	if !bytes.Equal(part.body, big[off:off+n]) {
 		t.Fatalf("range read differs")
@@ -458,7 +471,8 @@ func TestSymlinkAndFolderAttrs(t *testing.T) {
 	if x := link("/d/l", "other"); x.status != 201 {
 		t.Fatalf("a link replaced: %d %s", x.status, x.body)
 	}
-	r.put("va", "/d/f", []byte("x"), nil)
+	r.put("va", "/d/f", []byte("x"), url.Values{"mode": {"0"}})
+	r.do("POST", "va", "mkdir", url.Values{"path": {"/zero"}, "mode": {"0"}}, nil)
 	if x := link("/d/f", "t"); x.status != 409 {
 		t.Fatalf("a link over a file: %d", x.status)
 	}
@@ -469,11 +483,56 @@ func TestSymlinkAndFolderAttrs(t *testing.T) {
 		t.Fatalf("mkdir with attrs: %d %s", x.status, x.body)
 	}
 	es := entries(t, r.do("GET", "va", "list", url.Values{"path": {"/"}, "recursive": {"1"}}, nil).json(t))
+	for _, p := range []string{"/zero", "/d/f"} {
+		if e := es[p]; e == nil || int64(e["mode"].(float64))&0o7777 != 0 {
+			t.Fatalf("lost mode 000 for %s: %v", p, e)
+		}
+	}
 	if l := es["/d/l"]; l["type"] != "symlink" || l["symlink_target"] != "other" || int64(l["mtime"].(float64)) != 1700000000123 {
 		t.Fatalf("the link: %v", l)
 	}
 	if d := es["/d"]; int64(d["mode"].(float64))&0o7777 != 0o700 || int64(d["mtime"].(float64)) != 1600000000000 {
 		t.Fatalf("the folder: %v", d)
+	}
+}
+
+// chmod and touch -m from a mount outside our hosts: the attributes change,
+// the file's bytes and fingerprint do not; a missing path is a 404, a link
+// takes no mode.
+func TestSetattr(t *testing.T) {
+	r := newRig(t)
+	put := r.put("va", "/a/run.sh", []byte("#!/bin/sh\n"), nil).json(t)
+	fp := put["entry"].(map[string]any)["fp"]
+	attr := func(path string, q url.Values) resp {
+		q.Set("path", path)
+		return r.do("POST", "va", "attr", q, nil)
+	}
+	x := attr("/a/run.sh", url.Values{"mode": {"755"}, "mtime_ms": {"1700000000456"}})
+	if x.status != 200 {
+		t.Fatalf("attr: %d %s", x.status, x.body)
+	}
+	e := x.json(t)["entry"].(map[string]any)
+	if int64(e["mode"].(float64))&0o7777 != 0o755 || int64(e["mtime"].(float64)) != 1700000000456 || e["fp"] != fp {
+		t.Fatalf("after attr: %v (fp before %v)", e, fp)
+	}
+	if b := r.do("GET", "va", "read", url.Values{"path": {"/a/run.sh"}}, nil); string(b.body) != "#!/bin/sh\n" {
+		t.Fatalf("the bytes changed: %q", b.body)
+	}
+	if x := attr("/a", url.Values{"mode": {"700"}}); x.status != 200 {
+		t.Fatalf("a folder: %d %s", x.status, x.body)
+	}
+	if x := attr("/a/missing", url.Values{"mode": {"600"}}); x.status != 404 {
+		t.Fatalf("a missing path: %d %s", x.status, x.body)
+	}
+	if x := attr("/a/run.sh", url.Values{}); x.status != 400 {
+		t.Fatalf("nothing to set: %d", x.status)
+	}
+	r.do("POST", "va", "symlink", url.Values{"path": {"/a/l"}, "target": {"run.sh"}}, nil)
+	if x := attr("/a/l", url.Values{"mode": {"600"}}); x.status != 400 {
+		t.Fatalf("a link's mode: %d", x.status)
+	}
+	if x := attr("/a/l", url.Values{"mtime_ms": {"1600000000000"}}); x.status != 200 {
+		t.Fatalf("a link's mtime: %d %s", x.status, x.body)
 	}
 }
 
@@ -529,5 +588,57 @@ func TestReapDropsDataCache(t *testing.T) {
 	// A second write opens a new writer, which works as before.
 	if x := r.put("vreap", "/b.bin", body[:10], nil); x.status != 200 && x.status != 201 {
 		t.Fatalf("put after reap: %d %s", x.status, x.body)
+	}
+}
+
+func TestConversionFence(t *testing.T) {
+	r := newRig(t)
+	const vol = "switch"
+	const op = "conversion-fence"
+	m := r.mount(vol, "host/switch", nil)
+	if x := r.put(vol, "/before", []byte("old"), nil); x.status != 201 {
+		t.Fatal(x.status, string(x.body))
+	}
+	read := func() string { return r.do("GET", vol, op, nil, nil).json(t)["token"].(string) }
+	set := func(expected, state string, status int) string {
+		t.Helper()
+		x := r.do("POST", vol, op, url.Values{"expected": {expected}, "state": {state}}, nil)
+		if x.status != status {
+			t.Fatalf("fence %s: %d %s", state, x.status, x.body)
+		}
+		if status != 200 {
+			return ""
+		}
+		return x.json(t)["token"].(string)
+	}
+	first := set(read(), "frozen", 200)
+	second := set(first, "frozen", 200)
+	set(first, "open", 409) // delayed abort of the first run
+	if second != read() {
+		t.Fatal("lost successor fence")
+	}
+	if x := r.put(vol, "/before", []byte("new"), nil); x.status < 400 {
+		t.Fatal("API write passed through frozen volume")
+	}
+	if _, e := m.LibCreateFile(wire2.RootIno, "later", []byte("data")); e == 0 {
+		t.Fatal("mount write passed through frozen volume")
+	}
+	if x := r.do("GET", vol, "read", url.Values{"path": {"/before"}}, nil); x.status != 200 || string(x.body) != "old" {
+		t.Fatalf("read while frozen: %d %s", x.status, x.body)
+	}
+	set(second, "open", 200)
+	if x := r.put(vol, "/before", []byte("new"), nil); x.status != 201 {
+		t.Fatal(x.status, string(x.body))
+	}
+	// The mount can create names reserved by the file API. A successful
+	// conversion must never certify the filtered tree as complete.
+	if _, e := m.LibCreateFile(wire2.RootIno, ".pt-put-report", []byte("user file")); e != 0 {
+		t.Fatal(e)
+	}
+	// A writer outside this API also prevents the transaction from
+	// freezing between temporary creation and publication.
+	set(read(), "frozen", 409)
+	if x := r.do("GET", vol, "list", url.Values{"recursive": {"1"}, "conversion": {"1"}}, nil); x.status != 409 {
+		t.Fatalf("conversion silently filtered a reserved path: %d %s", x.status, x.body)
 	}
 }

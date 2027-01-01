@@ -11,7 +11,13 @@
 //
 // Tenancy is (org, repository id), as for every other entry this cache holds:
 // the mirror is fetched with a token the control plane mints from that org's
-// installation, and only that org's VMs bound to that repository read it.
+// installation, and only that org's VMs whose job is of that repository read
+// it, during a checkout whose token can read it (checkout.ts, server.ts).
+//
+// What it holds: the repository's default branch alone. No other branch, no
+// tag: the job's own ref comes from GitHub in its checkout, with the job's
+// own token. A mirror from before (every branch and tag) is cut down at its
+// next refresh and repacked, so the other refs' objects are gone too.
 //
 // Consistency rule: refs in a manifest only ever name objects in that
 // manifest's packs. A manifest is computed under the mirror's lock (no fetch
@@ -32,13 +38,26 @@ import type { Tenant } from './store.ts';
  * anonymous, tests and public repos). `mode` is why the control plane mirrors
  * it (listed, picked automatically as busy, or every repository).
  */
-export type GitSource = { fullName: string; token: string | null; mode?: GitMirrorMode };
+export type GitSource = {
+  fullName: string; token: string | null; mode?: GitMirrorMode;
+  /** The repository's default branch, the only one mirrored. Unknown: no mirror. */
+  defaultBranch?: string | null;
+};
 export type GitMirrorMode = 'listed' | 'auto' | 'all';
 const MODES = new Set<string>(['listed', 'auto', 'all']);
 
 export interface GitCredentials { source(t: Tenant): Promise<GitSource | null> }
 
 export const FULL_NAME = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+/**
+ * A default branch name this cache will fetch: plain characters, no `..`,
+ * `//`, `@{`, leading `-` or `.`, trailing `/`, `.` or `.lock`. Anything else
+ * is treated as unknown (no mirror).
+ */
+export function validBranch(b: unknown): b is string {
+  return typeof b === 'string' && /^[A-Za-z0-9_][A-Za-z0-9._\/-]{0,254}$/.test(b)
+    && !/\.\.|\/\/|\/\.|@\{|\.lock$|[/.]$/.test(b);
+}
 /** The only file names a VM may ask for. */
 export const PACK_FILE = /^pack-[0-9a-f]{40}(?:[0-9a-f]{24})?\.(?:pack|idx)$/;
 /** An org id as a directory name. */
@@ -75,9 +94,12 @@ export class ControlPlaneGitCredentials implements GitCredentials {
       });
       if (r.status === 404) { this.cache.set(k, { at: Date.now(), s: null }); return null; }
       if (!r.ok) return null;
-      const b = (await r.json()) as { fullName?: unknown; token?: unknown; mode?: unknown };
+      const b = (await r.json()) as { fullName?: unknown; token?: unknown; mode?: unknown; defaultBranch?: unknown };
       if (typeof b.fullName !== 'string' || !FULL_NAME.test(b.fullName)) return null;
-      const s: GitSource = { fullName: b.fullName, token: typeof b.token === 'string' && b.token ? b.token : null };
+      const s: GitSource = {
+        fullName: b.fullName, token: typeof b.token === 'string' && b.token ? b.token : null,
+        defaultBranch: validBranch(b.defaultBranch) ? b.defaultBranch : null,
+      };
       if (typeof b.mode === 'string' && MODES.has(b.mode)) s.mode = b.mode as GitMirrorMode;
       this.cache.set(k, { at: Date.now(), s });
       if (this.cache.size > 10_000) this.cache.delete(this.cache.keys().next().value!);
@@ -125,6 +147,8 @@ type Meta = {
   fullName?: string; lastUsed: number; lastFetch: number; lastError?: string; mode?: GitMirrorMode;
   /** Over maxRepoBytes at `at`: not cloned again until idleMs later. */
   tooBig?: { bytes: number; at: number };
+  /** The one branch the mirror holds, set once a refresh has cut it to that branch. Unset (an earlier version's mirror): not served until then. */
+  branch?: string;
 };
 type State = { meta: Meta; manifest: string | null; lock: Promise<unknown>; refreshing: Promise<boolean> | null; usedWritten: number; lastServed: number };
 
@@ -186,9 +210,9 @@ export class GitMirrors {
     return run;
   }
 
-  private async git(args: string[], o: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; abortIf?: () => string | null } = {}) {
+  private async git(args: string[], o: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; abortIf?: () => string | null; stdin?: string } = {}) {
     const p = Bun.spawn([this.o.git, ...args], {
-      cwd: o.cwd, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+      cwd: o.cwd, stdin: o.stdin === undefined ? 'ignore' : new TextEncoder().encode(o.stdin), stdout: 'pipe', stderr: 'pipe',
       env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true', ...o.env },
     });
     const timer = o.timeoutMs ? setTimeout(() => p.kill(), o.timeoutMs) : null;
@@ -231,6 +255,11 @@ export class GitMirrors {
     return s.manifest;
   }
 
+  /** Where the tenant's repository comes from (the control plane's answer, cached): its name and default branch. */
+  source(t: Tenant): Promise<GitSource | null> {
+    return validTenant(t) ? this.o.credentials.source(t) : Promise.resolve(null);
+  }
+
   /** One fetch from GitHub (the first one clones); concurrent callers share it. */
   refresh(t: Tenant): Promise<boolean> {
     return validTenant(t) ? this.refreshKey(keyOf(t)) : Promise.resolve(false);
@@ -253,6 +282,18 @@ export class GitMirrors {
       return false;
     }
     const dir = this.gitDir(k);
+    if (!validBranch(src.defaultBranch)) {
+      // Only the default branch is ever mirrored: without its name, nothing is,
+      // and a mirror from before goes.
+      rmSync(dir, { recursive: true, force: true });
+      s.manifest = null;
+      s.meta.lastFetch = Date.now();
+      s.meta.lastError = 'default branch not known';
+      s.meta.branch = undefined;
+      this.saveMeta(k, s);
+      return false;
+    }
+    const branch = `refs/heads/${src.defaultBranch}`;
     const fresh = !existsSync(join(dir, 'HEAD'));
     if (src.mode) s.meta.mode = src.mode;
     if (this.skippedTooBig(s, Date.now())) return false;
@@ -293,12 +334,17 @@ export class GitMirrors {
       }
       const abortIf = () => { const b = this.mirrorBytes(k); return b > this.o.maxRepoBytes ? String(b) : null; };
       await this.git(['-C', dir, 'fetch', '--quiet', '--prune', '--no-tags', '--no-write-fetch-head', url,
-        '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*'], { env, timeoutMs: this.o.fetchTimeoutMs, abortIf });
-      await this.compact(k);
+        `+${branch}:${branch}`], { env, timeoutMs: this.o.fetchTimeoutMs, abortIf });
+      // Every other ref goes (a mirror from before held every branch and tag,
+      // or the default branch was renamed), and with them their objects.
+      const others = (await this.git(['-C', dir, 'for-each-ref', '--format=%(refname)']))
+        .split('\n').filter((r) => r && r !== branch);
+      if (others.length) await this.git(['-C', dir, 'update-ref', '--stdin'], { stdin: others.map((r) => `delete ${r}\n`).join('') });
+      await this.compact(k, others.length > 0);
       const bytes = this.mirrorBytes(k);
       if (bytes > this.o.maxRepoBytes) throw new TooBig(String(bytes));
+      s.meta = { ...s.meta, fullName: src.fullName, lastFetch: Date.now(), lastError: undefined, branch };
       s.manifest = await this.computeManifest(k);
-      s.meta = { ...s.meta, fullName: src.fullName, lastFetch: Date.now(), lastError: undefined };
       this.saveMeta(k, s);
       this.counters.refreshes++;
       this.o.log('git mirror refreshed', { mirror: k, repo: src.fullName, ms: Date.now() - t0, clone: fresh, packs: this.packs(k).length });
@@ -449,16 +495,24 @@ export class GitMirrors {
     } catch { return false; }
   }
 
-  /** Loose objects, or too many packs: one full repack; the old packs stay downloadable for a while. */
-  private async compact(k: string) {
+  /**
+   * Loose objects, or too many packs: one full repack; the old packs stay
+   * downloadable for a while. `cut`: refs were deleted, so the repack drops
+   * their objects, and no old pack (which still has them) is kept.
+   */
+  private async compact(k: string, cut = false) {
     const before = this.packs(k);
-    if (before.length <= this.o.maxPacks && !this.hasLoose(k)) return;
+    if (!cut && before.length <= this.o.maxPacks && !this.hasLoose(k)) return;
     const dir = this.gitDir(k);
     const retired = join(dir, RETIRED);
-    mkdirSync(retired, { recursive: true });
-    for (const p of before) for (const ext of ['.pack', '.idx']) {
-      try { linkSync(join(dir, 'objects/pack', p + ext), join(retired, p + ext)); } catch { /* already there */ }
+    if (cut) rmSync(retired, { recursive: true, force: true });
+    else {
+      mkdirSync(retired, { recursive: true });
+      for (const p of before) for (const ext of ['.pack', '.idx']) {
+        try { linkSync(join(dir, 'objects/pack', p + ext), join(retired, p + ext)); } catch { /* already there */ }
+      }
     }
+    // -a -d: one pack of what the refs reach; anything unreachable is not kept.
     await this.git(['-C', dir, 'repack', '-a', '-d', '-q'], { timeoutMs: this.o.fetchTimeoutMs });
     await this.git(['-C', dir, 'prune-packed']);
     this.counters.repacks++;
@@ -466,8 +520,9 @@ export class GitMirrors {
 
   private async computeManifest(k: string): Promise<string | null> {
     const dir = this.gitDir(k);
-    if (!existsSync(join(dir, 'HEAD'))) return null;
-    const refs = (await this.git(['-C', dir, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads', 'refs/tags']))
+    const branch = this.state(k).meta.branch;
+    if (!existsSync(join(dir, 'HEAD')) || !branch) return null;
+    const refs = (await this.git(['-C', dir, 'for-each-ref', '--format=%(objectname) %(refname)', branch]))
       .split('\n').filter(l => REF_LINE.test(l));
     const packs = this.packs(k);
     if (!refs.length || !packs.length || this.hasLoose(k)) return null;

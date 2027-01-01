@@ -1,0 +1,123 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sched-burst-spread",
+ "pr": 4066,
+ "commit": "59e85e102c69ae3ceb3a5448f828fddc49be7bf8",
+ "claim": "With the org setting schedBurstSpread on (off by default), 100 creates sent at once put at most 34 on one of 3 hosts, against 46.9 on main; off, placement is main's byte for byte.",
+ "metrics": [
+  {
+   "name": "creates on the busiest of 3 hosts when 100 are sent at once, none committed (mean of 10 rounds)",
+   "unit": "creates",
+   "before": 46.9,
+   "after": 34,
+   "n": 10,
+   "where": "local",
+   "source": "cd $W/apps/api && W=$W DATABASE_URL=<local Postgres 18, migrated> bun ~/dev/sbx-bench/measure/burst_spread_measure.ts --n 100 --rounds 10 (the real reserveHost, prod-shaped 3-host fleet, 8-connection pool). before = gh/main 5cfc6826ff67 scheduler.ts (--scheduler): 47 47 45 49 46 46 46 47 46 50; after = 59e85e102c69 with schedBurstSpread on: 34 in all 10 rounds (33/33/34). Output: ~/dev/sbx-bench/runs/4073-burst-main.json, 4073-burst-branch.json"
+  },
+  {
+   "name": "creates on the busiest of 3 hosts, 100 at once, setting off on this branch (mean of 10 rounds)",
+   "unit": "creates",
+   "before": 46.9,
+   "after": 46.8,
+   "n": 10,
+   "where": "local",
+   "source": "same command, --mode off: before = gh/main 5cfc6826ff67 (worst 50), after = 59e85e102c69 with the setting off (worst 49): the same lottery, so no change beyond its spread. ~/dev/sbx-bench/runs/4073-burst-branch.json"
+  },
+  {
+   "name": "placement statements that differ from gh/main's with the setting off (seeded requests)",
+   "unit": "statements",
+   "after": 0,
+   "n": 7894,
+   "where": "local",
+   "source": "cd $W/apps/api && git show gh/main:apps/api/src/scheduler.ts > src/__mainref_scheduler.ts && W=$W PT_SKIP_INT_TESTS=1 bun ~/dev/sbx-bench/measure/burst_spread_offismain.ts <seed 1|2|3>: reserveHostStatements (plain and terminal form) and reserveHost's statements, text and params, 400 requests x polling off/on per seed. Control: one space changed in main's copy, 2646 of 2646 differ. Tree 59e85e102c69. ~/dev/sbx-bench/runs/4073-offismain.jsonl"
+  },
+  {
+   "name": "time from sending a reservation to its answer, p50, 100 at once over an 8-connection pool",
+   "unit": "ms",
+   "before": 44.6,
+   "after": 67.3,
+   "n": 1000,
+   "where": "local",
+   "source": "the burst_spread_measure.ts runs above on 59e85e102c69, reserve_ms_p50: before = setting off, after = setting on: the pick's extra candidate read. p90 129.4 off, 89.4 on, 96.8 on gh/main (p50 45.7): the box was loaded, p90 is noise at n=1000"
+  },
+  {
+   "name": "creates on the busiest of 3 Dev hosts, 20 sent at once of one stateful template",
+   "unit": "creates",
+   "before": 19,
+   "n_before": 20,
+   "where": "dev",
+   "source": "measured for this PR's first head on api-dev, 2026-12-04 22:20Z and twice at 22:27Z, 20 concurrent creates from one client: host 867WRJ 19, 3RB8DD 1, PCEX 0 each time (the script was not kept)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/scheduler.burstSpread.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/scheduler.burstSpread.test.ts (bun 1.3.14): 14 pass, 0 fail. The real reserveHost against a stand-in Postgres that answers statements sent together in a seeded random order",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "old head 2856e6e31 (draft): 100 at once, 65 on one host (want <= 34); 20 at once, 19 on one (want <= 7). Mutations: note after the reservation's await or no uncommitted count, 65 and 19; gate removed, OFF IS MAIN fails; commit drops its note, resolver ignores the org, ranking read drifts, terminal path kept, lost race walks on in a transaction, ambiguous settle gone: a test each fails"
+  },
+  {
+   "id": "apps/api/src/scheduler.inflight.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=<Postgres 16 as CI, migrated> bash scripts/test-files.sh (a fresh clone per file): 12 pass, 20 runs in a row and 25 under 4-way parallel load (4 new: the simultaneous burst, the host that fills up, OFF IS MAIN on seeded random() in one transaction, a note lapses)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "old head 2856e6e31: 30 creates sent at once, none committed, the busiest host took 16, 18, 20, 19, 16 in 5 of 5 runs (want 10/10/10); the full host got 0 of its 2. Gate removed: OFF IS MAIN and 6 existing depth tests fail. Lost race not retried: the fills-up test fails"
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.burstSpread.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=<local Postgres 18> bun test src/api/sandboxes.burstSpread.int.test.ts: 3 pass, 6 runs. POST /v1/sandboxes with reserve-before-tx, collapsed spawn and the skipped spawn lock on",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the uncommitted count in the pick: 12 at once split 3/2/7 (want within one of 4/4/4); terminal path not skipped for the setting, or the create path not asking the setting: the setting-on create fails"
+  },
+  {
+   "id": "apps/api/src/scheduler*.test.ts, hostHealthGate, hostPools, drain-heartbeat, config*, create-path suites",
+   "kind": "integration",
+   "command": "cd apps/api && bunx tsc --noEmit -p . (clean); each file alone on 59e85e102c69 against local Postgres 18: 51 files, 535 pass, 0 fail (the 19 existing scheduler files: 131; 18 create-path files: 275). ~/dev/sbx-bench/runs/4073-tests-59e85e102c69.txt",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_placement_burst.py::placement.burst_spreads_over_hosts",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (required for merge); not run when this file was committed. With the operator key it sets schedBurstSpread for its org, waits 45 s, sends 3 creates per ready host at once and restores the setting",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "59e85e102c69ae3ceb3a5448f828fddc49be7bf8",
+   "result": "pass",
+   "detail": "the CI-equivalent api suites for this change run locally on this exact commit: tsc --noEmit clean, 51 test files 535 pass 0 fail, file by file, bun 1.3.14 and Postgres 18",
+   "source": "the commands in tests[], on the PTXP box; ~/dev/sbx-bench/runs/4073-tests-59e85e102c69.txt"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
+   "why": "not run when this file was committed; the Tests gate refuses the merge until it passes"
+  },
+  {
+   "what": "the pre-prod gate and a live-dev eval on this head",
+   "why": "the setting is off by default, so a deploy changes no placement; no environment was called from the developer machine"
+  },
+  {
+   "what": "a burst split over several control-plane processes",
+   "why": "notes are per process: each process's share of a burst spreads over the fleet; no multi-process run was made"
+  }
+ ],
+ "rollback": "Off for one org: unset schedBurstSpread in its override, PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"schedBurstSpread\"]}; flags.sched_burst_spread false for all. Or revert the PR: no schema, no migration, the notes live only in process memory.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4066",
+  "apps/api/src/scheduler.ts",
+  "apps/api/src/scheduler.burstSpread.test.ts",
+  "verify/giga/checks_placement_burst.py",
+  "folded from #4073"
+ ]
+}

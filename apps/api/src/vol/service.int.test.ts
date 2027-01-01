@@ -61,20 +61,19 @@ dbTest('a burst of new tags stops exactly at the cap', async () => {
   expect(await tagCount(vol.id)).toBe(100);
 });
 
-dbTest('a PATCH whose rename is refused changes nothing', async () => {
+dbTest('a PATCH whose rename is refused changes nothing; sync_mode is not a setting', async () => {
   const taken = `taken-${Date.now()}`;
   await volume(taken);
   const { vol } = await volume(`patch-${Date.now()}`, 'git');
   const row = async () => (await pg`SELECT name, durability, sync_mode FROM volumes WHERE id = ${vol.id}`)[0]!;
-  // The org's one-sync-mode switch is off (the default): sync_mode is settable.
-  await expect(updateVolume(vol, { name: taken, syncMode: 'drive', durability: 'fsync' })).rejects.toMatchObject({ status: 409, code: 'volume_exists' });
+  await expect(updateVolume(vol, { name: taken, durability: 'fsync' })).rejects.toMatchObject({ status: 409, code: 'volume_exists' });
   expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'git' });
-  await expect(updateVolume(vol, { name: 'bad name!', syncMode: 'drive', durability: 'fsync' })).rejects.toMatchObject({ status: 400 });
+  await expect(updateVolume(vol, { name: 'bad name!', durability: 'fsync' })).rejects.toMatchObject({ status: 400 });
   expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'git' });
-  await expect(updateVolume(vol, { syncMode: 'bogus' })).rejects.toMatchObject({ status: 400 });
-  const ok = await updateVolume(vol, { name: `${vol.name}-2`, syncMode: 'drive', durability: 'fsync' });
-  expect(ok).toMatchObject({ renamed: true, syncModeChanged: true, durabilityChanged: true });
-  expect(await row()).toMatchObject({ name: `${vol.name}-2`, durability: 'fsync', sync_mode: 'drive' });
+  const ok = await updateVolume(vol, { name: `${vol.name}-2`, durability: 'fsync' });
+  expect(ok).toMatchObject({ renamed: true, durabilityChanged: true });
+  // Only the converter (vol/convertSyncMode.ts) moves a git volume.
+  expect(await row()).toMatchObject({ name: `${vol.name}-2`, durability: 'fsync', sync_mode: 'git' });
 });
 
 dbTest('a history cursor must be a commit of this volume', async () => {

@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-release-cmd-worker",
+  "pr": 4758,
+  "commit": "f4954017841a7628cac2dc640d4d3ce3d4afa5e5",
+  "claim": "The deploy worker runs an app's release command once before each release serves: 5 of 5 deploys, where main's worker put 5 of 5 live without running it.",
+  "metrics": [
+    {
+      "name": "release commands run in 5 deploys of an app that has one set in the database",
+      "unit": "commands",
+      "before": 0,
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "the worker of main 4f03b1739 and of this commit, each alone on one real Postgres, deploying the same app 5 times; the host and the guest are stood in for"
+    },
+    {
+      "name": "requests that failed while a live app was deployed three times at once",
+      "unit": "requests",
+      "after": 0,
+      "n": 73,
+      "where": "local",
+      "source": "apps_redeploy_lost of apps.newest_deploy_wins on this commit, on real VMs; n is apps_redeploy_requests"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/apps/releaseCmd.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/releaseCmd.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "7 of its 48 tests, run on main 4f03b1739: 0 pass, 7 fail, 6 of them with: column release_cmd of relation apps does not exist"
+    },
+    {
+      "id": "verify/giga/checks_apps.py::apps.deploys",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.deploys",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f4954017841a7628cac2dc640d4d3ce3d4afa5e5",
+      "result": "pass",
+      "detail": "On real VMs, one run each: apps.deploys, apps.newest_deploy_wins, apps.scale_to_zero, apps.recovers and apps.volumes passed. One scripted app was created, given new code, edited, rolled back to its old variable, stopped, started and deleted, each step as expected. None of these apps has a release command: the run shows that deploys work as before.",
+      "source": "python3 giga.py run --target rig for those five checks, and one scripted app, on a local stack with real VMs, 2026-12-21 07:56 to 08:06 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a release command run in a real VM",
+      "why": "the API refuses release_cmd until the next change, which ships the live check apps.release_cmd and its numbers"
+    },
+    {
+      "what": "more than one control plane process on real VMs",
+      "why": "the local stack has one; an integration run beside main's worker, each killed inside a deploy the other finished, passed without a release command"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit, after the API change and with release_cmd cleared on every app: an older worker puts a release live without running its command. The four columns of migration 0274 can stay."
+}

@@ -32,7 +32,11 @@ owns the Platinum side of the run:
   URLs stay valid until they expire (this run's ``ttl_seconds`` after it was
   minted), and the adapter logs a warning. ``save_profile=True`` saves the
   browser into ``profile_id`` first, and only when the block ended without an
-  exception.
+  exception. ``save_require_origins`` (and ``save_min_cookies``) guard that
+  save: a browser whose cookie jar is short of them (the agent signed out, or
+  the session expired) is not saved, the profile keeps what it had, and the
+  refusal (a ``ConflictError``, code ``profile_save_refused``) is raised
+  after the delete or pause.
 - When the enter fails or is cancelled, the browser is deleted whatever
   ``on_exit`` says, and never saved. A cancel while the create is still
   waiting waits for the create, then deletes what it made. A create whose
@@ -66,7 +70,7 @@ import re
 import secrets
 import sys
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import Any, Optional, Union
 
@@ -185,6 +189,9 @@ class PlatinumBrowser:
     enter deletes it either way.
     ``save_profile=True`` saves the browser's cookies and localStorage into
     ``profile_id`` before that, only when the block ended without an exception.
+    ``save_require_origins`` (http(s) origins such as ``"https://github.com"``) and
+    ``save_min_cookies`` make that a guarded save: refused, with the profile left as it
+    was, when the jar holds fewer than ``save_min_cookies`` (default 1) cookies for an origin.
     ``ttl_seconds``: lifetime of the CDP URL, 60 to 86400 (default 3600).
     ``max_duration_minutes``: the server pauses or deletes the browser once it has run
     this long in one go, 1 to 10080 (default ``ceil(ttl_seconds / 60) + 10``).
@@ -213,6 +220,8 @@ class PlatinumBrowser:
         web_bot_auth: Optional[bool] = None,
         on_exit: str = "delete",
         save_profile: bool = False,
+        save_require_origins: Optional[Sequence[str]] = None,
+        save_min_cookies: Optional[int] = None,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         max_duration_minutes: Optional[int] = None,
         on_expire: Optional[str] = None,
@@ -231,6 +240,10 @@ class PlatinumBrowser:
             raise TypeError(f"save_profile must be True or False, not {save_profile!r}")
         if save_profile and not profile_id:
             raise ValueError("save_profile=True needs profile_id: the saved profile to write the browser into")
+        if (save_require_origins is not None or save_min_cookies is not None) and not save_profile:
+            raise ValueError("save_require_origins and save_min_cookies guard the save of save_profile=True")
+        if isinstance(save_require_origins, str):
+            raise TypeError("save_require_origins is a list of origins, not one string")
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not _TTL_MIN <= ttl_seconds <= _TTL_MAX:
             raise ValueError(f"ttl_seconds must be whole seconds from {_TTL_MIN} to {_TTL_MAX}, not {ttl_seconds!r}")
         if max_duration_minutes is None:
@@ -261,6 +274,8 @@ class PlatinumBrowser:
         self.profile_id = profile_id
         self.on_exit = on_exit
         self.save_profile = save_profile
+        self.save_require_origins: Optional[list[str]] = list(save_require_origins) if save_require_origins is not None else None
+        self.save_min_cookies = save_min_cookies
         self.ttl_seconds = ttl_seconds
         self._options = options
         self._client = client
@@ -383,7 +398,8 @@ class PlatinumBrowser:
             # Only after a block that ended cleanly: a restricted agent can still set cookies (Network.setCookie,
             # document.cookie), so a run that failed or was cancelled never writes the profile.
             try:
-                await client.browsers.save_profile(self.id, self.profile_id)
+                await client.browsers.save_profile(self.id, self.profile_id, require_origins=self.save_require_origins,
+                                                   min_cookies=self.save_min_cookies)
             except Exception as e:  # noqa: BLE001 - still delete or pause
                 errors.append(e)
         if self.on_exit == "pause":

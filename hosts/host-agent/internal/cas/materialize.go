@@ -590,7 +590,7 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 // Fresh reports whether rootfsPath already holds the current bytes behind
 // manifestS3Key: the case in which MaterializeFrom returns without moving a
 // byte. It changes nothing on disk and does not retry: one stat, one sidecar
-// read, one manifest HEAD.
+// read, one manifest HEAD, then the stat and sidecar read again (sameCachedFile).
 //
 // It lets a caller skip the host's heavy-op gate for a hot template. That gate's
 // two slots are held for seconds at a time by snapshot fetches, and on prod (one
@@ -622,7 +622,10 @@ func (m *Materializer) Fresh(ctx context.Context, bucket, manifestS3Key, rootfsP
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	info, err := m.statManifest(hctx, bucket, manifestS3Key)
 	cancel()
-	return err == nil && info.ETag != "" && info.ETag == cachedEtag
+	if err != nil || info.ETag == "" || info.ETag != cachedEtag {
+		return false
+	}
+	return m.sameCachedFile(rootfsPath, fi, cached)
 }
 
 func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func())) error {
@@ -688,11 +691,15 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 			// costs one more round-trip instead of a whole re-materialize.
 			curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key)
 			switch {
-			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && pinnedFresh:
+			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && pinnedFresh && m.sameCachedFile(rootfsPath, fi, cached):
 				if stats != nil {
 					*stats = MaterializeStats{Outcome: materializeOutcomeFresh}
 				}
 				return nil
+			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && pinnedFresh:
+				// The manifest is the same, but the file is not the one stat saw:
+				// an eviction or a publication replaced or removed it during the HEAD.
+				log.Printf("[cas] template=%s cached rootfs changed during the manifest HEAD — re-materializing", templateID)
 			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && !pinnedFresh:
 				// Keep the existing bytes until the pinned re-fetch succeeds. They are
 				// not trusted for this call, but deleting first would turn a transient
@@ -1998,4 +2005,18 @@ func sweepStaleTmp(rootfsPath string, olderThan time.Duration) {
 		}
 		_ = os.Remove(filepath.Join(dir, e.Name()))
 	}
+}
+
+// A HEAD performed outside the publication fence cannot certify a file that
+// eviction detached while the request was in flight. A writer registered for
+// the path since then is no reason to refuse: eviction never detaches under a
+// writer, and a publication replaces the inode, which SameFile sees. No lock:
+// an eviction after this look is the caller's to survive with or without one.
+func (m *Materializer) sameCachedFile(path string, before os.FileInfo, sidecar []byte) bool {
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return false
+	}
+	current, err := os.ReadFile(path + ".manifest-etag")
+	return err == nil && string(current) == string(sidecar)
 }

@@ -56,7 +56,7 @@ func TestBootCmdlineKeepsConsoleDevice(t *testing.T) {
 // through a single virtqueue. Measured on prod, a 6-vCPU kortix guest showed
 // /sys/block/vda/mq == 1 while doing thousands of concurrent small reads.
 func TestDiskSpecIsMultiQueue(t *testing.T) {
-	// Mirrors the spec builder in startVM.
+	// Mirrors startVM's queue count; the spec is startVM's own (rootDiskSpec).
 	spec := func(cpu int) string {
 		q := cpu
 		if q < 1 {
@@ -65,7 +65,7 @@ func TestDiskSpecIsMultiQueue(t *testing.T) {
 		if q > 8 {
 			q = 8
 		}
-		return fmt.Sprintf("path=/x/rootfs.ext4,readonly=off,image_type=raw,num_queues=%d,queue_size=256", q)
+		return rootDiskSpec("/x/rootfs.ext4", q)
 	}
 	for _, tc := range []struct{ cpu, want int }{{1, 1}, {2, 2}, {6, 6}, {16, 8}, {0, 1}} {
 		got := spec(tc.cpu)

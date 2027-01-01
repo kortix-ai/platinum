@@ -83,7 +83,7 @@ PLATINUM   the AI cloud you can run yourself
 
 | Product | One-liner | Number to show |
 |---|---|---|
-| **Platinum Sandboxes** | A microVM per agent that stops, resumes and forks without losing its place. | Running in 0.6 s (p50, production) |
+| **Platinum Sandboxes** | A microVM per agent that stops, resumes and forks without losing its place. | Running in under a second |
 | **Platinum Volumes** | Versioned disks that outlive every machine and roll back to any commit. | `npm install` 9.6 s vs 12.6 s on local disk |
 | **Platinum Runners** | Change one `runs-on:` line. Pay about 70% less per CI minute. | $0.0008 per vCPU-minute |
 | **Platinum Inference** | Open models over an OpenAI-compatible API, billed from the same credits. | 174 ms to first token |
@@ -158,7 +158,7 @@ Use only these in marketing copy. Each one links to its receipt on the page.
 
 | Claim | Why | Replace with |
 |---|---|---|
-| "Boot in 400 ms" | Production measures 0.629 s. 396 ms is one phase only. | "Running in 0.6 s (p50, production)" |
+| "Boot in 400 ms" | Production measures 0.629 s. 396 ms is one phase only. | "Running in under a second" |
 | "20k+ stars" badge | It links to `kortix-ai/suna`, a different repo. | "Built by the Kortix team (20k+ stars on Kortix)" |
 | "3+ million sandboxes" | No source in the repo. | Drop until there is a query and a date. |
 

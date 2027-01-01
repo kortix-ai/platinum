@@ -1,5 +1,5 @@
 import { test, expect, beforeEach } from 'bun:test';
-import { billingCycleGauges, refreshBillingCycleGauges, __resetBillingCycleGauges } from './billingCycleGauges';
+import { billingCycleGauges, refreshBillingCycleGauges, refreshBillingCycleGaugesIfDue, __resetBillingCycleGauges } from './billingCycleGauges';
 
 beforeEach(() => __resetBillingCycleGauges());
 
@@ -54,4 +54,25 @@ test('a read still running is joined, not doubled', async () => {
   release();
   await Promise.all([a, b]);
   expect(calls).toBe(1);
+});
+
+// The billing loop calls the IfDue form every 60 s cycle; the ~22 s read (prod 2026-12-07) runs at most every
+// GAUGES_REFRESH_MS. The first call always reads; a failed read still counts (a failing read is not retried per cycle).
+test('the sampler re-reads the gauges at most once per GAUGES_REFRESH_MS', async () => {
+  __resetBillingCycleGauges({ samplerHere: true });
+  let reads = 0;
+  const ex = { execute: async () => { reads++; return [{ billing_micros_last_hour: String(reads), storage_age_raw_s: 1 }]; } };
+  let t = 1_000_000;
+  const now = () => t;
+  await refreshBillingCycleGaugesIfDue(ex, now);
+  expect(reads).toBe(1);
+  for (const step of [60_000, 60_000, 60_000, 60_000]) {          // four more 60 s cycles: 4 min after the read
+    t += step;
+    expect(refreshBillingCycleGaugesIfDue(ex, now)).toBeNull();
+  }
+  expect(reads).toBe(1);
+  t += 60_000;                                                      // 5 min after the read
+  await refreshBillingCycleGaugesIfDue(ex, now);
+  expect(reads).toBe(2);
+  expect(billingCycleGauges(now)?.microsLastHour).toBe('2');
 });

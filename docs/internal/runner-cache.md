@@ -43,6 +43,63 @@ control plane's side), `infra/systemd/platinum-runner-cache.service`,
   Upstream `actions/runner` takes the URL from the job message; with it
   (`PT_RUNNER_FLAVOR=upstream`) the cache simply goes unused.
 
+### Over vsock (preferred when available)
+
+The bridge path goes through the guest NIC, and every guest NIC carries the
+host's per-VM speed cap (`PT_VM_NET_MBPS`, `vm_ratelimit.go`). That cap is for
+the uplink, but it also throttles cache bytes that never leave the host: on
+the rig (500 Mb/s cap) a 276 MiB `actions/cache` archive downloaded at
+63 MB/s. So a runner VM reaches the cache over its vsock device, which has no
+limiter:
+
+```
+ job ──► http://<VM address>:7470/ ── socat ──► vsock CID 2 :18060
+     ──► CH ──► <jail>/vsock.sock_18060 (host-agent, internal/rcrelay)
+     ──► /var/platinum/data/runner-cache/relay.sock (this service)
+```
+
+- `run-job.sh` starts `socat` from the VM's own address (so container jobs
+  reach it too) to vsock port 18060, and uses that URL only once `/healthz`
+  answers through it; otherwise the bridge, as above. `CI_RUNNER_CACHE_VSOCK=0`
+  keeps a job on the bridge.
+- The host agent serves `<jail>/vsock.sock_18060` for every VM on a host
+  whose cache has its relay socket (`PT_RUNNER_CACHE_RELAY_SOCKET`, default
+  `/var/platinum/data/runner-cache/relay.sock`, `0` turns it off on either
+  side) and whose `pt_guest_in` lets guests open the cache's port
+  (`PT_GUEST_HOST_TCP_PORTS` holds `PT_RUNNER_CACHE_PORT`, default 7470, or
+  `PT_GUEST_INPUT=audit`). The relay is another way to the same host service,
+  so it opens it to no guest the bridge path keeps out. It passes each HTTP request to the relay socket with the VM's guest
+  address in `X-Platinum-Guest-Ip`, replacing any the guest sent, at most 64
+  connections per VM.
+- The host's firewall decides for the relay too. pt_guest_in is one of several
+  chains the bridge connection crosses: the host's own `inet platinum_filter input`
+  (01-bootstrap.sh; this installer's `--firewall` adds the cache rule to it),
+  iptables-nft's raw and mangle `PREROUTING`, and any chain an operator adds
+  see it as well, and any of them can drop it. The agent reads the live ruleset
+  (`nft -j list ruleset`) and serves a VM's relay only when every IPv4 base
+  chain on the path would admit that VM's new TCP connection to
+  `10.42.0.1:<cache port>` on `pt-br0`: ip and inet chains on prerouting and
+  input, netdev and inet chains on the bridge's ingress
+  (`internal/rcrelay/fwpolicy.go`). Whatever it cannot evaluate (a named set,
+  an `xt` match, a `fib` lookup) counts as a possible drop, and a mark that a
+  rule on the path may set is unknown from then on, so the answer errs
+  towards "no relay" and the job falls back to the bridge. Not read: the
+  bridge family (pt_l2_v1's anti-spoofing, which drops only forged sources),
+  the parameters of `xt` targets (an xt `CONNMARK` that sets the ct mark is
+  not visible), and where a prerouting DNAT sends the connection. The ruleset is
+  re-read on every 60 s reconcile: a relay the firewall now denies is closed.
+  The agent logs each change of decision with the chain that denies.
+- The relay's upstream pool has one key whatever `Host` the guest sends (the
+  cache still sees that `Host`, for its blob URLs), keeps at most 8 idle
+  connections (2 MiB of buffers each) and never more than 64 open, and is
+  closed with the VM's relay.
+- The cache believes that header on the relay socket only (mode 0600, the
+  host agent is its only client); on the bridge listener the TCP peer is the
+  VM, as before. Binding, tokens, tenancy and blob signatures are unchanged.
+- Measured on the rig (2 vCPU runner VM, 500 Mb/s NIC cap): a 289 MB blob
+  in 0.35-0.39 s instead of 3.7-4.6 s; `actions/cache` save of a Go
+  module + build cache 5.1 s to 1.6 s, restore 6.0 s to 3.9 s.
+
 ## Who is calling: the VM binding
 
 The cache sees a VM as the source address of its requests on the bridge. The
@@ -156,14 +213,62 @@ and is keyed by `(org, GitHub repository id)` like every entry above.
 
 | Prefix | Script in the VM | What it holds |
 |---|---|---|
-| `/git/v1` | `run-job.git.sh` | one bare mirror per tenant, as a manifest and packs; checkout borrows it as an alternate |
+| `/git/v1` | `run-job.git.sh` | one bare mirror per tenant (its default branch alone), as a manifest and packs, served during the job's checkout to a token that can read it; checkout borrows it as an alternate |
 | `/actions/v1` | `run-job.actions.sh` | public action tarballs (shared), a per-tenant manifest of what its jobs used, and the runner's report |
 | `/releases/v1` | `run-job.actions.sh`, `release-redirect.cjs` | public release assets of the listed repositories; a miss is a 302 to GitHub |
 | `/eslint/v1` | `run-job.eslint.sh`, `eslint-cache.cjs` | per-ref lint result files, written under the same trusted-event rules as actions/cache |
 
 The git mirror is fetched with a token the control plane mints for that one
 repository (`POST /internal/hosts/self/runner-cache/git-source`, contents:read),
-and only for a repository whose runner VMs ran on this host in the last day.
+and only for a repository whose runner VMs ran (or took a job of it) on this
+host in the last day. It holds the repository's default branch alone (the
+`defaultBranch` the control plane returns; unknown: no mirror): no other branch
+and no tag. The job's own ref comes from GitHub in its checkout, with the job's
+token. A mirror an earlier version made with every branch and tag is cut to
+the default branch at its next refresh and repacked, so the other refs'
+objects are gone too, and it is not served before that.
+
+Who gets it, and when (`src/server.ts`, `src/checkout.ts`):
+
+- Never at boot, nor when the job starts. `run-job.git.sh` gives the runner a
+  git template whose `core.alternateRefsCommand` is its `on-fetch.sh`, which git
+  runs when a fetch in a repository made from the template negotiates. It asks
+  the cache only when that fetch is of the job's own repository
+  (`remote.origin.url` is `$GITHUB_SERVER_URL/$GITHUB_REPOSITORY`) and carries a
+  token (actions/checkout's `http.<server>/.extraheader`): that is, during the
+  job's checkout. It names `GITHUB_REPOSITORY_ID` (`?repo=`) and forwards the
+  token in `x-ci-git-authorization`.
+- The cache serves only a VM whose binding's job (GitHub's webhook naming this
+  runner) is of that repository, waiting up to `PT_RUNNER_CACHE_BINDING_WAIT_MS`
+  for the webhook. Repository-scoped and organization runners are treated alike.
+- And only when GitHub says the checkout's token can read that repository: the
+  cache asks for the repository's git ref advertisement
+  (`<upstream>/<owner>/<name>.git/info/refs?service=git-upload-pack`) with it,
+  which answers 200 only to a token with contents: read. A job whose workflow
+  gives its token no contents permission gets nothing. The job's token
+  permissions are not in GitHub's webhook or anything the control plane
+  records; they reach only the runner, inside the VM, which is why the token
+  itself is checked. No token, a token that cannot, no answer, or a host with
+  no way to check: no mirror (403). The answer is kept for 30 minutes per (VM,
+  job, repository, token), and a job may try at most 4 tokens.
+
+The download is on the checkout's clock, so `on-fetch.sh` gives up after
+`CI_GIT_JOB_WAIT_S` (default 30 s) and takes a mirror only when its download,
+the bytes of every file the manifest lists (each pack and its index), is
+within the bound of the path it comes over. Where run-job.sh reaches the cache
+over the host's vsock relay (that is then the job's cache URL), it asks there
+first, up to `CI_GIT_JOB_MAX_DOWNLOAD_MB` (default 4096), past the NIC's speed
+cap. Over the bridge, the bound is `CI_GIT_JOB_BRIDGE_MAX_DOWNLOAD_MB` (default
+1024): at the NIC cap a bigger mirror takes longer than the checkout it saves.
+A relay that does not answer (no connection, or its 502) sends it to the
+bridge, within the same wait. A 4xx from the cache (no job of that repository,
+a token that cannot read it, no mirror) is an answer, and the bridge is not
+asked again. Without the relay (a host agent or runner image without it), the
+bridge is the only path, as before. A VM gets `CI_GIT_MIRROR` (`1` for a
+repository-scoped runner, `job` for an organization's, handled alike) only when
+the `git` lists name its repository (an organization runner: one of its org's
+repositories or owners), or, with no lists, always; in auto mode, when the
+repository (or org) is busy.
 Which VMs use which cache is the control plane's `runners.caches` (every cache
 off by default; `runners/caches.ts`), sent to `run-job.sh` after the JIT config.
 A host can take one off with `PT_RUNNER_CACHE_{GIT,ACTIONS,RELEASES,ESLINT}=0`.

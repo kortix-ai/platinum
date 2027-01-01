@@ -1,0 +1,117 @@
+name: ptfs release
+
+# Builds ptfs (clients/ptfs: mount a volume on any Linux or macOS machine)
+# for every release target and publishes them on the GitHub release of the
+# tag, the files `pt vol mount` installs (packages/cli/src/commands/volumeMount.ts):
+#
+#   ptfs-linux-amd64   ptfs-linux-arm64   ptfs-darwin-amd64   ptfs-darwin-arm64
+#   SHA256SUMS over all four (sha256sum format; the CLI refuses a mismatch)
+#
+# A release is tag ptfs-v<version>, where <version> is the one the CLI's
+# PTFS_VERSION names; every binary reports it (`ptfs version`). ptfs is pure
+# Go (go-fuse, go-nfs): each target cross-compiles with CGO off.
+#
+# Dry run: dispatch with publish=false (the default) to build and check
+# without publishing.
+
+on:
+  push:
+    tags:
+      - 'ptfs-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, e.g. ptfs-v0.2.0
+        required: true
+        type: string
+      publish:
+        description: Publish the binaries on the GitHub release
+        type: boolean
+        default: false
+
+concurrency:
+  group: ptfs-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      PUBLISH: ${{ github.event_name == 'push' || github.event.inputs.publish == 'true' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: clients/ptfs/go.mod
+          cache-dependency-path: clients/ptfs/go.sum
+
+      - name: Resolve the version
+        id: v
+        run: |
+          set -euo pipefail
+          case "$TAG" in ptfs-v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::tag $TAG is not ptfs-v<major>.<minor>.<patch>"; exit 1 ;; esac
+          echo "version=${TAG#ptfs-v}" >> "$GITHUB_OUTPUT"
+          echo "out=$RUNNER_TEMP/ptfs-out" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        working-directory: clients/ptfs
+        run: go vet ./... && go test -race -count=1 ./...
+
+      - name: Build every target
+        working-directory: clients/ptfs
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          OUT: ${{ steps.v.outputs.out }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${t%/*}; arch=${t#*/}
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=$VERSION" -o "$OUT/ptfs-$os-$arch" .
+          done
+          (cd "$OUT" && sha256sum ptfs-* > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Check — the binaries are what they claim
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          OUT: ${{ steps.v.outputs.out }}
+        run: |
+          set -euo pipefail
+          (cd "$OUT" && sha256sum -c SHA256SUMS)
+          got=$("$OUT/ptfs-linux-amd64" version)
+          [ "$got" = "$VERSION" ] || { echo "::error::ptfs version says $got, the tag $VERSION"; exit 1; }
+          file "$OUT"/ptfs-* | tee /dev/stderr | grep -c 'statically linked\|Mach-O' | grep -qx 4
+
+      - name: Publish to the GitHub release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.v.outputs.version }}
+          OUT: ${{ steps.v.outputs.out }}
+        run: |
+          set -euo pipefail
+          files=("$OUT"/ptfs-* "$OUT/SHA256SUMS")
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+          else
+            # --latest=false: ptfs releases never become the repository's "Latest".
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+              --title "ptfs $VERSION" \
+              --notes "Mount a Platinum volume on Linux or macOS. Installed by \`pt vol mount\`; checksums in SHA256SUMS." \
+              "${files[@]}"
+          fi
+          echo "→ published $TAG"
+
+      - name: Dry-run summary
+        if: env.PUBLISH != 'true'
+        run: echo "DRY RUN — built and checked $TAG; nothing was published."

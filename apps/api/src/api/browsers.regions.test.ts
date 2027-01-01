@@ -57,7 +57,7 @@ class BrowserError extends Error {
 }
 const listCalls: Array<[number, number]> = [];
 mock.module('../browsers/service', () => ({
-  BrowserError, DEFAULT_CDP_TTL_S: 3600,
+  BrowserError, DEFAULT_CDP_TTL_S: 3600, STARTING_STALE_MS: 15 * 60_000,
   listBrowsers: async (_auth: unknown, limit: number, offset: number) => {
     listCalls.push([limit, offset]);
     const rows = EU.slice(offset, offset + limit);
@@ -67,7 +67,7 @@ mock.module('../browsers/service', () => ({
   deleteBrowser: async () => ({}), getBrowser: async () => ({}), pauseBrowser: async () => ({}), resumeBrowser: async () => ({}),
 }));
 mock.module('../browsers/profiles', () => ({
-  profileLoader: async () => async () => {}, MAX_PROFILE_STATE_BYTES: 4 * 1024 * 1024,
+  profileLoader: async () => ({ pin: null, sealed: false, prepare: async () => {} }), MAX_PROFILE_STATE_BYTES: 4 * 1024 * 1024,
   createProfile: async () => ({}), deleteProfile: async () => ({}), getProfile: async () => ({}),
   getProfileState: async () => ({ json: '{}' }), listProfiles: async () => ({ rows: [] }),
   putProfileState: async () => ({}), saveProfile: async () => ({}),

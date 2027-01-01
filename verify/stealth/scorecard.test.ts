@@ -5,13 +5,13 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  CHECKS, checkVerdict, parseBotd, parseBrowserscan, parseCfChallenge, parseCreepjs, parseDabi, parseFpdemo,
+  CHECKS, checkVerdict, creepjsFingerprint, parseBotd, parseBrowserscan, parseCfChallenge, parseCreepjs, parseDabi, parseFpdemo,
   parseIphey, parsePixelscan, parseSannysoft, parseTurnstile, score, type Attempt, type Capture,
 } from './checks.ts';
 import { Api, readKey, scrub } from './api.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { CONFIGS, HEADLINE, cell, configFor, lostConnection, markdown, selectConfigs, visit, type ConfigResult } from './scorecard.ts';
+import { CONFIGS, HEADLINE, cell, configFor, localApi, lostConnection, markdown, selectConfigs, visit, type ConfigResult } from './scorecard.ts';
 import type { Driver } from './drivers.ts';
 
 const fx = (name: string): Capture => JSON.parse(readFileSync(join(import.meta.dir, 'fixtures', `${name}.json`), 'utf8'));
@@ -41,11 +41,31 @@ describe('sannysoft', () => {
 });
 
 describe('creepjs', () => {
-  test('0% headless and 0% stealth pass; like-headless is reported, not gating', () => {
-    const r = parseCreepjs(fx('creepjs-pass'));
+  // What creepjsFingerprint reads off window.Fingerprint once the page is done: the saved page texts
+  // predate it, so the tests hand it in.
+  const clean = { lies: 0, extension: null };
+  test('0% headless, 0% stealth and no lie pass; like-headless is reported, not gating', () => {
+    const r = parseCreepjs({ ...fx('creepjs-pass'), extra: clean });
     expect(r.verdict).toBe('PASS');
     expect(r.metrics).toEqual({ headless: 0, stealth: 0, lies: 0, like_headless: 38 });
     expect(r.signals).toEqual(['like-headless 38%']);
+  });
+  test('lies and a named extension fail with both percentages at 0 (Dev, 2026-12-04: 204 lies, "puppeteer-extra")', () => {
+    // The page prints no lie count any more; it read PASS while CreepJS counted 204.
+    const text = '38% like headless: a\n0% headless: b\n0% stealth: c\nResistance0003dc15\nprivacy: unknown\nextension: puppeteer-extra\n621.20ms';
+    expect(parseCreepjs({ text, extra: { lies: 204, extension: 'puppeteer-extra' } })).toEqual({
+      verdict: 'FAIL', signals: ['like-headless 38%', 'lies 204', 'extension puppeteer-extra'], metrics: { headless: 0, stealth: 0, lies: 204, like_headless: 38 },
+    });
+    // The extension alone, read off the text where the global names none.
+    expect(parseCreepjs({ text, extra: clean }).signals).toEqual(['like-headless 38%', 'extension puppeteer-extra']);
+  });
+  test('0% and 0% with the lie count not yet set is no verdict; an unknown extension is none', () => {
+    expect(parseCreepjs(fx('creepjs-pass')).verdict).toBeNull();
+    expect(parseCreepjs({ ...fx('creepjs-pass'), extra: null }).verdict).toBeNull();
+    expect(fx('creepjs-pass').text).toContain('extension: unknown');
+  });
+  test('the check reads window.Fingerprint, in either client\'s world', () => {
+    expect(CHECKS.find((c) => c.id === 'creepjs')!.extract).toBe(creepjsFingerprint);
   });
   test('any headless % fails', () => {
     const r = parseCreepjs(fx('creepjs-fail'));
@@ -211,6 +231,17 @@ describe('configs and report', () => {
     expect(configFor('playwright', { proxy: { type: 'managed', country: 'US' }, headful: false })).toEqual({ id: HEADLINE, client: 'playwright', residential: true, headful: false });
     expect(configFor('raw', { proxy: null, headful: true }).id).toBe('raw-direct-headful');
     expect(configFor('playwright', { proxy: { type: 'custom' }, headful: false }).id).toBe('pw-custom-headless');
+  });
+  test('a local guest (--cdp) is a config of its own and uses no API: nothing created, listed or deleted', async () => {
+    const { api, row } = localApi('ws://127.0.0.1:39300/', true);
+    expect(configFor('raw', row, 'windows')).toEqual({ id: 'raw-local-headful-windows', client: 'raw', residential: false, headful: true });
+    expect(configFor('playwright', localApi('ws://localhost:3000/', false).row).id).toBe('pw-local-headless');
+    expect(await api.existingBrowser(row.id)).toBe(row);
+    expect(await api.listTagged({ camo_score_run: 'x' })).toEqual([]);
+    expect(await api.deleteBrowser(row.id)).toBe(true);
+    await expect(api.createBrowser({}, 'k')).rejects.toThrow(/never created/);
+    // A browser's own cdp_url (a credential, on the edge) is not a local guest.
+    expect(() => localApi('wss://brw-x.example.dev/cdp?t=1', false)).toThrow(/on this machine/);
   });
   test('the table marks a second-try pass, a config error and the headline score', () => {
     const checks = CHECKS.slice(0, 2);

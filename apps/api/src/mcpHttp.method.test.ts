@@ -46,3 +46,28 @@ test('an unauthenticated GET still gets the 401 that points at the OAuth metadat
   expect(r.headers.get('www-authenticate') ?? '').toContain('resource_metadata=');
   authed = { orgId: 'org_mcp', userId: 'u', role: 'owner' };
 });
+
+test('the 401 challenge names the scopes to request, offline_access included', async () => {
+  authed = null;
+  const r = await handleMcpHttp(req('POST', false));
+  expect(r.status).toBe(401);
+  const challenge = r.headers.get('www-authenticate') ?? '';
+  const scope = /scope="([^"]*)"/.exec(challenge)?.[1]?.split(' ') ?? [];
+  expect(scope).toContain('offline_access');
+  expect(scope).toContain('sandboxes:write');
+  expect(challenge).toContain('resource_metadata="https://api.platinum.dev/.well-known/oauth-protected-resource/mcp"');
+  authed = { orgId: 'org_mcp', userId: 'u', role: 'owner' };
+});
+
+test("an unauthenticated request for the apps toolset is challenged for the apps scopes too", async () => {
+  authed = null;
+  const r = await handleMcpHttp(new Request('https://api.platinum.dev/mcp?toolsets=apps&permissions=read', {
+    method: 'POST', headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json' }, body: '{}',
+  }));
+  expect(r.status).toBe(401);
+  const scope = /scope="([^"]*)"/.exec(r.headers.get('www-authenticate') ?? '')?.[1]?.split(' ') ?? [];
+  expect(scope).toContain('offline_access');
+  expect(scope).toContain('apps:read');
+  expect(scope).not.toContain('apps:write');
+  authed = { orgId: 'org_mcp', userId: 'u', role: 'owner' };
+});

@@ -10,6 +10,8 @@
 //            --key-env NAME                   (read the key from an environment variable instead)
 //            --browser-id brw_... [--client playwright|raw]
 //                                             score one existing browser (never created or deleted here)
+//            --cdp ws://127.0.0.1:<port>/ [--client playwright|raw] [--mode headless|headful] [--label <word>]
+//                                             score a guest at a CDP URL with no API at all (a local guest)
 //            --out <dir>  --summary <file>    (default $GITHUB_STEP_SUMMARY when set)
 //
 // For each config it creates a browser through the public API, visits every check's page (one
@@ -38,10 +40,30 @@ export const CONFIGS: Config[] = (['playwright', 'raw'] as const).flatMap((clien
   }))));
 export const HEADLINE = 'pw-resi-headless';
 
-/** The config an existing browser is: its proxy and mode as the API reports them, the client as asked. */
-export function configFor(client: ClientKind, b: Pick<BrowserRow, 'proxy' | 'headful'>): Config {
-  const net = b.proxy?.type === 'managed' ? 'resi' : b.proxy ? 'custom' : 'direct';
-  return { id: `${client === 'playwright' ? 'pw' : 'raw'}-${net}-${b.headful ? 'headful' : 'headless'}`, client, residential: net === 'resi', headful: !!b.headful };
+/** The config an existing browser is: its proxy and mode as the API reports them, the client as asked.
+ *  A local guest (--cdp) is `local`, whatever its exit, with its label (a persona) last. */
+export function configFor(client: ClientKind, b: Pick<BrowserRow, 'proxy' | 'headful'> & { id?: string }, label?: string): Config {
+  const net = b.id === LOCAL_ID ? 'local' : b.proxy?.type === 'managed' ? 'resi' : b.proxy ? 'custom' : 'direct';
+  const id = `${client === 'playwright' ? 'pw' : 'raw'}-${net}-${b.headful ? 'headful' : 'headless'}${label ? `-${label}` : ''}`;
+  return { id, client, residential: net === 'resi', headful: !!b.headful };
+}
+
+/** --cdp: a guest at a CDP URL of its own (the image under docker, as verify/stealth/run-image.sh
+ *  runs it), scored with no API: nothing is created, minted, listed or deleted, and a reconnect
+ *  goes to the same URL. */
+export const LOCAL_ID = 'local';
+export type ScoreApi = Pick<Api, 'base' | 'createBrowser' | 'existingBrowser' | 'listTagged' | 'deleteBrowser'>;
+export function localApi(cdpUrl: string, headful: boolean): { api: ScoreApi; row: BrowserRow } {
+  if (!/^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\//.test(cdpUrl)) throw new Error('--cdp is a ws:// URL on this machine (127.0.0.1 or localhost)');
+  const row: BrowserRow = { id: LOCAL_ID, status: 'running', cdp_url: cdpUrl, headful, proxy: null };
+  const api: ScoreApi = {
+    base: 'local',
+    createBrowser: async () => { throw new Error('a local guest is never created here'); },
+    existingBrowser: async () => row,
+    listTagged: async () => [],
+    deleteBrowser: async () => true,
+  };
+  return { api, row };
 }
 
 export function selectConfigs(spec: string): Config[] {
@@ -124,7 +146,7 @@ export async function visit(driver: Driver, check: Check, base: string): Promise
 export const lostConnection = (a: Attempt) =>
   !!a.noVerdict && /has been closed|Target closed|WebSocket is not open|socket hang up|disconnected|raw CDP: .*timed out/i.test(a.error ?? '');
 
-export async function runConfig(api: Api, cfg: Config, o: { runId: string; checks: Check[]; tries: number; country: string; out: string; existing?: BrowserRow }): Promise<ConfigResult> {
+export async function runConfig(api: ScoreApi, cfg: Config, o: { runId: string; checks: Check[]; tries: number; country: string; out: string; existing?: BrowserRow }): Promise<ConfigResult> {
   const t0 = Date.now();
   const res: ConfigResult = { config: cfg, checks: [], score: null, passed: 0, pageLoads: 0, ms: 0 };
   const dir = join(o.out, cfg.id); mkdirSync(dir, { recursive: true });
@@ -230,7 +252,8 @@ export function markdown(run: { runId: string; api: string; at: string; results:
   const out: string[] = [];
   out.push(`## Camouflage scorecard: ${head ? `headline ${head.score ?? 'n/a'} / 100 (${head.passed}/${run.checks.length}, ${HEADLINE})` : 'no headline config in this run'}`, '');
   out.push(`Run \`${run.runId}\` against ${run.api} at ${run.at}. ${run.checks.length} checks, ${run.tries} tr${run.tries === 1 ? 'y' : 'ies'} each; PASS (2nd) passed on the second try.`, '');
-  if (run.existing) out.push(`Scored the existing browser \`${run.existing}\` (made elsewhere, for example with hand-swapped guest files); this run neither created nor deleted it.`, '');
+  if (run.existing === LOCAL_ID) out.push('Scored a local guest at a CDP URL (--cdp): no API, nothing created or deleted. Its exit is the machine\'s own.', '');
+  else if (run.existing) out.push(`Scored the existing browser \`${run.existing}\` (made elsewhere, for example with hand-swapped guest files); this run neither created nor deleted it.`, '');
   out.push(`| Check | ${rs.map((r) => (r.config.id === HEADLINE ? `**${short(r.config.id)}** ★` : short(r.config.id))).join(' | ')} |`);
   out.push(`|---|${rs.map(() => '---').join('|')}|`);
   for (const ch of run.checks) out.push(`| ${ch.label} | ${rs.map((r) => (r.error ? 'ERR' : cell(r.checks.find((c) => c.id === ch.id)))).join(' | ')} |`);
@@ -272,19 +295,32 @@ function args(argv: string[]) {
 
 async function main() {
   const a = args(process.argv.slice(2));
-  if (!a.api) throw new Error('usage: bun verify/stealth/scorecard.ts --api <https://api...> (--key-file <path> | --key-env <NAME>) [--configs all|headline|ids | --browser-id brw_... --client playwright|raw] [--checks ids] [--tries 2] [--parallel 3] [--country US] [--out dir] [--summary file]');
-  const api = new Api(a.api, readKey({ keyFile: a['key-file'], keyEnv: a['key-env'] }));
-  // --browser-id: score one existing browser (a fix agent's, guest files swapped by hand) with the
-  // same checks. Its config is read from the browser itself; the client comes from --client.
-  let existing: BrowserRow | undefined;
-  let configs: Config[];
-  if (a['browser-id']) {
-    if (a.configs) throw new Error('--browser-id and --configs do not go together');
+  if (!a.api && !a.cdp) throw new Error('usage: bun verify/stealth/scorecard.ts (--api <https://api...> (--key-file <path> | --key-env <NAME>) [--configs all|headline|ids | --browser-id brw_... --client playwright|raw] | --cdp <ws://127.0.0.1:port/> [--client playwright|raw] [--mode headless|headful] [--label word]) [--checks ids] [--tries 2] [--parallel 3] [--country US] [--out dir] [--summary file]');
+  const clientOf = () => {
     const client = (a.client ?? 'playwright') as ClientKind;
     if (client !== 'playwright' && client !== 'raw') throw new Error('--client is playwright or raw');
+    return client;
+  };
+  // --browser-id: score one existing browser (a fix agent's, guest files swapped by hand) with the
+  // same checks. Its config is read from the browser itself; the client comes from --client.
+  // --cdp: score a local guest, with no API (localApi).
+  let existing: BrowserRow | undefined;
+  let configs: Config[];
+  let api: ScoreApi;
+  if (a.cdp) {
+    if (a.api || a.configs || a['browser-id']) throw new Error('--cdp goes without --api, --configs and --browser-id');
+    if (a.mode && a.mode !== 'headless' && a.mode !== 'headful') throw new Error('--mode is headless or headful');
+    if (a.label && !/^[\w-]{1,24}$/.test(a.label)) throw new Error('--label is one word (letters, digits, - and _)');
+    ({ api, row: existing } = localApi(a.cdp, a.mode === 'headful'));
+    configs = [configFor(clientOf(), existing, a.label)];
+  } else if (a['browser-id']) {
+    api = new Api(a.api, readKey({ keyFile: a['key-file'], keyEnv: a['key-env'] }));
+    if (a.configs) throw new Error('--browser-id and --configs do not go together');
+    const client = clientOf();
     existing = await api.existingBrowser(a['browser-id']);
     configs = [configFor(client, existing)];
   } else {
+    api = new Api(a.api, readKey({ keyFile: a['key-file'], keyEnv: a['key-env'] }));
     configs = selectConfigs(a.configs ?? 'all');
   }
   const checkIds = a.checks?.split(',').map((s) => s.trim()).filter(Boolean);

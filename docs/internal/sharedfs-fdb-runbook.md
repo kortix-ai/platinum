@@ -47,9 +47,11 @@ other boxes and loses nothing; until the disk is replaced the cluster has no mar
 failure (as with a box down). A mirror would protect the box, not the data, at half the capacity, and
 make the log share every storage fsync. `install-fdb-box.sh` documents how it finds the two disks.
 
-Why `-peer` is not used: `-durability s3` acknowledges a chunk only once S3 holds it
+`-peer` is off unless `install-metad.sh --peer` is given (section "Pair the metads"). It is not
+needed for durability: `-durability s3` acknowledges a chunk only once S3 holds it
 (`docs/internal/sharedfs-deploy.md`, "Chunks on more than one disk"), so neither metad's cache holds
-the only copy of anything. `install-metad.sh` drops `-peer` from the copied flags.
+the only copy of anything. Pairing is for speed (a streamed peer copy, one S3 upload per chunk per
+pair), and it costs availability: see that section.
 
 Capacity: storage is the data disk only, ~850 GB a box (960 GB less the root partition), shared with
 metad's chunk cache (`-cache-max`). `double` keeps two copies across three boxes, so the cluster holds
@@ -368,6 +370,55 @@ Patch releases of 7.3 (7.3.x to 7.3.y) are protocol-compatible and roll one box 
 
 A minor or major version (7.3 to 7.4) is not a rolling upgrade: all servers restart together and the
 clients need the new protocol (the multi-version client). Plan it separately; not covered here.
+
+## Pair the metads
+
+A pair: each metad runs with `-peer http://<other>:7601`. A chunk PUT to either is stored on both
+before it is answered, and with `-durability s3` in S3 too; one node uploads each chunk. The one-upload
+and streamed-copy behaviour needs a metad build with `hosts/sharedfs/internal/metad/pair.go`. On an
+older build pairing only adds a peer round trip to every chunk PUT, and both nodes upload every chunk.
+Do not pair until both boxes run such a build.
+
+What changes and what does not:
+
+- Durability: unchanged for every volume. The ack still waits for S3 (`-durability s3`). The peer copy
+  is in addition, and the chunk format, keys and recipes do not change. Keep `-durability s3` on both
+  boxes: the node that uploads a chunk is chosen from its own `-durability`, so different values on the
+  two boxes mean either both upload or both defer to the other.
+- Availability: a paired metad answers chunk PUTs 503 while its peer is down, and clients retry the
+  other metad, which is the peer. While either box is down, chunk writes on every shared volume wait.
+  A client gives up on a write after 60 s (4 x its 15 s request timeout) and the write fails
+  (ETIMEDOUT). Reads still work: a chunk not in the local cache is asked of the peer, then read from
+  S3; a peer that drops packets instead of refusing them holds that read up to the 30 s peer request
+  timeout. Unpaired, either metad serves alone.
+- Clients and the host-agent: no change and no roll. `PT_SHAREDFS_METAD` already lists both metads.
+- FoundationDB: no change. Pairing is in the chunk store only; it adds no transactions.
+
+Rollout (one box at a time; needs the owner's go for production):
+
+1. Both boxes run a build with `pair.go`. On each, `curl -s http://<ip>:7601/stats | jq .chunks`
+   lists `pair_streamed`.
+2. On each box, render without installing and compare the args (secrets stay in the file):
+   `infra/fdb/install-metad.sh --private-ip <A> --peer <B> --from-env /etc/platinum/sharedfs-metad-fdb.env --cache-max <current> --cpus "<current>" --render /tmp/pair`
+   then `diff <(grep ^METAD_ARGS= /etc/platinum/sharedfs-metad-fdb.env) <(grep ^METAD_ARGS= /tmp/pair/etc/platinum/sharedfs-metad-fdb.env)`.
+   The only difference must be ` -peer http://<B>:7601`. Pass the box's current `--cache-max` and
+   `--cpus`: they are rendered again from the arguments, not kept.
+3. Box A: the same command without `--render`, with `--force-env --start`. The restart is the
+   usual one: clients fail over to B. While A is paired and B is not, A's PUTs are also copied to B,
+   and B uploads those copies itself, so S3 gets them twice; B's own PUTs are as before.
+4. Check A: `journalctl -u platinum-sharedfs-metad-fdb | grep 'metad listening' | tail -1` shows
+   `peer="http://<B>:7601"` and `durability=s3`; `/stats` `.chunks.peer_fails` stays at 0 while
+   `peer_puts` grows.
+5. Box B: steps 2 to 4 with `<A>` and `<B>` swapped. B's restart is the one moment the pair costs:
+   A's chunk PUTs answer 503 until B is back, so writes wait for B's restart (seconds; RestartSec=2).
+   Do it when writes are light.
+6. On both, `pair_peer_confirmed` grows and `s3_put_bytes` grows about half as fast as before for the
+   same writes.
+
+Rollback: on each box, B first, then A, the same command without `--peer`, with `--force-env --start`
+(step 2's diff shows `-peer` removed). B's restart again makes A's writes wait for a few seconds. A
+deferred chunk is never lost: a node restarted unpaired queues every chunk it has not confirmed in S3
+for upload at start.
 
 ## Ship a new metad
 

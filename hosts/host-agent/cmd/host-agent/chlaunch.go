@@ -39,12 +39,17 @@ var (
 // become CH, relaunching when systemd failed to create the scope. The error means
 // CH never ran, so the caller's start-failure cleanup applies.
 //
-// Under PT_CH_UID_PER_VM a non-VFIO launch is given its own uid here, once: a
+// Not beside a VM of the same sandbox that has not gone (vm_end.go), whoever asks.
+//
+// Under PT_CH_UID_PER_VM a launch is given its own uid here, once: a
 // scope relaunch reuses it. The uid is bound to CH's pid once CH runs, and marked
 // failed (to be released) when it never did.
 func startCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*exec.Cmd, error) {
+	if isPendingRecovery(sandboxID) || vmEnding(sandboxID) {
+		return nil, errEarlierVMRuns
+	}
 	var id *chVMIdentity
-	if chPerVMEnabled() && len(chKeepCaps(args)) == 0 {
+	if chPerVMEnabled() {
 		var err error
 		if id, err = chPerVMPrepareLaunch(sandboxID, args); err != nil {
 			return nil, fmt.Errorf("per-VM CH uid: %w", err)
@@ -70,7 +75,9 @@ func startCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*
 func startScoped(sandboxID string, build func() *exec.Cmd, chLog *os.File) (*exec.Cmd, error) {
 	for attempt := 0; ; attempt++ {
 		cmd := build()
-		cmd.Stdout, cmd.Stderr = chLog, chLog
+		if chLog != nil { // nil: build has set where the output goes
+			cmd.Stdout, cmd.Stderr = chLog, chLog
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			return nil, err
@@ -98,7 +105,8 @@ func startScoped(sandboxID string, build func() *exec.Cmd, chLog *os.File) (*exe
 // scopeTarget is the program a scope launcher ends up running: the argument
 // after "--", or, when that is the PT_CH_PRIVDROP setpriv, the program after
 // setpriv's own "--" (setpriv execs it in the same process within a millisecond,
-// so waiting to see setpriv itself would stall to scopeConfirmMax). "" for a
+// so waiting to see setpriv itself would stall to scopeConfirmMax), with or
+// without the prlimit of a launch with GPUs in front (withPinLimit). "" for a
 // direct launch (no scope, nothing to confirm).
 func scopeTarget(args []string) string {
 	if len(args) == 0 || filepath.Base(args[0]) != "systemd-run" {
@@ -106,6 +114,9 @@ func scopeTarget(args []string) string {
 	}
 	for i, a := range args {
 		if a == "--" && i+1 < len(args) {
+			if args[i+1] == prlimitBinary && i+3 < len(args) {
+				i += 2 // prlimit and its one flag
+			}
 			if args[i+1] == setprivBinary {
 				for j := i + 2; j+1 < len(args); j++ {
 					if args[j] == "--" {

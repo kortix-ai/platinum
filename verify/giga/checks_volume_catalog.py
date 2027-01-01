@@ -1,21 +1,19 @@
 """The format 2 chunk catalog as the control plane keeps it: the refs table.
 
 apps/api/src/vol/chunks.ts records each save's sample of chunks (hooks and pack anchors) in
-volume_chunk_refs, and nothing in volume_chunks any more; vol/chunkCatalogCopy.ts copies the legacy
-table's sample across until it is retired (docs/internal/chunk-catalog-refs.md). This check reads the
-CP's own database (read-only, chaos.db) beside what a user sees:
+volume_chunk_refs, and nothing in the retired volume_chunks (docs/internal/chunk-catalog-refs.md).
+This check reads the CP's own database (read-only, chaos.db) beside what a user sees:
 
-- a save of 24 MiB of new bytes records its sample in volume_chunk_refs and inserts nothing into
-  volume_chunks;
+- a save of 24 MiB of new bytes records its sample in volume_chunk_refs and, where the retired table
+  is still there, inserts nothing into volume_chunks;
 - a second volume saving the same bytes stores at most a fifth of the chunks the first stored (a missed
-  dedup stores about as many) and adds at most a few refs rows, whatever stage the legacy copy is at
-  (the copy's row is read before and after and named in the notes);
+  dedup stores about as many) and adds at most a few refs rows;
 - both volumes read back byte for byte.
 
 On a one-host fleet (bench) the second save's chunks are answered by that host's catalog cache, which
 is filled from the same reports the refs table records; with two hosts the CP's refs table answers
 them. The sweep's own delete of a pack happens after the 48 h trash floor, past any check's time: that
-part (forgetPacks drops every row naming the pack, and waits for a copy batch in flight) is the
+part (forgetPacks drops every row naming the pack) is the
 integration suite's (apps/api/src/vol/chunkCatalogRefs.int.test.ts).
 """
 from __future__ import annotations
@@ -32,15 +30,6 @@ from core import Fail, check
 def _one(ctx, sql):
     rows = db(ctx, sql)
     return rows[0][0] if rows and rows[0] else ""
-
-
-def _copy_state(ctx):
-    if _one(ctx, "SELECT to_regclass('volume_chunks') IS NOT NULL") != "t":
-        return "legacy table retired"
-    r = db(ctx, "SELECT next_page, copied, done_at IS NOT NULL FROM volume_chunk_copy WHERE id = 1")
-    if not r:
-        return "copy not started"
-    return f"copy at page {r[0][0]}, {r[0][1]} rows copied, done={r[0][2]}"
 
 
 @check("volume.catalog.refs_dedupe_two_volumes", "volume", kind="correctness", cost="heavy", needs=("fleet",))
@@ -67,7 +56,6 @@ def _refs_dedupe(ctx, va, vb, va_id, tpl):
     if not org:
         raise Fail(f"volume {va} not found in the CP's database")
     t0 = _one(ctx, "SELECT now()")
-    copy_before = _copy_state(ctx)
     refs = lambda since: int(_one(ctx, f"SELECT count(*) FROM volume_chunk_refs WHERE org_id = '{org}' AND created_at >= '{since}'") or 0)
     legacy_since = lambda since: (int(_one(ctx, f"SELECT count(*) FROM volume_chunks WHERE org_id = '{org}' AND created_at >= '{since}'") or 0)
                                   if _one(ctx, "SELECT to_regclass('volume_chunks') IS NOT NULL") == "t" else 0)
@@ -99,9 +87,8 @@ def _refs_dedupe(ctx, va, vb, va_id, tpl):
     time.sleep(5)
     rows_b = refs(t1)
     legacy_rows = legacy_since(t0)
-    copy_after = _copy_state(ctx)
     ctx.note(f"first save {ca}: new={new_a} dedup={dedup_a}, {rows_a} refs rows; second save {cb}: new={new_b} dedup={dedup_b}, "
-             f"{rows_b} refs rows; legacy rows since start: {legacy_rows}; {copy_before} -> {copy_after}")
+             f"{rows_b} refs rows; legacy rows since start: {legacy_rows}")
     ctx.metric("catalog_refs", {"new_a": new_a, "new_b": new_b, "rows_a": rows_a, "rows_b": rows_b, "legacy_rows": legacy_rows})
     if new_a < 64:
         bad.append(f"the first save stored {new_a} new chunks for 24 MiB of random bytes: they did not go through the chunk writer")

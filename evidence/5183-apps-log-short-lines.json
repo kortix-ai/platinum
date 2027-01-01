@@ -1,0 +1,166 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-log-short-lines",
+  "pr": 5183,
+  "commit": "29803b7344b568264aad785c40c4a4efeaf761e6",
+  "claim": "A line of an app that prints 150 lines of 20 bytes a second is in its saved log 2.5 s after it was printed, and was 22.3 s before (median, last 30 s of 3 minutes).",
+  "metrics": [
+    {
+      "name": "time from print to store, one app at 150 lines a second, p50",
+      "unit": "s",
+      "before": 22.3,
+      "after": 2.5,
+      "n_before": 4473,
+      "n_after": 4608,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; one app in an org of its own, beside four others at 150 to 3,000 lines a second"
+    },
+    {
+      "name": "time from print to store, one app at 150 lines a second, p99",
+      "unit": "s",
+      "before": 23.4,
+      "after": 3.9,
+      "n_before": 4473,
+      "n_after": 4608,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; one app in an org of its own, beside four others at 150 to 3,000 lines a second"
+    },
+    {
+      "name": "time from print to store, one app at 2,000 lines a second, p50",
+      "unit": "s",
+      "before": 18.7,
+      "after": 2.6,
+      "n_before": 61217,
+      "n_after": 60890,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; one app in an org of its own, beside four others at 150 to 3,000 lines a second"
+    },
+    {
+      "name": "time from print to store, one app at 3,000 lines a second, p50; it grew by 1.2 s a minute",
+      "unit": "s",
+      "before": 20.9,
+      "after": 6.1,
+      "n_before": 89436,
+      "n_after": 89436,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; one app in an org of its own, beside four others at 150 to 3,000 lines a second"
+    },
+    {
+      "name": "time from print to store, one app at 5,000 lines a second, p50; it grew by 25 s a minute",
+      "unit": "s",
+      "after": 70.6,
+      "n": 89436,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; one app in an org of its own, beside one at 3,500 lines a second and 20 at 1"
+    },
+    {
+      "name": "lines a second stored of one app that prints more than is read",
+      "unit": "lines/s",
+      "after": 2981,
+      "n": 89436,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; the same for apps at 3,000, 3,500, 5,000 and 20,000 lines a second"
+    },
+    {
+      "name": "bytes of an app at 20,000 lines a second that were passed over and counted as behind in 3 minutes",
+      "unit": "bytes",
+      "after": 32765376,
+      "n": 1,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; app_usage, reason behind; 3,620,452 lines printed and 524,472 stored"
+    },
+    {
+      "name": "time from print to store, 60 apps at 150 lines a second on a full box, p50",
+      "unit": "s",
+      "before": 22.3,
+      "after": 2.8,
+      "n_before": 278602,
+      "n_after": 276110,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; 181 apps on one box: 60 at 150 lines a second, 105 at 1, 5 more at 150, 11 at 5,000"
+    },
+    {
+      "name": "time from print to store, 100 apps at 1 line a second on a full box, p50",
+      "unit": "s",
+      "before": 1.5,
+      "after": 1.4,
+      "n_before": 3060,
+      "n_after": 3048,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; 181 apps on one box: 60 at 150 lines a second, 105 at 1, 5 more at 150, 11 at 5,000"
+    },
+    {
+      "name": "time from print to store, 5 apps at 1 line a second of an org that has another app at 5,000, on a full box, p50",
+      "unit": "s",
+      "before": 7.5,
+      "after": 11.0,
+      "n_before": 74,
+      "n_after": 145,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; 181 apps on one box: 60 at 150 lines a second, 105 at 1, 5 more at 150, 11 at 5,000"
+    },
+    {
+      "name": "most memory of the process with those 181 apps",
+      "unit": "MiB",
+      "before": 194,
+      "after": 204,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "bun scripts/telemetry.ts of each commit (before: fde467653, after: 29803b734) with bun 1.4.2, a store container and guests played by a script, for 180 s; lines of 20 bytes; ingested_at less the time in the line, over the last 30 s; on a 16-CPU Linux build machine; 181 apps on one box: 60 at 150 lines a second, 105 at 1, 5 more at 150, 11 at 5,000; VmHWM of /proc/PID/status"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_telemetry.py::apps.logs_outlive_vm",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --match apps.logs_outlive_vm on the stack that eval names: PASS in 117.4 s (run 20261227T095246-ec600e)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/telemetry/logReader.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 30 pass. The new one prints 160 lines a second for 90 s and 1,000 lines at once",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on fde467653, the code before it, 3,432 lines are not stored yet after 90 s, where the test asks for fewer than 800"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "29803b7344b568264aad785c40c4a4efeaf761e6",
+      "result": "pass",
+      "detail": "What an app printed is found once its VM is gone, with the VM and the release it came from and without the app's secrets.",
+      "source": "python3 verify/giga/giga.py run --match apps.logs_outlive_vm against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit, bun 1.4.2; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T095246-ec600e"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM with its guest agent, and a host over the network",
+      "why": "a script plays the guests on the same machine, so a read takes a few ms at most"
+    },
+    {
+      "what": "a managed store",
+      "why": "none is provisioned; every result here is one container"
+    },
+    {
+      "what": "dynamic test of the rate itself",
+      "why": "the live check prints few lines; the rates were measured with a script against the real process, and the unit test holds 160 lines a second"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; the lane has no store, so the check skips there"
+    },
+    {
+      "what": "lines the VM cut from its log before they were read",
+      "why": "the trim runs in the control plane against a real VM; the script's logs are never cut"
+    },
+    {
+      "what": "a day's 2 GiB used up at these rates",
+      "why": "3 minutes at 3,000 lines a second are under a tenth of it; the hours in the PR text are calculated"
+    }
+  ],
+  "rollback": "Revert the PR. No setting and no migration."
+}

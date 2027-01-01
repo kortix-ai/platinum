@@ -1,0 +1,169 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sdk-regional-routing",
+  "pr": 4266,
+  "commit": "03853303a480f17ab54162669dfc6b57b7de123f",
+  "claim": "Both SDKs send calls about a us-east sandbox or browser straight to its region's API host: on Prod from us-east, a delete by id fell from 298.5 to 87.5 ms p50.",
+  "metrics": [
+    {
+      "name": "sandboxes.get(id) of a us-east sandbox, from a client made for the call",
+      "unit": "ms",
+      "before": 355.6,
+      "after": 19.5,
+      "n_before": 8,
+      "n_after": 8,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    },
+    {
+      "name": "sandboxes.delete(id) of a us-east sandbox, from a client made for the call",
+      "unit": "ms",
+      "before": 298.5,
+      "after": 87.5,
+      "n_before": 8,
+      "n_after": 8,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    },
+    {
+      "name": "sandboxes.create({ region: 'us-east' }, { waitForRunning: true }), 1 vCPU / 512 MB",
+      "unit": "ms",
+      "before": 800.5,
+      "after": 565.5,
+      "n_before": 8,
+      "n_after": 8,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    },
+    {
+      "name": "sandboxes.get(id) of the us-east runner, warm connections",
+      "unit": "ms",
+      "before": 253.7,
+      "after": 19.8,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    },
+    {
+      "name": "browsers.create({ region: 'us-east' })",
+      "unit": "ms",
+      "before": 1123.4,
+      "after": 919.9,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    },
+    {
+      "name": "browsers.cdpUrl(id) of a us-east browser",
+      "unit": "ms",
+      "before": 1121.8,
+      "after": 925.1,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    },
+    {
+      "name": "browsers.get(id) of a us-east browser",
+      "unit": "ms",
+      "before": 327.1,
+      "after": 125.9,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    },
+    {
+      "name": "browsers.delete(id) of a us-east browser",
+      "unit": "ms",
+      "before": 230,
+      "after": 17.5,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    },
+    {
+      "name": "sbx.exec('true') through the handle, already pinned to us-east in 0.12 (control)",
+      "unit": "ms",
+      "before": 40.0,
+      "after": 40.8,
+      "n_before": 8,
+      "n_after": 8,
+      "where": "prod",
+      "source": "node bench.mjs 8 5 20 inside the us-east runner sbx_01M973GH23ZKR9N9K3Y4NCNMKZ (bench-lab org): before = npm @platinum-dev/sdk@0.12.0, after = this branch's dist built at 148292f26 (packages/sdk-ts is the same at 03853303a480); the two loaded in one process, variants alternating every iteration, both hosts warmed first, a new Platinum client per operation; median of the run's samples"
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/sdk-ts/test/regional-routing.test.ts + regional-routing-two-hosts.test.ts",
+      "kind": "integration",
+      "command": "cd packages/sdk-ts && bun test test/regional-routing.test.ts test/regional-routing-two-hosts.test.ts (bun 1.3.14)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with gh/main's src/index.ts (regional.ts kept so the files import): 38 of 58 fail; the us-east create, the bare-id calls and every fallback go to or stay on the default host, and the two-host run counts 6 forwarding hops where routing needs 0"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_regional_routing.py + test_regional_routing_two_hosts.py",
+      "kind": "integration",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_regional_routing.py tests/test_regional_routing_two_hosts.py (py3.12 venv, CI extras)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with gh/main's platinum/__init__.py and aio.py: 82 of 111 fail, e.g. 'POST https://api.platinum.dev/v1/sandboxes' != 'POST https://us-east.api.platinum.dev/v1/sandboxes'"
+    },
+    {
+      "id": "apps/api/src/regionsScope.full.int.test.ts: each region names the API host that serves it (api_url)",
+      "kind": "integration",
+      "command": "cd apps/api && bun run db:migrate && bun test src/regionsScope.full.int.test.ts (bun 1.4.2, fresh Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with gh/main's server.ts the rows carry no api_url: Expected \"https://api.platinum.dev\", Received undefined"
+    },
+    {
+      "id": "verify/giga/checks_sdk_regional_routing.py::sdk.regions_api_url",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json (one target, local, at http://127.0.0.1:39561) python3 -I giga.py run --target local --check sdk.regions_api_url against this branch's apps/api server.ts on a local port (real Postgres, a real pt_live_ key, one placeable host): PASS, run 20261207T143235-99a0b3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same harness with gh/main's server.ts: FAIL, run 20261207T143252-826628, /v1/regions rows without an api_url origin"
+    },
+    {
+      "id": "verify/giga/checks_sdk_regional_routing.py::sdk.regional_routing",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -I giga.py run --target prod-bench-lab --check sdk.regional_routing (api.platinum.dev, bench-lab key, 1 vCPU us-east template): PASS, run 20261207T145524-9c0d48, 4 SDK calls about a us-east sandbox (create, exec, get and delete by id from fresh clients), all on https://us-east.api.platinum.dev",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-prod",
+      "commit": "03853303a480f17ab54162669dfc6b57b7de123f",
+      "result": "pass",
+      "detail": "The Python SDK at this commit ran sdk.regional_routing against Prod (bench-lab): the create naming us-east and every later call went to https://us-east.api.platinum.dev and were served; the TypeScript build at this commit ran the before/after workload in the metrics from the us-east runner with no error",
+      "source": "giga run 20261207T145524-9c0d48; /root/regional-bench.json on the runner, summarized in the metrics"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a pre-prod gate run with this change",
+      "why": "the gate runs the light suite and every feature's dynamic test on the load lane for the release that carries this merge; a development agent does not dispatch it"
+    },
+    {
+      "what": "sdk.regions_api_url on Dev and Prod",
+      "why": "Dev serves main and Prod serves prod; both answer GET /v1/regions without api_url until this merge is deployed (Prod FAIL today, run 20261207T143653-be139b); the check runs there after deploy"
+    },
+    {
+      "what": "callers in the US outside the us-east datacenter",
+      "why": "the runner shares the datacenter with the us-east control plane; another US caller pays its own round trip to us-east in both columns, so the saved hop is the same, the totals larger"
+    }
+  ],
+  "rollback": "git revert of the merge commit. Without a release: regionalRouting: false / regional_routing=False or PLATINUM_REGIONAL_ROUTING=0 restores 0.12 behavior; api_url on /v1/regions is an added field",
+  "links": [
+    "packages/sdk-ts/src/regional.ts",
+    "packages/sdk-py/platinum/_regional.py",
+    "verify/giga/checks_sdk_regional_routing.py"
+  ]
+}

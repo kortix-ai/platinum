@@ -72,6 +72,57 @@ test('a browser that is backed up pauses the edge leg: nothing past the backed-u
   expect(sandboxProxyWsBudgetDiagnostics().heldBytes).toBe(0);
 });
 
+test('a counted socket to an app is held back and let go on as any other, and each message is counted once', async () => {
+  const { Visit } = await import('./telemetry/requests');
+  const b = browser('/many', 'sbx_WSFLOW_COUNTED');
+  const visit = b.data.visit = new Visit(true);
+  let buffered = Infinity;
+  b.getBufferedAmount = () => buffered;
+  b.nextSend = [-1];
+  openSandboxProxyUpstream(b);
+  await until(() => b.got.length >= 1);
+  drainSandboxProxy(b); // some was written, and it is still backed up
+  await settle(150);
+  expect(b.got).toEqual(['m0']);
+  expect(visit).toMatchObject({ messages: 1, bytesOut: 2 }); // it waits in the browser's buffer, and goes
+  buffered = 0;
+  drainSandboxProxy(b);
+  await until(() => b.got.length === 40);
+  expect(visit).toMatchObject({ messages: 40, bytesOut: b.got.join('').length, bytesIn: 0 });
+  closeSandboxProxyUpstream(b, 1000, 'done');
+});
+
+test('a message that the browser was not sent is not counted: dropped, or its send threw', async () => {
+  const { Visit } = await import('./telemetry/requests');
+  const dropped = browser('/many', 'sbx_WSFLOW_DROPPED');
+  dropped.data.visit = new Visit(true);
+  dropped.nextSend = [1, 0];
+  openSandboxProxyUpstream(dropped);
+  await until(() => dropped.closed !== null);
+  expect(dropped.got).toEqual(['m0', 'm1']);
+  expect(dropped.closed[0]).toBe(1011);                      // the 0 reached the edge leg
+  expect(dropped.data.visit).toMatchObject({ messages: 1, bytesOut: 2 });
+  closeSandboxProxyUpstream(dropped, 1011, 'done');
+
+  const threw = browser('/many', 'sbx_WSFLOW_THREW');
+  threw.data.visit = new Visit(true);
+  threw.send = () => { throw new Error('gone'); };
+  openSandboxProxyUpstream(threw);
+  await until(() => threw.closed !== null);
+  expect(threw.closed[0]).toBe(1011);                        // and so did the throw
+  expect(threw.data.visit).toMatchObject({ messages: 0, bytesOut: 0 });
+  closeSandboxProxyUpstream(threw, 1011, 'done');
+});
+
+test('an upgrade that fails after the edge accepted is the 500 it is answered with, and a 499 only when the visitor left', () => {
+  for (const [signal, status] of [[undefined, 500], [new AbortController().signal, 500], [AbortSignal.abort(), 499]] as const) {
+    const b = browser('/echo', 'sbx_WSFLOW_ABANDONED'), said: number[] = [];
+    b.data.visit = { answered: (n: number) => said.push(n) };
+    abandonSandboxProxyUpstream(b.data, signal);
+    expect(said).toEqual([status]);
+  }
+});
+
 test('preview WebSockets have a pool of their own: 1024 per sandbox by default, and a sandbox at its cap still gets preview HTTP', () => {
   _resetProxyWebSocketsForTests(); _resetProxyAdmissionForTests();
   expect(PROXY_WS_DEFAULT_MAX_PER_SANDBOX).toBe(1024);
@@ -147,7 +198,7 @@ test('a browser upgrade that fails after the edge accepted closes the edge leg a
 
 test('server.ts: both preview upgrade sites dial the edge before the 101, name its protocol, release the slot when anything fails, and Bun.serve forwards drain to the tunnel', () => {
   const src = require('node:fs').readFileSync(new URL('./server.ts', import.meta.url), 'utf8') as string;
-  const sites = [...src.matchAll(/const r = await resolveSandboxWebSocketUpgrade\([^)]*\);\s*if \(r\.kind === 'response'\) return r\.response;[\s\S]{0,300}?const up = await prepareSandboxProxyUpstream\(r\.data, req\.signal\);\s*if \(!up\.ok\) \{ r\.data\.release\?\.\(\); return up\.response; \}[\s\S]{0,300}?'Sec-WebSocket-Protocol': up\.protocol[\s\S]{0,120}?if \(!ok\) \{ abandonSandboxProxyUpstream\(r\.data\); r\.data\.release\?\.\(\); \}/g)];
+  const sites = [...src.matchAll(/const r = await resolveSandboxWebSocketUpgrade\([^)]*\);\s*if \(r\.kind === 'response'\) return r\.response;[\s\S]{0,300}?const up = await prepareSandboxProxyUpstream\(r\.data, req\.signal\);\s*if \(!up\.ok\) \{ r\.data\.release\?\.\(\); return up\.response; \}[\s\S]{0,300}?'Sec-WebSocket-Protocol': up\.protocol[\s\S]{0,120}?if \(!ok\) \{ abandonSandboxProxyUpstream\(r\.data, req\.signal\); r\.data\.release\?\.\(\); \}/g)];
   expect(sites.length).toBe(2);
   expect(src).toMatch(/drain\(ws\) \{\s*if \(\(ws\.data as any\)\?\.kind === 'sandbox-proxy'\) drainSandboxProxy\(ws as any\);/);
 });

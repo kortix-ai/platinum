@@ -492,8 +492,12 @@ describe('clone and fork inherit the parent policy at row-insert time', () => {
   const SBX = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
 
   test('the clone row copies the parent policy', () => {
-    expect(/metadata:\s*\{\s*clonedFrom:[^}]*inheritedNetworkMetadata\(sbx\)/.test(SBX),
+    // Clone and from-snapshot insert their row in restoreSnapshotAsNewSandbox.
+    const shared = SBX.slice(SBX.indexOf('async function restoreSnapshotAsNewSandbox('), SBX.indexOf('\nasync function forkRootVolumeSandbox('));
+    expect(/metadata:\s*\{\s*\.\.\.meta,\s*\.\.\.inheritedNetworkMetadata\(sbx\)/.test(shared),
       'the /clone insert must spread inheritedNetworkMetadata(sbx) into the child metadata').toBe(true);
+    expect(/restoreSnapshotAsNewSandbox\(c, auth, sbx, snapId, sbx\.hostId!, \{ clonedFrom: id, snapshotId: snapId \}, \{ ahead \}\)/.test(SBX),
+      'the /clone route must give the shared insert its clonedFrom metadata').toBe(true);
   });
 
   test('the fork row copies the parent policy', () => {

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // epoch is one overlay generation: a sparse file the size of the image plus
@@ -24,6 +26,9 @@ type epoch struct {
 	crash    bool                    // switched without a guest freeze: publish after journal replay
 	replay   atomic.Pointer[Scratch] // the journal replay of a crash epoch, once done
 	live     atomic.Bool             // a crash epoch whose guest kept running: its replay stays off the device
+	// mark: where its journal replay ended (replaymark.go), saved with its
+	// image when the commit lands. Set and read by the commit (commitMu).
+	mark *volimg.JournalMark
 	// unreplayable: the journal replay of this crash epoch failed for good
 	// (ErrJournalUnreplayable), the error it failed with. Its commit is not
 	// tried again: an epoch cut after it carries its writes (unreplayable.go).
@@ -87,6 +92,10 @@ type epoch struct {
 	// epoch). Its next try looks the commit up before writing the commit's
 	// files (lookupLanded).
 	tried atomic.Bool
+	// unsure: something of this epoch may have been stored outside its
+	// commit's own write (settle.go): opened from an earlier process's state,
+	// replayed from another host's, or folded from an older epoch.
+	unsure atomic.Bool
 	// landed: the epoch's commit landed (or it held nothing), so the base
 	// holds it. A fold into the next epoch does not set it.
 	landed atomic.Bool

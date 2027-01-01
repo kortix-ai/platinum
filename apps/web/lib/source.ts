@@ -5,8 +5,8 @@ import type { Root } from 'fumadocs-core/page-tree';
 import {
   Archive, ArrowCircleUp, ArrowClockwise, Barricade, BracketsAngle, BracketsCurly, Browser, Camera, Certificate, Cloud, Code, Cpu, CreditCard, Cube, Database, DesktopTower, DownloadSimple, FilePy, FileTs, Gear, Gift, GithubLogo, Globe, Hammer, HardDrive, HardDrives, Key, Laptop, Layout, Lifebuoy, LockKey, MapTrifold, Memory, Network, OpenAiLogo, Package, Path, Play, Plug, PuzzlePiece, Rocket, Scroll, ShieldCheck, Sparkle, SquaresFour, Stack, Terminal, TerminalWindow, Toolbox, TreeStructure, WebhooksLogo,
 } from '@phosphor-icons/react/dist/ssr';
-import { AppWindow, ArrowsLeftRight, Cylinder, Files, ListChecks, SlidersHorizontal, ArrowsOut, Buildings, Command, CubeFocus, Flag, ListBullets, Power, Timer, TreeView, Lightning, Robot, Scales, Wrench } from '@phosphor-icons/react/dist/ssr';
-import { Recycle, ShareNetwork, Blueprint, Circuitry, Graph, Vault, FloppyDisk, Plugs, Folders, GearFine, ClockCounterClockwise, Wall, Lighthouse } from '@phosphor-icons/react/dist/ssr';
+import { AppWindow, ArrowsLeftRight, GitBranch, GitFork, Cylinder, Files, ListChecks, SlidersHorizontal, ArrowsOut, Buildings, Command, CubeFocus, Flag, ListBullets, Power, Timer, TreeView, Lightning, Robot, Scales, Wrench } from '@phosphor-icons/react/dist/ssr';
+import { Recycle, ShareNetwork, Blueprint, Circuitry, Graph, Vault, FloppyDisk, Plugs, Folders, GearFine, ClockCounterClockwise, Wall, Lighthouse, MagicWand, RocketLaunch } from '@phosphor-icons/react/dist/ssr';
 import { ClaudeMark } from '@/components/doc-marks';
 import { createElement } from 'react';
 
@@ -28,7 +28,9 @@ const DOC_ICONS = {
   GearFine: GearFine,
   ClockCounterClockwise: ClockCounterClockwise,
   Wall: Wall,
+  MagicWand: MagicWand,
   Lighthouse: Lighthouse,
+  RocketLaunch: RocketLaunch,
   Archive: Archive,
   ArrowCircleUp: ArrowCircleUp,
   Barricade: Barricade,
@@ -57,6 +59,7 @@ const DOC_ICONS = {
   Sliders: SlidersHorizontal,
   Timer: Timer,
   TreeView: TreeView,
+  GitFork: GitFork,
   GithubLogo: GithubLogo,
   Globe: Globe,
   Hammer: Hammer,
@@ -119,7 +122,9 @@ export const source = loader(
           // The generated API pages sit in one folder under the "API reference" heading. With no meta file of its
           // own, Fumadocs named it after its directory: the sidebar read "API reference", then "Api".
           folder(node, folderPath) {
-            return folderPath === 'api' ? { ...node, name: 'Endpoints', icon: createElement(BracketsAngle), root: true } : node;
+            // /docs/api itself (api-index.tsx) is no generated page, so the folder names it as its index: the sidebar
+            // shows the root folder that holds the current URL, and without this it fell back to the guides there.
+            return folderPath === 'api' ? { ...node, name: 'Endpoints', icon: createElement(BracketsAngle), root: true, index: { type: 'page', name: 'API reference', url: '/docs/api' } } : node;
           },
           // Each `---Group---` separator and the pages under it become one collapsible folder, closed by default;
           // the folder holding the current page opens itself.
@@ -144,6 +149,7 @@ export const GROUP_ICONS: Record<string, typeof Flag> = {
   Sandboxes: CubeFocus,
   Browsers: AppWindow,
   Volumes: Cylinder,
+  'CI runners': GitBranch,
   'Run code': Lightning,
   'Templates & builds': Wrench,
   'SDKs & CLI': Command,
@@ -151,7 +157,7 @@ export const GROUP_ICONS: Record<string, typeof Flag> = {
   'Agent frameworks': Robot,
   Migrate: ArrowsLeftRight,
   Compare: Scales,
-  // the eyebrow over a one-page group's page (Volumes, Browsers, Runners, Inference)
+  // the eyebrow over a one-page group's page (Inference)
   Products: SquaresFour,
 };
 

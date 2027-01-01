@@ -1,0 +1,180 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "create-path-roundtrips",
+ "pr": 4066,
+ "commit": "2509f403e53f7b1b28e5cdd7c3ee5b4ffce43e32",
+ "claim": "With the org setting spawnFewerRoundTrips on, at 20 ms per database round trip a restore create answers in 48 ms (110 before), a cold one in 27 (67), a clone in 133 (368); off, unchanged.",
+ "metrics": [
+  {
+   "name": "POST /v1/sandboxes, warm-snapshot template (restore_clone), handler time p50, 20 ms per database round trip",
+   "unit": "ms",
+   "before": 110,
+   "after": 48,
+   "n": 40,
+   "where": "local",
+   "source": "cd $W/apps/api && W=$W DATABASE_URL=(Postgres 18 behind ~/dev/sbx-bench/measure/rtt_proxy.ts, 20 ms per round trip) DIRECT_URL=(no proxy) bun ~/dev/sbx-bench/measure/create_rtt_measure.ts --n 40 --shape restore,cold,clone,fork,delete --setting off|on: the real handlers with prod's create and billing flags. before = a9c152ea5 (PR base); after = 2509f403e53f setting on. p90 115 -> 72. ~/dev/sbx-bench/runs/4066-rtt-base-a9c152ea5.json, 4066-rtt-branch-on-2509f403e.json"
+  },
+  {
+   "name": "sequential database round trips of that restore create (create-timing phases / 20 ms, plus the region read)",
+   "unit": "round trips",
+   "before": 5,
+   "after": 2,
+   "n": 40,
+   "where": "local",
+   "source": "the same runs: before p_credit 21, reserve 23, schedule 21, writes+COMMIT 22 ms, handler 110 vs timed total 89 (the response's hosts.region read); after reserve 23, writes+COMMIT 22, handler 48 = total 48 (same on 2509f403e53f: reserve 22, writes+COMMIT 22, total 48)"
+  },
+  {
+   "name": "POST /v1/sandboxes, cold template (terminal create), handler time p50, 20 ms per round trip",
+   "unit": "ms",
+   "before": 67,
+   "after": 27,
+   "n": 40,
+   "where": "local",
+   "source": "the same runs: before p_credit 21 + the one-flight terminal transaction 22 + the region read after COMMIT; after the transaction alone. p90 68 -> 128 (one slow outlier of 40)"
+  },
+  {
+   "name": "POST /v1/sandboxes/:id/clone, handler time p50, 20 ms per round trip",
+   "unit": "ms",
+   "before": 368,
+   "after": 133,
+   "n": 40,
+   "where": "local",
+   "source": "the same runs, shape clone (one running source with one snapshot), after = 2509f403e53f (reads start after the source is loaded: review of 218b9b790). p90 387 -> 153. About 18 sequential round trips before, 6.5 after"
+  },
+  {
+   "name": "POST /v1/sandboxes/:id/fork, handler time p50, 20 ms per round trip, a stand-in host completing the snapshot at once",
+   "unit": "ms",
+   "before": 534,
+   "after": 279,
+   "n": 40,
+   "where": "local",
+   "source": "the same runs, shape fork (a fresh running source each time; the stand-in completes sandbox.snapshot and fires notifyCommand as the host route does), after = 2509f403e53f. p90 693 -> 299"
+  },
+  {
+   "name": "restore create at one create every 3 s (the 5 s template and 2 s credit caches expire between creates), handler p50",
+   "unit": "ms",
+   "before": 124,
+   "after": 77,
+   "n": 10,
+   "where": "local",
+   "source": "the same command with --n 10 --gap-ms 3000 --shape restore,cold, after measured on 218b9b790 (before the review fixes, which change neither path's round trips): the credit gate still pays its trip (p_credit 22) at this cadence; the schedule flight and the region read are gone. cold 74 -> 55. 4066-rtt-base-gap3s.json, 4066-rtt-branch-on-gap3s.json"
+  },
+  {
+   "name": "restore create handler p50 with the setting OFF on this branch",
+   "unit": "ms",
+   "before": 110,
+   "after": 111,
+   "n": 40,
+   "where": "local",
+   "source": "the same command --setting off on 218b9b790056 (the review fixes change nothing with the setting off) (4066-rtt-branch-off-218b9b790.json): cold 67 -> 68, clone 368 -> 365, fork 534 -> 508, delete 30 -> 30, phase lines identical in shape"
+  },
+  {
+   "name": "clone and fork once their read-ahead waits for the source row (review: no reads for a missing or foreign id), clone p50",
+   "unit": "ms",
+   "before": 128,
+   "after": 133,
+   "n": 40,
+   "where": "local",
+   "source": "the same command --shape clone,fork --setting on, back to back: before = 218b9b790 (reads beside loadSbx), after = 2509f403e53f. fork 257 -> 279 (one round trip). 4066-rtt-218b9b790-on-clonefork.json, 4066-rtt-branch-on-2509f403e.json"
+  },
+  {
+   "name": "DELETE /v1/sandboxes/:id handler p50, 20 ms per round trip (route not changed)",
+   "unit": "ms",
+   "before": 30,
+   "after": 35,
+   "n": 40,
+   "where": "local",
+   "source": "the same runs, shape delete in prod's billing mode: admission, tombstone, command, COMMIT and settlement already ride one or two flights; no change was made to it"
+  },
+  {
+   "name": "prod create-timing total for one org's steady creates, 2026-12-05 (before only)",
+   "unit": "ms",
+   "before": 152,
+   "n_before": 25,
+   "where": "prod",
+   "source": "read-only journalctl on the prod CP, the last 25 [create-timing] lines of 30 min: total 101-265, p50 152; p_template or p_credit 19-86, reserve 26-128, schedule 19-49, w_pending 21-48"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.fewer-round-trips.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(local Postgres 18, migrated) bun test src/api/sandboxes.fewer-round-trips.int.test.ts (bun 1.4.2): 11 pass on 2509f403e53f. Real create, clone and fork routes; four compare setting on vs off; three from the review of 218b9b790",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "a9c152ea5 (constant inlined): 4 of 8 first tests fail (restore reads 1/1/1 not 0; 201 not 402 in the admit window; old template row). 218b9b790: 4 of 11 fail: suspension written here admitted (201 not 403), p_credit reused a 2.2 s old admit (201 not 402), read-ahead on a 404 and a memory fork"
+  },
+  {
+   "id": "apps/api/src/scheduler.vsock.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/scheduler.vsock.test.ts: 11 pass, 2 new (firstUnprobed: no probe on the first cid, a collision re-rolls with the probe)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the file on a9c152ea5: the 2 new tests fail (the first write is probed: probes 1, want 0)"
+  },
+  {
+   "id": "apps/api/src/creditGateCache.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/creditGateCache.test.ts: 8 pass. Scripted lookup and clock: admit kept at most 2 s from its send, the send time returned with every answer, refusals and failed lookups never kept, refresh at half life, forget drops it and an older in-flight admit never returns",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on 218b9b790 the 2 review tests fail (no send time with the answer; after forget a late older admit came back); on a9c152ea5 the module does not exist and the file fails to load"
+  },
+  {
+   "id": "apps/api create, clone, fork, delete, scheduler, billing gate, opening, template lookup, pool, config and enqueue suites",
+   "kind": "integration",
+   "command": "cd apps/api && bunx tsc --noEmit -p . (clean); scripts/test-files.sh, a fresh database clone per file, 4 at a time, on 2509f403e53f: 212 files (create/clone/fork/delete, scheduler, gate, opening, template, pool, config, enqueue, suspension, admin, auth), 2087 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_spawn_round_trips.py::create.fewer_round_trips",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (required for merge); not run when this file was committed. With the operator key it sets spawnFewerRoundTrips for its org, waits 45 s, creates twice, snapshots, clones and forks, and restores the setting",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "2509f403e53f7b1b28e5cdd7c3ee5b4ffce43e32",
+   "result": "pass",
+   "detail": "the CI-equivalent api suites for this change, run locally on this exact commit: tsc --noEmit clean, 212 test files 2087 pass 0 fail, file by file, bun 1.4.2 (the api-unit and api-int pin) and Postgres 18",
+   "source": "the commands in tests[], on the PTXP box"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test on the load lane for this head",
+   "why": "not run when this file was committed; the Tests gate refuses the merge until it passes"
+  },
+  {
+   "what": "the effect on prod or Dev",
+   "why": "the setting is off by default and no environment was changed from this machine; Dev's database sits on its control plane host, so it cannot show round trips"
+  },
+  {
+   "what": "Postgres 16, the CI service's major",
+   "why": "the box's Docker daemon was down after its restart; Postgres 18 binaries on the box ran every local number and test"
+  },
+  {
+   "what": "a DELETE change",
+   "why": "30 ms locally in prod's billing mode, so its prod p50 of 205 ms is per-statement write cost on the database, not sequential round trips"
+  },
+  {
+   "what": "resume, stop, pause and snapshot routes",
+   "why": "outside this change: prod p50 590, 647, 703 and 483 ms are follow-ups with the same method"
+  }
+ ],
+ "rollback": "Off for one org: PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"spawnFewerRoundTrips\"]}; flags.spawn_fewer_round_trips false (the default) for all. Or revert the PR: no schema, no migration; the admit cache lives in process memory.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4066",
+  "apps/api/src/api/sandboxes.ts",
+  "apps/api/src/creditGateCache.ts",
+  "apps/api/src/templateLookup.ts",
+  "apps/api/src/scheduler.ts",
+  "apps/api/src/api/sandboxes.fewer-round-trips.int.test.ts",
+  "verify/giga/checks_spawn_round_trips.py",
+  "apps/api/src/orgSuspension.ts"
+ ]
+}

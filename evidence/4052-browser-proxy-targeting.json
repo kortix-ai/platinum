@@ -1,0 +1,212 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-proxy-targeting",
+  "pr": 4052,
+  "commit": "50d20d79a21efb8c758e398c93cde01d97815de1",
+  "claim": "Managed proxies target state, city, ASN or mobile; an off-target exit is moved from within 10 s, and the exit race passes it over in the same one GET per candidate.",
+  "rollback": "Turn residential.targeting_enabled off and unset every org's residentialTargeting override, run the OPS.md rollback statement (auto_resume off for every targeted sandbox, stopped ones included), then revert this PR on main. Stored policies keep their extra fields, which the reverted code ignores.",
+  "metrics": [
+    {
+      "name": "targeting fields a managed proxy accepts beyond country",
+      "unit": "count",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy mise exec bun@1.4.2 -- bun test src/api/browsers.targeting.int.test.ts: state, city, asn, network and strict_target accepted at this commit; with the 6 changed sources from gh/main 674ef5d81 the create answers 400 'proxy: Unrecognized keys: \"state\", \"city\", \"network\"'"
+    },
+    {
+      "name": "unsupported targeting combinations refused with 400 residential_targeting_unsupported before anything is made",
+      "unit": "count",
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "src/residentialTargeting.int.test.ts (sandbox create mobile, POST /network mobile with iproyal,brightdata) and src/api/browsers.targeting.int.test.ts (ASN 200454 with iproyal,massive), src/residentialTargeting.test.ts (checkProxy mobile): no sandbox row and no sandbox create call in each"
+    },
+    {
+      "name": "targeted-exit refusals (proxy_exit_asn_mismatch, proxy_exit_outside_target) on browsers and sandboxes",
+      "unit": "count",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "src/api/browsers.targeting.int.test.ts (browser ASN and strict) and src/residentialTargeting.int.test.ts (sandbox create ASN, POST /network strict): 502 with nothing made or changed"
+    },
+    {
+      "name": "exit lookups per exit a targeted create asks beyond a country alone",
+      "unit": "requests",
+      "before": 1,
+      "after": 1,
+      "n": 6,
+      "where": "local",
+      "source": "apps/api/src/browsers/proxy.test.ts: probedNoDoh() for a country alone and for an ASN, state and city target: GEO_LOOKUP_URL once per exit, no second lookup and no exit check (the target is read from the one lookup)"
+    },
+    {
+      "name": "exit acquisition with every probe hanging, country alone against a full target",
+      "unit": "ms",
+      "before": 10002,
+      "after": 10002,
+      "n": 3,
+      "where": "local",
+      "source": "bun test (a scratch file: applyProxy against a guest whose every probe hangs, rotate given) at the real EXIT_ACQUIRE.capMs: medians of 10004, 10002, 10001 (country) and 10002, 10004, 10001 (asn, state, city, strict): both 500 proxy_exit_unreachable after 3 probes"
+    },
+    {
+      "name": "exits a create goes through to find the ASN asked for, before it is refused",
+      "unit": "exits",
+      "before": 1,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "proxy.test.ts: an exit outside the ASN before this change was refused at once (applyProxy exitTargetRefusal); now moved from up to EXIT_TRIES, only with EXIT_MOVE_MIN_LEFT_MS left, inside the 10 s"
+    },
+    {
+      "name": "one race candidate's CONNECT+TLS+GET through a Dev exit: trace (untargeted) vs ipinfo /json (targeted)",
+      "unit": "ms",
+      "before": 638.0,
+      "after": 623.8,
+      "n": 20,
+      "where": "dev",
+      "source": "scratchpad w6prs/4052/lookup-vs-trace.sh 20: one Dev sandbox with network.residential_proxy {country: us} (managed exit, US), python3 http.client in the guest, a new connection per request, the two alternating, 2026-12-05 15:40 UTC: trace p50 638.0 / p90 711.4 / max 729.2 ms, lookup p50 623.8 / p90 753.6 / max 828.9 ms, 20 of 20 answered 200 each; sandbox deleted after"
+    },
+    {
+      "name": "the targeted race's added work per answer (exitTargetRefusal)",
+      "unit": "ns",
+      "after": 5792,
+      "n": 40,
+      "where": "local",
+      "source": "bun 1.4.2, 40 batches of 10000 exitTargetRefusal calls on {country us, state US-CA, city Los Angeles, asn 7922, strict_target} against a matching place: p50 5792 ns, p95 7479 ns per call; at most 4 answers per race"
+    },
+    {
+      "name": "guest exit lookups of a raced targeted create",
+      "unit": "requests",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "src/api/browsers.targeting.int.test.ts 'exit race on: a targeted race ...': no GEO_LOOKUP_URL probe in the guest; the browser reads exit_ip 198.51.100.71, exit_asn 7922, exit_city Los Angeles, exit_in_target true from the race's kept exit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_browser_proxy_targeting.py::browsers.proxy_targeting_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local --check browsers.proxy_targeting_contract; API: bun src/server.ts (NODE_ENV=development) at this head, throwaway Postgres 18, both lanes: PASS, run 20261205T145808-f0212d (7 malformed fields 400 proxy_invalid, targeting off named)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the carrier's API (#3923 1e7c18217, without this PR), run 20261205T145809-acbda0: FAIL, state US-ZZ -> 400 bad_request: proxy: Unrecognized key."
+    },
+    {
+      "id": "apps/api/src/residentialTargeting.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialTargeting.test.ts (38 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Re-review (3e46d87e4 sources): the file does not load (asnOfLookup, exitTargetRefusal, residentialTargetingEnabled(orgId) missing). Items 6 and 8 alone against 3e46d87e4: 32 pass, 3 fail (uppercase Massive name, combining-marks city, exit_asn in the view)."
+    },
+    {
+      "id": "apps/api/src/residentialTargeting.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test src/residentialTargeting.int.test.ts (7 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Re-review: against 3e46d87e4 the file does not load (no residentialExit.ts); with only the OPS.md rollback test kept, 5 pass, 1 fail: the old OPS.md has no statement that reaches a stopped targeted sandbox."
+    },
+    {
+      "id": "apps/api/src/api/browsers.targeting.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test --timeout 120000 src/api/browsers.targeting.int.test.ts (11 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Re-review against 3e46d87e4: 6 pass, 5 fail: an AS701 exit for asn 7922 is served (201), strict_target is an unknown key, the org override is ignored, exit_asn is absent from the read."
+    },
+    {
+      "id": "apps/web/test/browser-create.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && mise exec bun@1.4.2 -- bun test test (726 pass, 0 fail; browser-create.test.ts 24 pass); bun run lint: 0 errors",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Re-review against 3e46d87e4: 16 pass, 3 fail: the panel shows State, City, ASN and Mobile with targeting off, /me has no residentialTargetingEnabled, no strict_target."
+    },
+    {
+      "id": "apps/api/src/residentialExit.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialExit.test.ts (6 pass, 0 fail): CONNECT proxy and TLS lookup server on 127.0.0.1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against 3e46d87e4 there is no control-plane exit check for a sandbox: the file does not load (Cannot find module ./residentialExit), 0 pass, 1 fail."
+    },
+    {
+      "id": "apps/api/src/residentialExitRecord.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialExitRecord.guard.test.ts (2 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With #4034's browsers/exitSession.ts (32da7c00a) added to the tree: 1 pass, 1 fail, naming its five country-keyed record functions. It stays red until the merge rule is applied."
+    },
+    {
+      "id": "apps/api/src/browsers/proxy.test.ts (a targeted exit: ASN rotation, strict state and city, the cap)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/proxy.test.ts: 50 pass, 0 fail (6 new: ASN moved from, tries exhausted, unnamed ASN served, strict state moved from, move needs time, the 10 s cap)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the ASN and strict-target moves removed from applyProxy (accept off), 3 of the new tests fail: the ASN case answered the first exit, 502 proxy_exit_asn_mismatch with 0 moves, and the strict state case was served from the exit outside."
+    },
+    {
+      "id": "apps/api/src/residentialSession.profile.int.test.ts, residentialExitRecord.guard.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(own migrated Postgres 18 database) bun test src/residentialSession.profile.int.test.ts: 5 pass, 0 fail; bun test src/residentialExitRecord.guard.test.ts: 2 pass (the profile's exit record is per target, a country alone keeps its key)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/exitRace.test.ts (a targeted race: the JSON lookup probe, an exit outside the target passed over, startExitRace hands the candidates the whole target)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitRace.test.ts: 20 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With exitRace.ts from the merge commit 7ffb8cdd1 (#4106's race, no targeting): the file does not load (EXIT_RACE_LOOKUP_TARGET is not exported), 0 pass, 1 fail; that race keeps the first exit from the country whatever its AS."
+    },
+    {
+      "id": "apps/api/src/api/browsers.targeting.int.test.ts (exit race on: a targeted race keeps the exit inside the target and records it; every raced exit outside the ASN fails at once with its code)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/w6p_4052 mise exec bun@1.4.2 -- bun test src/api/browsers.targeting.int.test.ts: 12 pass, 0 fail (6 runs in a row)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With exitRace.ts and service.ts from the merge commit 7ffb8cdd1: fails, the race's candidates were asked untargeted ('m-country-US-session-12d701c5357e0609-sessionttl-1440-sessionmode-flex', no -asn-7922), so the session it measured is not the one the grant asks for."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "282f7d511dca51083139a86fdad3bf30dfb58921",
+      "result": "pass",
+      "detail": "End to end through the real API process on a local control plane and Postgres 18: seven malformed state, city, ASN and strict_target values each answer 400 proxy_invalid naming the rule, and targeting off is named; no browser or sandbox was made.",
+      "source": "python3 -I giga.py run --target local --check browsers.proxy_targeting_contract: run 20261205T145808-f0212d, 1 pass, 0 fail"
+    },
+    {
+      "kind": "ci",
+      "commit": "282f7d511dca51083139a86fdad3bf30dfb58921",
+      "result": "pass",
+      "detail": "At this head on the carrier merge (#3923 1e7c18217): tsc -p apps/api clean but the known fingerprint.test.ts line; emit-openapi clean, TS and Python SDK types regenerated; the tests listed; the whole api-unit set the way CI runs it.",
+      "source": "pinned bun 1.4.2; bun test per file; scripts/test-files.sh over every non-int unit file"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "provider-side honouring of city, state and ASN (exit_in_target per provider) and the targeted create's wall time",
+      "why": "No provider credential on this box and this branch is not deployed. browsers.proxy_targeting asserts exit_in_target per provider (city Chicago, state US-CA, AS7922) on the lane and Dev; residential.targeting_enabled stays off until it passes there (OPS.md)."
+    },
+    {
+      "what": "the heavy check browsers.proxy_targeting (a browser per provider and case, the page's timezone, a sandbox exit) on this head",
+      "why": "It needs browser hosts, residential providers and the template, and Development serves main; the lane runs it once ready-for-test is on. No pass is claimed here."
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "Not run from this session; the gate runs when the release train takes it."
+    },
+    {
+      "what": "a raced targeted create on Dev (the race's wall time with targeting against without)",
+      "why": "Development serves main, and the race (flags.browser_exit_race, #4106) and targeting are both on this branch only; the per-candidate request was measured through a real Dev exit instead (above), and the race's budget (EXIT_RACE_BUDGET_MS 4000) bounds both."
+    }
+  ]
+}

@@ -295,9 +295,17 @@ SBX_DOMAIN=\$(grep -m1 '^PT_SBX_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -
 if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SBX_DOMAIN" ]; then
   # PT_E2B_DOMAIN one label under it (e2b.<sbx domain>) rides in the same block: the E2B SDK's envd host.
   E2B_DOMAIN=\$(grep -m1 '^PT_E2B_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
-  PT_E2B_DOMAIN="\$E2B_DOMAIN" bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
+  APPS_DOMAIN=\$(grep -m1 '^PT_APPS_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+  PT_E2B_DOMAIN="\$E2B_DOMAIN" PT_APPS_DOMAIN="\$APPS_DOMAIN" bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
 else
   echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
+fi
+# The API's Keep-Alive hint on HTTP/1.1 (Node's fetch drops an idle connection after 4 s
+# without one). Idempotent, validated before the reload, restored on failure; never fails the deploy.
+# PT_API_KEEPALIVE_S in the lane's profile overrides the 120 s; 0 takes the hint out at the next deploy.
+if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ]; then
+  KA_S=\$(grep -m1 '^PT_API_KEEPALIVE_S=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+  PT_API_KEEPALIVE_S="\${KA_S:-120}" bash /opt/platinum/infra/caddy/install-api-keepalive.sh || echo "  ✗ API keep-alive hint not installed (see above); the API deploy continues"
 fi
 echo "▶ installing control-plane Bun $PT_CP_BUN_VERSION runtime"
 PT_HOST_BUN_VERSION=$PT_CP_BUN_VERSION \
@@ -592,6 +600,19 @@ echo "▶ applying operational DB migrations (idempotent, non-transactional)"
 # if any index is still invalid. PT_MIGRATE_ALLOW_INVALID_INDEX=1 overrides.
 PT_MIGRATE_ALLOW_INVALID_INDEX="${PT_MIGRATE_ALLOW_INVALID_INDEX:-}" \
   bash /opt/platinum/infra/scripts/apply-hand-migrations.sh /opt/platinum/apps/api/migrations "\${PT_PSQL[@]}"
+
+# The telemetry store's schema (scripts/telemetry-migrate.ts), only where one is configured: its owner
+# login is PT_TELEMETRY_OWNER_URL in /etc/platinum/migrate.env, which no service loads. systemd reads the
+# env files, so no login passes through this shell. Never fatal and bounded (the script gives up at 90 s,
+# this at 120): telemetry is not worth a deploy, and the release uses only what the store has.
+if grep -q '^PT_TELEMETRY_OWNER_URL="\?http' /etc/platinum/migrate.env 2>/dev/null; then
+  echo "▶ applying the telemetry store's schema"
+  timeout 120 systemd-run --wait --pipe --collect --quiet \
+    -p EnvironmentFile=-/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env -p EnvironmentFile=/etc/platinum/migrate.env \
+    -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=110 -E PT_DB_SCRIPT_POOL_MAX=4 \
+    /root/.bun/bin/bun scripts/telemetry-migrate.ts \
+    || echo "WARNING: the telemetry store's schema step failed; the deploy goes on, and saved app logs and charts use only what the store has"
+fi
 EOF
 T_MIGRATE=$(since "$t")
 log "$CP_HOST: migrate ${T_MIGRATE}s"
@@ -674,6 +695,25 @@ if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" PT_SWAP_STAGED_TR
   bash /opt/platinum/infra/cp-tree.sh restore || echo "✗ deploy: the proven tree could not be put back (see above)"
   exit 1
 fi
+
+# The telemetry process, only where a store is configured to write to (PT_TELEMETRY_WRITE_URL; node.env wins, as in the
+# control plane's unit). After the swap, so it runs the release that serves. It gets a file of its own with the few lines it
+# needs, as they are written in the control plane's; with the PT_V ones it reads apps' logs out of their VMs. The control plane
+# never waits for it, and the deploy no longer than a minute: a step that fails is said, the unit goes on trying, and the
+# deploy is done. Where the store was removed, the process goes too.
+TELEMETRY_LINES=\$(cat /etc/platinum.env /etc/platinum/node.env 2>/dev/null | grep -E '^(PT_TELEMETRY_WRITE_URL|PT_SOURCE_VERSION|PT_REGION|PT_ENV|PT_SENTRY_DSN|PT_SENTRY_ENV|PT_VSOCK_PROXY_(TOKEN|CA|CLIENT_CERT|CLIENT_KEY)|PT_VM_DATA_ROOT)=' || true)
+if printf '%s\n' "\$TELEMETRY_LINES" | grep '^PT_TELEMETRY_WRITE_URL=' | tail -1 | grep -q '="\?http'; then
+  echo "▶ restarting the telemetry process"
+  { (umask 077; rm -f /etc/platinum/telemetry.env; printf '%s\n' "\$TELEMETRY_LINES" > /etc/platinum/telemetry.env) \
+      && timeout --kill-after=5 60 bash -c 'install -m 0644 /opt/platinum/infra/systemd/platinum-telemetry.service /etc/systemd/system/platinum-telemetry.service \
+        && systemctl daemon-reload && systemctl enable --quiet platinum-telemetry.service && systemctl restart platinum-telemetry.service'; } \
+    || echo "WARNING: the telemetry process did not restart; apps are not affected, their saved logs and charts fall behind"
+elif [ -e /etc/systemd/system/platinum-telemetry.service ]; then
+  echo "▶ no telemetry store any more: removing the telemetry process"
+  timeout --kill-after=5 60 bash -c 'systemctl disable --now platinum-telemetry.service \
+      && rm -f /etc/systemd/system/platinum-telemetry.service /etc/platinum/telemetry.env && systemctl daemon-reload' \
+    || echo "WARNING: the telemetry process could not be removed"
+fi
 EOF
 T_SWAP=$(since "$t")
 ok "deployed $VERSION to $CP_HOST in $(since "$node_t0")s (render ${T_RENDER}s, stage ${T_STAGE}s, install ${T_INSTALL}s,${T_WAIT:+ waited for subscribers ${T_WAIT}s,} migrate ${T_MIGRATE}s, swap ${T_SWAP}s)"
@@ -725,6 +765,40 @@ deploy_node() { prepare_node "$@"; swap_node "$1"; }
 # fails), any two nodes may have different databases, so every node is prepared
 # and migrated, in CP_HOSTS order, before the first one swaps. One region with
 # known nodes is unchanged: its first node migrates, then the nodes roll in order.
+# ── This release's browser templates, before any swap ────────────────────────
+# A release that changed a browser recipe used to build its templates only once its
+# leader was up, and until they were ready every create that needs the current
+# recipe (a proxy, restricted CDP, request signing...) answered 503
+# browser_template_unavailable: Prod b3a3f49cb 2026-12-06, 22:54:46-22:56:17, right
+# after the 22:50 release. After every region migrated and before the first swap,
+# each region's first node runs scripts/prebuild-browser-templates.ts from the
+# staged tree with the control plane's own env (browsers/service.ts
+# prebuildBrowserTemplates): the home region builds the new templates while the old
+# release keeps serving on its own, and waits until they are ready; other regions
+# return at once. Never fatal and bounded: a refused or failed build, Browsers off,
+# or PT_PREBUILD_TIMEOUT_S (default 600) passed, and the release goes out as
+# before, its keeper building after the swap. PT_DEPLOY_PREBUILD_TEMPLATES=0 skips it.
+prebuild_browser_templates() {
+  local h="$1" t
+  [ "${PT_DEPLOY_PREBUILD_TEMPLATES:-1}" = "0" ] && { log "$h: browser template prebuild skipped (PT_DEPLOY_PREBUILD_TEMPLATES=0)"; return 0; }
+  t=$(date +%s)
+  log "$h: this release's browser templates, before the swap"
+  ssh "$h" "sudo -n bash -s -- ${PT_PREBUILD_TIMEOUT_S:-600}" <<'PREBUILD' \
+    || echo "WARNING: $h: the browser template prebuild could not run; the keeper builds after the swap"
+lim="$1"; case "$lim" in ''|*[!0-9]*) lim=600 ;; esac
+if ! command -v systemd-run >/dev/null 2>&1; then echo "[prebuild-browser-templates] no systemd-run here; skipped"; exit 0; fi
+if [ ! -f /opt/platinum/apps/api/scripts/prebuild-browser-templates.ts ]; then echo "[prebuild-browser-templates] not in this tree; skipped"; exit 0; fi
+timeout $((lim + 60)) systemd-run --wait --pipe --collect --quiet \
+  -p EnvironmentFile=/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env \
+  -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=$((lim + 30)) \
+  -E PT_PREBUILD_TIMEOUT_S="$lim" -E PT_DB_SCRIPT_POOL_MAX=4 \
+  /root/.bun/bin/bun scripts/prebuild-browser-templates.ts \
+  || echo "[prebuild-browser-templates] ended with $?; the keeper builds after the swap"
+exit 0
+PREBUILD
+  log "$h: browser template prebuild $(since "$t")s"
+}
+
 node_region() {   # prints "<PT_REGION>|<PT_HOME_REGION>" as the node resolves them
   ssh "$1" "sudo -n bash -s" <<'PROBE' 2>/dev/null || true
 v() { val=""; for f in /etc/platinum.env /etc/platinum/node.env; do [ -r "$f" ] || continue; x=$(grep "^$1=" "$f" | tail -1 | cut -d= -f2- | tr -d "\"'"); [ -n "$x" ] && val="$x"; done; printf '%s' "$val"; }
@@ -864,6 +938,7 @@ if [ "$PARALLEL" = 1 ]; then
     exit 1
   fi
   ok "every region migrated ($REGIONS); swapping"
+  for r in $REGIONS; do prebuild_browser_templates "${CP_HOSTS[$(group_leader "$r")]}"; done
   log "phase 2: swap"
   pids=""
   for r in $REGIONS; do
@@ -892,6 +967,7 @@ else
   if [ "$(printf '%s\n' $GROUPS_ORDER | wc -l | tr -d ' ')" -gt 1 ]; then
     ok "every node's database migrated; swapping"
   fi
+  for g in $GROUPS_ORDER; do prebuild_browser_templates "${CP_HOSTS[$(group_leader "$g")]}"; done
   for g in $GROUPS_ORDER; do roll_group "$g"; done
 fi
 

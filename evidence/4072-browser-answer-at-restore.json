@@ -1,0 +1,119 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-answer-at-restore",
+  "pr": 4072,
+  "commit": "23dc57b89f02",
+  "claim": "A restored managed-proxy browser create can answer before its 1.2-1.5 s exit check, its CDP held in the guest until the check passes: 0 of 50 Playwright connects got through early.",
+  "rollback": "Leave browsers.answer_at_restore off (the default) and unset limits.org_overrides[org].browserAnswerAtRestore; or revert this PR. With the flag off no hold file is written and the guest proxy's hold loop is one existsSync per upgrade.",
+  "metrics": [
+    {
+      "name": "managed US browser create answer, Dev, giga browsers.answer_at_restore",
+      "unit": "ms",
+      "before": 2715,
+      "n": 12,
+      "where": "dev",
+      "source": "GIGA_TARGETS=targets.json(dev: https://api-dev.platinum.dev, the Dev key) python3 verify/giga/giga.py run --target dev --check browsers.answer_at_restore, 12 runs 2026-12-04 22:32-22:35 UTC from a box in France, Dev at e9d9643623b4 (flag absent: the create answers after its exit check)"
+    },
+    {
+      "name": "managed US browser create to first CDP answer (no retry), Dev, giga browsers.answer_at_restore",
+      "unit": "ms",
+      "before": 3170,
+      "n": 12,
+      "where": "dev",
+      "source": "GIGA_TARGETS=targets.json(dev: https://api-dev.platinum.dev, the Dev key) python3 verify/giga/giga.py run --target dev --check browsers.answer_at_restore, 12 runs 2026-12-04 22:32-22:35 UTC from a box in France, Dev at e9d9643623b4 (flag absent: the create answers after its exit check)"
+    },
+    {
+      "name": "managed US browser create answer, Dev, exitbench",
+      "unit": "ms",
+      "before": 2816,
+      "n": 25,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), US arm, one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country: US}}, then Playwright connectOverCDP"
+    },
+    {
+      "name": "managed US browser create to Playwright connected, Dev, exitbench",
+      "unit": "ms",
+      "before": 3255,
+      "n": 25,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), US arm, one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country: US}}, then Playwright connectOverCDP"
+    },
+    {
+      "name": "Playwright connectOverCDP made right after the answer that got through before the exit hold was released",
+      "unit": "count",
+      "before": 50,
+      "after": 0,
+      "n": 50,
+      "where": "local",
+      "source": "cd apps/api && PT_TEST_CHROME=chromium-1255 PT_TEST_PLAYWRIGHT=playwright-core 1.65 mise exec bun@1.4.2 -- bun test src/browsers/guest/exit-hold.e2e.test.ts, test '50 of 50 Playwright connects ...': before with cdp-proxy.cjs from gh/main (50 of 50 early), after at this commit (0 of 50 early, 50 of 50 worked)"
+    },
+    {
+      "name": "Playwright connectOverCDP made right after the answer that then loaded a page",
+      "unit": "count",
+      "after": 50,
+      "n": 50,
+      "where": "local",
+      "source": "cd apps/api && PT_TEST_CHROME=chromium-1255 PT_TEST_PLAYWRIGHT=playwright-core 1.65 mise exec bun@1.4.2 -- bun test src/browsers/guest/exit-hold.e2e.test.ts, the same test: connect, goto a local page, textContent"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/exit-hold.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=chromium-1255 PT_TEST_PLAYWRIGHT=playwright-core 1.65 mise exec bun@1.4.2 -- bun test src/browsers/guest/exit-hold.e2e.test.ts (4 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With cdp-proxy.cjs from gh/main: 0 pass, 4 fail; 50 of 50 connects got through before the release, a refused check let the client in, and an unreleased hold never answered 504."
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/(fresh clone of a migrated template) mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (42 pass, 0 fail, 3 runs)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "service.ts from gh/main: 30/1 (no answer while the lookup was held). Each hardening reverted alone fails its own test, 38/1 to 40/2: drain, reaper, held-start mint, cap, release retry, fallback drop and its order, audit, guarded fail, silent guest, checked-but-held, leave-for-later, cleanup retry, its mark, its bound, audit once."
+    },
+    {
+      "id": "apps/api/src/browsers/exitStep.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitStep.guard.test.ts (6 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "An alias of applyProxy, or exitOpts built twice: 4 pass, 1 fail; failNeverReady without its ready_at guard: 4 pass, 1 fail; gracefulShutdown not calling drainBrowserFinishes: a fail."
+    },
+    {
+      "id": "apps/api/src/destructivePaths.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/destructivePaths.guard.test.ts (7 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "No DESTROY marker: 5/2 (stranded start or cleanup retry); fail by a bare UPDATE, or pick by a query not named failedNeverReady: 6/1; without the guard's system-delete pattern: 6/1 (stale entry)."
+    },
+    {
+      "id": "verify/giga/checks_browsers_answer.py::browsers.answer_at_restore",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check browsers.answer_at_restore (12 runs, 12 pass on Dev at e9d9643623b4)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e9d9643623b4",
+      "result": "pass",
+      "detail": "Before side on Dev (flag absent): browsers.answer_at_restore 12 of 12 pass; a raw CDP upgrade made the moment the create answered got through every time, and the 4 runs that recorded it saw the guest leave from the reported exit_ip.",
+      "source": "GIGA_TARGETS=targets.json(dev: https://api-dev.platinum.dev, the Dev key) python3 verify/giga/giga.py run --target dev --check browsers.answer_at_restore, 12 runs 2026-12-04 22:32-22:35 UTC from a box in France, Dev at e9d9643623b4 (flag absent: the create answers after its exit check)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "create answer and create to first navigation on Dev with the flag on",
+      "why": "Needs the merge and a Dev deploy (the guest bundle changes, so the templates rebuild). Plan: browserAnswerAtRestore on for the climb org, giga x12 and exitbench US n=20 with the override toggled between rounds."
+    },
+    {
+      "what": "pre-prod gate and lane run of browsers.answer_at_restore on the PR head",
+      "why": "Run by the coordinator; this agent has read-only access to the bench."
+    }
+  ]
+}

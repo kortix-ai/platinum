@@ -190,6 +190,10 @@ export function cdpSurface(tab: CdpTab, opts: { scroll?: boolean } = {}): Turnst
   };
 }
 
+/** The press's pressure: what an X11 mouse button gives Chromium (Chrome for Testing 159); a CDP
+ *  press without one reads 0, which no real mouse gives. The release reads 0 either way. */
+export const PRESS_FORCE = 0.5;
+
 /** A mouse on the tab's viewport through Input.dispatchMouseEvent, for CdpInput. */
 export function cdpMouse(tab: CdpTab): MouseLike {
   const at: Point = { x: 0, y: 0 };
@@ -197,8 +201,9 @@ export function cdpMouse(tab: CdpTab): MouseLike {
   const send = (type: string, extra: Record<string, unknown>) =>
     tab.send('Input.dispatchMouseEvent', { type, x: at.x, y: at.y, ...extra }, tab.sessionId).then(() => undefined);
   return {
-    move: (x, y) => { at.x = x; at.y = y; return send('mouseMoved', { button: pressed ? 'left' : 'none', buttons: pressed ? 1 : 0 }); },
-    down: async () => { await send('mousePressed', { button: 'left', buttons: 1, clickCount: 1 }); pressed = true; },
+    // A move with the button down (a slider's drag) keeps the press's pressure, as an X11 mouse reports it.
+    move: (x, y) => { at.x = x; at.y = y; return send('mouseMoved', pressed ? { button: 'left', buttons: 1, force: PRESS_FORCE } : { button: 'none', buttons: 0 }); },
+    down: async () => { await send('mousePressed', { button: 'left', buttons: 1, clickCount: 1, force: PRESS_FORCE }); pressed = true; },
     up: async () => { await send('mouseReleased', { button: 'left', buttons: 0, clickCount: 1 }); pressed = false; },
   };
 }

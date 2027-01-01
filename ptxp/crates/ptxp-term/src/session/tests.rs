@@ -272,6 +272,7 @@ fn dev_box() -> DevBox {
             supersedes: None,
             live: None,
             health: None,
+            auto_stop_minutes: None,
     }
 }
 

@@ -241,3 +241,42 @@ func TestInlineBytesPartition(t *testing.T) {
 		}
 	}
 }
+
+// A lease's first load of its dir is not covered by the lease until the
+// lease is registered: an eviction in that window drops the listing. The
+// lease must not then answer lookups in the dir from the emptied cache
+// (every name ENOENT): it loads the dir again.
+func TestGrantEvictedBeforeRegisterLoadsAgain(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	big := sharedMkdir(t, a, 1, "big")
+	for i := 0; i < 200; i++ {
+		ino, _ := b.allocIno()
+		if _, errno := b.call(wire2.Req{Op: wire2.OCreate, Parent: big, Name: fmt.Sprintf("c%03d", i), Mode: 0o644, NewIno: ino}); errno != 0 {
+			t.Fatal(errno)
+		}
+	}
+	setBudget(a, 50, 50, 50)
+	evicted := false
+	hook := func(c *Client, dir uint64) {
+		if c != a || dir != big {
+			return
+		}
+		c.evictOnce()
+		c.mu.Lock()
+		evicted = c.dirs[big] == nil
+		c.mu.Unlock()
+	}
+	testGrantHook.Store(&hook)
+	t.Cleanup(func() { testGrantHook.Store(nil) })
+	a.requestLease(big, "test")
+	waitLease(t, a, big)
+	testGrantHook.Store(nil)
+	if !evicted {
+		t.Fatal("the eviction in the grant window kept the listing: the test proves nothing")
+	}
+	for i := 0; i < 200; i++ {
+		if _, errno := a.lookup(big, fmt.Sprintf("c%03d", i)); errno != 0 {
+			t.Fatalf("lookup c%03d under the new lease: %v", i, errno)
+		}
+	}
+}

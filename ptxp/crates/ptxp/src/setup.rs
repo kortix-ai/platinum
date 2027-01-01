@@ -479,6 +479,35 @@ pub async fn ensure_and_record(ctx: &Ctx, b: &DevBox) {
     ptxp_metrics::record(ev);
 }
 
+/// The user's primary machine never sleeps by itself: it runs until `ptxp
+/// stop` (founder, 2026-12-12; CONTEXT.md "Idle"). A primary made before
+/// that still has its 60-minute idle timer: run with [`ensure_and_record`]
+/// on each link prepare (the daemon's start, every box start), this turns it
+/// off once, for every user with a link, with no command of theirs. One
+/// listing, and a PATCH only while the timer is on. Never an error: an API
+/// without the field is skipped (asked again at the next prepare), anything
+/// else is one log line.
+pub async fn keep_primary_on(ctx: &Ctx) {
+    let Ok(all) = ptxp_api::boxes::list(ctx).await else { return };
+    let Some(p) = ptxp_api::primary::choose(&all, ptxp_api::primary::pinned().as_deref(), ptxp_api::primary::recorded().as_deref()) else { return };
+    if !ptxp_api::boxes::wants_always_on(p, &all) {
+        return;
+    }
+    let mut ev = ptxp_metrics::Event::new("box.keep_on", 0, true);
+    match ptxp_api::boxes::keep_on(ctx, p).await {
+        Ok(true) => {
+            ptxp_link::daemon::log(&format!("{}: stays on until `{}` (it no longer sleeps by itself)", p.name, ptxp_api::primary::cmd("stop", &p.name)));
+            ev = ev.attr("set", true);
+        }
+        Ok(false) => ev = ev.attr("set", false),
+        Err(e) => {
+            ptxp_link::daemon::log(&format!("{}: could not turn its idle sleep off: {e}", p.name));
+            ev.ok = false;
+        }
+    }
+    ptxp_metrics::record(ev);
+}
+
 /// While the link runs: a newer release than the box's (the newest is
 /// looked at every 15 minutes, nothing is sent to the box for it) goes up
 /// within minutes. The box is never woken for it.

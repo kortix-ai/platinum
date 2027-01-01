@@ -30,11 +30,14 @@ import { retryIdempotentWrite } from './db/retry';
 import { connectionAgeFields } from './dbErrors';
 import { clientIp } from './rateLimit';
 import type { AuthCtx } from './auth';
+import { isAuditedBySender } from './internalRequest';
 
 type AuditStatus = 'ok' | 'denied' | 'error';
 type ActorType = 'user' | 'api_key' | 'admin_token' | 'system';
 
 export type AuditRow = {
+  /** Of an event that is seen again and again: written once under this id, when it commits before the response (sync). */
+  id?: string;
   orgId: string | null;
   apiKeyId?: string | null;
   action: string;
@@ -162,7 +165,7 @@ function enqueue(row: PendingRow) {
 
 function toInsert(r: AuditRow): PendingRow {
   return {
-    id: `aud_${ulid()}`,
+    id: r.id ?? `aud_${ulid()}`,
     orgId: r.orgId,
     apiKeyId: r.apiKeyId ?? null,
     action: stripNul(r.action),
@@ -196,7 +199,7 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
     // idempotent and the event can be neither lost nor duplicated.
     if (GLOBAL_DB_IS_SEPARATE) {
       try {
-        await db.insert(auditOutbox).values({ id: insert.id as string, payload: insert as unknown as Record<string, unknown> });
+        await db.insert(auditOutbox).values({ id: insert.id as string, payload: insert as unknown as Record<string, unknown> }).onConflictDoNothing({ target: auditOutbox.id });
         nudgeAuditShipper();
         return;
       } catch (e: any) {
@@ -332,6 +335,8 @@ export function ctxActor(c: any): {
 }
 
 type AuditOpts = {
+  /** See AuditRow. */
+  id?: string;
   /** Owner-org override for internal admin operations on another org's resource. */
   orgId?: string;
   resourceType?: string;
@@ -351,12 +356,23 @@ type AuditOpts = {
 export async function audit(c: any, action: string, opts: AuditOpts = {}): Promise<void> {
   try {
     c.set('audited', true);
+    // An in-process request whose sender writes the row for it (internalRequest.ts).
+    if (c.req?.raw && isAuditedBySender(c.req.raw)) return;
     const auth = c.get('auth') as AuthCtx | undefined;
     if (!auth) return; // public-path callers have nothing to attribute
-    const headers: Headers = c.req.raw.headers;
+    await auditAs(auth, c.req.raw.headers, action, opts);
+  } catch (e: any) {
+    console.warn('[audit] write failed:', e?.message);
+  }
+}
+
+/** audit() for a caller with the identity and the client's headers but no request context. Never throws. */
+export async function auditAs(auth: AuthCtx, headers: Headers, action: string, opts: AuditOpts = {}): Promise<void> {
+  try {
     const metadata = { ...(opts.metadata ?? {}) };
     if (auth.impersonatedBy) metadata.impersonated_by = auth.impersonatedBy;
     await auditRaw({
+      id: opts.id,
       orgId: opts.orgId ?? auth.orgId,
       apiKeyId: auth.apiKeyId,
       action,
@@ -408,6 +424,7 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
   try {
     if (!MUTATING.has(c.req.method)) return;
     if (c.get('audited')) return;
+    if (isAuditedBySender(c.req.raw)) return;
     const auth = c.get('auth') as AuthCtx | undefined;
     if (!auth) return;
     const status: number = c.res?.status ?? 0;

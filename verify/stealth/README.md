@@ -39,7 +39,24 @@ tab hang below). The tests and the raw client work under bun.
 | `--out <dir>` | `verify/stealth/out/score-<run>` | `score.json`, `score.md`, and per visit `<config>/<check>-t<n>.{txt,json,png}` |
 | `--summary <file>` | `$GITHUB_STEP_SUMMARY` | Appends the markdown table |
 | `--browser-id <brw_...>` | | Score one existing browser instead of creating any (see below) |
-| `--client playwright\|raw` | `playwright` | With `--browser-id`: the client to score it with |
+| `--client playwright\|raw` | `playwright` | With `--browser-id` or `--cdp`: the client to score it with |
+| `--cdp <ws://127.0.0.1:port/>` | | Score a local guest at that CDP URL, with no API (below) |
+| `--mode headless\|headful`, `--label <word>` | `headless` | With `--cdp`: the mode it runs, and a word added to the config id (a persona) |
+
+**Score a local guest (no API, no Dev browser).** Run the pinned image under docker with a supervisor
+built from your tree (image.ts `BROWSER_SUPERVISOR` or `HEADFUL_SUPERVISOR`) and a fingerprint's env
+(fingerprint.ts `fingerprintEnv`), its port 3000 published on 127.0.0.1, then:
+
+```sh
+node verify/stealth/scorecard.ts --cdp ws://127.0.0.1:39421/ --client playwright --mode headful --label windows
+```
+
+The config reads `pw-local-headful-windows`. Nothing is created, minted or deleted, and a reconnect
+goes to the same URL. The exit is the machine's own, usually a datacenter: pixelscan's Proxy tile,
+fingerprint.com's VPN and the Cloudflare challenge (a checkbox even for a stock Chrome with no CDP
+client, from a Scaleway address, 2026-12-04) then fail on the IP, not the browser. Read the signals
+before the score. The headless template's fonts come from its build: a local headless image needs
+them too (the headful image has the same set).
 
 **Score your own browser (unmerged guest changes).** Create a browser, swap its guest files
 (`stealth.cjs`, `cdp-proxy.cjs`, ...) and restart Chromium or the proxy, then score it with the same
@@ -87,7 +104,7 @@ verdict by the check's time limit is `FAIL (no verdict)`. A config that could no
 | Id | Page | PASS when |
 |---|---|---|
 | `sannysoft` | bot.sannysoft.com | The table rendered and no cell or row has the `failed` or `warn` class |
-| `creepjs` | CreepJS | `0% headless` and `0% stealth`. `like headless` % is reported, not gating |
+| `creepjs` | CreepJS | `0% headless`, `0% stealth`, no lies and no extension named. The lies are `window.Fingerprint.lies.totalLies` (the page no longer prints them; before 2026-12-04 the check read a `lies (N)` line that was gone, so 204 lies passed). `like headless` % is reported, not gating |
 | `browserscan` | browserscan.net/bot-detection | `Test Results:` reads `Normal` and no sub-test reads Robot, Abnormal, Suspicious or Detected |
 | `botd` | FingerprintJS BotD | `Detection result` says `"bot": false` and no detector fired |
 | `pixelscan` | pixelscan.net/fingerprint-check | `Your Browser Fingerprint is consistent` and `No automated behavior detected`. A detected proxy is only a signal |
@@ -121,4 +138,6 @@ environment; the workflow header explains why no existing secret fits.
 | # | Date (UTC) | Main at | Score | Notes |
 |---|---|---|---|---|
 | 1 | 2026-12-03 | 70d96e72c (Dev deploy) | 64 | First run on the final v1 rules (run `202612032135-9qmp`); fails: pixelscan, deviceandbrowserinfo, fingerprint.com, iphey |
+| local | 2026-12-04 | #3968 head aaf0119da (fold A), docker, Scaleway exit | 73 Linux, 64 Windows | `--cdp`, all four of headless/headful x Playwright/raw the same. Linux fails pixelscan (Proxy tile), fingerprint.com (chromium_automation) and the Cloudflare challenge (IP). Windows also fails iphey and fingerprint.com's tampering |
+| local | 2026-12-04 | fold A + #3977 + wave 2 (fix/browser-camo-wave2) | 82 Linux (73 Playwright headless: fingerprint.com VPN on the IP), 64 Windows | chromium_automation gone (#3977); Windows pixelscan "No masking detected" (Windows font set); Windows still fails iphey and fingerprint.com's tampering (Linux rendering) |
 | projected | 2026-12-03 | main + #3980 #3968 #3990 #3977 #3966 | 100 | One Dev browser with those PRs' guest code, flags, timezone and #3968's fonts (run `202612032208-utst`, PR #3982); 91 without the fonts |

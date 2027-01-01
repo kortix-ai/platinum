@@ -1,6 +1,6 @@
-// /pricing: the landing's pricing section on a page of its own, and nothing more (the owner's call, 2026-11-30):
-// the heading, the calculator (economics.tsx, every bar from that provider's published rates), and the call to
-// action. The rates themselves live in economics.tsx and docs/billing.md.
+// /pricing, Modal-style (owner request, 2026-12-14): the calculator on top (economics.tsx, every bar from that
+// provider's published rates), then every Platinum price as tables (rates.tsx, from lib/pricing.ts, held to
+// docs/billing.md by test/pricing-page.test.ts), then the call to action.
 
 import '../_landing/landing.css';
 import '../_landing/grid.css';
@@ -11,10 +11,11 @@ import { SiteShell } from '../_site/site-chrome';
 import Row from '../_landing/row';
 import CtaRow from '../_landing/cta-row';
 import Economics from '../_landing/economics';
+import Rates from './rates';
 
 export const metadata: Metadata = {
   title: 'Pricing',
-  description: 'Platinum sandboxes bill per second: $0.0324 per vCPU-hour, $0.0108 per GiB-hour of RAM, $0.0526 per GB-month of disk. Compare the bill with other sandbox clouds.',
+  description: 'Every Platinum price: sandboxes bill per second at $0.0324 per vCPU-hour and $0.0108 per GiB-hour of RAM, plus storage, network, CI runners, AI Gateway models and CAPTCHA solves. Compare the bill with other sandbox clouds.',
   alternates: { canonical: '/pricing' },
 };
 
@@ -32,6 +33,12 @@ export default function PricingPage() {
           </div>
         </div>
         <Economics />
+      </Row>
+
+      <Row bare id="rates" className="pr-rates-row">
+        <div className="pr-rates">
+          <Rates />
+        </div>
       </Row>
 
       <CtaRow

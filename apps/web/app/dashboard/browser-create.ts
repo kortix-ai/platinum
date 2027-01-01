@@ -1,9 +1,9 @@
-// The New browser panel (BrowsersTab.tsx NewBrowserPanel) as a POST /v1/browsers body.
+// The New browser panel (NewBrowserPanel.tsx) as a POST /v1/browsers body, and what it costs.
 // Pure: no React and no fetch, so test/browser-create.test.ts pins every option.
 //
 // The contract is the API's, on main: apps/api/src/api/browsers.ts CreateBody and
-// FingerprintBody, apps/api/src/browsers/proxy.ts ProxyInput, the PLATFORMS and
-// SUPPORTED_COUNTRIES of apps/api/src/browsers/fingerprint.ts, and the ISO codes of
+// FingerprintBody, apps/api/src/browsers/proxy.ts ProxyInput, the PLATFORMS,
+// SUPPORTED_COUNTRIES and VIEWPORT_LIMITS of apps/api/src/browsers/fingerprint.ts, and the ISO codes of
 // apps/api/src/isoCountry.ts that a proxy country is checked against (copied below; the test reads
 // those files and fails when the copies drift). A field the user left at its default is left out,
 // so the body is the smallest one that asks for what the form shows, and the defaults stay the API's.
@@ -48,24 +48,119 @@ export const PROXY_COUNTRIES = [
   'UZ', 'VA', 'VC', 'VE', 'VG', 'VI', 'VN', 'VU', 'WF', 'WS', 'YE', 'YT', 'ZA', 'ZM', 'ZW',
 ] as const;
 
+/** apps/api/src/browsers/startUrl.ts START_URL_MAX_LENGTH: the longest start_url a create takes. */
+export const START_URL_MAX = 4096;
+/** apps/api/src/residentialTargeting.ts US, CA and AU: the states a managed proxy's `state` is
+ *  checked against in full, as [ISO 3166-2 code, English name], in the API's order. Other
+ *  countries' states are checked by format only, so the panel offers states for these three. */
+export const PROXY_STATES: Readonly<Record<string, ReadonlyArray<readonly [string, string]>>> = {
+  US: [
+    ['US-AL', 'Alabama'], ['US-AK', 'Alaska'], ['US-AZ', 'Arizona'], ['US-AR', 'Arkansas'], ['US-CA', 'California'],
+    ['US-CO', 'Colorado'], ['US-CT', 'Connecticut'], ['US-DE', 'Delaware'], ['US-DC', 'District of Columbia'],
+    ['US-FL', 'Florida'], ['US-GA', 'Georgia'], ['US-HI', 'Hawaii'], ['US-ID', 'Idaho'], ['US-IL', 'Illinois'],
+    ['US-IN', 'Indiana'], ['US-IA', 'Iowa'], ['US-KS', 'Kansas'], ['US-KY', 'Kentucky'], ['US-LA', 'Louisiana'],
+    ['US-ME', 'Maine'], ['US-MD', 'Maryland'], ['US-MA', 'Massachusetts'], ['US-MI', 'Michigan'], ['US-MN', 'Minnesota'],
+    ['US-MS', 'Mississippi'], ['US-MO', 'Missouri'], ['US-MT', 'Montana'], ['US-NE', 'Nebraska'], ['US-NV', 'Nevada'],
+    ['US-NH', 'New Hampshire'], ['US-NJ', 'New Jersey'], ['US-NM', 'New Mexico'], ['US-NY', 'New York'],
+    ['US-NC', 'North Carolina'], ['US-ND', 'North Dakota'], ['US-OH', 'Ohio'], ['US-OK', 'Oklahoma'], ['US-OR', 'Oregon'],
+    ['US-PA', 'Pennsylvania'], ['US-RI', 'Rhode Island'], ['US-SC', 'South Carolina'], ['US-SD', 'South Dakota'],
+    ['US-TN', 'Tennessee'], ['US-TX', 'Texas'], ['US-UT', 'Utah'], ['US-VT', 'Vermont'], ['US-VA', 'Virginia'],
+    ['US-WA', 'Washington'], ['US-WV', 'West Virginia'], ['US-WI', 'Wisconsin'], ['US-WY', 'Wyoming'],
+  ],
+  CA: [
+    ['CA-AB', 'Alberta'], ['CA-BC', 'British Columbia'], ['CA-MB', 'Manitoba'], ['CA-NB', 'New Brunswick'],
+    ['CA-NL', 'Newfoundland and Labrador'], ['CA-NS', 'Nova Scotia'], ['CA-NT', 'Northwest Territories'], ['CA-NU', 'Nunavut'],
+    ['CA-ON', 'Ontario'], ['CA-PE', 'Prince Edward Island'], ['CA-QC', 'Quebec'], ['CA-SK', 'Saskatchewan'], ['CA-YT', 'Yukon'],
+  ],
+  AU: [
+    ['AU-ACT', 'Australian Capital Territory'], ['AU-NSW', 'New South Wales'], ['AU-NT', 'Northern Territory'],
+    ['AU-QLD', 'Queensland'], ['AU-SA', 'South Australia'], ['AU-TAS', 'Tasmania'], ['AU-VIC', 'Victoria'], ['AU-WA', 'Western Australia'],
+  ],
+};
+/** apps/api/src/browsers/fingerprint.ts VIEWPORT_LIMITS: the CSS-pixel viewport a headless browser
+ *  may be given. A headful browser's window fills its display, so it takes none. */
+export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;
+/** apps/api/src/browsers/extensions.ts EXTENSIONS_PER_BROWSER: the most extensions one browser loads. */
+export const MAX_EXTENSIONS = 5;
+
 /** CreateBody idle_timeout_minutes: 0 (never pause, the default) to 43200 (30 days). */
 export const IDLE_MAX = 43200;
 export const IDLE_PRESETS = ['5', '15', '60'] as const;
+
+/** CreateBody max_duration_minutes: 1 to 10080 (seven days). The panel always sets one: a browser
+ *  someone forgot bills until it is stopped, and on_expire "pause" keeps everything it held. */
+export const MAX_DURATION_MAX = 10080;
+export const TIMEOUT_PRESETS = ['5', '15', '30', '60'] as const;
+
+/** apps/api/src/browsers/metadata.ts and callerMetadata.ts: the caps on a create's owner tags. */
+export const METADATA_MAX_KEYS = 50;
+export const METADATA_KEY_MAX = 64;
+export const METADATA_VALUE_MAX = 512;
+export const METADATA_MAX_BYTES = 16 * 1024;
+/** apps/api/src/browsers/credentials.ts: logins one browser may have, and what names one. */
+export const CREDENTIALS_MAX = 20;
+const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/**
+ * Every field of POST /v1/browsers' CreateBody on this commit (apps/api/src/api/browsers.ts; the test
+ * fails when the two differ). Web and API ship from the same commit, so a control for a field an open
+ * PR adds (persist, #3994) shows only once that field is here.
+ */
+export const API_CREATE_FIELDS = [
+  'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
+  'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
+  'record', 'viewport', 'extensions', 'credentials', 'exclusive', 'start_url', 'captcha', 'persist', 'mode',
+  'block_ads',
+] as const;
+export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
+/**
+ * CreateBody fields the panel deliberately does not offer, each with why. The test still fails on a
+ * field that is in neither the panel nor this list.
+ *  - exclusive: browser profile accounts (#4104), behind a per-org grant for platforms that run one
+ *    profile per user account; any other org's create with it answers 403.
+ *  - mode: auto mode (#4119), behind a per-org grant (403 auto_mode_not_enabled for any other org)
+ *    and refused with a profile; an API client's choice to hand the browser its own network.
+ *  - block_ads: the built-in ad and tracker host block (#4208), an agent's choice for faster page
+ *    reads; a person in the panel watches pages as sites serve them.
+ */
+export const API_ONLY_CREATE_FIELDS = ['exclusive', 'mode', 'block_ads'] as const;
 
 export type Display = 'headless' | 'headful';
 export type Network = 'direct' | 'managed' | 'custom';
 export type Identity = 'auto' | 'custom' | 'off';
 export type Idle = 'never' | (typeof IDLE_PRESETS)[number] | 'custom';
+/** The managed proxy's exit pool (proxy.ts Managed network). */
+export type ExitPool = 'residential' | 'mobile';
+export type Timeout = (typeof TIMEOUT_PRESETS)[number] | 'custom';
+export type OnExpire = 'pause' | 'delete';
+/** One owner tag as typed: a row with both sides blank is no tag. */
+export type MetaRow = { key: string; value: string };
 
 /** What the panel holds. Every string is what the user typed; '' means "not set". */
 export type CreateForm = {
   name: string;
   /** A saved profile id (bpf_…), or '' for none. */
   profileId: string;
+  /** Save the browser back into profileId at every stop (persist). Needs the API's persist field. */
+  persist: boolean;
   display: Display;
+  /** A page the first tab opens before the browser is handed out (start_url), or '' for the blank tab. */
+  startUrl: string;
+  /** A headless browser's viewport in CSS pixels; both '' for the fingerprint's own window. */
+  viewportWidth: string;
+  viewportHeight: string;
   network: Network;
   /** The managed proxy's exit country, one of PROXY_COUNTRIES; '' lets the provider choose. */
   managedCountry: string;
+  /** The exit's state, an ISO 3166-2 code of PROXY_STATES[managedCountry]; '' for any. */
+  managedState: string;
+  /** The exit's city, as commonly spelled in English; '' for any. */
+  managedCity: string;
+  /** The exit network's autonomous system number, 7922 or AS7922; '' for any. */
+  managedAsn: string;
+  managedNetwork: ExitPool;
+  /** Refuse an exit a lookup places outside the state or city (strict_target). */
+  managedStrict: boolean;
   /** Your own proxy: scheme://host:port. */
   proxyServer: string;
   proxyUsername: string;
@@ -73,7 +168,7 @@ export type CreateForm = {
   /** Your own proxy's country, for the timezone and languages; '' follows an exit-IP lookup. */
   proxyCountry: string;
   identity: Identity;
-  /** One of SUPPORTED_COUNTRIES, or '' for the proxy's country, else US. */
+  /** One of SUPPORTED_COUNTRIES, or '' for the proxy's country, else US in the browser's region's timezone. */
   fpCountry: string;
   fpTimezone: string;
   fpLocale: string;
@@ -83,15 +178,45 @@ export type CreateForm = {
   idle: Idle;
   /** Minutes, used when idle is 'custom'. */
   idleCustom: string;
+  /** How long the browser may run in one go (max_duration_minutes). */
+  timeout: Timeout;
+  /** Minutes, used when timeout is 'custom'. */
+  timeoutCustom: string;
+  /** What happens when the timeout ends; pause is the API's default. */
+  onExpire: OnExpire;
+  /** cdp_access "restricted": CDP clients drive pages but cannot read cookies or stored data. */
+  cdpRestricted: boolean;
+  /** console_events: CDP clients get the page's console calls and uncaught errors (pages can then tell a client is attached). */
+  consoleEvents: boolean;
+  metadata: MetaRow[];
   webBotAuth: boolean;
+  /** Extensions from the organization's store (bex_…) to load, at most MAX_EXTENSIONS. */
+  extensions: string[];
+  /** The browser clicks Cloudflare Turnstile checkboxes itself (solve_captchas). */
+  solveCaptchas: boolean;
+  /** Solve CAPTCHAs with the paid solver, automatically (CreateBody captcha: { solve: 'auto' }). */
+  captchaAuto: boolean;
+  /** Record the session as H.264 MP4 (CreateBody record). */
+  record: boolean;
+  /** Saved logins the browser may sign in with (credentials), as typed: names, comma or space separated. */
+  credentials: string;
 };
 
 export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   name: '',
   profileId: '',
+  persist: false,
   display: 'headless',
+  startUrl: '',
+  viewportWidth: '',
+  viewportHeight: '',
   network: 'direct',
   managedCountry: '',
+  managedState: '',
+  managedCity: '',
+  managedAsn: '',
+  managedNetwork: 'residential',
+  managedStrict: false,
   proxyServer: '',
   proxyUsername: '',
   proxyPassword: '',
@@ -104,12 +229,23 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   region: '',
   idle: 'never',
   idleCustom: '',
+  timeout: '15',
+  timeoutCustom: '',
+  onExpire: 'pause',
+  cdpRestricted: false,
+  consoleEvents: false,
+  metadata: Object.freeze([]) as unknown as MetaRow[],
   webBotAuth: false,
+  extensions: [],
+  solveCaptchas: false,
+  captchaAuto: false,
+  record: false,
+  credentials: '',
 });
 
 export type FingerprintBody = false | { country?: string; timezone?: string; locale?: string; platform?: Platform };
 export type ProxyBody =
-  | { type: 'managed'; country?: string }
+  | { type: 'managed'; country?: string; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true }
   | { type: 'custom'; server: string; username?: string; password?: string; country?: string };
 
 /** The POST /v1/browsers body (apps/api/src/api/browsers.ts CreateBody). */
@@ -118,19 +254,36 @@ export type CreateBody = {
   idle_timeout_minutes?: number;
   region?: string;
   profile_id?: string;
+  persist?: boolean;
   fingerprint?: FingerprintBody;
   proxy?: ProxyBody;
   headful?: boolean;
+  start_url?: string;
+  viewport?: { width: number; height: number };
+  max_duration_minutes?: number;
+  on_expire?: OnExpire;
+  credentials?: string[];
+  cdp_access?: 'restricted';
+  console_events?: boolean;
+  metadata?: Record<string, string>;
   web_bot_auth?: boolean;
+  extensions?: string[];
+  solve_captchas?: boolean;
+  captcha?: { solve: 'auto' | 'manual' | 'off' };
+  record?: boolean;
 };
 
-/** A body, or the first problem: a sentence for the user and the form field it is about. */
+/** A body, or the first problem: a sentence for the user, the form field it is about and, for a
+ *  metadata tag, which row. */
 export type BuildResult =
-  | { body: CreateBody; error?: undefined; field?: undefined }
-  | { body?: undefined; error: string; field: keyof CreateForm };
+  | { body: CreateBody; error?: undefined; field?: undefined; row?: undefined }
+  | { body?: undefined; error: string; field: keyof CreateForm; row?: number };
 
 // proxy.ts Country: any ISO 3166-1 alpha-2 code.
 const COUNTRY = /^[A-Za-z]{2}$/;
+// residentialTargeting.ts normalizeCity's charset (one script is the API's to check), and its ASN range.
+const CITY = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} '.-]*$/u;
+const ASN_MAX = 4_294_967_295;
 // The panel asks for scheme://host:port only: credentials go in their own fields, so they never sit
 // in a plain text box. The API also takes socks5h://, socks://, a bare host and a default port.
 const SERVER = /^(https?|socks5):\/\/(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):(\d{1,5})\/?$/;
@@ -138,6 +291,8 @@ const SERVER = /^(https?|socks5):\/\/(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):(\d{1,
 const ZONE = /^[A-Za-z0-9_+/-]{1,64}$/;
 const LOCALE = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
+// metadata.ts KEY_RE.
+const META_KEY = /^[A-Za-z0-9_.:-]+$/;
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 // proxy.ts Cred: RFC 1929 caps a SOCKS5 username and password at 255 bytes each.
@@ -148,11 +303,25 @@ function zoneOk(z: string): boolean {
   try { new Intl.DateTimeFormat('en', { timeZone: z }); return true; } catch { return false; }
 }
 
-const fail = (field: keyof CreateForm, error: string): BuildResult => ({ error, field });
+const fail = (field: keyof CreateForm, error: string, row?: number): BuildResult => ({ error, field, ...(row === undefined ? {} : { row }) });
 
-/** The form as a POST /v1/browsers body, or the first thing the API would refuse. */
-export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
+/** The minutes the timeout control stands for, or null while a custom value is not a whole number. */
+export function timeoutMinutes(form: Partial<Pick<CreateForm, 'timeout' | 'timeoutCustom'>>): number | null {
+  const t = form.timeout ?? DEFAULT_FORM.timeout;
+  if (t !== 'custom') return Number(t);
+  const raw = (form.timeoutCustom ?? '').trim();
+  const n = Number(raw);
+  return /^\d+$/.test(raw) && n >= 1 && n <= MAX_DURATION_MAX ? n : null;
+}
+
+/**
+ * The form as a POST /v1/browsers body, or the first thing the API would refuse. opts.targeting:
+ * the org may target a managed exit beyond its country (me.features.residentialTargetingEnabled);
+ * without it the state, city, ASN, pool and strict fields are not sent, as the panel does not show them.
+ */
+export function buildCreateBody(form: Partial<CreateForm>, opts: { targeting?: boolean } = {}): BuildResult {
   const f: CreateForm = { ...DEFAULT_FORM, ...form };
+  if (!opts.targeting) Object.assign(f, { managedState: '', managedCity: '', managedAsn: '', managedNetwork: 'residential', managedStrict: false });
   const body: CreateBody = {};
 
   const name = f.name.trim();
@@ -162,8 +331,33 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   const profile = f.profileId.trim();
   if (profile.length > 64) return fail('profileId', 'Profile: not a saved profile id.');
   if (profile) body.profile_id = profile;
+  // The API refuses persist without profile_id: there is nothing to save into.
+  if (f.persist && !profile) return fail('persist', 'Save changes back: pick a profile to save into.');
+  if (f.persist) body.persist = true;
 
   if (f.display === 'headful') body.headful = true;
+  // A viewport is a headless browser's (the API answers 400 to one with headful), and needs both sides.
+  if (f.display === 'headless') {
+    const L = VIEWPORT_LIMITS;
+    const width = f.viewportWidth.trim(), height = f.viewportHeight.trim();
+    const px = (v: string, min: number, max: number) => /^\d+$/.test(v) && Number(v) >= min && Number(v) <= max;
+    if (width || height) {
+      if (!px(width, L.minWidth, L.maxWidth)) return fail('viewportWidth', `Viewport width: whole pixels from ${L.minWidth} to ${L.maxWidth}.`);
+      if (!px(height, L.minHeight, L.maxHeight)) return fail('viewportHeight', `Viewport height: whole pixels from ${L.minHeight} to ${L.maxHeight}.`);
+      body.viewport = { width: Number(width), height: Number(height) };
+    }
+  }
+
+  // CreateBody start_url: http or https, at most START_URL_MAX characters. With restricted CDP the API
+  // also refuses a loopback or private address (the restricted filter's rule), naming it.
+  const start = f.startUrl.trim();
+  if (start) {
+    if (start.length > START_URL_MAX) return fail('startUrl', `Start page: at most ${START_URL_MAX} characters.`);
+    let ok = /^https?:\/\//i.test(start);
+    try { new URL(start); } catch { ok = false; }
+    if (!ok) return fail('startUrl', 'Start page: an http or https address, such as https://example.com/login.');
+    body.start_url = start;
+  }
 
   if (f.network === 'managed') {
     const country = f.managedCountry.trim();
@@ -171,7 +365,27 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
     if (country && !(PROXY_COUNTRIES as readonly string[]).includes(country.toUpperCase())) {
       return fail('managedCountry', `Exit country: ${country.toUpperCase()} is not one of the ${PROXY_COUNTRIES.length} countries the API accepts.`);
     }
-    body.proxy = { type: 'managed', ...(country ? { country: country.toUpperCase() } : {}) };
+    const cc = country.toUpperCase();
+    // Beyond the country (residentialTargeting.ts): a state of the country, a city, an ASN, the mobile pool.
+    const state = f.managedState.trim().toUpperCase();
+    if (state && !cc) return fail('managedState', 'State: pick the exit country first.');
+    if (state && !(PROXY_STATES[cc] ?? []).some(([code]) => code === state)) {
+      return fail('managedState', `State: ${state} is not a state of ${cc} the panel offers.`);
+    }
+    const city = f.managedCity.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    if (city && !cc) return fail('managedCity', 'City: pick the exit country first.');
+    if (city && (city.length > 64 || !CITY.test(city))) return fail('managedCity', 'City: its name in letters, spaces and \' - . only, at most 64 characters, such as New York.');
+    const asnRaw = f.managedAsn.trim().replace(/^AS/i, '');
+    const asn = Number(asnRaw);
+    if (asnRaw && (!/^\d{1,10}$/.test(asnRaw) || asn < 1 || asn > ASN_MAX)) return fail('managedAsn', 'ASN: an autonomous system number, such as 7922 or AS7922.');
+    if (f.managedNetwork !== 'residential' && f.managedNetwork !== 'mobile') return fail('managedNetwork', 'Exit pool: residential or mobile.');
+    if (f.managedStrict && !state && !city) return fail('managedStrict', 'Strict: needs a state or a city to hold the exit to.');
+    body.proxy = {
+      type: 'managed', ...(country ? { country: cc } : {}),
+      ...(state ? { state } : {}), ...(city ? { city } : {}), ...(asnRaw ? { asn } : {}),
+      ...(f.managedNetwork === 'mobile' ? { network: 'mobile' as const } : {}),
+      ...(f.managedStrict ? { strict_target: true as const } : {}),
+    };
   } else if (f.network === 'custom') {
     const server = f.proxyServer.trim();
     if (!server) return fail('proxyServer', 'Proxy server: enter scheme://host:port, such as socks5://proxy.example.com:1080.');
@@ -229,7 +443,56 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
     body.idle_timeout_minutes = Number(f.idle);
   }
 
+  const minutes = timeoutMinutes(f);
+  if (minutes === null) return fail('timeoutCustom', `Timeout: whole minutes from 1 to ${MAX_DURATION_MAX} (seven days).`);
+  body.max_duration_minutes = minutes;
+  if (f.onExpire === 'delete') body.on_expire = 'delete';
+
+  if (f.cdpRestricted) body.cdp_access = 'restricted';
+  if (f.consoleEvents) body.console_events = true;
+
+  // A Map, then fromEntries: a key such as __proto__ is a tag like any other, never the prototype.
+  const tagMap = new Map<string, string>();
+  for (const [i, row] of (f.metadata ?? []).entries()) {
+    const key = row.key.trim();
+    const value = row.value;
+    if (!key && !value.trim()) continue;
+    if (!key || key.length > METADATA_KEY_MAX || !META_KEY.test(key)) {
+      return fail('metadata', `Metadata: a key is 1 to ${METADATA_KEY_MAX} of A-Z a-z 0-9 _ . : -`, i);
+    }
+    if (tagMap.has(key)) return fail('metadata', `Metadata: ${key} is set twice.`, i);
+    if (!value || value.length > METADATA_VALUE_MAX) return fail('metadata', `Metadata: a value is 1 to ${METADATA_VALUE_MAX} characters.`, i);
+    tagMap.set(key, value);
+  }
+  const tags: Record<string, string> = Object.fromEntries(tagMap);
+  const tagCount = tagMap.size;
+  if (tagCount > METADATA_MAX_KEYS) return fail('metadata', `Metadata: at most ${METADATA_MAX_KEYS} keys.`);
+  if (JSON.stringify(tags).length > METADATA_MAX_BYTES) return fail('metadata', 'Metadata: at most 16 KiB in all.');
+  if (tagCount) body.metadata = tags;
+
   if (f.webBotAuth) body.web_bot_auth = true;
+  if (f.record) body.record = true;
+
+  const extensions = [...new Set((f.extensions ?? []).map((x) => x.trim()).filter(Boolean))];
+  if (extensions.length > MAX_EXTENSIONS) return fail('extensions', `Extensions: at most ${MAX_EXTENSIONS} per browser.`);
+  if (extensions.length) body.extensions = extensions;
+  // The API refuses both pairs (a signed agent does not solve; the solver needs the fingerprint's session).
+  if (f.solveCaptchas && f.webBotAuth) return fail('solveCaptchas', 'Solve CAPTCHAs: not with request signing, which tells sites the browser is an agent.');
+  if (f.solveCaptchas && body.fingerprint === false) return fail('solveCaptchas', 'Solve CAPTCHAs: needs the identity on.');
+  if (f.solveCaptchas) body.solve_captchas = true;
+  if (f.captchaAuto && f.webBotAuth) return fail('captchaAuto', 'Solve CAPTCHAs automatically: not with request signing, which tells sites the browser is an agent.');
+  if (f.captchaAuto) body.captcha = { solve: 'auto' };
+
+  // Saved logins (apps/api/src/api/browsers.ts credentials): the API refuses them on a headful browser
+  // and behind your own proxy, and makes the browser's CDP restricted.
+  const logins = Array.from(new Set((f.credentials ?? '').split(/[\s,]+/).filter(Boolean)));
+  if (logins.length) {
+    if (logins.length > CREDENTIALS_MAX) return fail('credentials', `Saved logins: at most ${CREDENTIALS_MAX}.`);
+    if (logins.some((n) => n.length > 128 || !CREDENTIAL_REF.test(n))) return fail('credentials', 'Saved logins: names of letters, digits, _ and -.');
+    if (body.headful) return fail('credentials', 'Saved logins: not on a headful browser yet (the display could show what is typed).');
+    if (body.proxy && body.proxy.type === 'custom') return fail('credentials', 'Saved logins: not behind your own proxy; use no proxy or the managed one.');
+    body.credentials = logins;
+  }
 
   return { body };
 }
@@ -237,33 +500,15 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
 /** How many of POST /v1/browsers' body fields a body sets. */
 export const fieldCount = (body: CreateBody) => Object.keys(body).length;
 
-// A stand-in for the proxy password: a control character can never be part of a valid one.
-const PASSWORD_MARK = '\u0001password\u0001';
-/** The environment variable a copied command reads the proxy password from. */
+/** The environment variable copied code reads the proxy password from (browser-connect.ts): the
+ *  password never lands in the clipboard, a snippet or shell history. */
 export const PASSWORD_ENV = 'PROXY_PASSWORD';
-
-/**
- * The same create as a curl command, for "Copy as cURL". The password never lands in the
- * clipboard or the shell history: the command reads it from $PROXY_PASSWORD.
- */
-export function curlFor(body: CreateBody): string {
-  const proxy = body.proxy;
-  const shown = proxy?.type === 'custom' && proxy.password !== undefined ? { ...body, proxy: { ...proxy, password: PASSWORD_MARK } } : body;
-  const data = JSON.stringify(shown)
-    .replace(/'/g, `'\\''`)
-    .replace(JSON.stringify(PASSWORD_MARK), () => `"'"$${PASSWORD_ENV}"'"`);
-  return [
-    'curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \\',
-    '  -H "Content-Type: application/json" \\',
-    `  -d '${data}'`,
-  ].join('\n');
-}
 
 // One Intl.DisplayNames for every lookup: the panel names up to 249 countries on each render.
 let regionNames: Intl.DisplayNames | null | undefined;
 
 /** The English name where the runtime knows it, else the code. */
-function countryName(code: string): string {
+export function countryName(code: string): string {
   if (regionNames === undefined) {
     try { regionNames = new Intl.DisplayNames(['en'], { type: 'region' }); } catch { regionNames = null; }
   }
@@ -277,6 +522,33 @@ function countryName(code: string): string {
 export function countryLabel(code: string): string {
   const name = countryName(code);
   return name !== code ? `${code} · ${name}` : code;
+}
+
+/** apps/api/src/browsers/fingerprint.ts DEFAULT_COUNTRY (the test reads it): the country a fingerprint
+ *  presents when nothing names one it has a table for. */
+export const FINGERPRINT_DEFAULT_COUNTRY = 'US';
+
+/**
+ * The location's warning when the proxy exits in a country the fingerprint has no locale table for
+ * (not in SUPPORTED_COUNTRIES), or ''. The fingerprint then presents the identity's own country when
+ * Identity names one (apps/api/src/browsers/service.ts initialize: it wins over the proxy's), else
+ * FINGERPRINT_DEFAULT_COUNTRY. Nothing to warn about with the identity off or no country picked.
+ */
+export function noLocaleNote(form: Partial<CreateForm>): string {
+  const f: CreateForm = { ...DEFAULT_FORM, ...form };
+  const supported = (c: string) => (SUPPORTED_COUNTRIES as readonly string[]).includes(c);
+  const exit = (f.network === 'custom' ? f.proxyCountry : f.network === 'managed' ? f.managedCountry : '').trim().toUpperCase();
+  if (!exit || supported(exit) || f.identity === 'off') return '';
+  const own = f.identity === 'custom' ? f.fpCountry.trim().toUpperCase() : '';
+  return own && supported(own)
+    ? `The fingerprint has no locale data for ${countryName(exit)}. The browser presents the identity’s country: ${countryName(own)}.`
+    : `The fingerprint has no locale data for ${countryName(exit)}, so the browser presents a ${FINGERPRINT_DEFAULT_COUNTRY} desktop.`;
+}
+
+/** The flag for an ISO 3166-1 alpha-2 code: its two regional indicator symbols ('' for anything else).
+ *  A system without flag glyphs (Windows) shows the two letters instead, which still reads. */
+export function flagOf(code: string): string {
+  return /^[A-Z]{2}$/.test(code) ? String.fromCodePoint(...[...code].map((c) => 0x1f1a5 + c.charCodeAt(0))) : '';
 }
 
 const sortedByName = new Map<readonly string[], readonly string[]>();
@@ -314,7 +586,73 @@ export function residentialNote(prices: Partial<GibPrices> | null | undefined): 
   return `Residential IP from Platinum’s proxy: ${perGib(r)} (both directions), plus egress at ${perGib(e)} sent. ${tail}`;
 }
 
+/** GET /v1/browsers/limits `prices`. running_hour_usd (one running browser for an hour: vCPU and memory, and
+ *  disk while disk storage is billed) is newer than the per-GiB prices, so an older API sends none and the
+ *  panel says so without a number. */
+export type BrowserPrices = Partial<GibPrices> & { running_hour_usd?: number };
+
+/** apps/api/src/browsers/expiry.ts EXPIRY_SWEEP_MS, in minutes (the test reads it): the sweep that pauses or
+ *  deletes a browser at its timeout runs this often, so a run can bill up to one interval past the timeout. */
+export const EXPIRY_SWEEP_MINUTES = 1;
+
+/** A run time as the panel shows it: 5 min, 1 h, 1 h 30 min, 2 days. */
+export function durationLabel(minutes: number): string {
+  const m = Math.max(0, Math.round(minutes));
+  if (m < 60) return `${m} min`;
+  if (m % 1440 === 0) return m === 1440 ? '1 day' : `${m / 1440} days`;
+  const h = Math.floor(m / 60), rest = m % 60;
+  return rest ? `${h} h ${rest} min` : `${h} h`;
+}
+
+/** Dollars in the cost line: two significant digits under ten cents ($0.022, $0.0073), else cents ($0.35). */
+export function money(usd: number): string {
+  if (!(usd > 0)) return '$0';
+  if (usd >= 0.1) return '$' + usd.toFixed(2);
+  return '$' + Number(usd.toPrecision(2)).toString();
+}
+
+/** What one browser bills for `minutes` of running, at the API's price now; null without a price. */
+export function runCost(prices: BrowserPrices | null | undefined, minutes: number): number | null {
+  const hour = prices?.running_hour_usd;
+  return priceOk(hour) && Number.isFinite(minutes) && minutes > 0 ? hour * (minutes / 60) : null;
+}
+
+/**
+ * The footer's cost line for a run with a timeout of `minutes`: the most its running time bills, which is
+ * the timeout plus one expiry sweep (EXPIRY_SWEEP_MINUTES), billed per second. Egress (every byte the
+ * browser sends) is billed on top, and named with its price when the API sends one; an egress price of 0
+ * leaves it out. Without a running price, or while the timeout is not a number, it says the same without a
+ * number.
+ */
+export function costLine(prices: BrowserPrices | null | undefined, minutes: number | null): string {
+  const e = prices?.egress_gib_usd;
+  const egress = priceOk(e) ? (e > 0 ? ` · plus egress at ${perGib(e)}` : '') : ' · plus egress';
+  if (minutes === null) return `Billed per second while it runs${egress}`;
+  const usd = runCost(prices, minutes + EXPIRY_SWEEP_MINUTES);
+  return usd === null
+    ? `Timeout ${durationLabel(minutes)} · billed per second while it runs${egress}`
+    : `Up to ${money(usd)} with the timeout at ${durationLabel(minutes)}${egress}`;
+}
+
+/** The footer's second line while the managed proxy is on: its traffic is billed on top of the run. */
+export function residentialCostLine(prices: BrowserPrices | null | undefined): string {
+  const r = prices?.residential_gib_usd;
+  return priceOk(r) ? `+ ${perGib(r)} of residential traffic, both directions` : '+ residential traffic, billed per GiB';
+}
+
 /** A start's duration as the panel shows it: tenths of a second, e.g. "1.3 s". */
 export function startSeconds(ms: number): string {
   return `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
+}
+
+/** The Region select's options: the organization's own regions (GET /v1/regions), as [value, label].
+ *  Shown only when there is more than one, like a sandbox template's Region; never a fixed list. */
+export function regionChoices(regions: ReadonlyArray<{ region?: unknown; label?: unknown }> | null | undefined): [string, string][] {
+  const out: [string, string][] = [];
+  for (const r of regions ?? []) {
+    if (typeof r?.region !== 'string' || !r.region) continue;
+    const label = typeof r.label === 'string' && r.label && r.label !== r.region ? `${r.label} (${r.region})` : r.region;
+    out.push([r.region, label]);
+  }
+  return out;
 }

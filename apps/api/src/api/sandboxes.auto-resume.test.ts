@@ -27,7 +27,8 @@ const selectChain: any = {
 mock.module('../db/client', () => {
   const db = {
     select: () => selectChain,
-    update: () => ({ set: (v: any) => { updateCalls.push(v); return { where: async () => undefined }; } }),
+    // PATCH writes with .returning() (one live row, or a 404).
+    update: () => ({ set: (v: any) => { updateCalls.push(v); return { where: () => ({ returning: async () => [{ expiresAt: null }] }) }; } }),
     insert: () => ({ values: async () => undefined }),
     execute: async () => [{ count: 0 }],
     transaction: async (cb: any) => cb({}),

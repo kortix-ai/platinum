@@ -63,11 +63,14 @@ export class Api {
    */
   async createBrowser(body: Record<string, unknown>, idem: string): Promise<Res<BrowserRow>> {
     let last: Res<BrowserRow> | undefined;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 6; i++) {
       try {
         last = await this.req<BrowserRow>('POST', '/v1/browsers', body, { timeoutMs: 270_000, idem });
+        // A retry that reaches the API while the first create is still making the browser: 409
+        // in_progress. The browser is on its way; ask again with the same key.
+        const inProgress = last.status === 409 && (last.body as any)?.code === 'in_progress';
         // The API's own verdict carries `code`; an edge's 502/504 (an HTML page, or Cloudflare's JSON) does not.
-        if (last.status < 500 || (typeof last.body === 'object' && last.body && 'code' in last.body)) return last;
+        if (!inProgress && (last.status < 500 || (typeof last.body === 'object' && last.body && 'code' in last.body))) return last;
       } catch (e: any) {
         last = { status: 0, body: { error: scrub(String(e?.message ?? e)) } as any, ms: 0 };
       }

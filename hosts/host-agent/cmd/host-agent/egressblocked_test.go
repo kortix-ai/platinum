@@ -392,3 +392,142 @@ for line in sys.stdin:
 		t.Fatalf("www.google.com refused twice (udp to 8.8.8.8, tcp to 9.9.9.9), entry %+v", e)
 	}
 }
+
+// TestWebOnlyDatapathInANetns drives a managed-proxy browser's policy
+// (egresspolicy.Wire.WebOnly) through applyEgressPolicyToTap against the real
+// kernel, with a guest in its own network namespace, and counts what leaves by
+// the uplink. Before webOnly (measured on Dev 2026-12-03) Chromium reached
+// http://portquiz.net:8080 and Google's :5228 from the host's address. Now: a
+// connect to :443 reaches the egress proxy; DNS to the image's resolver leaves;
+// TCP to :8080 and :5228, DNS to another resolver, QUIC and ping leave nothing
+// by the uplink. Its own device names, so it runs in the same namespace as the
+// test above. NFLOG records are TestDefaultDenyDatapathInANetns's business:
+// they need a real root (a user namespace gets none).
+//
+//	unshare -rn env PATH=$PATH PT_NFLOG_E2E=1 go test -run TestWebOnlyDatapathInANetns ./cmd/host-agent/
+func TestWebOnlyDatapathInANetns(t *testing.T) {
+	if os.Getenv("PT_NFLOG_E2E") != "1" || os.Geteuid() != 0 {
+		t.Skip("set PT_NFLOG_E2E=1 and run as root inside `unshare -n` (or `unshare -rn`)")
+	}
+	sh := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command(args[0], args[1:]...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v: %s", args, err, out)
+		}
+		return string(out)
+	}
+	sh("ip", "link", "set", "lo", "up")
+	sh("ip", "link", "add", "upw0", "type", "dummy")
+	sh("ip", "addr", "add", "198.51.100.1/24", "dev", "upw0")
+	sh("ip", "link", "set", "upw0", "up")
+	sh("ip", "route", "replace", "default", "dev", "upw0")
+	sh("sysctl", "-qw", "net.ipv4.ip_forward=1")
+	if exec.Command("ip", "link", "show", bridgeName).Run() != nil {
+		sh("ip", "link", "add", bridgeName, "type", "bridge")
+		sh("ip", "addr", "add", hostGwIP+"/16", "dev", bridgeName)
+		sh("ip", "link", "set", bridgeName, "up")
+	}
+	sh("ip", "link", "add", "pt-tap-web", "type", "veth", "peer", "name", "gw0")
+	sh("ip", "link", "set", "pt-tap-web", "master", bridgeName, "up")
+	guest := exec.Command("unshare", "-n", "sleep", "120")
+	if err := guest.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = guest.Process.Kill(); _ = guest.Wait() })
+	time.Sleep(200 * time.Millisecond)
+	pid := itoa(guest.Process.Pid)
+	sh("ip", "link", "set", "gw0", "netns", pid)
+	for _, c := range [][]string{{"ip", "link", "set", "lo", "up"}, {"ip", "addr", "add", "10.42.0.6/16", "dev", "gw0"},
+		{"ip", "link", "set", "gw0", "up"}, {"ip", "route", "add", "default", "via", hostGwIP}} {
+		if out, err := exec.Command("nsenter", append([]string{"-t", pid, "-n"}, c...)...).CombinedOutput(); err != nil {
+			t.Fatalf("guest %v: %v %s", c, err, out)
+		}
+	}
+	// The base chains, and a counter per probe on what leaves by the uplink.
+	base := exec.Command("nft", "-f", "-")
+	base.Stdin = strings.NewReader("add table inet platinum_filter\n" +
+		"add chain inet platinum_filter forward { type filter hook forward priority 0 ; policy accept ; }\n" +
+		"add chain inet platinum_filter input { type filter hook input priority 0 ; policy accept ; }\n" +
+		"add table inet webprobe\n" +
+		"add chain inet webprobe out { type filter hook postrouting priority 100 ; policy accept ; }\n" +
+		"add rule inet webprobe out oifname upw0 ip daddr 8.8.8.8 udp dport 53 counter comment \"dns_resolver\"\n" +
+		"add rule inet webprobe out oifname upw0 ip daddr 9.9.9.9 counter comment \"dns_other\"\n" +
+		"add rule inet webprobe out oifname upw0 tcp dport 8080 counter comment \"tcp_8080\"\n" +
+		"add rule inet webprobe out oifname upw0 tcp dport 5228 counter comment \"tcp_5228\"\n" +
+		"add rule inet webprobe out oifname upw0 udp dport 443 counter comment \"quic\"\n" +
+		"add rule inet webprobe out oifname upw0 icmp type echo-request counter comment \"ping\"\n" +
+		"add rule inet webprobe out oifname upw0 tcp dport 443 counter comment \"tcp_443_direct\"\n")
+	if out, err := base.CombinedOutput(); err != nil {
+		t.Fatalf("base ruleset: %v %s", err, out)
+	}
+	setVMsByID(t, map[string]*vmEntry{"sbx_web": {tapName: "pt-tap-web", ip: "10.42.0.6"}})
+	prevGate := egressSpoofGate
+	egressSpoofGate = func(string) bool { return true }
+	t.Cleanup(func() { egressSpoofGate = prevGate })
+	t.Setenv("PT_EGRESS_GUARD", "off")
+	if err := applyEgressPolicyToTap("sbx_web", "pt-tap-web", "10.42.0.6", egresspolicy.Wire{V: 2, Proxy: true,
+		Upstream: true, WebOnly: true, AllowDNS: []string{"1.1.1.1/32", "8.8.8.8/32"}}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	t.Cleanup(func() { proxyUnregister("10.42.0.6") })
+	py := `
+import socket,sys
+for line in sys.stdin:
+    kind,host,port=line.split()
+    port=int(port)
+    try:
+        if kind=="tcp":
+            s=socket.socket();s.settimeout(1.5);s.connect((host,port));print("open")
+        elif kind=="udp":
+            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01",(host,port));print("sent")
+        else:
+            s=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP);s.sendto(b"\x08\x00\xf7\xff\x00\x00\x00\x00",(host,0));print("sent")
+    except socket.timeout:
+        print("timeout")
+    except Exception as e:
+        print(type(e).__name__)
+`
+	cmd := exec.Command("nsenter", "-t", pid, "-n", "python3", "-c", py)
+	cmd.Stdin = strings.NewReader("tcp 198.51.100.7 443\ntcp 198.51.100.7 8080\ntcp 198.51.100.7 5228\n" +
+		"udp 8.8.8.8 53\nudp 9.9.9.9 53\nudp 198.51.100.7 443\nicmp 198.51.100.7 0\n")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("guest probes: %v %s", err, out)
+	}
+	got := strings.Split(strings.TrimSpace(string(out)), "\n")
+	// :443 is taken by the egress proxy (the connect completes on this host);
+	// :8080 and :5228 are dropped, so the connects time out.
+	if len(got) != 7 || got[0] != "open" || got[1] != "timeout" || got[2] != "timeout" {
+		t.Fatalf("guest saw %q, want open, timeout, timeout, then four sends", got)
+	}
+	counters, _ := exec.Command("nft", "list", "table", "inet", "webprobe").CombinedOutput()
+	count := func(name string) string {
+		for _, l := range strings.Split(string(counters), "\n") {
+			if strings.Contains(l, `comment "`+name+`"`) {
+				f := strings.Fields(l[strings.Index(l, "packets"):])
+				return f[1]
+			}
+		}
+		t.Fatalf("no counter %s:\n%s", name, counters)
+		return ""
+	}
+	if count("dns_resolver") != "1" {
+		t.Fatalf("DNS to the image's resolver must leave (1 packet):\n%s", counters)
+	}
+	for _, name := range []string{"dns_other", "tcp_8080", "tcp_5228", "quic", "ping", "tcp_443_direct"} {
+		if count(name) != "0" {
+			t.Fatalf("%s left by the uplink under webOnly:\n%s", name, counters)
+		}
+	}
+	// nft took the chain as emitted: it ends in the drop, after its log copy
+	// when this namespace has an NFLOG listener.
+	chain, _ := exec.Command("nft", "list", "chain", "inet", "platinum_filter", egressChainName("pt-tap-web")).CombinedOutput()
+	rules := strings.Split(strings.TrimSpace(string(chain)), "\n")
+	if len(rules) < 3 || strings.TrimSpace(rules[len(rules)-3]) != "drop" {
+		t.Fatalf("the chain does not end in a drop:\n%s", chain)
+	}
+	if dropLogBound.Load() && !strings.Contains(string(chain), `log prefix "`+egressChainName("pt-tap-web")+`" group 4210`) {
+		t.Fatalf("the terminal drop has no log copy:\n%s", chain)
+	}
+}

@@ -155,7 +155,8 @@ const rowsFor = async (keys: string[]) =>
 dbTest('the billing category lists exactly the operator knobs and meter prices, and no internal key', async () => {
   const cfg = await (await admin.request('/internal/admin/config.json')).json() as any;
   const billing = cfg.config.filter((e: any) => e.category === 'billing').map((e: any) => e.key).sort();
-  expect(billing).toEqual(['billing.mode', 'billing.trial_credit_usd', 'billing.worker_storage_charge_enabled', 'flags.tier_auto_upgrade',
+  expect(billing).toEqual(['billing.browser_recording_charge_enabled', 'billing.mode', 'billing.trial_credit_usd', 'billing.worker_storage_charge_enabled', 'flags.tier_auto_upgrade',
+    'pricing.captcha_markup_pct', 'pricing.captcha_solve_micros',
     'pricing.egress_gib_micros', 'pricing.residential_proxy_gib_micros', 'pricing.scratch_gb_hour_micros', 'pricing.snapshot_gib_hour_micros', 'pricing.template_build_minute_micros',
     'pricing.worker_storage_gib_micros', 'promotions.max_claims_per_hour',
     // The referral program's operator knobs (#3555): billing, so the admin panel confirms every change.

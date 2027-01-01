@@ -242,7 +242,8 @@ test('the recurring selector still uses rootfs directory presence', async () => 
 
   const query = state.queries.find((text) => text.includes('hot AS MATERIALIZED')) ?? '';
   expect(query).toContain('presence AS MATERIALIZED');
-  expect(query).toContain("metadata->'templatePresence'->'templates'");
+  // The presence wherever the host's last presence beat put it (hostTemplatePresence.ts).
+  expect(query).toContain("COALESCE(rh.metadata->'templatePresence', rh.template_presence)->'templates'");
   expect((query.match(/jsonb_array_elements/g) ?? []).length).toBe(1);
   expect(query).toContain('p.host_id = rh.id AND p.dir = hot.dir');
 });

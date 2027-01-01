@@ -10,8 +10,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// chExitEvidence is flags.ch_exit_evidence from the last successful heartbeat.
+// An older CP omits it, leaving the legacy completion unchanged.
+var chExitEvidence atomic.Bool
 
 // ch.log is the hypervisor's stdout+stderr: every launch site opens
 // <jail>/ch.log O_APPEND and hands the fd straight to the process. That is
@@ -120,6 +125,13 @@ func chExitDesc(cmd *exec.Cmd) string {
 		return "exit status unknown"
 	}
 	return cmd.ProcessState.String()
+}
+
+// chExitClean reports a clean exit status 0: the guest powered itself off
+// (sysrq o, ACPI shutdown) or CH was asked to shut down, and CH returned success.
+// A signal, non-zero status or re-adopted PID (no wait status) is not clean.
+func chExitClean(cmd *exec.Cmd) bool {
+	return cmd != nil && cmd.ProcessState != nil && cmd.ProcessState.Success()
 }
 
 // chLogSize is the jail's ch.log size now, or 0: the offset a launch's own

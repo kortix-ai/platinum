@@ -246,6 +246,13 @@ func prepareBootEnv(sandboxID, overlayPath, jailDir string, rootVol bool, egress
 	// exist yet. Everything here is offline debugfs work (normally a few
 	// milliseconds); the CA private key and real credentials never enter the
 	// image.
+	// A disk whose guest was killed mid-mount (every disk-only stop) still has a
+	// journal to replay; debugfs would write under it (rootfs_journal_replay.go).
+	if ca != nil || len(bootEnv) > 0 {
+		if err := replayJournalBeforeOfflineWrite(sandboxID, overlayPath); err != nil {
+			return err
+		}
+	}
 	if ca != nil {
 		caEnv, err := prepareCAInOverlay(overlayPath, jailDir, ca)
 		if err != nil {

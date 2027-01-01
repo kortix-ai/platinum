@@ -1,6 +1,6 @@
 // planTree: what a pass does to the shared side, from the two listings alone.
 import { describe, expect, test } from 'bun:test';
-import { deviceless, planTree, pool, type TreeEntry } from './driveToShared';
+import { deviceless, driveBlocker, planTree, pool, type TreeEntry } from './driveToShared';
 
 const f = (path: string, size = 1, mtime = 1000, mode = 0o100644): TreeEntry => ({ path, type: 'file', size, mtime, mode });
 const d = (path: string, mtime = 1000, mode = 0o40755): TreeEntry => ({ path, type: 'dir', size: 0, mtime, mode });
@@ -55,7 +55,7 @@ describe('planTree', () => {
 });
 
 describe('deviceless', () => {
-  const row = (state: string, sandbox_state: string | null, retry_at: string | null = null) => ({ state, sandbox_state, retry_at }) as any;
+  const row = (state: string, sandbox_state: string | null, retry_at: string | null = null, share_effective: string | null = null) => ({ state, sandbox_state, retry_at, share_effective }) as any;
   test('parked, failed and a held optional row hold no device', () => {
     expect(deviceless(row('parked', 'stopped'))).toBe(true);
     expect(deviceless(row('failed', 'archived'))).toBe(true);
@@ -69,6 +69,17 @@ describe('deviceless', () => {
   });
   test('a mounted row holds its device', () => {
     expect(deviceless(row('mounted', 'running'))).toBe(false);
+  });
+  test('a sandbox that is coming up may have been given its mount already, but not one that waits', () => {
+    for (const s of ['provisioning', 'starting', 'unarchiving', 'restoring', 'resuming']) {
+      for (const state of ['parked', 'failed', 'lost']) expect(deviceless(row(state, s))).toBe(false);
+      for (const state of ['parked', 'failed', 'pending']) expect(deviceless(row(state, s, '2026-11-22T00:00:00Z'))).toBe(true);
+    }
+    for (const s of ['stopping', 'stopped', 'migrating', 'archiving', 'archived', 'failed-start', 'deleted', null]) expect(deviceless(row('parked', s))).toBe(true);
+  });
+  test('parked in a running sandbox: a share its row places on the sandbox\'s host is in the guest, one on no host is not, and a disk never is', () => {
+    const at = (host_id: string | null, share: string | null) => ({ ...row('parked', 'running', null, share), host_id, sandbox_host: 'host_a' });
+    expect([at('host_a', 'node'), at(null, 'node'), at('host_a', null)].map(deviceless)).toEqual([false, true, true]);
   });
 });
 
@@ -86,5 +97,16 @@ describe('pool', () => {
     expect((err as Error).message).toBe('full');
     expect(running).toBe(0); // nothing still writing once pool answered
     expect(started.length).toBeLessThanOrEqual(5); // the 4 first items, at most one more taken before the failure
+  });
+});
+
+describe('driveBlocker', () => {
+  const drive = { syncMode: 'drive', mountPath: null, driver: 'vold', deletedAt: null } as const;
+  test('a drive with no retention of its own can move', () => {
+    expect(driveBlocker({ ...drive, retention: null })).toBeNull();
+  });
+  test('a drive with its own retention stays block: a shared volume keeps the default policy', () => {
+    expect(driveBlocker({ ...drive, retention: { mode: 'never_expire' } })).toBe('own_retention');
+    expect(driveBlocker({ ...drive, retention: { mode: 'window', days: 30, keep_last: 200 } })).toBe('own_retention');
   });
 });

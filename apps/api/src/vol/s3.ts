@@ -6,7 +6,7 @@
 // Everything lives under <PT_S3_PREFIX>/vol/. The template CAS sweep lists only
 // <prefix>/chunks/, so nothing here is structurally reachable by it.
 
-import { s3Cfg, makeClient, type S3Cfg } from '../s3';
+import { s3Cfg, makeClient, isNotFound, type S3Cfg } from '../s3';
 import { createHash } from 'node:crypto';
 
 export type VolS3 = { cfg: S3Cfg; client: any };
@@ -146,7 +146,8 @@ export function isTransientS3Error(e: any): boolean {
   return !isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
 }
 
-export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: number; baseMs?: number } = {}): Promise<T> {
+/** `attempts` in all; more, or `throttled`, when the provider asks for a back-off. */
+export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: number; baseMs?: number; throttled?: number } = {}): Promise<T> {
   const attempts = o.attempts ?? 4;
   for (let i = 1; ; i++) {
     try {
@@ -155,7 +156,7 @@ export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: numbe
       // Throttling gets more patience than a blip: the provider asks for it
       // back off, and a sweep that gives up aborts the whole org's pass.
       const throttled = isS3Throttle(e);
-      if (!isTransientS3Error(e) || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
+      if (!isTransientS3Error(e) || i >= (throttled ? o.throttled ?? Math.max(attempts, 8) : attempts)) throw e;
       await Bun.sleep(Math.min((o.baseMs ?? 250) * 2 ** (i - 1), 8_000));
     }
   }
@@ -197,11 +198,8 @@ export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<Li
   } while (token);
 }
 
-export function isNotFound(e: any): boolean {
-  const code = String(e?.code ?? e?.name ?? '');
-  const msg = String(e?.message ?? '');
-  return code === 'NoSuchKey' || code === 'ENOENT' || code === 'NotFound' || /404|NoSuchKey|not found/i.test(msg);
-}
+// One rule for "S3 said absent", shared with makeClient's read fallback (../s3.ts).
+export { isNotFound };
 
 // Server-side CopyObject: no bytes pass through the control plane. Bun's
 // S3Client has no copy, so this signs one request with aws4fetch, the same

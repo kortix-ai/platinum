@@ -23,8 +23,8 @@ let org = '';
 const role = `pt_regional_whenc_${process.pid}`;
 const password = 'regional-whenc-test';
 const hook = `wh_backfill_${process.pid}_${Date.now().toString(36)}`;
-const SECRETS_KEY = 'ab'.repeat(32);
-process.env.PT_SECRETS_KEY = SECRETS_KEY;   // this process seals the legacy fixtures below
+// This process seals the legacy fixtures below, and reads its key only once: with another suite in it, that one's stays.
+const SECRETS_KEY = process.env.PT_SECRETS_KEY ||= 'ab'.repeat(32);
 const FLAG = 'flags.webhook_secret_aad';
 const legacyHook = `${hook}_legacy`;
 const otherHook = `${hook}_other`;
@@ -220,7 +220,48 @@ dbTest('rotation: a row neither key opens is FAILED and left as it is', async ()
   const r = await run('./backfill-webhook-enc.ts', [], { PT_SECRETS_KEY: NEW_KEY, PT_SECRETS_PREVIOUS_KEY: 'ef'.repeat(32) });
   expect(r.code).toBe(1);
   expect(r.stdout).toContain(`FAILED ${legacyHook}: opens under neither PT_SECRETS_KEY nor PT_SECRETS_PREVIOUS_KEY`);
+  // None is under the previous key, and yet it is not done.
+  expect(r.stdout.trim().split('\n').at(-1)).toMatch(/^still sealed under PT_SECRETS_PREVIOUS_KEY: 0, and \d+ FAILED: keep every old key$/);
   expect(await enc(legacyHook)).toEqual(before);
+}, 60_000);
+
+dbTest('rotation: a row that was changed meanwhile is left, and the exit code says that this was not all', async () => {
+  let ran: ReturnType<typeof run>;
+  await pg!.begin(async (tx) => {
+    await tx`UPDATE webhooks SET secret_enc = ${tx.json(encrypt('changed-meanwhile-0003') as any)} WHERE id = ${legacyHook}`;
+    ran = run('./backfill-webhook-enc.ts', [], rotation);
+    for (let i = 0; ; i++, await Bun.sleep(50)) {
+      const [{ n }] = await pg!`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE 'update "webhooks"%'` as any;
+      if (n) break;
+      if (i > 400) throw new Error('the script never came to that row');
+    }
+  });
+  const r = await ran!;
+  expect([r.code, r.stdout.trim().split('\n').at(-1)]).toEqual([1, 'still sealed under PT_SECRETS_PREVIOUS_KEY: 1, and 1 changed meanwhile: run this again']);
+  expect(decrypt(await enc(legacyHook))).toBe('changed-meanwhile-0003');
+  await pg!`UPDATE webhooks SET secret_enc = ${pg!.json(encrypt(LEGACY_FIXTURE) as any)} WHERE id = ${legacyHook}`;
+}, 60_000);
+
+dbTest('rotation: an error of the database is told by what it is, never by its message, which can have the row in it', async () => {
+  const name = `whenc_quotes_${process.pid}`, before = await enc(legacyHook);
+  await pg!.unsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'row: % %', OLD.secret_enc, NEW.secret_enc USING ERRCODE = TG_ARGV[0]; END $$`);
+  try {
+    for (const [code, words] of [['P0001', 'an error that this command has no name for, so it does not show it'], ['57014', 'statement timeout (57014)']]) {
+      await pg!.unsafe(`CREATE OR REPLACE TRIGGER ${name} BEFORE UPDATE ON webhooks FOR EACH ROW WHEN (NEW.id = '${legacyHook}') EXECUTE FUNCTION ${name}('${code}')`);
+      const r = await run('./backfill-webhook-enc.ts', [], rotation), out = r.stdout + r.stderr;
+      expect([r.code, r.stdout.split('\n').filter((l) => l.startsWith('FAILED ') && l.includes(legacyHook))]).toEqual([1, [`FAILED ${legacyHook}: ${words}`]]);
+      expect([before.c, 'row: ', '"n"'].filter((s) => out.includes(s))).toEqual([]);
+    }
+  } finally { await pg!.unsafe(`DROP FUNCTION ${name} CASCADE`); }
+  expect(await enc(legacyHook)).toEqual(before);
+}, 60_000);
+
+dbTest('an address of the database that is wrong, or where none answers, is not shown', async () => {
+  for (const at of ['127.0.0.1:not-a-port', '127.0.0.1:1']) for (const which of ['PT_DATABASE_URL_GLOBAL', 'DATABASE_URL']) {
+    const r = await run('./backfill-webhook-enc.ts', [], { ...rotation, [which]: `postgres://someone:a-password@${at}/x` });
+    expect([at, which, r.code === 0, `${r.stdout}${r.stderr}`.includes('a-password')]).toEqual([at, which, false, false]);
+    if (at.endsWith('port')) expect([r.code, r.stderr.trim()]).toEqual([3, '[backfill-webhook-enc] STOPPED: an error before anything was read. Is DATABASE_URL right?']);
+  }
 }, 60_000);
 
 dbTest('rotation: rows sealed under the previous key are re-keyed in their own format, once', async () => {
@@ -242,7 +283,7 @@ dbTest('rotation: rows sealed under the previous key are re-keyed in their own f
   expect({ code: first.code, why: first.why }).toEqual({ code: 0, why: null });
   expect(first.stdout).toContain(`rekeyed ${legacyHook}`);
   expect(first.stdout).toContain(`rekeyed ${boundHook}`);
-  expect(first.stdout).toContain('still sealed under PT_SECRETS_PREVIOUS_KEY: 0');
+  expect(first.stdout).toContain('still sealed under PT_SECRETS_PREVIOUS_KEY: 0, and every row opens under PT_SECRETS_KEY');
 
   // Each kept its format: a flag-off re-key must not upgrade or downgrade.
   const legacyAfter = await enc(legacyHook);

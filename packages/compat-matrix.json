@@ -134,6 +134,304 @@
           "reason": "no volume API is served at this time, so neither volume management nor attaching a volume at create is available"
         }
       ]
+    },
+    "browserbase": {
+      "configuration": {
+        "pathBase": "/compat/browserbase",
+        "sdkBaseURL": "https://<api>/compat/browserbase",
+        "authHeader": "X-BB-API-Key",
+        "flag": "flags.compat_browserbase_enabled",
+        "sdkVersionTested": "@browserbasehq/sdk 2.30.0"
+      },
+      "supported": [
+        "sessions.create",
+        "sessions.retrieve",
+        "sessions.list",
+        "sessions.update.REQUEST_RELEASE",
+        "sessions.debug",
+        "contexts.create",
+        "contexts.retrieve",
+        "contexts.update",
+        "contexts.delete"
+      ],
+      "partial": [
+        {
+          "operation": "sessions.create",
+          "reason": "fields Platinum cannot serve answer 400 unsupported_parameter by name (see docs/sdk/browserbase-steel.md); keepAlive false still survives a disconnect: a session ends at REQUEST_RELEASE or its timeout (default 300 s, rounded up to minutes)"
+        },
+        {
+          "operation": "sessions.create.context.persist",
+          "reason": "saved at every stop where the native API serves persist (#3994); otherwise saved at REQUEST_RELEASE, which needs keepAlive: true (a 400 says so)"
+        },
+        {
+          "operation": "sessions.list",
+          "reason": "ended sessions are not listed (status COMPLETED/TIMED_OUT answers 400); q takes only user_metadata['a']['b']:'value'; newest 1000 (400 for a multi-region organization); each native page past the first is charged as a write"
+        },
+        {
+          "operation": "sessions.debug",
+          "reason": "every page's URLs are the one live link (its page has a tab strip); pages is empty when the tabs cannot be read in 5 s"
+        },
+        {
+          "operation": "contexts.create",
+          "reason": "publicKey and uploadUrl are empty: user-data-dir uploads are not served (Browserbase's own uploadUrl is a sentinel)"
+        }
+      ],
+      "unsupported": [
+        {
+          "operation": "sessions.setLabels",
+          "reason": "session labels are not served; userMetadata is"
+        },
+        {
+          "operation": "sessions.logs / recording / replays / downloads / uploads",
+          "reason": "not routed: 501"
+        },
+        {
+          "operation": "extensions / certificates / projects / functions / agents / search / fetchAPI / secrets / labels / webhooks / navigationPolicies",
+          "reason": "not routed: 501"
+        }
+      ]
+    },
+    "steel": {
+      "configuration": {
+        "pathBase": "/compat/steel",
+        "sdkBaseURL": "https://<api>/compat/steel",
+        "authHeader": "steel-api-key",
+        "flag": "flags.compat_steel_enabled",
+        "sdkVersionTested": "steel-sdk 0.24.0"
+      },
+      "supported": [
+        "sessions.create",
+        "sessions.retrieve",
+        "sessions.list",
+        "sessions.release",
+        "sessions.releaseAll"
+      ],
+      "partial": [
+        {
+          "operation": "sessions.create",
+          "reason": "fields Platinum cannot serve answer 400 unsupported_parameter by name (see docs/sdk/browserbase-steel.md); headless when headless is omitted (Steel defaults to headful); default timeout 300000 ms, rounded up to minutes"
+        },
+        {
+          "operation": "sessions.create.persistProfile",
+          "reason": "saved at every stop where the native API serves persist (#3994); otherwise saved at release"
+        },
+        {
+          "operation": "sessions.list",
+          "reason": "released sessions are not listed (status=released answers 400); rows carry no URLs; releaseReason/signal/createdAfter/createdBefore filters answer 400; pages through the newest 2000 (400 for a multi-region organization), each native page past the first charged as a write"
+        },
+        {
+          "operation": "sessions.releaseAll",
+          "reason": "releases only sessions made through the Steel layer; each session past the first is charged as a write, and a 429 says how many were released when the budget runs out"
+        }
+      ],
+      "unsupported": [
+        {
+          "operation": "sessions.context / liveDetails / events / hls / logs / agentTraces / commands / computer / cost / metadata / captchas / files / credentials",
+          "reason": "not routed: 501"
+        },
+        {
+          "operation": "profiles / credentials / extensions / files / scrape / screenshot / pdf / vaults / projects / apiKeys",
+          "reason": "not routed: 501"
+        }
+      ]
+    },
+    "kernel": {
+      "configuration": {
+        "pathBase": "/compat/kernel",
+        "sdkBaseURL": "https://<api>/compat/kernel",
+        "authHeader": "Authorization: Bearer",
+        "flag": "flags.compat_kernel_enabled",
+        "sdkVersionTested": "@onkernel/sdk 0.159.0, kernel 0.159.0 (PyPI)"
+      },
+      "supported": [
+        "browsers.create",
+        "browsers.retrieve",
+        "browsers.list",
+        "browsers.deleteByID",
+        "browsers.liveView.create",
+        "browsers.saveProfile",
+        "profiles.create",
+        "profiles.retrieve",
+        "profiles.list",
+        "profiles.delete"
+      ],
+      "partial": [
+        {
+          "operation": "browsers.create",
+          "reason": "fields Platinum cannot serve answer 400 unsupported_parameter with unsupported_fields (see docs/sdk/browser-vendors.md); timeout_seconds ends the session after that long idle (an open CDP or live-view connection counts as activity; profile saved first), rounded up to minutes and ended one to two minutes after; headless unless headless: false; stealth asks CAPTCHA solving only where served"
+        },
+        {
+          "operation": "browsers.create.profile.save_changes",
+          "reason": "saved at every stop where the native API serves persist (#3994); otherwise saved at deleteByID"
+        },
+        {
+          "operation": "browsers.retrieve",
+          "reason": "by id or by the name it was created with (names unique among active browsers, found among the newest 2,000); a deleted one reads only with include_deleted; cost is status unavailable"
+        },
+        {
+          "operation": "browsers.list",
+          "reason": "status=active only (deleted/all answer 400); paged through the newest 2,000; rows carry no URLs; webdriver_ws_url is empty"
+        },
+        {
+          "operation": "browsers.liveView.create",
+          "reason": "a link lives at most 24 hours"
+        }
+      ],
+      "unsupported": [
+        {
+          "operation": "browsers.update / curl / fetch / loadExtensions / repl / computer / fs / process / logs / replays / playwright / telemetry / webmcp",
+          "reason": "not routed: 501"
+        },
+        {
+          "operation": "profiles.update (rename) / profiles.download",
+          "reason": "not routed: 501"
+        },
+        {
+          "operation": "apps / deployments / invocations / proxies / extensions / browserPools / credentials / vaults / projects / apiKeys / search",
+          "reason": "not routed: 501"
+        }
+      ]
+    },
+    "browser-use": {
+      "configuration": {
+        "pathBase": "/compat/browser-use",
+        "sdkBaseURL": "https://<api>/compat/browser-use/api/v4 (also /api/v3, /api/v2)",
+        "authHeader": "X-Browser-Use-API-Key",
+        "flag": "flags.compat_browser_use_enabled",
+        "sdkVersionTested": "browser-use-sdk 3.12.1 (npm v4 and v3, PyPI v4)"
+      },
+      "supported": [
+        "browsers.create",
+        "browsers.get",
+        "browsers.list",
+        "browsers.stop",
+        "profiles.create",
+        "profiles.get",
+        "profiles.list",
+        "profiles.update",
+        "profiles.delete"
+      ],
+      "partial": [
+        {
+          "operation": "browsers.create",
+          "reason": "fields Platinum cannot serve answer 422 with the field in detail[].loc; proxyCountryCode defaults to us (the managed residential proxy) as in Browser Use; solveCaptchas defaults on where the deployment serves it"
+        },
+        {
+          "operation": "ids",
+          "reason": "the Platinum ULID id written as a UUID (the Python SDK validates UUIDs); either form is accepted on the way in"
+        },
+        {
+          "operation": "browsers.list",
+          "reason": "filterBy=stopped answers 422; through the newest 2,000 (X-Pt-List-Capped); agentSessionId answers 422; rows carry no URLs"
+        },
+        {
+          "operation": "browsers.create.profileId",
+          "reason": "saved at every stop where the native API serves persist (#3994); otherwise saved at stop"
+        }
+      ],
+      "unsupported": [
+        {
+          "operation": "runs / sessions (agents) / workspaces / integrations / extensions / files / billing / browsers.downloads / browsers proxy",
+          "reason": "not routed: 501"
+        }
+      ]
+    },
+    "hyperbrowser": {
+      "configuration": {
+        "pathBase": "/compat/hyperbrowser",
+        "sdkBaseURL": "https://<api>/compat/hyperbrowser",
+        "authHeader": "x-api-key",
+        "flag": "flags.compat_hyperbrowser_enabled",
+        "sdkVersionTested": "@hyperbrowser/sdk 1.6.0, hyperbrowser 1.16.0 (PyPI)"
+      },
+      "supported": [
+        "sessions.create",
+        "sessions.get",
+        "sessions.list",
+        "sessions.stop",
+        "profiles.create",
+        "profiles.get",
+        "profiles.list",
+        "profiles.delete"
+      ],
+      "partial": [
+        {
+          "operation": "sessions.create",
+          "reason": "fields Platinum cannot serve answer 400 UNSUPPORTED_PARAMETER with param (see docs/sdk/browser-vendors.md); timeoutMinutes defaults to 30 (no team setting); a disconnect does not stop the session"
+        },
+        {
+          "operation": "sessions.create.profile.persistChanges",
+          "reason": "saved at every stop where the native API serves persist (#3994); otherwise saved at stop"
+        },
+        {
+          "operation": "sessions.list",
+          "reason": "status=closed answers 400; through the newest 2,000 (X-Pt-List-Capped)"
+        }
+      ],
+      "unsupported": [
+        {
+          "operation": "sessions.eventLogs / createSnapshot / evaluateCaptcha / recording / recordingUrl / videoRecordingUrl / downloadsUrl / uploadFile / extendSession / update / activeCount / webmcp / credentials",
+          "reason": "not routed: 501"
+        },
+        {
+          "operation": "profiles.fork / scrape / crawl / extract / web / agents / computerAction / sandboxes / extensions / team / secrets / vaults",
+          "reason": "not routed: 501"
+        }
+      ]
+    },
+    "anchor": {
+      "configuration": {
+        "pathBase": "/compat/anchor",
+        "sdkBaseURL": "https://<api>/compat/anchor",
+        "authHeader": "anchor-api-key",
+        "flag": "flags.compat_anchor_enabled",
+        "sdkVersionTested": "anchorbrowser 1.0.0 (npm), anchorbrowser 1.0.1 (PyPI)"
+      },
+      "supported": [
+        "sessions.createSession",
+        "sessions.getSession",
+        "sessions.listSessions",
+        "sessions.getAllSessionsStatus",
+        "sessions.deleteSession",
+        "sessions.deleteAllSessions",
+        "sessions.getSessionPages",
+        "profiles.createProfile",
+        "profiles.getProfile",
+        "profiles.listProfiles",
+        "profiles.deleteProfile"
+      ],
+      "partial": [
+        {
+          "operation": "sessions.createSession",
+          "reason": "fields Platinum cannot serve answer 400 with error.param (see docs/sdk/browser-vendors.md); idle_timeout ends the session after that long idle (an open connection counts as activity; profile saved first), one to two minutes after; recording is asked only where served; Anchor's adblock, popup blocker, tracing and 1440x900 defaults are not applied; headless unless headless.active is false"
+        },
+        {
+          "operation": "sessions.getSession",
+          "reason": "also carries cdp_url and live_view_url while it runs"
+        },
+        {
+          "operation": "sessions.listSessions",
+          "reason": "sort_by created_at only; status=completed answers 400; domains/batch_id/extra_stealth filters answer 400; through the newest 2,000 (X-Pt-List-Capped)"
+        },
+        {
+          "operation": "profiles.createProfile",
+          "reason": "source session: saved now and again when the session ends through deleteSession; dedicated_sticky_ip answers 400"
+        },
+        {
+          "operation": "connectBrowser / createBrowser helpers",
+          "reason": "they build Anchor's connect. host from the base URL, which Platinum does not serve: connect with the returned cdp_url"
+        }
+      ],
+      "unsupported": [
+        {
+          "operation": "sessions async / history / tags / tokens / uploads / downloads / screenshot / mouse / keyboard / clipboard / goto / recordings / agent / tasks / tools",
+          "reason": "not routed: 501"
+        },
+        {
+          "operation": "applications / identities / extensions / certificates / integrations / batch sessions / webhooks / billing / events",
+          "reason": "not routed: 501"
+        }
+      ]
     }
   }
 }

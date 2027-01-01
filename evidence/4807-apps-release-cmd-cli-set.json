@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-release-cmd-cli-set",
+  "pr": 4807,
+  "commit": "5925194309d0b7e68c4e4d3405324fcb258a17d2",
+  "claim": "pt app set gives an app a release command and takes it away: 2 of 2 edits on a real app, where main's CLI refuses the option.",
+  "metrics": [
+    {
+      "name": "edits by pt app set that left the app and its next release as asked: a command that ran, then none",
+      "unit": "edits",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "apps_cli_set_release_cmd_steps of apps.cli_set_release_cmd; before is main's CLI at 2a60d7782 with the same check, which stops at the first edit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_release_cmd.py::apps.cli_set_release_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_set_release_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI at 2a60d7782: pt app set --release-cmd --wait exited 1: unknown flag --release-cmd"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's app.ts and appSettings.ts at 84e3bcb80: 40 pass, 1 fail, the new test of set --release-cmd and --clear-release-cmd"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5925194309d0b7e68c4e4d3405324fcb258a17d2",
+      "result": "pass",
+      "detail": "apps.cli_set_release_cmd passed with this commit's CLI on a local stack of main 2a60d7782 with real VMs, one run, 71.1 s: pt app set --release-cmd made a release that ran the command and went live, and --clear-release-cmd one that ran none.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_set_release_cmd, 2026-12-21 19:34 to 19:35 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real server from before release commands",
+      "why": "the unit tests answer as one: it is asked first, and no edit is sent"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the release command they have, and pt app deploy still sets it."
+}

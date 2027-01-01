@@ -30,6 +30,7 @@ import { readBoundedBody } from './stripeWebhook';
 export const MAX_BYTES = 4 * 1024 * 1024;
 
 export async function runnersWebhookHandler(c: Context): Promise<Response> {
+  const receivedAt = Date.now();
   const secret = runnerWebhookSecret();
   if (!secret) {
     if (!runnersOn()) return c.json({ ok: true, ignored: 'runners are switched off' }, 200);
@@ -53,7 +54,7 @@ export async function runnersWebhookHandler(c: Context): Promise<Response> {
   const id = c.req.header('x-github-delivery') || null;
   const bodySha256 = createHash('sha256').update(read.payload).digest('hex');
   try {
-    return c.json(await handleDelivery({ id, event, payload, bodySha256 }), 200);
+    return c.json(await handleDelivery({ id, event, payload, bodySha256, receivedAt }), 200);
   } catch (e: any) {
     console.error(`[runners] webhook ${event} ${id ?? '-'} failed: ${e?.message ?? e}`);
     return c.json({ error: 'the delivery could not be applied: redeliver it', code: 'webhook_failed' }, 500);

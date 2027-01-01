@@ -1,0 +1,115 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-live-image-any-cpu",
+ "pr": 4566,
+ "commit": "9a9ccc5db6b1e33b562b365a10fda6d5879c6ed1",
+ "claim": "A granted org's live browser images serve on AMD hosts: each restore reseeds BoringSSL (3 restores shared 17 of 17 browser-process ids before, 0 after).",
+ "metrics": [
+  {
+   "name": "browser-process ids restores 2 and 3 of one running Chromium share with restore 1, without vs with reseed",
+   "unit": "ids of 17",
+   "before": 17,
+   "after": 0,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "16 Target.createBrowserContext ids and 1 target id per restore. AMD EPYC 8434P (Zen 4c, BoringSSL mixes no RDRAND there), Chrome for Testing 159.0.8154.6 --headless=new under a subreaper, dumped once with CRIU 4.2 and restored 3 times per arm (criu/run.sh none 3, criu/run.sh reseed 3 in the session scratchpad); probe.mjs draws the ids over CDP; the reseed arm sets the fork-detection flag pages to 0 right after each restore, as live-profile.cjs reseed does; cmp.py: clones 2 and 3 share 17 and 17 of 17 with clone 1 before, 0 and 0 after (2026-12-14)"
+  },
+  {
+   "name": "first CDP WebSocket open on us-node1 (EPYC 7452, Zen 2), p50: fresh create vs resumed running Chromium",
+   "unit": "ms",
+   "before": 547,
+   "after": 352,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "prod",
+   "source": "Fresh: Chromium starts in the guest; resumed: a running Chromium restored from its memory image. prod/fresh.py 6 in the session scratchpad against https://api.platinum.dev, bench-lab org, region us-east, 2026-12-14 17:2x UTC: node ws.mjs times new WebSocket(cdp_url) open after POST /v1/browsers (535, 547, 566 ms) and after POST /v1/browsers/{id}/pause then /resume (349, 352, 367 ms); a second WebSocket to the same browser opened in 265-303 ms from that client (its network floor). OVH 9950X3D on the same run: 350, 358, 463 ms fresh, 361, 366, 417 ms resumed"
+  },
+  {
+   "name": "the restore's reseed, wall time in an EPYC 7452 guest (Prod image, Chrome for Testing 155), p50",
+   "unit": "ms",
+   "after": 63,
+   "n": 5,
+   "where": "prod",
+   "source": "this PR's guest/live-profile.cjs copied into a bench-lab browser on us-node1 (sandbox exec, 2026-12-14 19:0x UTC): 5 x (one Target.createBrowserContext, then node lp.js reseed) timed with date +%s%N: 62, 65, 63, 61, 64 ms wall, 32-34 ms inside node; the first set 7 flags in 5 kept processes and 2 in those killed next; after one draw the browser's flag read 1 again: BoringSSL counted the fork"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/liveImage.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/liveImage.test.ts (bun 1.4.2): 31 pass. New: the flag; the guest decision under the grant (only $rs lets another CPU in, never the env line); LIVE_RESEED only when granted, as root, right after the env; reseed on a fake /proc (late flags found, merged and oversized mappings, unreadable vs gone, renderers untouched)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With guest/live-profile.cjs from gh/main: 28 pass, 3 fail (no reseed). With LIVE_WHY's vendor check not gated on $rs (gh/main's): 30 pass, 1 fail (an AMD guest that reseeded still read 'vendor:AuthenticAMD')."
+  },
+  {
+   "id": "apps/api/src/browsers/guest/live-image.e2e.test.ts",
+   "kind": "e2e",
+   "command": "cd apps/api && PT_TEST_CHROME=<CfT 159 chrome> bun test src/browsers/guest/live-image.e2e.test.ts: 10 pass. New: LIVE_RESEED on a real Chromium in a user+PID namespace: '7 fork flags set to 0 in 5 processes, 2 in those killed next'; each reads 0 with Chromium stopped; the browser's reads 1 after a draw",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's live-profile.cjs as the guest's $R/live-profile.js: the new test fails (rs Expected \"1\", Received \"\": reseed is an unknown command there)."
+  },
+  {
+   "id": "apps/api/src/api/browsers.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55491/platinum_test bun test src/api/browsers.int.test.ts (bun 1.4.2, Postgres 16, migrated as api-int does): 86 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With browsers/liveImage.ts from gh/main: 85 pass, 1 fail (an org granted any CPU on AMD hosts got the regular template, no PT_BROWSER_LIVE_ANY_CPU line)."
+  },
+  {
+   "id": "apps/api/src/browsers/liveImage.int.test.ts",
+   "kind": "integration",
+   "command": "same database: bun test src/browsers/liveImage.int.test.ts: 10 pass (the keeper bakes on AMD hosts only for an org that has live images and the grant)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With browsers/liveImage.ts from gh/main: 9 pass, 1 fail (Expected 2 bakes, Received 0)."
+  },
+  {
+   "id": "verify/giga/checks_browsers_live_image.py::browsers.live_image_randomness",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_live_image: 10 pass (qualification under the grant, the reseed read from the guest's log, the overrides put back). The live run is the load lane's pre-prod gate after merge: its one host is AMD EPYC 8024P, so with this change the check compares three real clones there instead of asserting the refusal",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With checks_browsers_live_image.py from gh/main: 2 errors (no restore_body, no reseeded)."
+  },
+  {
+   "id": "verify/giga/checks_browsers_live_image.py::browsers.live_image",
+   "kind": "giga",
+   "command": "registered heavy serial correctness check (same unittest); under the grant it now asserts that the live browser said it reseeded, and times live vs regular creates on whatever CPU the lane has",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "9a9ccc5db6b1e33b562b365a10fda6d5879c6ed1",
+   "result": "pass",
+   "detail": "Locally on this commit, bun 1.4.2: liveImage.test 31/0, image.test 62/0, config.validate 34/0 and the other config tests, configWriters.lint 3/0, cdp-proxy.test 22/0, live-image.e2e 10/0; Postgres 16: browsers.int 86/0, liveImage.int 10/0; tsc --noEmit clean; giga unittest 10/0.",
+   "source": "the commands in tests[] plus cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the lane runs of browsers.live_image_randomness and browsers.live_image with the grant",
+   "why": "The lane runs the release's verify/giga at the pre-prod gate after merge; agents do not roll the lane for a PR head. On the last gates (62518b5d8f92, a32108e4bdc5) both passed in their refused form on the lane's AMD host ('no create got a live image, as it must')."
+  },
+  {
+   "what": "create and first CDP of a live browser on Prod us-node1 and the OVH host",
+   "why": "It needs live images and the grant on for an org in Production, a config write this PR does not make. Instead: a resumed running Chromium on us-node1 opened its first WebSocket 195 ms sooner (metric 2); live adds the release and the reseed (63 ms)."
+  },
+  {
+   "what": "a live-dev eval",
+   "why": "Dev gets this on merge; its hosts are Intel, where the grant adds the reseed beside RDRAND."
+  }
+ ],
+ "rollback": "Leave browsers.live_image_any_cpu off (the default) or set limits.org_overrides[org].browserLiveImageAnyCpu false: hosts that are not Intel with RDRAND refuse live images again and no create carries PT_BROWSER_LIVE_ANY_CPU. Or revert this PR on main.",
+ "links": [
+  "https://github.com/google/boringssl/blob/main/crypto/fipsmodule/rand/rand.cc.inc",
+  "https://github.com/google/boringssl/blob/main/crypto/rand/fork_detect.cc",
+  "docs/self-hosting/configuration.md"
+ ]
+}

@@ -18,7 +18,10 @@ export function makeVmRoot(o: { sticky?: boolean; archive?: boolean; scripts?: s
   // Any other file of this directory the image puts in /opt/ci (run-job.eslint.sh, eslint-cache.cjs, ...).
   for (const f of o.scripts ?? []) copyFileSync(join(IMAGES_DIR, f), join(root, 'opt/ci', f));
   const exe = (p: string, body: string) => { writeFileSync(join(root, p), `#!/bin/bash\n${body}\n`); chmodSync(join(root, p), 0o755); };
+  // A daemon already answering, on its socket (run-job.sh asks only when there is one).
   exe('bin/docker', 'exit 0');
+  mkdirSync(join(root, 'var/run'), { recursive: true });
+  writeFileSync(join(root, 'var/run/docker.sock'), '');
   // No default route in the fake VM unless a test says so.
   exe('bin/ip', 'exit 0');
   // sudo --preserve-env=ACTIONS_RUNNER_INPUT_JITCONFIG -u runner -H ./run.sh: what the runner would start with.
@@ -44,10 +47,13 @@ export async function runJob(root: string, envFile: string | null, o: { jit?: st
     stdin: new TextEncoder().encode((o.jit ?? 'jit-config-blob') + '\n'), stdout: 'pipe', stderr: 'pipe',
   });
   // stdout drained too: a pipe nobody reads blocks the script once it fills.
-  const [raw] = await Promise.all([new Response(p.stderr).text(), new Response(p.stdout).text()]);
+  const [raw, stdout] = await Promise.all([new Response(p.stderr).text(), new Response(p.stdout).text()]);
   const m = new RegExp(`\\n${RC_MARK}(\\d+)\\n$`).exec(raw);
   const stderr = m ? raw.slice(0, m.index) : raw;
   const code = m ? Number(m[1]) : await p.exited;
   const read = (f: string) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '');
-  return { code, stderr, args: read('sudo.args'), runnerEnv: read('runner.env'), environ: read('sudo.environ'), jit: read('runner.jit') };
+  // The start trace's phases (run-job.sh's ci_trace), name -> guest seconds (the first of each).
+  const trace: Record<string, number> = {};
+  for (const l of read('run/ci-trace').split('\n')) { const [n, t] = l.split(' '); if (n && t && !(n in trace)) trace[n] = Number(t); }
+  return { code, stderr, stdout, args: read('sudo.args'), runnerEnv: read('runner.env'), environ: read('sudo.environ'), jit: read('runner.jit'), trace };
 }

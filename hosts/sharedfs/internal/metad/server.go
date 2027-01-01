@@ -22,6 +22,8 @@ package metad
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +41,8 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -84,6 +88,20 @@ type Config struct {
 	// Scheduled history GC (gcsched.go): keep this much history (0 = off),
 	// one pass per GCEvery (default 1 h) across all metads of the store.
 	GCKeep, GCEvery time.Duration
+	// tailPoll: the stream tailer's pause after a busy read; 0 is the
+	// SFS_TAIL_POLL_US default. Tests set it per server, so a test never
+	// writes a package variable a tailer goroutine is reading.
+	tailPoll time.Duration
+
+	// TLS (package sfstls, tls.go): TLSMode is Run's switch for the ops and
+	// chunk ports (the file API's listener takes it from its caller), TLS
+	// the server config and TLSCert its certificate (both nil when off).
+	// PeerTLS: the pins an https:// Peer is verified against. TLSFiles: the file API listener's counters, shown in /stats.
+	TLSMode  sfstls.Mode
+	TLS      *tls.Config
+	TLSCert  *x509.Certificate
+	PeerTLS  *sfstls.Pins
+	TLSFiles *sfstls.Stats
 }
 
 func DefaultConfig() Config {
@@ -92,10 +110,10 @@ func DefaultConfig() Config {
 }
 
 type Server struct {
+	orgw   orgWrites // per-org write budget (orgfair.go)
 	cfg    Config
 	kv     KV
 	chunks *ChunkStore
-	zeros  sync.Map // length -> name of a stored chunk of that many zeros (merge.go)
 
 	mu   sync.Mutex
 	vols map[string]*Volume
@@ -116,8 +134,12 @@ type Server struct {
 
 	lbc lbCache // list blocks by name (chunklist.go)
 
+	claims bool // writes claim the chunk rows they name (blobgc.go): the store stamps in commit order
+
 	orgs  *orgStores // a chunk store per org, s.chunks the base one (orgstore.go)
 	drops dropRuns   // drops this metad is running (drop.go)
+	pay   payers     // which fork pays for a deleted volume (forkusage.go)
+	views viewCache  // chunks forks share with their sources (forkusage.go)
 
 	keys             *access.Keyring // nil: no credential checked (access.go)
 	requireCred      bool            // -allow has "cred": a hello must carry one
@@ -128,6 +150,8 @@ type Server struct {
 	peerMu  sync.Mutex // peerTok, peerAt: this metad's credential on its peer (peerCred)
 	peerTok string
 	peerAt  time.Time
+
+	tlsOps, tlsHTTP sfstls.Stats // Run's wrapped ports (tls.go)
 }
 
 func New(cfg Config, kv KV) (*Server, error) {
@@ -137,7 +161,10 @@ func New(cfg Config, kv KV) (*Server, error) {
 	if cfg.Prefix == "" {
 		cfg.Prefix = "sfs"
 	}
-	cs, err := NewChunkStore(cfg.Chunks, cfg.Fsync, cfg.Peer)
+	if err := checkPeerTLS(cfg); err != nil {
+		return nil, err
+	}
+	cs, err := newChunkStore(cfg.Chunks, cfg.Fsync, cfg.Peer, cfg.PeerTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -149,9 +176,12 @@ func New(cfg Config, kv KV) (*Server, error) {
 	if s.keys != nil {
 		cs.auth = s.peerCred // replica requests to the peer carry it (access.go)
 	}
+	_, s.claims = kv.(sweepStore)
 	s.trash.s, s.trash.kick = s, make(chan struct{}, 1)
 	s.stats.ops = map[string]*opStats{}
 	s.live.init()
+	s.orgw.srv = s
+	go s.orgw.logLoop(s.quit)
 	if cfg.S3Endpoint != "" {
 		c, err := NewS3(cfg.S3Endpoint, cfg.S3Region, cfg.S3Bucket, cfg.S3Prefix, cfg.S3Access, cfg.S3Secret)
 		if err != nil {
@@ -350,6 +380,7 @@ func Run(cfg Config) error {
 		return err
 	}
 	opsLn, httpLn = WrapAllow(opsLn, allow, "ops"), WrapAllow(httpLn, allow, "http")
+	opsLn, httpLn = s.WrapTLS(opsLn, httpLn)
 	accessMode := "off"
 	if s.keys != nil {
 		accessMode = "credential checked, uncredentialed admitted"
@@ -357,8 +388,8 @@ func Run(cfg Config) error {
 			accessMode = "credential required"
 		}
 	}
-	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s store=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q",
-		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, s.storeID, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode)
+	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s store=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q tls=%s",
+		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, s.storeID, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode, s.tlsDesc())
 	s.Serve(opsLn, httpLn)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -385,6 +416,7 @@ type srvStats struct {
 	// delta chunks merge publishes computed (merge.go; premerge and attempts)
 	mergedChunks atomic.Int64
 	mergedInTxn  atomic.Int64 // of which inside a transaction (another writer changed the chunk after premerge)
+	zeroClaims   atomic.Int64 // zero chunks stored (claimed) for files grown with no bytes (merge.go zeroChunk)
 	// list blocks written (chunklist.go; counted per attempt)
 	lbWritten, lbBytes atomic.Int64
 	resyncs            atomic.Int64
@@ -393,7 +425,8 @@ type srvStats struct {
 
 	recalls, recallWaitUs, batchOps, kvRetries atomic.Int64
 	recallTimeouts, recallShared, recallGone   atomic.Int64
-	recallLat                                  tring // requester's wait per recall
+	lockRecalls                                atomic.Int64 // locks and lock tests that recalled a lease over their file (dlocks)
+	recallLat                                  tring        // requester's wait per recall
 	groups, groupBatches                       atomic.Int64
 	trashReclaimed, trashScans, trashClaims    atomic.Int64
 	access                                     accessStats
@@ -485,16 +518,17 @@ func (s *Server) Stats() map[string]any {
 	s.mu.Unlock()
 	cs := s.orgs
 	out := map[string]any{
-		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "merged_chunks": s.stats.mergedChunks.Load(), "merged_in_txn": s.stats.mergedInTxn.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
+		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "merged_chunks": s.stats.mergedChunks.Load(), "merged_in_txn": s.stats.mergedInTxn.Load(), "zero_claims": s.stats.zeroClaims.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
 		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": s.chunks.Durability(),
-		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
+		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "lock_recalls": s.stats.lockRecalls.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(), "group_halvings": groupHalvings.Load(),
 		"shared_groups": sharedGroups.Load(), "shared_group_ops": sharedGroupOps.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
-		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
+		"chunks": cs.Stats(), "put_admit": putAdmit.stats(), "fresh_full": freshFull.Load(), "fresh_bytes": freshTotal.Load(), "s3_put_slots_busy": len(s3PutSlot), "txn": txStats.out(), "live": s.live.out(), "org_writes": s.orgw.out(), "gc": s.gcStats.out(),
 		"access":    s.stats.access.out(),
 		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
 		"store_refused": s.stats.storeRefused.Load(),
+		"tls":           s.tlsOut(),
 	}
 	if _, ok := s.kv.(*pgKV); ok {
 		out["pg"] = PgStats()
@@ -532,27 +566,103 @@ func (s *Server) httpHandler() http.Handler {
 		if !s.chunkAccess(w, r) {
 			return
 		}
+		replica, ok := s.chunkPutAccess(w, r)
+		if !ok {
+			return
+		}
 		cs, ok := s.orgStore(w, r)
 		if !ok {
 			return
 		}
-		b, err := readChunkBody(r)
+		var ps *peerStream
+		if !replica {
+			// room for its body before it is read (admitput.go)
+			n := r.ContentLength
+			if n < 0 || n > dedupe.MaxStored {
+				n = dedupe.MaxStored
+			}
+			if !putAdmit.acquire(r.Context(), n, putAdmitWait) {
+				http.Error(w, "chunk store busy: too many PUTs in flight", 503)
+				return
+			}
+			defer putAdmit.release(n)
+			// the peer's copy streams beside this one (pair.go)
+			ps = cs.startPeerStream(sha, r)
+			defer ps.stop()
+		}
+		// counted from here, its body still arriving: an upload batch
+		// waits for it rather than leaving without it (packer.go)
+		arrived := func() {}
+		if !replica {
+			arrived = cs.arrival()
+		}
+		defer arrived()
+		var b []byte
+		var err error
+		if ps != nil {
+			b, err = ps.sb.readFrom(r.Body)
+		} else {
+			b, err = readChunkBody(r)
+		}
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
 		lift()
+		hdr := r.Header
+		delta := r.Header.Get(wire2.DeltaBaseHeader) != ""
+		var dlo, dhi int64
+		if delta {
+			_, dlo, dhi, _ = wire2.DeltaExtent(b)
+			// ranges over a chunk this store holds (delta.go): 409 =
+			// send the whole chunk
+			raw, err := cs.applyDelta(r.Header.Get(wire2.DeltaBaseHeader), b)
+			if err != nil {
+				cs.deltaRefused.Add(1)
+				http.Error(w, "delta: "+err.Error(), http.StatusConflict)
+				return
+			}
+			b = dedupe.Encode(raw)
+			hdr = hdr.Clone()
+			hdr.Set("X-Sfs-Codec", "1") // b is its stored form
+		}
 		var fc *freshChunk
-		if b, fc, err = acceptChunk(sha, b, r.Header); err != nil {
+		if b, fc, err = acceptChunk(sha, b, hdr); err != nil {
+			if delta {
+				cs.deltaRefused.Add(1)
+				http.Error(w, "delta: "+err.Error(), http.StatusConflict)
+				return
+			}
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		if r.Header.Get("X-Sfs-Replica") != "" {
-			err = cs.putLocalF(sha, b, false, false, fc)
+		if delta {
+			cs.deltas.Add(1)
+			fc.base, fc.lo, fc.hi = r.Header.Get(wire2.DeltaBaseHeader), int(dlo), int(dhi)
+		}
+		if h := testPutHold.Load(); h != nil {
+			(*h)(sha)
+		}
+		if replica {
+			err = cs.putLocalD(sha, b, false, false, fc, cs.pairDefers(false))
 			w.Header().Set("X-Sfs-Durability", "node")
+			if err == nil && fc != nil && r.Header.Get("X-Sfs-Replica") == replicaStream {
+				cs.noteRaw(sha, fc.raw) // the base of the next delta streamed here
+			}
 		} else {
-			err = cs.putReplicatedF(sha, b, false, fc)
-			w.Header().Set("X-Sfs-Durability", cs.Durability())
+			var solo bool
+			solo, err = cs.putReplicatedM(sha, b, false, fc, arrived, ps)
+			if solo {
+				w.Header().Set("X-Sfs-Durability", "s3") // its peer down (peerdown.go)
+			} else {
+				w.Header().Set("X-Sfs-Durability", cs.Durability())
+			}
+			if err == nil && fc != nil {
+				cs.noteRaw(sha, fc.raw) // the base of this file's next delta
+			}
+			if err == nil {
+				cs.noteAcked(sha) // a batch waiting for it may commit (chunkwait.go)
+			}
 		}
 		if errors.Is(err, ErrDiskLow) {
 			http.Error(w, err.Error(), http.StatusInsufficientStorage)
@@ -636,6 +746,25 @@ func (s *Server) httpHandler() http.Handler {
 			return
 		}
 		writeJSON(w, missing)
+	})
+	// the peer's question: which of these chunks this node has in S3, or
+	// is still uploading (pair.go)
+	mux.HandleFunc("POST /chunks/uploaded", func(w http.ResponseWriter, r *http.Request) {
+		lift := bodyDeadline(w)
+		if !s.chunkAccess(w, r) {
+			return
+		}
+		var q pairQuery
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&q); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		lift()
+		cs, ok := s.orgStore(w, r)
+		if !ok {
+			return
+		}
+		writeJSON(w, cs.UploadState(q))
 	})
 	mux.HandleFunc("GET /chunks/s3status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.orgs.S3Status(1000))

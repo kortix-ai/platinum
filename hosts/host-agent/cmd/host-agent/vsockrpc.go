@@ -216,9 +216,16 @@ func startVsockRPCProxy(addr string) {
 			body = append(frame, tail...)
 		}
 
+		// The reply cap this call asked for (an org allowed exec output past
+		// 16 MiB, vsockrpc_largereply.go).
+		maxReply, namedCap := requestedReplyCap(r.Header)
+
 		gate := guestGateFor(sandboxID)
 		gate.enter()
 		defer gate.leave()
+		// A guest restored seconds ago with exec priority: its scope outranks the
+		// host's background work while this RPC runs (exec_priority.go).
+		defer holdExecPriority(sandboxID)()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
@@ -260,25 +267,12 @@ func startVsockRPCProxy(addr string) {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return
 		}
-		hdr := make([]byte, 4)
-		if _, err := io.ReadFull(conn, hdr); err != nil {
-			http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway)
-			return
+		if err := relayFramedReply(w, conn, sandboxID, maxReply, namedCap, largeStreams); err != nil {
+			// A large frame cut after its 200: abort the connection, so the
+			// control plane reads a short body, never a reply that looks whole.
+			log.Printf("[vsock-rpc] %s: %v", sandboxID, err)
+			panic(http.ErrAbortHandler)
 		}
-		n := binary.BigEndian.Uint32(hdr)
-		if n > 16*1024*1024 {
-			http.Error(w, fmt.Sprintf("oversized framed reply %d", n), http.StatusBadGateway)
-			return
-		}
-		reply := make([]byte, 4+int(n))
-		copy(reply, hdr)
-		if _, err := io.ReadFull(conn, reply[4:]); err != nil {
-			http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("X-Pt-Sandbox", sandboxID)
-		_, _ = w.Write(reply)
 	})
 
 	// Stream path — for read_file. The agent's reply is one framed-JSON ack
@@ -321,6 +315,16 @@ func startVsockRPCProxy(addr string) {
 		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
+			return
+		}
+		// The control plane asked for a gzip-encoded payload (vsockrpc_gzip.go).
+		if wantsPayloadGzip(r.Header) {
+			if err := relayReadFileGzip(w, conn, sandboxID, maxReadFileBytes); err != nil {
+				// Cut, never ended cleanly: the control plane and the client must
+				// read a short body, not a complete-looking gzip member.
+				log.Printf("[vsock-rpc-stream] %s: %v", sandboxID, err)
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")

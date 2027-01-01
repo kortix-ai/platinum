@@ -1,0 +1,144 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-sweeps-index-reads",
+  "pr": 4261,
+  "commit": "09d6fe12f3d766777015d8d2621d14e01a2934b4",
+  "claim": "GET /v1/sandboxes and three 30 s sandbox sweeps read partial indexes instead of every live row's TOASTed metadata: a list page of an 18,330-sandbox org goes from 75,166 to 1,058 buffers.",
+  "metrics": [
+    {
+      "name": "list_page1_buffers",
+      "unit": "shared buffers",
+      "before": 75166,
+      "after": 1058,
+      "n": 2,
+      "where": "local",
+      "source": "Local PG16, fresh DB migrated as CI (db:migrate + hand lane), 100k sandboxes (60k live, ~6 KB TOASTed metadata), one org of 18,330 live (20 pool), 120 API runners, 35 capped, 3 suspensions; VACUUM ANALYZE. EXPLAIN (ANALYZE, BUFFERS) of the statement as the code renders it, run 2 of 2, hit+read; before = gh/main SQL without the indexes, after = this commit's SQL + migrations/2026-12-07-sandboxes-list-and-sweep-indexes.sql. sandboxPage(db, where, 100, 0, total, annotated) for the 18,330-sandbox org with the route's WHERE (pool hidden)"
+    },
+    {
+      "name": "list_offset800_buffers",
+      "unit": "shared buffers",
+      "before": 78394,
+      "after": 1065,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and method as list_page1_buffers: the same page at offset 800"
+    },
+    {
+      "name": "list_count_buffers",
+      "unit": "shared buffers",
+      "before": 73860,
+      "after": 154,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and method as list_page1_buffers: readLocalPage's SELECT count(*) FROM sandboxes WHERE the route's WHERE"
+    },
+    {
+      "name": "api_guard_pass_buffers",
+      "unit": "shared buffers",
+      "before": 238563,
+      "after": 2441,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and method as list_page1_buffers: apiGuardPass (before: metadata->>$1 = $2 and to_jsonb(s); after: liveApiRunnerRows)"
+    },
+    {
+      "name": "suspended_org_stop_buffers",
+      "unit": "shared buffers",
+      "before": 235684,
+      "after": 4,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and method as list_page1_buffers: stopSuspendedOrgs (before: sandboxes JOIN org_suspensions; after: org_suspensions read 1 + liveApiRunnersOfOrgs for 3 orgs 3)"
+    },
+    {
+      "name": "budget_reap_candidates_buffers",
+      "unit": "shared buffers",
+      "before": 1744,
+      "after": 33,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and method as list_page1_buffers: reapSandboxBudgets' candidates, budgetCandidatesSql(500)"
+    },
+    {
+      "name": "list_page_ms_offset800",
+      "unit": "ms",
+      "before": 127.3,
+      "after": 5.48,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and method as list_page1_buffers: Execution Time of the offset 800 page"
+    },
+    {
+      "name": "api_guard_pass_statement_seconds",
+      "unit": "s",
+      "before": 29.6,
+      "n_before": 38,
+      "where": "prod",
+      "source": "Read-only pg_stat_activity samples on prod 2026-12-07 13:50-14:00 UTC every 2-3 s (BEGIN READ ONLY; SELECT now()-query_start, query FROM pg_stat_activity WHERE state='active'; ROLLBACK via ptxp local exec -- ssh pt-cp psql): longest apiGuardPass statement in 38 samples; stopSuspendedOrgs join 29.7 s (10), budget reap 22 s (25)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxSweepIndexes.int.test.ts (7 tests: predicates verbatim; list order, totals, has_more and pool hiding; list walk and total index-only on sandboxes_org_list_visible_idx; guard pass, suspended-org stop, regionRunnerCounts and budget reap pick exactly their rows through their index)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55497/pt_dbsw_sweepidx /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/sandboxSweepIndexes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Migration emptied, fresh DB: 1 pass, 6 fail. List plan: Expected 2 index-only scans of sandboxes_org_list_visible_idx, Received 0. Guard: Received [Nested Loop, Index Scan sandboxes_live_template_idx, ...]. Suspension stop: Received [Index Scan sandboxes_org_live_count_idx, ...]. regionRunnerCounts, budget reap: index absent. With the change: 7 pass."
+    },
+    {
+      "id": "apps/api/src/sandboxListOpening.int.test.ts: the speculative first page hides the org's warm-pool browsers, as every later page does",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55497/pt_dbsw_opening /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/sandboxListOpening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sandboxListOpening.ts at the parent commit (no pool predicate): 6 pass, 1 fail; page 1 listed the org's pool browser (Received + 1 row) and counted it in total. With the change: 7 pass."
+    },
+    {
+      "id": "apps/api/src/runners/apiRunners.int.test.ts: the pass reads sandboxes.expires_at (paying org lives to its TTL, free org cut at the job limit)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55497/pt_dbsw_apirunners /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/runners/apiRunners.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api: list index/page tests, sandboxBudget, runners abuse/apiRunner/controller/egress/allowance, api/runnersAbuse, hotPathIndexes, liveDiskIndex and other sandboxes index plan tests (32 files), tsc --noEmit",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/sandboxListStateIndex.int.test.ts (and each other file alone, on its own clone of the migrated DB); NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit -p .",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.get_and_list",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check lifecycle.get_and_list (runs in every pre-prod gate's light suite)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run without the change: the check pins the paginated list contract the index must keep (rows, total, has_more, per-row annotations); the plan change is proven by the integration test."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "09d6fe12f3d766777015d8d2621d14e01a2934b4",
+      "result": "pass",
+      "detail": "Local CI-equivalent run on this commit: both migration lanes applied to a fresh DB, every touched and plan-pinned test file run alone with pinned bun 1.4.2, tsc --noEmit clean, migration lint clean (345 files).",
+      "source": "cd apps/api && bun src/db/lint-migrations.ts && bun test src/sandboxSweepIndexes.int.test.ts && bunx tsc --noEmit -p ."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the prod disk-read reduction and list latency after deploy",
+      "why": "Not deployed yet; prod is read-only for this change's author. Measure pg_statio_user_tables sandboxes heap/toast blks_read per minute and [list-slow] lines after the hand migration builds the indexes."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the change reaches Dev on merge, and the gate runs on the release candidate."
+    }
+  ],
+  "rollback": "Revert the PR; the old SQL reads correctly with the indexes present. To drop the indexes: DROP INDEX CONCURRENTLY sandboxes_org_list_visible_idx; DROP INDEX CONCURRENTLY sandboxes_live_api_runner_idx; DROP INDEX CONCURRENTLY sandboxes_live_budget_idx;",
+  "links": [
+    "apps/api/migrations/2026-12-07-sandboxes-list-and-sweep-indexes.sql",
+    "apps/api/src/sandboxSweepIndexes.int.test.ts"
+  ]
+}

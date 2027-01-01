@@ -42,6 +42,9 @@ feature branch -> pull request -> main -> staging -> prod
   try to get around a refusal; gate the commit.
 - A green promotion means its exact downstream deployment passed. Do not claim
   an environment is live from branch state alone.
+- The bench's load lane gates prod, not main: a PR merges on CI and its rules,
+  and the pre-prod gate runs the light suite and every feature's dynamic tests
+  on the lane against staging's head, all merged changes together.
 
 | Lane | Branch | GitHub Environment | API | Web | dotenvx profile |
 | --- | --- | --- | --- | --- | --- |

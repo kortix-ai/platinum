@@ -441,8 +441,11 @@ the port (the owning crate in brackets).
     service killed its `su` and kept the PTY open: no EOF ever comes)
     leaves its session; the machine's restore ends any an older client left
     (main2 2026-11-05: 31 dead connections, up to 6 on one tab). [term]
-16. Boxes sleep (auto-stop 60 min = a final commit of the root volume) and
-    are never archived or deleted for it. [api]
+16. The primary never sleeps by itself (auto-stop 0, since 2026-12-12; the
+    link turns an older primary's 60 min off at its next prepare,
+    `setup::keep_primary_on`); an extra box sleeps after 30 idle min (a stop
+    = a final commit of the root volume). None is archived or deleted for
+    it. [api]
 17. `localhost:N` in an opened URL is this computer's forwarded port for N;
     ports bind on 127.0.0.1 and ::1, the next free port when taken (20 tries). [link]
 18. `allowed_path` resolves symlinks, and a new path through its nearest

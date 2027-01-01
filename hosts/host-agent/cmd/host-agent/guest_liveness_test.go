@@ -70,10 +70,8 @@ func TestGuestHungNeverAnsweredWaitsOutBoot(t *testing.T) {
 }
 
 func TestTeardownForgetsGuestLiveness(t *testing.T) {
-	src := srcOf(t, "main.go")
-	td := funcBody(t, src, "func teardownVM(sandboxID string, keepDisk bool) {")
-	if !strings.Contains(td, "forgetGuestLiveness(sandboxID)") {
-		t.Fatal("teardownVM must forget the guest's liveness record")
+	if !strings.Contains(funcBody(t, srcOf(t, "vm_end.go"), "func endVMWithin("), "forgetGuestLiveness(sandboxID)") {
+		t.Fatal("endVM must forget the guest's liveness record")
 	}
 	hb := srcOf(t, "main.go")
 	if !strings.Contains(hb, "noteGuestProbe(id, alive)") {
@@ -165,7 +163,7 @@ func stubHungSteps(t *testing.T, kill, commit, close time.Duration) *hungSteps {
 	t.Helper()
 	h := &hungSteps{t0: time.Now(), at: map[string]time.Duration{}}
 	pk, pc, pcl, pkd := hungStopKill, hungStopCommit, hungStopClose, hungStopKillKeepDisk
-	hungStopKill = func(string) { time.Sleep(kill); h.note("kill") }
+	hungStopKill = func(string) error { time.Sleep(kill); h.note("kill"); return nil }
 	hungStopKillKeepDisk = func(string) { time.Sleep(kill); h.note("kill") }
 	hungStopCommit = func(_ string, budget, _ time.Duration) map[string]bool {
 		d := commit
@@ -299,13 +297,19 @@ func TestWriteJSONToAGuestThatStoppedReadingIsBounded(t *testing.T) {
 	if err := writeJSON(gc, guestReq{Op: "ping"}); err == nil {
 		t.Fatal("a write nobody reads must fail at its deadline")
 	}
-	if took := time.Since(t0); took > 2*time.Second {
+	if took := time.Since(t0); took > 5*time.Second {
 		t.Fatalf("write took %s", took)
 	}
+	// The caller's 50 ms deadline against a 30 s frame deadline: a write back
+	// within seconds can only have ended at the caller's. The margin is wide on
+	// purpose: on a CI runner busy with another package's tests (vold's
+	// TestFastAckFormat1AgainstARefusingL2RunsAtS3Speed), a 50 ms deadline fired
+	// 305 ms and 705 ms late against a 150 ms bound.
+	guestFrameWriteBase = 30 * time.Second
 	_ = gc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 	t0 = time.Now()
 	_ = writeJSON(gc, guestReq{Op: "ping"})
-	if took := time.Since(t0); took > 150*time.Millisecond {
-		t.Fatalf("the caller's 50 ms write deadline must win, took %s", took)
+	if took := time.Since(t0); took > 5*time.Second {
+		t.Fatalf("the caller's 50 ms write deadline must win over the frame's 30 s, took %s", took)
 	}
 }

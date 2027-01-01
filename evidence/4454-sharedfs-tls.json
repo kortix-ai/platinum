@@ -1,0 +1,268 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-tls",
+  "pr": 4454,
+  "commit": "1d6e8fc93d49519d826d2cdae50d7a1b6392152e",
+  "claim": "Shared volume legs (client, peer, CP to metad) can run TLS 1.3 pinned per metad, off by default; on, a new connection costs one RTT (20.76 to 32.04 ms at 10 ms RTT).",
+  "metrics": [
+    {
+      "name": "connect (dial, TLS handshake, hello) p50 at 10.06 ms RTT",
+      "unit": "ms",
+      "before": 20.76,
+      "after": 32.04,
+      "n": 150,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; netem 10 ms, 50 connects per run"
+    },
+    {
+      "name": "connect p50 at 0.044 ms RTT (veth)",
+      "unit": "ms",
+      "before": 0.65,
+      "after": 1.79,
+      "n": 600,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; 200 connects per run"
+    },
+    {
+      "name": "create of a 1 KiB file p50 at 10.06 ms RTT",
+      "unit": "ms",
+      "before": 10.455,
+      "after": 10.475,
+      "n": 1500,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; 500 creates per run"
+    },
+    {
+      "name": "create of a 1 KiB file p99 at 10.06 ms RTT",
+      "unit": "ms",
+      "before": 10.821,
+      "after": 10.855,
+      "n": 1500,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; 500 creates per run"
+    },
+    {
+      "name": "server lookup p50 at 10.06 ms RTT",
+      "unit": "ms",
+      "before": 10.36,
+      "after": 10.389,
+      "n": 1500,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; 500 lookups per run"
+    },
+    {
+      "name": "create of a 1 KiB file p50 at 0.044 ms RTT",
+      "unit": "ms",
+      "before": 0.266,
+      "after": 0.301,
+      "n": 6000,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; 2000 creates per run"
+    },
+    {
+      "name": "read throughput, 16 MiB incompressible files read cold, 10.06 ms RTT",
+      "unit": "MiB/s",
+      "before": 150,
+      "after": 139,
+      "n": 3,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; 128 MiB per run"
+    },
+    {
+      "name": "write throughput (create + fsync), 10.06 ms RTT",
+      "unit": "MiB/s",
+      "before": 180,
+      "after": 173,
+      "n": 3,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; 128 MiB per run"
+    },
+    {
+      "name": "write throughput with -durability peer (the peer leg also TLS), 0.045 ms RTT",
+      "unit": "MiB/s",
+      "before": 93,
+      "after": 91,
+      "n": 3,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values; 256 MiB per run, metad pair"
+    },
+    {
+      "name": "client CPU per MiB written (create + fsync), 0.044 ms RTT",
+      "unit": "ms",
+      "before": 3.92,
+      "after": 4.73,
+      "n": 5,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 5 rounds, median of the per-run values; bench/matrix-cpu.sh, 512 MiB per run, getrusage of the client process"
+    },
+    {
+      "name": "metad CPU per MiB moved (512 MiB written and read back), 0.044 ms RTT",
+      "unit": "ms",
+      "before": 2.57,
+      "after": 2.93,
+      "n": 5,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls require and a pinned client (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 5 rounds, median of the per-run values; bench/matrix-cpu.sh, /proc/PID/stat utime+stime of metad over the run"
+    },
+    {
+      "name": "connect p50 at 10.06 ms RTT, this branch with TLS off",
+      "unit": "ms",
+      "before": 20.76,
+      "after": 20.8,
+      "n": 150,
+      "where": "local",
+      "source": "hosts/sharedfs/internal/client2/tlsbench_test.go TestTLSCostBench driven by the PR body's bench/matrix.sh (run-arm.sh per run): pt-sharedfs metad from gh/main effc832a8 (before) and from 1d6e8fc93d49 with -tls off and no pins (after) in a network namespace on a bridge, -kv mem, -fsync=false, leases off; arms interleaved, 3 rounds, median of the per-run values"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/tls_test.go::TestTLSEncryptsTheClientLegs",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestTLSEncryptsTheClientLegs ./internal/client2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, IN CLEAR over TLS: the tap on the ops leg saw the credential and the file name marker; the connections began 0x00 and 'P'/'G', not 0x16"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/tls_test.go::TestTLSRequireRefusesPlaintextClient",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestTLSRequireRefusesPlaintextClient ./internal/client2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, a plaintext client got a session from a metad on -tls require (nil error)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/tls_test.go::TestTLSClientRefusesUnverifiedMetad",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestTLSClientRefusesUnverifiedMetad ./internal/client2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, a client with pins connected to a plaintext metad and to a metad with another certificate"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/tls_test.go::TestTLSPreferServesMixedClients",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestTLSPreferServesMixedClients ./internal/client2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, the prefer listener counted no plaintext and no TLS connection (it was not there)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/tls_test.go::TestTLSAppendOutcomeAcrossServerLoss",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestTLSAppendOutcomeAcrossServerLoss ./internal/client2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, no TLS handshake: the exactly-once append run went over plaintext"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/tls_test.go::TestTLSAppendUploadFailsOverToAnotherMetad",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestTLSAppendUploadFailsOverToAnotherMetad ./internal/client2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, no TLS handshake: the failover run went over plaintext"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/tls_test.go::TestTLSPeerCopies",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestTLSPeerCopies ./internal/metad",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, http: server gave HTTP response to HTTPS client"
+    },
+    {
+      "id": "hosts/sharedfs/internal/fileapi/tls_test.go::TestFilesAPIOverTLS",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestFilesAPIOverTLS ./internal/fileapi",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, http: server gave HTTP response to HTTPS client"
+    },
+    {
+      "id": "hosts/sharedfs/internal/sfstls/sfstls_test.go::TestListenModes",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/sfstls",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, prefer, TLS: first record does not look like a TLS handshake"
+    },
+    {
+      "id": "hosts/sharedfs/internal/sfstls/sfstls_test.go::TestPinIsExact",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestPinIsExact ./internal/sfstls",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/sfstls/sfstls_test.go::TestPinsReload",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -run TestPinsReload ./internal/sfstls",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/sharedfs_tls_linux_test.go::TestSharedfsTLSArgsAndHandover",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestSharedfsTLSArgsAndHandover ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): FAIL, args [] (no -tls-pins for a host with PT_SHAREDFS_TLS_PINS)"
+    },
+    {
+      "id": "apps/api/src/vol/sharedfsTls.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/sharedfsTls.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the leg code stubbed on 1d6e8fc93 (8 one-line stubs listed in the PR body): 6 of 8 FAIL: the file body and bearer went out without TLS, an unpinned metad got the request, the forged leaf was not refused"
+    },
+    {
+      "id": "infra/test/fdb-scripts.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/fdb-scripts.test.sh",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs_tls.py::volume.shared.files_leg_tls",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py list registers it (correctness, volume, light); live it writes and reads a shared volume file through the files API and reads the CP's platinum_sharedfs_leg_total deltas; it runs at the pre-prod gate",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "1d6e8fc93d49519d826d2cdae50d7a1b6392152e",
+      "result": "pass",
+      "detail": "Real metad binaries of gh/main and of this commit in network namespaces (0.044 ms and 10.06 ms RTT, and a peer pair): off and prefer match main; TLS adds one round trip per new connection and 0.8 ms client CPU per MiB written; the sharedfs race suite passes but for the known TestUploadTimeoutPerChunk flake",
+      "source": "bench/matrix.sh and bench/matrix-cpu.sh from the PR body; cd hosts/sharedfs && go test -json -race -timeout 25m -p 2 ./..."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Live run of volume.shared.files_leg_tls on the lane or Dev",
+      "why": "The lane's hosts serve no shared volumes (every check in checks_sharedfs.py SKIPs there) and no Dev metad runs TLS yet; turning it on is the operator rollout this PR names but does not perform"
+    },
+    {
+      "what": "Pre-prod gate run on this head",
+      "why": "It runs after merge with the release; every switch is off by default, and the off path measured equal to main"
+    },
+    {
+      "what": "Production RTTs between hosts and metad, and the effect there",
+      "why": "No Production access by design; the cost is one round trip per new connection, measured here at 0.044 ms and 10.06 ms"
+    },
+    {
+      "what": "Read throughput at 0.044 ms RTT",
+      "why": "One arm ranged 88 to 463 MiB/s across rounds under the shared box's load; at 10.06 ms RTT it was stable and is reported"
+    }
+  ],
+  "rollback": "Every switch is off by default. To disable: metads to -tls prefer, then unset PT_SHAREDFS_TLS_PINS on hosts (the agent hands clients back) and on the CP with http:// addresses, then -tls off. Or revert the PR: no migration, no wire format change when off.",
+  "links": [
+    "hosts/sharedfs/internal/sfstls/sfstls.go",
+    "docs/internal/sharedfs-deploy.md",
+    "verify/giga/checks_sharedfs_tls.py"
+  ]
+}

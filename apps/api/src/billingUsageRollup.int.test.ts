@@ -11,10 +11,10 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, cleanupOrg } from './test/factories';
+import { makeOrg, cleanupOrg, makeTemplate, makeSandbox } from './test/factories';
 import { db } from './db/client';
 import { HOUR_MS, rebuildUsage, STATE_KEY } from './adminRollups';
-import { getOrgUsage, getOrgUsageFromRollup, USAGE_ROLLUP_SETTLE_MS } from './billing';
+import { getOrgUsage, getOrgUsageFromRollup, getOrgUsageSeries, countSandboxesCreated, USAGE_ROLLUP_SETTLE_MS } from './billing';
 import { K, loadConfig } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -44,6 +44,7 @@ afterAll(async () => {
   for (const o of ORGS) {
     await pg`DELETE FROM admin_usage_hourly WHERE org_id = ${o}`;
     await pg`DELETE FROM billing_events WHERE org_id = ${o}`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${o}`;
     await cleanupOrg(pg, o);
   }
   if (savedState === undefined) await pg`DELETE FROM region_state WHERE key = ${STATE_KEY}`;
@@ -140,4 +141,76 @@ dbTest('without rollup coverage, or with too few settled hours, it is the raw re
   await coverage(NOW - 5 * HOUR_MS, NOW);
   const short = await getOrgUsageFromRollup(o, NOW - 8 * HOUR_MS, db, NOW);
   expect(short.rollup).toBeUndefined();
+}, 60_000);
+
+dbTest('the usage chart series reads settled hours from the rollup and answers what the raw series answers', async () => {
+  const o = await orgWithUsage();
+  await rebuildUsage(db, H0, Math.floor(NOW / HOUR_MS) * HOUR_MS);
+  const since = at(0, 20).getTime();
+  for (const step of ['hour', 'day'] as const) {
+    await pg!`DELETE FROM region_state WHERE key = ${STATE_KEY}`;
+    const raw = await getOrgUsageSeries(o, since, step, db);
+    await coverage(H0, NOW);
+    const fast = await getOrgUsageSeries(o, since, step, db);
+    expect(fast.points.map((p: any) => p.bucket)).toEqual(raw.points.map((p: any) => p.bucket));
+    raw.points.forEach((w: any, i: number) => {
+      const g = fast.points[i];
+      expect(g.cpu_seconds).toBeCloseTo(w.cpu_seconds, 3);
+      expect(g.ram_gib_seconds).toBeCloseTo(w.ram_gib_seconds, 1);
+      expect(g.requests).toBeCloseTo(w.requests, 3);
+      expect(g.cost_usd).toBeCloseTo(w.cost_usd, 4);
+    });
+    expect(raw.points.reduce((a: number, p: any) => a + p.cost_usd, 0)).toBeGreaterThan(0);
+  }
+}, 60_000);
+
+dbTest('the usage chart has the GPU-seconds, priced or not, from raw edges and rollup hours; an hour built before the column has none', async () => {
+  const o = await makeOrg(pg!);
+  ORGS.push(o);
+  let n = 0;
+  const minute = (from: Date, gpus: number, price: number | null) => pg!`
+    INSERT INTO billing_usage_segments (id, sandbox_id, org_id, started_at, ended_at, bill_state, cpu_price_micros, ram_price_micros, cpu_secs, ram_gib_secs,
+      accrued_micros, billed_secs, close_reason, segment_version, period_start, settled_through, settle_count, gpus, gpu_price_micros)
+    VALUES (${`seg_ur_${RUN}_g${n}`}, ${`sbx_ur_${RUN}_g${n++}`}, ${o}, ${from}, ${new Date(from.getTime() + 60_000)}, 'compute', 9, 3, 60, 0,
+      ${60 * 9 + gpus * (price ?? 0) / 60}, 60, 'stop', 1, ${new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), 1))}, ${new Date(from.getTime() + 60_000)}, 1, ${gpus}, ${price})`;
+  await minute(at(0, 40), 2, null);                 // a raw edge
+  await minute(at(2, 10), 1, null);                 // rollup hours
+  await minute(at(2, 20), 8, 3_600_000);
+  await minute(at(3, 10), 0, null);
+  await minute(new Date(NOW - 120_000), 1, 3_600_000);
+  await rebuildUsage(db, H0, Math.floor(NOW / HOUR_MS) * HOUR_MS);
+  await coverage(H0, NOW);
+  const since = at(0, 20).getTime();
+  const of = async (step: 'hour' | 'day') => (await getOrgUsageSeries(o, since, step, db)).points as any[];
+  const hour = (points: any[], h: number) => points.find((p) => p.bucket === at(h, 0).toISOString());
+
+  const hours = await of('hour');
+  expect([0, 2, 3].map((h) => [hour(hours, h).gpu_seconds, hour(hours, h).gpu_hours])).toEqual([[120, 0.0333], [540, 0.15], [0, 0]]);
+  expect(hours.reduce((sum, p) => sum + p.gpu_seconds, 0)).toBeCloseTo(720, 6);
+  const days = await of('day');
+  expect(days.reduce((sum, p) => sum + p.gpu_seconds, 0)).toBeCloseTo(720, 6);
+  for (const p of days) expect(p.gpu_hours).toBeCloseTo(p.gpu_seconds / 3600, 4);
+
+  // An hour the rollup built before the column: not known, neither 0 nor read raw, and so is the day it is in.
+  await pg!`UPDATE admin_usage_hourly SET gpu_seconds = NULL WHERE org_id = ${o} AND bucket = ${at(3, 0)}`;
+  const old = hour(await of('hour'), 3);
+  expect([old.gpu_seconds, old.gpu_hours, old.cpu_seconds]).toEqual([null, null, 60]);
+  const day = (await of('day')).find((p) => p.bucket.slice(0, 10) === at(3, 0).toISOString().slice(0, 10));
+  expect([day.gpu_seconds, day.gpu_hours]).toEqual([null, null]);
+}, 60_000);
+
+dbTest('sandboxes created counts sandbox rows made in the window, deleted ones included', async () => {
+  const o = await makeOrg(pg!);
+  ORGS.push(o);
+  const before = await countSandboxesCreated(o, NOW - HOUR_MS, db);
+  expect(before).toBe(0);
+  const tpl = await makeTemplate(pg!);
+  const mk = async (created: Date, deleted: Date | null) => {
+    const id = await makeSandbox(pg!, { orgId: o, templateId: tpl });
+    await pg!`UPDATE sandboxes SET created_at = ${created}, deleted_at = ${deleted} WHERE id = ${id}`;
+  };
+  await mk(new Date(NOW - 10 * 60_000), null);
+  await mk(new Date(NOW - 20 * 60_000), new Date(NOW - 5 * 60_000));
+  await mk(new Date(NOW - 3 * HOUR_MS), null);   // before the window
+  expect(await countSandboxesCreated(o, NOW - HOUR_MS, db)).toBe(2);
 }, 60_000);

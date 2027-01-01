@@ -1,0 +1,74 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-public-read",
+ "pr": 4422,
+ "commit": "e90a804dc0de977ea0f5f9b4d5c90a41f4b18176",
+ "claim": "A volume marked public_read serves its objects by URL with no key: 50 of 50 unsigned GETs answered 200 (0 before), while listing and writes stay 403.",
+ "metrics": [
+  {
+   "name": "unsigned GETs of a 2,000-byte object answered 200, of 50",
+   "unit": "requests",
+   "before": 0,
+   "after": 50,
+   "n": 50,
+   "where": "local",
+   "source": "a local control plane of e90a804dc (Bun 1.4.2, scratch Postgres, test sharedfs metad): put a.png with the aws CLI, curl /v1/s3/$VID/a.png unsigned (VID the volume id) (403 before PATCH /v1/volumes/benchpub/s3-config {public_read:true}), then 50 unsigned curls after it"
+  },
+  {
+   "name": "unsigned GET of a 2,000-byte public object, p50 wall time",
+   "unit": "ms",
+   "after": 18.4,
+   "n": 50,
+   "where": "local",
+   "source": "the same 50 curls, %{time_total}: p50 18.4 ms, p95 38.3 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_volume_s3.py::volume.s3.public_read",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=$SCRATCH/targets.json python3 verify/giga/giga.py run --target local --check volume.s3.public_read (a local control plane of this branch, Postgres, a test metad)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With apps/api/src/api/volumeS3.ts, api/volumes.ts, vol/s3Config.ts and db/schema.ts at origin/main 9667a63d2: FAIL PATCH s3-config public_read -> 400 s3 config: unknown field \"public_read\"; with the change 3 of 3 runs PASS"
+  },
+  {
+   "id": "apps/api/src/api/volumeS3.int.test.ts (a public-read volume answers an unsigned GET or HEAD of an object by volume id)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_volpub_test (migrated with db:migrate and migrations/*.sql) bun test src/api/volumeS3.int.test.ts -t public-read",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/vol/s3Config.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/vol/s3Config.test.ts src/api/volumeS3.guard.test.ts src/api/volumeS3.parts.test.ts src/api/volumeS3.write.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "e90a804dc0de977ea0f5f9b4d5c90a41f4b18176",
+   "detail": "volume.s3.public_read PASS 3 of 3 (runs 20261210T224241-7bc84d, 20261210T224243-7f7868, 20261210T224244-f06e07) and volume.s3.object_store PASS (20261210T224246-404241) against a local control plane of this commit; not a lane or Dev run",
+   "source": "python3 verify/giga/giga.py run --target local --check volume.s3.public_read, then --check volume.s3.object_store",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate and a live-dev run on this head",
+   "why": "development agents have no lane or Dev access from this box; the dynamic check ran against a local control plane of this commit instead"
+  },
+  {
+   "what": "objects past one chunk through the local rig",
+   "why": "the local metad refuses new chunks below its free-disk reserve on this machine, so the rig used inline-sized objects; the read path is the signed GetObject path, unchanged"
+  }
+ ],
+ "rollback": "Revert the PR. No migration: public_read is a key in the existing volumes.s3_config jsonb, which code before this ignores; set it false (PATCH /v1/volumes/:v/s3-config) to close one volume at once.",
+ "links": [
+  "docs/internal/volume-s3-api.md",
+  "https://github.com/kortix-ai/platinum/pull/4422"
+ ]
+}

@@ -1,0 +1,235 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-profile-persist",
+  "pr": 3994,
+  "commit": "3424e8ff3e2901bf1d615757312f663022cfb119",
+  "claim": "A persist browser saves itself at 5 of 5 API stop paths (0 before) and holds its profile through the one lease (holder columns 2 before, 1 after); load-profile leaves 0 items.",
+  "metrics": [
+    {
+      "name": "API stop paths that save a persist browser first (pause, delete, idle, max_duration pause and delete)",
+      "unit": "paths of 5",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/browsers.persist.int.test.ts against real Postgres: the ordered log of guest and sandbox calls shows capture before pause, before delete, before the idle stop claim and before both expiry stops. Before: at the base (ad5aa1f86) persist is refused as an unknown key and no stop path runs a capture."
+    },
+    {
+      "name": "the browser's own items left after a profile is loaded into it, with a tab writing back, IndexedDB and Cache Storage",
+      "unit": "items",
+      "before": 6,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "apps/api/src/browsers/guest/profileLoad.e2e.test.ts on Chromium 1255: bob signed in on two hosts, an open tab rewriting pt_js, pt_user and pt_spa_token every 200 ms, an IndexedDB record and a Cache Storage entry, given alice's state. Before: the create's load into the running browser left 6 of bob's items (3 runs). After: archive-wipe then the create's load left 0, IndexedDB and Cache Storage empty, the tab and its CDP client gone (3 runs)."
+    },
+    {
+      "name": "saves into an exportable profile accepted from a browser holding a sealed profile's state",
+      "unit": "saves",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "browsers.tenancy.int.test.ts on main (6b4297fcf, the mark assertion removed): save-profile from a browser created from a sealed profile into an exportable one answered 200. With #4002 and this branch: 409 profile_sealed for a full, an admin and a browsers:write key, and after load-profile of a sealed profile (browsers.persist.int.test.ts)."
+    },
+    {
+      "name": "captures run by two concurrent DELETEs of one running persist browser",
+      "unit": "captures",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "browsers.persist.int.test.ts: two DELETEs at once with a 300 ms capture, ops capture then delete; the second waited for the first's claim. With the claim condition removed the same test failed (more than one capture)."
+    },
+    {
+      "name": "load-profile, state: Chromium restarted on an empty profile, then the create's load",
+      "unit": "ms",
+      "after": 1562,
+      "n": 3,
+      "where": "local",
+      "source": "profileLoad.e2e.test.ts wipe_and_load_ms: 1562, 1553, 1566 ms on Chromium 1255 under a supervisor loop (archive-wipe, Chromium answering again, the state's load of 2 cookies and 1 origin)."
+    },
+    {
+      "name": "writers among 6 concurrent persist creates on one profile",
+      "unit": "browsers",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "browsers.persist.int.test.ts: 6 creates at once, 1 answered 201 and holds browser_profiles.exclusive_browser_id (#4104's column, the one lease), 5 answered 409 profile_in_use naming it; 1 sandbox made."
+    },
+    {
+      "name": "state save before a stop: guest capture of 32 cookies over 5 origins (22.8 KB), managed proxy browser",
+      "unit": "ms",
+      "after": 1703,
+      "n": 5,
+      "where": "dev",
+      "source": "api-dev.platinum.dev, browser created with proxy {type: managed, country: US}, signed into 5 real sites through it: this branch's captureCmd through POST /v1/sandboxes/:id/exec, median of 1890, 1614, 1708, 1595, 1703 ms. The pause it precedes took a median 491 ms (480-516, n=5) on the same browsers."
+    },
+    {
+      "name": "full save before a stop: graceful close, tar and zstd of the profile (297 KB archive), managed proxy browser",
+      "unit": "ms",
+      "after": 543,
+      "n": 5,
+      "where": "dev",
+      "source": "Same Dev browser: archiveCaptureCmd through the exec API, median of 506, 543, 601, 647, 505 ms; reading the archive out of the guest (GET /files, the control plane's transfer) a further median 159 ms (n=5). The seal and object-storage put run in the API and were not timed on Dev."
+    },
+    {
+      "name": "load-profile, state, the in-place clear measured on Dev before the review (since replaced by a wipe and a load)",
+      "unit": "ms",
+      "after": 867,
+      "n": 5,
+      "where": "dev",
+      "source": "Second Dev browser (managed proxy, US), signed into 2 other sites: this branch's replaceCmd with the first browser's state, median of 898, 867, 933, 811, 814 ms. Afterwards 32 of 32 of the source's cookies and 5 of 5 origins were in it, 0 of its own 4 cookies, no restart."
+    },
+    {
+      "name": "load-profile, full, into a running managed proxy browser: stage, unpack and swap, Chromium answering again",
+      "unit": "ms",
+      "after": 2055,
+      "n": 3,
+      "where": "dev",
+      "source": "Same Dev browsers: archive staged through PUT /files (88 ms), archiveLoadCmd (354 ms), CDP back (1664 ms) on the first run; totals 2106, 2055, 2046 ms. Chromium restarted, the open CDP client was closed with code 1011, 25 of 25 persistent cookies and 5 of 5 origins came over, 0 of the target's own cookies were left."
+    },
+    {
+      "name": "database statements the extension rule adds to a save or load of a profile not sealed",
+      "unit": "statements",
+      "before": 0,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "apps/api/src/browsers/profileExtensionRule.test.ts: the reads counted for a profile that is not sealed (0), a sealed one and a browser with no extension (1, the browser's own row), and one with extensions (2); persist.int.test.ts proves the paths"
+    },
+    {
+      "name": "statements on the profile's row for a create, pause and delete of a browser without persist or the browserAccounts grant",
+      "unit": "statements",
+      "before": 1,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "browsers.persist.int.test.ts 'without persist or the grant a create takes no lease': every select and update of browser_profiles through dbGlobal counted. Create: 1 (profileLoader's read, which now also carries the holder the create checks), pause and delete: 0. Before (#4056 2b0402076): the same read, and for an org with the grant a second read of the holder (profileLease.ts holderOf), now gone."
+    },
+    {
+      "name": "columns that name a browser holding a saved profile",
+      "unit": "columns",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/browsers/schema.ts: before the rebuild, #3994 b6cb02561 had browser_profiles.persist_browser_id and #4056 2b0402076 had exclusive_browser_id; after, exclusive_browser_id alone (profileLease.ts takeLease, checkNotHeld, releaseLease). bun run db:gen: No schema changes, nothing to migrate."
+    },
+    {
+      "name": "age before an unready holder's lease is taken over by the next create",
+      "unit": "minutes",
+      "before": 5,
+      "after": 15,
+      "n": 1,
+      "where": "local",
+      "source": "profileLease.ts: #4056 2b0402076 kept its own STARTING_STALE_MS = 5 min, under a create's 10 min deadline (service.ts CREATE_DEADLINE_MS), so a create still loading a full profile could lose its lease; now service.ts STARTING_STALE_MS (deadline + 5 min). browsers.persist.int.test.ts 'a holder whose create was interrupted': a 6-minute-old unready holder keeps the profile, one past 15 min is reclaimed."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_browsers_persist.py::browsers.profile_persist_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local --check browsers.profile_persist_contract; API: bun src/server.ts (NODE_ENV=development) at this head, throwaway Postgres 18, both lanes: PASS, run 20261205T145957-515798",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the carrier's API (#3923 1e7c18217, without this PR), run 20261205T145957-091bb5: FAIL, persist without profile_id -> 400: body: Unrecognized key: persist."
+    },
+    {
+      "id": "apps/api/src/api/browsers.persist.int.test.ts (27 tests: the one lease with persist and exclusive, every stop path, delete order, stale holders, failures, load-profile, refusals, sealed load mark, extension rule)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pr3994_lease_1796489769 (db:migrate through 0236 plus every migrations/*.sql) mise exec bun@1.4.2 -- bun test src/api/browsers.persist.int.test.ts: 27 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each fix removed alone fails its test (no save on pause, no reconciler exclusion, unconditional lease, no sealed-load mark, no single flight, no extension rule). Release moved before the save in deleteBrowser: 'delete runs save, then release' fails. #4104's 5-minute stale copy: 'a holder whose create was interrupted' fails."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/profileLoad.e2e.test.ts: 2 pass (the state script reads its DevTools port from PT_PROFILE_CDP_PORT, as the carrier's does)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The create's load into the running browser (no wipe) left 6 of bob's items, his tab writing back; the in-place clear the review tested left the tab's writes, IndexedDB and Cache Storage."
+    },
+    {
+      "id": "apps/api browsers.fullprofiles.int, browsers.int, browsers.tenancy.int, restrictedCdp.int, limits.int, orphans.int, reconciler.idlestop.int, reconciler.hostlifecycle.int, sandbox-lifecycle-drift, fullProfile.e2e, guest.e2e",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 120000 of each file in its own process on the same database: browsers.int 74, events 19, fullprofiles 11, tenancy 10, profilePin 5, browserExtensions 14, restrictedCdp 9: all pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts, packages/sdk-py/tests, packages/cli/test, packages/mcp/test",
+      "kind": "unit",
+      "command": "sdk-ts 259 pass (bun test); sdk-py 284 passed, 6 skipped (pytest tests); cli 326 pass, 2 fail (both PTXP-box tests that need no box on the machine: this machine is one); mcp 293 pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/profileExtensionRule.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/profileExtensionRule.test.ts: 4 pass, 0 fail (reads counted: 0 for a profile not sealed, 1 for a sealed one and a browser with no extension, 2 with extensions)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the early return on an exportable profile removed, the 'costs no read at all' test fails: the browser's row and the extension store were read for a profile that is not sealed."
+    },
+    {
+      "id": "apps/api/src/api/browsers.profileAccounts.int.test.ts (#4104's exclusive hold on the one lease)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pr3994_lease_1796489769 (migrated with both lanes) mise exec bun@1.4.2 -- bun test src/api/browsers.profileAccounts.int.test.ts: 7 pass, 0 fail (exclusive holds, any other create 409 naming it, two at once, a gone holder cleared, a failed create releases)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "c0d3c10a861afb21b3591b4f12221bd58749a949",
+      "result": "pass",
+      "detail": "This branch's guest scripts on two Dev browsers made with the managed proxy (US, exits assigned): state capture, full capture, state replace and full load into a running browser, with the outcomes in the metrics. Not run through /v1/browsers: Development serves main. Both browsers deleted; no persist-* browser left.",
+      "source": "a probe script against api-dev.platinum.dev with the Dev key read from its file: POST /v1/browsers with proxy managed US, CDP over the returned URL to sign into sites, POST /v1/sandboxes/:id/exec with captureCmd, archiveCaptureCmd, replaceCmd and archiveLoadCmd argv, GET and PUT /files"
+    },
+    {
+      "kind": "giga",
+      "commit": "de6505831ae324ef1f5ed818acbaf453ad5a78b2",
+      "result": "pass",
+      "detail": "End to end through the real API process on a local control plane and Postgres 18, no browser made: persist without profile_id is 400, an unknown profile 404, load-profile into an unknown browser 404, reads carry the persist fields.",
+      "source": "python3 -I giga.py run --target local --check browsers.profile_persist_contract: run 20261205T145957-515798, 1 pass, 0 fail"
+    },
+    {
+      "kind": "ci",
+      "commit": "3424e8ff3e2901bf1d615757312f663022cfb119",
+      "result": "pass",
+      "detail": "At this head on #4056 (faecc7c80): tsc -p apps/api clean but the known fingerprint.test.ts line; emit-openapi --check clean; TS and Python SDK types regenerated with no drift; db:gen no schema changes; the tests listed; the whole api-unit set the way CI runs it: 873 file(s) in 931s, 4 at a time: 1 failed (src/vol/sweepIncremental.test.ts, a 600 s timeout under this shared box's load, a known local-load exception; it passes in CI)",
+      "source": "pinned bun 1.4.2; bun test per file; scripts/test-files.sh over every non-int unit file, 4 jobs"
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert. Migrations 0235 and 0236 are expand-only regional columns and stay: an older build never reads them. The lease column is #4104's and stays with it.",
+  "not_measured": [
+    {
+      "what": "giga browsers.profile_persist (heavy) on the lane",
+      "why": "It needs a browser host and the template, and Development serves main; the lane runs it on this head once ready-for-test is on. No pass is claimed here."
+    },
+    {
+      "what": "end-to-end pause and delete of a persist browser through /v1/browsers on Dev, including the seal and object-storage put of a full save",
+      "why": "This API code is not deployed anywhere until it merges; the guest side was timed on Dev instead and the control-plane side in the int tests."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs when the lane takes the PR. A browser without persist runs the same stop paths as before; the reconciler's idle query gains one NOT EXISTS on the unique browsers.sandbox_id index."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3994",
+    "https://github.com/kortix-ai/platinum/pull/4056",
+    "https://github.com/kortix-ai/platinum/pull/3923",
+    "apps/api/src/browsers/persist.ts",
+    "apps/api/src/browsers/profileLease.ts",
+    "apps/api/src/browsers/persistSql.ts",
+    "apps/api/src/browsers/profiles.ts",
+    "apps/api/src/browsers/profileGuest.ts",
+    "apps/api/drizzle/migrations/0235_browser_profile_persist.sql",
+    "apps/api/src/api/browsers.persist.int.test.ts",
+    "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
+    "verify/giga/checks_browsers_persist.py"
+  ]
+}

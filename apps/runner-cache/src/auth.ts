@@ -107,6 +107,13 @@ export type VmBinding = {
   /** Informational: scopes come from the token's `ac`. */
   ref?: string | null;
   defaultBranch?: string | null;
+  /**
+   * The runner takes one repository's jobs alone (repository scope). False:
+   * an organization's runner, whose job may be of any of its repositories.
+   * Informational: the git warm cache serves either only once its job is
+   * known, during that job's checkout (server.ts).
+   */
+  repoOnly?: boolean;
   /** The ESLint result cache mode the control plane opted the repository into (eslint.ts); absent or null: refused. */
   eslintCache?: 'safe' | 'local' | 'all' | null;
 };

@@ -608,12 +608,23 @@ var volShareReadyWait = 90 * time.Second
 // host's agent. refuseIfBusy is for an attach to a running sandbox: that move
 // is not made while the guest's agent has open requests (errGuestBusy).
 func volShareGuestMount(ctx context.Context, sandboxID string, a volShareAtt, refuseIfBusy bool) error {
-	rctx, cancel := context.WithTimeout(ctx, volShareReadyWait)
-	err := volShareSharedfsReadyFn(rctx, a.VolumeID)
-	cancel()
-	if err != nil {
+	if err := volShareHostReady(ctx, a); err != nil {
 		return err
 	}
+	return volShareGuestMountReady(ctx, sandboxID, a, refuseIfBusy)
+}
+
+// volShareHostReady waits (bounded) for the attachment's volume to be
+// mounted on this host, starting its client if needed.
+func volShareHostReady(ctx context.Context, a volShareAtt) error {
+	rctx, cancel := context.WithTimeout(ctx, volShareReadyWait)
+	defer cancel()
+	return volShareSharedfsReadyFn(rctx, a.VolumeID)
+}
+
+// volShareGuestMountReady mounts the attachment in the guest once its volume
+// is mounted on this host (volShareHostReady).
+func volShareGuestMountReady(ctx context.Context, sandboxID string, a volShareAtt, refuseIfBusy bool) error {
 	volShareEnsureListener(sandboxID)
 	req := volGuestReq{Op: "vol_share_mount", AttachmentID: a.AttachmentID, MountPath: a.MountPath, ReadOnly: a.ReadOnly}
 	r, err := volShareGuestFn(ctx, sandboxID, req, 30*time.Second)
@@ -704,8 +715,17 @@ func volCmdShareAttach(ctx context.Context, payload json.RawMessage) (any, error
 	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.volShareAtt.valid() != nil {
 		return nil, fmt.Errorf("volume.share.attach: invalid payload")
 	}
+	steps := newVolSteps()
+	defer func() { log.Printf("[perf] %s volume.share.attach %s%s", p.SandboxID, p.AttachmentID, steps) }()
 	volShareRegister(p.SandboxID, p.volShareAtt)
-	if err := volShareGuestMount(ctx, p.SandboxID, p.volShareAtt, true); err != nil {
+	steps.mark("register")
+	err := volShareHostReady(ctx, p.volShareAtt)
+	steps.mark("hostMount")
+	if err == nil {
+		err = volShareGuestMountReady(ctx, p.SandboxID, p.volShareAtt, true)
+		steps.mark("guestMount")
+	}
+	if err != nil {
 		// Nothing reads as attached: the control plane ends the row.
 		volShareDeregister(p.SandboxID, p.AttachmentID)
 		volShareEnd(vold.ShareCloseReq{Peer: volShareSocket(p.SandboxID), Attachment: p.AttachmentID})

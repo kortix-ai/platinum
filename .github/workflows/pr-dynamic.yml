@@ -1,16 +1,18 @@
 name: PR dynamic test controller
 
-# Hands every feature PR head to the bench's lane worker and posts its verdict as
-# `Benchmaxxer / dynamic` (test_lanes.py pr_verdict requires success for a feature PR,
-# so a feature merges only once its own head's dynamic tests passed on the load lane).
+# Drives the bench's load lane for releases: the pre-prod gate on staging's head (all merged changes
+# together) and the release train. Since 2026-12-06 (owner: "benchmaxx is only to prod merge, not dev")
+# the lane does not gate PRs: test_lanes.py pr_verdict no longer reads a PR's `Benchmaxxer / dynamic`
+# status, and PR_DYNAMIC_CONTROLLER is off, so PR heads are no longer handed to the lane worker. With it
+# on, the controller still hands PR heads to the worker and posts that status, as information only.
 #
 # It runs main's controller only (infra/ci/pr_dynamic_controller.py): it never checks out
 # or runs PR code, and it sends the bench nothing but a PR number and a 40-hex commit, over
 # a key the bench confines to `submit` and `status` (/opt/pr-dynamic-bridge/bridge.sh).
 # The bench worker fetches that head itself and reads its evidence as data.
 #
-# Off until the repo variable PR_DYNAMIC_CONTROLLER is 'on' (set it when the bench worker
-# replaces the Mac runner, so nothing runs a head twice).
+# Each part runs only while its repo variable is 'on': PR_DYNAMIC_CONTROLLER (PR heads),
+# RELEASE_GATE_CONTROLLER (the pre-prod gate), RELEASE_TRAIN_CONTROLLER (the release train).
 #
 # The same job drives the release gate on staging's head (RELEASE_GATE_CONTROLLER) and the
 # release train (RELEASE_TRAIN_CONTROLLER): on the schedule it dispatches promote-prod.yml,

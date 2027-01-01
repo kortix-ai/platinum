@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "profile-load-overlap",
+  "pr": 3945,
+  "commit": "ba7c6de401736edd5fa04a54ad267b0ea340c3de",
+  "claim": "A browser restored with a saved profile starts loading it while Chromium starts, instead of after, and still answers only once it is loaded.",
+  "rollback": "Revert this commit on main: profile creates wait for Chromium before loading, as before. No stored state changes.",
+  "metrics": [
+    {
+      "name": "profile loads started while Chromium was not yet answering, on a restored create",
+      "unit": "count",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/api/browsers.int.test.ts, the restored case of 'save-profile captures a running browser; a create with the profile loads it before answering' (cdpUp false): before with service.ts from gh/main 5218c5646 no load ran and the create did not answer within 30 s, after the write and load ran at once and it answered under 5 s"
+    },
+    {
+      "name": "next day's headless create from a saved profile on Dev",
+      "unit": "ms",
+      "before": 4570,
+      "n": 1,
+      "where": "dev",
+      "source": "bun $scratch/humanoid/humanoid-e2e.ts https://api-dev.platinum.dev, the Dev org key read from its file, --headless, step 'day2 browser.create from profile', gh/main 5218c5646, 2026-12-03 15:2x UTC"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/api/browsers.int.test.ts (28 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With service.ts from gh/main 5218c5646: 27 pass, 1 fail; the restored profile create waited for Chromium (not answering) and timed out at 30 s."
+    },
+    {
+      "id": "apps/api/src/browsers/profileGuest.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/profileGuest.test.ts (4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With profileGuest.ts from gh/main the load started 600 ms before the DevTools endpoint fails at once: 'Chromium is not answering on its DevTools endpoint'."
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.profiles",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.profiles on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "5218c5646ad7",
+      "result": "pass",
+      "detail": "Before side on Dev: the headless humanoid session passed; the next day's create from the saved profile took 4570 ms against 1328 ms without a profile, and was still signed in.",
+      "source": "bun $scratch/humanoid/humanoid-e2e.ts https://api-dev.platinum.dev --headless, 2026-12-03 15:2x UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "create-from-profile time on a deployed build of this commit",
+      "why": "Needs this branch deployed; the lane's browsers.profiles run records browser_create_from_profile on this head, and the humanoid e2e on Dev after merge."
+    },
+    {
+      "what": "the size of the gain",
+      "why": "Only the state write and node's start now overlap Chromium's start, likely a few hundred ms; the lane's browser_create_from_profile and Dev after merge measure it."
+    }
+  ]
+}

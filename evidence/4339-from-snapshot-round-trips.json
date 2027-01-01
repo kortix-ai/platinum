@@ -1,0 +1,82 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "from-snapshot-round-trips",
+ "pr": 4339,
+ "commit": "6ed9c1467e6feb5e0ad1687c7294a6eec19be6e6",
+ "claim": "A create from a durable snapshot reaches its clone command in 13 sequential database round trips instead of 17, and in 6 for an org with spawnFewerRoundTrips.",
+ "metrics": [
+  {
+   "name": "from_snapshot_sequential_db_round_trips",
+   "unit": "round trips",
+   "before": 17,
+   "after": 13,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/api/sandboxes.durable-snapshots.int.test.ts round-trip case (test/roundTrips.ts, every reply held back 10 ms): POST /v1/sandboxes/from-snapshot of a durable snapshot whose sandbox is deleted, with api/sandboxes.ts at gh/main (17) and at this commit (13)."
+  },
+  {
+   "name": "from_snapshot_sequential_db_round_trips_fewer",
+   "unit": "round trips",
+   "before": 17,
+   "after": 6,
+   "n": 1,
+   "where": "local",
+   "source": "Same case with the org's spawnFewerRoundTrips on: gh/main has no pipelined path for this route (17); this commit writes the child in two flights (6)."
+  },
+  {
+   "name": "restore_cp_pre_dispatch",
+   "unit": "ms",
+   "before": 282,
+   "after": null,
+   "n": 1,
+   "where": "prod",
+   "source": "Prod EU 2026-12-07 restore anatomy of a 831 ms snapshot restore (CP [create-timing] and the host's restore log): 282 ms on the control plane before the host had the command. The after value is in not_measured."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.durable-snapshots.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54322/pt_sbxpool_int bun test src/api/sandboxes.durable-snapshots.int.test.ts (a fresh local Postgres with both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With api/sandboxes.ts at gh/main the round-trip case measures 17 round trips and fails its pins (13; 6 with spawnFewerRoundTrips). The new deleted-in-the-write-window case passes either way on the regular path."
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.fewer-round-trips.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=... bun test src/api/sandboxes.fewer-round-trips.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "Regression run of the clone path's own two-flight write, which this generalizes: 11 pass before and after."
+  },
+  {
+   "id": "verify/giga/checks_snapshots_durable.py::snapshot.durable_outlives_sandbox",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check snapshot.durable_outlives_sandbox (heavy; runs in the pre-prod gate)",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "The route's behavior is unchanged: the existing end-to-end check of a create from a durable snapshot passes before and after."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "6ed9c1467e6feb5e0ad1687c7294a6eec19be6e6",
+   "result": "pass",
+   "detail": "Local CI-equivalent run on this commit: durable snapshots 16 pass, sealed browser 12 pass, fewer round trips 11 pass, pool recheck 3, clone collision 3, vsock 11 pass, tsc --noEmit -p apps/api exit 0.",
+   "source": "cd apps/api && DATABASE_URL=... bun test src/api/sandboxes.durable-snapshots.int.test.ts src/api/sandboxes.sealedBrowser.int.test.ts src/api/sandboxes.fewer-round-trips.int.test.ts && bunx tsc --noEmit"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "live-dev eval and pre-prod gate run",
+   "why": "Not deployed: it reaches Dev on merge, and the gate runs snapshot.durable_outlives_sandbox on the release candidate."
+  },
+  {
+   "what": "prod pre-dispatch time after the change",
+   "why": "Measured on prod bench-lab (spawnFewerRoundTrips on) once a release carries this commit, with the same [create-timing] read as the before value."
+  }
+ ],
+ "rollback": "Revert the PR. The two-flight write is only taken by orgs with spawnFewerRoundTrips; unsetting it puts their creates back on the ordinary transaction."
+}

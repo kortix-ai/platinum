@@ -42,7 +42,10 @@ type ResidentStartFacts = Awaited<ReturnType<typeof residentStartFacts>>[number]
 // No application work runs between claim and read. Errors in either statement
 // roll back both; the caller registers its claim guard immediately on return.
 // Pool reads and booking stay AFTER this batch's COMMIT.
-export async function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false, publication?: (token: string) => SQL | Promise<SQL>): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady; publication?: PromiseSettledResult<any[]> }> {
+// retryLockMs: how long the one retry of a publication that lost a lock race (55P03) waits for that lock. A hot
+// resume's (hotPause.ts) waits longer: the lock it most likely lost to is its pause's end report, a short
+// transaction, and its start must then still go out in place, as /resume's own handler would send it.
+export async function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false, publication?: (token: string) => SQL | Promise<SQL>, retryLockMs = 100): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady; publication?: PromiseSettledResult<any[]> }> {
   let tail: Promise<PromiseSettledResult<any>[]> | undefined;
   const token = crypto.randomUUID();
   const publicationSQL = publication ? await publication(token) : undefined;
@@ -76,7 +79,7 @@ export async function claimResidentStart(id: string, claim: SQL, afterCommitFact
         const retrySQL = await publication(retryToken);
         const rows = await pipelinedTransaction(db, async tx => {
           const answers = await tx.send([
-            sql`SET LOCAL lock_timeout = '100ms'`,
+            sql`SELECT set_config('lock_timeout', ${`${Math.max(1, Math.round(retryLockMs))}ms`}, true)`,
             sql`WITH owned AS MATERIALIZED (SELECT id, lifecycle_claimed_at FROM sandboxes
               WHERE id = ${id} AND state = 'starting' AND deleted_at IS NULL
                 AND extract(epoch from lifecycle_claimed_at)::text = ${result.claimed[0].claim_token}
@@ -101,11 +104,13 @@ export type ResidentReady = {
   vsockCid: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null;
   usedCpu: number; usedRam: string; usedDisk: number;
   heldMounts: unknown; noScratch: boolean; secretsEpoch: number; gpus: number;
+  // The org: its own disk limits and NIC cap ride on the start (hostCommandPolicy withVmLimits).
+  orgId?: string | null;
 };
 // A guarded, read-only tail. A failed COMMIT cannot authorize it; tail read
 // failure only loses the optimization, never the acknowledged claim.
 function residentReadySQL(id: string, token: string): SQL {
-  return sql`SELECT s.metadata, s.env_version AS "envVersion", s.host_id AS "hostId",
+  return sql`SELECT s.metadata, s.env_version AS "envVersion", s.host_id AS "hostId", s.org_id AS "orgId",
     s.cpu, s.ram_mb AS "ramMb", s.disk_gb AS "diskGb", s.vsock_cid AS "vsockCid",
     s.secrets_epoch AS "secretsEpoch", coalesce(s.gpus, 0) AS gpus,
     NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks d WHERE d.id = s.id AND d.state <> 'deleted') AS "noScratch",
@@ -116,7 +121,8 @@ function residentReadySQL(id: string, token: string): SQL {
     EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "hasVolMounts",
     (SELECT coalesce(sum(cpu), 0)::int FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
       AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedCpu",
-    (SELECT coalesce(sum(ram_mb), 0)::bigint FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
+    -- The guests' RAM (scheduler.ts GUEST_RAM_SQL): a burst RAM sandbox's burst_ram_mb above its ram_mb.
+    (SELECT coalesce(sum(GREATEST(ram_mb, coalesce(burst_ram_mb, 0))), 0)::bigint FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
       AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedRam",
     (SELECT coalesce(sum(disk_gb), 0)::int FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
       AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedDisk"

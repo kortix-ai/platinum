@@ -1,16 +1,17 @@
 ---
 icon: GithubLogo
 title: Runners
-description: Run GitHub Actions jobs on Platinum. Each job gets its own fresh sandbox, and you change one line per job.
+description: Run each GitHub Actions job in its own fresh sandbox by changing one runs-on line. Billed by the second, at about half the price of GitHub-hosted runners.
 ---
 
-Platinum Runners run your GitHub Actions jobs on Platinum. Each job gets its own fresh sandbox with a single-use runner, and Platinum deletes the sandbox when the job ends.
+Platinum Runners are CI rebuilt for the age of agents. Each GitHub Actions job runs in its own fresh sandbox, which Platinum deletes when the job ends. You change one `runs-on:` line per job, and you pay by the second, at about half the price of a GitHub-hosted runner.
 
 Manage runners in the **Runners** tab of the [dashboard](https://www.platinum.dev/dashboard#runners).
 
 ## Quickstart
 
-Connect GitHub once, then set `runs-on:` to a Platinum label.
+1. In **Runners**, click **Connect GitHub** and install the app on your repositories.
+2. Set `runs-on:` to a Platinum label:
 
 ```yaml
 jobs:
@@ -21,7 +22,7 @@ jobs:
       - run: make test
 ```
 
-The next push runs `build` on a 4 vCPU Platinum sandbox. Jobs with other labels keep running where they run today.
+3. Push. The `build` job runs in a 4 vCPU sandbox. Jobs with other labels keep running where they run today.
 
 ## Connect GitHub
 
@@ -38,28 +39,42 @@ A repository that the app can see starts turned on. Platinum takes a job only fr
 
 On a public repository, jobs from pull requests opened from a fork do not run on Platinum.
 
-## Pick a machine size
+## Pick a size
 
 Pick a size with the `<N>vcpu` part of the label. A label has the form `platinum-<N>vcpu-ubuntu-<release>`, where `<release>` is `2404` (Ubuntu 24.04) or `2204` (Ubuntu 22.04).
 
-| Label | vCPU | Memory | Free disk for the job |
-| --- | --- | --- | --- |
-| `platinum-2vcpu-ubuntu-2404` | 2 | 8 GB | 14 GB |
-| `platinum-4vcpu-ubuntu-2404` | 4 | 16 GB | 28 GB |
-| `platinum-8vcpu-ubuntu-2404` | 8 | 32 GB | 56 GB |
-| `platinum-16vcpu-ubuntu-2404` | 16 | 64 GB | 112 GB |
-| `platinum-32vcpu-ubuntu-2404` | 32 | 128 GB | 150 GB |
+| Label | vCPU | Memory | Free disk for the job | Price per minute | GitHub-hosted |
+| --- | --- | --- | --- | --- | --- |
+| `platinum-2vcpu-ubuntu-2404` | 2 | 8 GB | 14 GB | $0.00252 | $0.006 |
+| `platinum-4vcpu-ubuntu-2404` | 4 | 16 GB | 28 GB | $0.00504 | $0.012 |
+| `platinum-8vcpu-ubuntu-2404` | 8 | 32 GB | 56 GB | $0.01008 | $0.022 |
+| `platinum-16vcpu-ubuntu-2404` | 16 | 64 GB | 112 GB | $0.02016 | $0.042 |
+| `platinum-32vcpu-ubuntu-2404` | 32 | 128 GB | 150 GB | $0.04032 | $0.082 |
+
+The price is vCPU and memory at the [sandbox rates](billing.md). Disk and egress are billed on top, as [Billing](#billing) says. The GitHub-hosted column is GitHub's [list price](https://docs.github.com/en/billing/reference/actions-runner-pricing) for its Linux x64 runner with the same number of cores.
 
 Every size has 4 GB of memory per vCPU. Free disk is 14 GB per 2 vCPU, to 150 GB at most. If a job lists more than one label, Platinum uses the first Platinum label in the list.
 
-The largest size you can use depends on your tier's limit for one sandbox. **Machines › Labels** shows each label with its price per minute, and marks a label that is over your limit.
+Add `-priority` to the end of a label, for example `platinum-2vcpu-ubuntu-2404-priority`, to give a job its own pool of runners. Platinum starts runners for these jobs before runners for any other label. Use it for the few short jobs that a release waits on, such as a deploy.
+
+### Check the sizes your tier allows
+
+A label runs only when its vCPU, memory and disk fit your [tier's limit for one sandbox](billing.md#sandbox-limits). The disk of a runner is its free disk plus the runner image.
+
+| Tier | Largest label |
+| --- | --- |
+| free, t1 | None |
+| t2 | `platinum-4vcpu-ubuntu-2404` |
+| t3, t4, t5 | `platinum-8vcpu-ubuntu-2404` |
+
+For 16 or 32 vCPU, ask support to raise your limit. **Machines › Labels** shows each label with its price per minute, and marks a label that is over your limit.
 
 ### When a job stays queued
 
 A job stays queued, and does not run, in these cases:
 
-- The label ends in `-arm`. Platinum has no arm64 machines.
-- The size is over your organization's limit for one sandbox.
+- The label ends in `-arm`. Platinum has no arm64 sandboxes.
+- The size is over your tier's limit for one sandbox.
 - Your organization already has its maximum number of live runners. The job starts when a runner is free.
 
 GitHub cancels a job that waits for a runner for 24 hours.
@@ -104,6 +119,12 @@ Debug a failed job by keeping its sandbox and opening a shell in it. Only an own
 3. Click **Shell** on the job's runner to open a root shell. The job's files are in `/home/runner/work`.
 4. Click **Release VM** to delete the sandbox before the hold ends.
 
+To open the same shell from a terminal, pass the job's id or its GitHub job URL:
+
+```bash
+pt runner ssh https://github.com/acme/app/actions/runs/123/job/456
+```
+
 **Run history** lists each workflow run and job, with its queue time and duration. **Logs** shows a job's log, which Platinum reads from GitHub when you open it. **Rightsize** shows the CPU and memory each job used, and the size it should ask for.
 
 ## Limits
@@ -111,6 +132,7 @@ Debug a failed job by keeping its sandbox and opening a shell in it. Only an own
 | Limit | Value |
 | --- | --- |
 | Job run time | 6 hours at most. Your tier can set it lower. |
+| Live runners | 20 at once by default, with [runners for any CI](runners-any-ci.md) counted too |
 | Idle runner | Deleted after 10 minutes with no job |
 | Debug hold | 60 minutes at most |
 | Platforms | Linux x64 only. Windows, macOS and arm64 are not available. |

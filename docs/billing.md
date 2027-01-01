@@ -23,7 +23,7 @@ Every meter below draws from the organization balance. A month is 730 hours.
 | Egress | $0.04 per GiB | The data a sandbox sends to the internet |
 | Residential proxy | $8 per GiB | The traffic through the residential proxy, both directions |
 | Template builds | $0.0018 per build-minute | The run time of each template build, per second |
-| Inference | per model | The tokens of each request. See [Inference](inference.md). |
+| AI Gateway | per model | The tokens of each request. See [AI Gateway](inference.md). |
 | Scratch disks | $0.000036 per GiB-hour ($0.0263 per GiB-month) | The bytes a scratch disk holds on its host. Proposed rate: scratch disks are not generally available. |
 | Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's storage folder. Recorded at $0 until Platinum announces the charge. |
 | Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of the retired volume engines. None bill today. |
@@ -71,7 +71,7 @@ A build bills the run time of its last attempt. Time in the queue does not bill.
 | Disk | The sandbox is deleted. Archive it to halve the rate. |
 | Snapshot | You delete the snapshot or its sandbox |
 | Volume | You delete the volume |
-| Egress, residential proxy, inference | Nothing is sent |
+| Egress, residential proxy, AI Gateway | Nothing is sent |
 
 ## Add credits
 
@@ -83,13 +83,17 @@ Only owners and admins can buy credits.
 2. Pick a credit pack of $10, $50, or $200, or enter a custom amount from $5 to $1,000.
 3. Complete the checkout.
 
-The balance updates when the payment clears, usually seconds after checkout.
+Or run `pt billing buy --pack starter` or `pt billing buy --amount 25`, and pay on the page it links to. Each run makes another link, and only the links that are paid are charged.
+
+The balance updates once the payment clears. A payment can be held for a check first.
+
+To see where a checkout stands, run `pt billing checkout <id>` with the id that `pt billing buy` prints. It exits 0 for every known state, also when nothing was paid. A script must look for `"state": "granted"` with `-o json`: only then was the credit added.
 
 Promotion credit lasts as long as its campaign says, counted from the claim. Usage spends it first. When it ends, Platinum removes what is left of it within 20 minutes. Credit you paid for is never removed.
 
 ### Turn on auto top-up
 
-Turn on auto top-up by setting a threshold and a target balance. When the balance drops below the threshold, Platinum charges the saved card enough to reach the target. Only owners and admins can turn it on.
+Turn on auto top-up by setting a threshold and a target balance. Platinum checks the balance regularly. When a check finds it below the threshold, it charges the card set for auto top-up enough to reach the target, within the limits below. That card can differ from your default card; `pt billing auto-topup` shows it. Only owners and admins can turn it on.
 
 ```ts
 await client.request("POST", "/v1/billing/auto-topup", {
@@ -102,7 +106,7 @@ await client.request("POST", "/v1/billing/auto-topup", {
 client.request("POST", "/v1/billing/auto-topup", json={"enabled": True, "threshold_usd": 10, "target_usd": 50})
 ```
 ```bash
-pt api POST /v1/billing/auto-topup -d '{"enabled": true, "threshold_usd": 10, "target_usd": 50}'
+pt billing auto-topup --threshold 10 --target 50   # asks first; --yes in a script
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_TOKEN" \
@@ -114,10 +118,10 @@ curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_T
 | Threshold | More than $0 |
 | Target | At least $10 above the threshold |
 | One charge | $5 to $2,000 |
-| Any 24 hours | At most 6 attempts and $2,000 charged |
+| Charges started in the last 24 hours | At most 6 attempts and $2,000, checked before a new one starts. A delayed charge can be taken later |
 | Between attempts | At least 15 minutes |
 
-Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}` to turn auto top-up off.
+Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}`, or run `pt billing auto-topup --off`, to turn auto top-up off.
 
 ## Zero balance
 
@@ -136,17 +140,20 @@ Platinum never deletes data because a balance ran out. A stopped sandbox keeps i
 
 ## Sandbox limits
 
-Your organization's tier caps the size of one sandbox and how many templates it keeps. A create past a cap is refused with the cap it hit.
+Your organization's tier caps the size of one sandbox, the pool its running sandboxes share, and how many templates it keeps. A create past a cap is refused with the cap it hit.
 
-| Tier | Per sandbox | Templates |
-|---|---|---|
-| free | 2 vCPU, 2 GiB RAM, 10 GB disk | 10 |
-| t1 | 4 vCPU, 4 GiB RAM, 20 GB disk | 20 |
-| t2 | 8 vCPU, 16 GiB RAM, 50 GB disk | 50 |
-| t3 | 16 vCPU, 32 GiB RAM, 100 GB disk | 200 |
-| t4 | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+Tiers rise automatically as the organization pays. No request is needed and no card has to be saved. "Paid" counts payments for credit since October 30, 2026, net of refunds; promotional credit does not count.
 
-The tier also sets a pool: the total vCPU, RAM, and disk that the organization's running sandboxes may hold. A stopped or archived sandbox frees its share. Read your tier, caps, and current use:
+| Tier | Reached with | Pool | Per sandbox | Templates |
+|---|---|---|---|---|
+| free | A new organization | 4 vCPU, 8 GiB RAM, 40 GB disk | 2 vCPU, 2 GiB RAM, 10 GB disk | 10 |
+| t1 | Verified email and $5 paid | 10 vCPU, 10 GiB RAM, 100 GB disk | 4 vCPU, 4 GiB RAM, 20 GB disk | 20 |
+| t2 | Verified email and $25 paid | 64 vCPU, 128 GiB RAM, 1,000 GB disk | 8 vCPU, 16 GiB RAM, 50 GB disk | 50 |
+| t3 | Verified email and $100 paid | 128 vCPU, 256 GiB RAM, 2,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 200 |
+| t4 | Verified email and $500 paid | 256 vCPU, 512 GiB RAM, 4,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+| t5 | Verified email and $2,000 paid in the last 30 days | 512 vCPU, 1 TiB RAM, 8,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+
+The pool is the total vCPU, RAM, and disk that the organization's running sandboxes may hold. A stopped or archived sandbox frees its share. A refund that takes the amount paid below a threshold lowers the tier again. Read your tier, caps, and current use:
 
 ```ts
 const quota = await client.request("GET", "/v1/auth/orgs/quota");
@@ -302,7 +309,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 | Parameter | Effect |
 |---|---|
 | `since_ms` | Window start, epoch milliseconds |
-| `group=sandbox` | One row per sandbox, highest spend first |
+| `group=sandbox` | One row per sandbox, highest spend first. A row's spend is its compute, disk, requests and residential proxy. Egress counts only in the organization total. |
 | `series` | `hour` or `day` buckets. `hour` covers the last 24 hours by default. |
 
 ### Stored resources
@@ -320,6 +327,8 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 
 Read every settled charge, oldest first, with `GET /v1/billing/events`. Use it to bill your own customers again. Store the `cursor` of the last event you processed, and pass it back as `?cursor=`. `next_cursor` is `null` when you have read everything.
 
+On platinum.dev the feed does not carry compute and disk time (`sandbox.uptime`): they settle as usage periods, not as events. Read them per sandbox with `GET /v1/billing/usage?group=sandbox`, which lists deleted sandboxes too.
+
 ```bash
 curl "$PT_API_URL/v1/billing/events?event_type=sandbox.residential_proxy&limit=500" \
   -H "Authorization: Bearer $PT_TOKEN"
@@ -333,6 +342,7 @@ curl "$PT_API_URL/v1/billing/events?event_type=sandbox.residential_proxy&limit=5
 | `event_type` | Only this type, such as `sandbox.residential_proxy` or `volume.storage` |
 | `limit` | 1 to 500, default 100 |
 | `cursor` | Start after this event |
+| `include` | `browser`: each charge of a browser's sandbox carries `browser`, with its `id`, `metadata` and the saved profile it started from (`profile_id`, or `null`); `null` on other charges. Enabled per organization with [browser profile accounts](browsers-profiles.md#run-one-profile-per-user-account) |
 
 Each `id` is stable, so use it as your idempotency key. A charge appears 2 minutes after it settles.
 

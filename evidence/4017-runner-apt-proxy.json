@@ -1,0 +1,142 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-apt-proxy",
+  "pr": 4017,
+  "commit": "626bf951aa03d6c49255db9b8495180f99150648",
+  "claim": "Runner VMs can fetch Ubuntu and Debian packages through an apt proxy on their host, off by default: the runnersbench apt step took 8.38 s warm against 15.45 s direct on the rig.",
+  "rollback": "Set runners.caches aptProxy to \"\" and dockerMirrorAll to false (read at every spawn); optionally systemctl disable --now apt-cacher-ng platinum-apt-proxy-trim.timer. Or revert this PR; nothing is migrated.",
+  "metrics": [
+    {
+      "name": "runner VM apt-get update + install sysbench fio build-essential, direct vs the host's warm apt-cacher-ng",
+      "unit": "s",
+      "before": 15.45,
+      "after": 8.38,
+      "n": 3,
+      "where": "bench",
+      "source": "rig allen-metal, pool fast, 2 vCPU / 8 GiB runner VMs, PT_VM_NET_MBPS=500: /home/agent/ci-wf/wf/net/local-caches/run.sh {direct,warm}-{1,2,3} (ci-replay of lc.steps step apt), medians by agg.py into medians.json direct.apt_total_s [18.44, 8.43, 15.45] and warm.apt_total_s [13.38, 7.93, 8.38]; apt pointed at the proxy by a static apt.conf in lc.steps on the main runner template"
+    },
+    {
+      "name": "same apt step through the proxy with the host cache emptied first (cold)",
+      "unit": "s",
+      "before": 15.45,
+      "after": 12.52,
+      "n": 3,
+      "where": "bench",
+      "source": "same runs, medians.json direct.apt_total_s against cold.apt_total_s [22.28, 12.52, 11.29]; batch.sh wipes the host caches (lc-ctl.sh wipe) before each cold sample"
+    },
+    {
+      "name": "runnersbench docker buildx build --no-cache, direct vs through the host's Docker Hub mirror (warm)",
+      "unit": "s",
+      "before": 14.66,
+      "after": 13.36,
+      "n": 3,
+      "where": "bench",
+      "source": "same runs, medians.json direct.docker_cold_build_s [13.44, 14.66, 21.25] and warm.docker_cold_build_s [19.25, 10.2, 13.36]"
+    },
+    {
+      "name": "docker pull node:22 (408 MB), direct vs through the host's Docker Hub mirror (warm)",
+      "unit": "s",
+      "before": 17.51,
+      "after": 13.1,
+      "n": 3,
+      "where": "bench",
+      "source": "same runs, medians.json direct.pull_node_s [17.51, 16.64, 18.89] and warm.pull_node_s [19.94, 12.57, 13.1]"
+    },
+    {
+      "name": "apt-proxy-detect answer for archive.ubuntu.com with the proxy stopped (DIRECT)",
+      "unit": "ms",
+      "after": 14,
+      "n": 1,
+      "where": "local",
+      "source": "the giga check's APT_PROXY_PROBE (verify/giga/checks_runners.py) run under unshare -rm with this branch's run-job.sh bind-mounted at /opt/ci, date +%s%N around the detect call after the stand-in proxy was killed"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/images/run-job.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.test.ts (24 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With run-job.sh from origin/main put back: 19 pass, 5 fail, among them 'the detect script names the proxy only while it answers its health page with HTTP 200', 'names the proxy only for the archives it maps, DIRECT once it is gone' and 'a template built without a mirror gets the controller's'."
+    },
+    {
+      "id": "infra/test/install-apt-proxy.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/install-apt-proxy.test.sh (install-apt-proxy: ok)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the f49ac45ad install-apt-proxy.sh (APT_PROXY_SCRIPT set to a copy of it): FAIL: cache not in its volume's directory. origin/main has no install-apt-proxy.sh at all."
+    },
+    {
+      "id": "apps/api/src/runners/caches.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/runners/caches.int.test.ts against a throwaway Postgres 17 migrated with db:migrate plus apps/api/migrations (12 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.apt_proxy_settings",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json (one local target) python3 verify/giga/giga.py run --target local --check runners.apt_proxy_settings, against a control plane started from this branch (bun src/server.ts) on a throwaway Postgres: PASS",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the rig control plane on main 9ae94c6053f7 (run 20261204T235424-a60c26): FAIL, PUT runners.caches with aptProxy='https://10.42.0.1:3142' -> 400 'unknown key \"aptProxy\"', not a refusal naming aptProxy."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.apt_proxy_detect",
+      "kind": "giga",
+      "command": "The check's APT_PROXY_PROBE and assertions run under unshare -rm with this branch's run-job.sh bind-mounted at /opt/ci (no fleet here): PASS, proxy named for archive and security.ubuntu.com, apt.llvm.org DIRECT, DIRECT in 14 ms once stopped",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the first commit's run-job.sh (d113a039e): FAIL, apt.llvm.org was sent through the proxy. origin/main's run-job.sh has no ci_apt_proxy, so the probe answers absent: lane 6a00c44f9 reported SKIP; the check now fails on it (see test_runners_apt_proxy_detect.py)."
+    },
+    {
+      "id": "verify/giga/test_runners_apt_proxy_detect.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_runners_apt_proxy_detect (4 tests, OK)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With checks_runners.py from d1beeed97 (the check took the newest ready runner template): 2 FAIL (a newer image from an older recipe was used; no from-spec build when the recipe's image is missing) and 1 ERROR (Skip raised for an image without ci_apt_proxy)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "626bf951aa03",
+      "result": "pass",
+      "detail": "Tests run 47335254315 on this head: api-unit, api-int, infra-sh, runner-cache, edge, test-guards and native-runtime passed; Quality run 47335254231 (api-typecheck, route-coverage, nft-syntax) passed. The gate failed only on the missing feature label and evidence.",
+      "source": "gh run view 47335254315 --json jobs; gh run view 47335254231 --json jobs"
+    },
+    {
+      "kind": "giga",
+      "commit": "626bf951aa03",
+      "result": "pass",
+      "detail": "runners.apt_proxy_settings passed against a control plane run from this commit plus only verify/giga/checks_runners.py, and failed against the rig control plane on main.",
+      "source": "python3 verify/giga/giga.py run --check runners.apt_proxy_settings, runs 20261204T235424-a60c26 (rig, main) and 20261204T235527-5c9513 (this branch)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the rig timings with this branch's own ci_apt_proxy and controller switch end to end",
+      "why": "The rig runner template is built from main, so the timing runs pointed apt at the host proxy with a static apt.conf; the branch's detect script was checked functionally on jang (n=1, DIRECT in 7 ms, apt-get update exit 0) but not timed."
+    },
+    {
+      "what": "runners.apt_proxy_detect on the lane against a live runner VM",
+      "why": "Not yet run on the lane at this commit. Lane 6a00c44f9 skipped it: the check took the lane's newest runner template, built from main's recipe. It now runs on the recipe's own image (built from runner_image_2404.json if missing) and fails, never skips, without ci_apt_proxy."
+    },
+    {
+      "what": "prod effect per job",
+      "why": "Not deployed. Prod's apt-get update median is already 2.64 s against 3.1 s on the rig (calibration.json network_apt, runnersbench run 47229785347, n=3); the 1-3 s per job saving in PROJECTIONS is a projection."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run for this PR; the bench lane runs the feature's giga checks on this head."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4017",
+    "infra/scripts/install-apt-proxy.sh",
+    "verify/giga/checks_runners.py"
+  ]
+}

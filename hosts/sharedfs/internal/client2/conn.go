@@ -37,11 +37,19 @@ type conn struct {
 	needConn chan struct{}
 	ai       atomic.Int64 // index into the metad list
 	cur      string       // metad of the live connection
+	curIdx   int          // its index in the metad list (wmu)
 	stamp    atomic.Value // string: last applied versionstamp (resume point)
 	hello    wire2.HelloOK
 	lastRecv atomic.Int64 // unix ns of the last frame read (health.go)
+	pingOut  atomic.Int64 // unix ns the last ping was written to the socket (health.go)
 	// batchMark: the server marks lease-batch events (HelloOK.BatchMark)
 	batchMark atomic.Bool
+	// chunkWait: lease batches may name chunks still being PUT
+	// (HelloOK.ChunkWait, wire2 ReqL.Needs)
+	chunkWait atomic.Bool
+	// lockDeleg: metad recalls a lease before another client's lock under
+	// it (HelloOK.LockDeleg): locks may be served under leases (dlocks.go)
+	lockDeleg atomic.Bool
 	credSent  string // the credential the live connection was given (wmu)
 	// storeID: the store the first connection was served (HelloOK.Store),
 	// sent on every later hello (dial only). refused: the last hello was
@@ -87,25 +95,26 @@ func (k *conn) connected() bool {
 func (k *conn) dial() error {
 	cfg := &k.c.cfg
 	addrs := wire.Addrs(cfg.Metad) // comma list = failover set
-	addr := addrs[int(k.ai.Load()%int64(len(addrs)))]
-	nc, err := wire.DialTuned(addr, 5*time.Second)
+	idx := int(k.ai.Load() % int64(len(addrs)))
+	addr := addrs[idx]
+	nc, err := wire.Dial(addr, 5*time.Second, cfg.TLS)
 	if err != nil {
 		k.ai.Add(1)
 		return err
 	}
-	bw := bufio.NewWriterSize(nc, 1<<20)
-	br := bufio.NewReaderSize(nc, 1<<20)
 	from := k.stamp.Load().(string)
 	h := wire2.Hello{Volume: cfg.Vol, Org: cfg.Org, ClientID: cfg.ID, Epoch: k.c.epoch, Create: true, Subscribe: true, FromStamp: from, Store: k.storeID}
 	h.Interest, h.InterestDirs = k.c.interestSnapshot()
 	h.Cred = k.c.cred()
-	if err := wire.WriteFrame(bw, wire2.FHello, h); err == nil {
-		err = bw.Flush()
-	}
-	if err != nil {
+	// the hello goes out in one write before the connection's buffers are
+	// made: making them (2 MiB) takes a new process most of a millisecond,
+	// spent now while metad answers
+	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()
 		return err
 	}
+	bw := bufio.NewWriterSize(nc, 1<<20)
+	br := bufio.NewReaderSize(nc, 1<<20)
 	nc.SetReadDeadline(time.Now().Add(10 * time.Second))
 	typ, js, _, err := wire.ReadFrame(br)
 	nc.SetReadDeadline(time.Time{})
@@ -159,11 +168,14 @@ func (k *conn) dial() error {
 	k.hello = ok
 	k.credSent = h.Cred
 	k.batchMark.Store(ok.BatchMark)
+	k.chunkWait.Store(ok.ChunkWait && !k.c.noChunkWait.Load())
+	k.lockDeleg.Store(ok.LockDeleg)
 	k.nc, k.bw = nc, bw
 	k.gen++
 	gen := k.gen
 	k.up = true
 	k.upSince = time.Now()
+	k.curIdx = idx
 	k.pmu.Lock()
 	var re []*call
 	for _, cl := range k.inflight {
@@ -187,6 +199,7 @@ func (k *conn) dial() error {
 		return werr
 	}
 	k.cur = addr
+	k.c.st.follow(idx, len(addrs)) // chunk requests go where the ops connection is
 	k.c.logf("connected metad=%s vol=%s from=%q head=%s resent=%d epoch=%s", addr, cfg.Vol, from, ok.Head, len(re), k.c.epoch)
 	if ok.Access != nil {
 		k.c.credApplied(*ok.Access)
@@ -497,6 +510,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 			k.broken(gen, err)
 		} else {
 			k.wmu.Unlock()
+			if req.Op == wire2.OPing {
+				k.pingOut.Store(time.Now().UnixNano())
+			}
 		}
 	} else {
 		k.wmu.Unlock()
@@ -511,6 +527,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 	case <-cl.done:
 		if cl.again.Load() && cl.resp != nil {
 			cl.resp.Resent = true
+		}
+		if cl.resp != nil && cl.resp.Errno == 0 && cl.resp.Stamp != "" {
+			k.c.noteAcked(cl.resp.Stamp)
 		}
 		return cl.resp, nil
 	case <-tc:

@@ -262,6 +262,23 @@ def test_save_profile_saves_into_the_profile_before_the_delete(fake: FakeBrowser
     assert fake.body("POST", "/save-profile") == {"profile_id": "bpf_1"}
 
 
+def test_a_guarded_save_sends_its_guard(fake: FakeBrowsers) -> None:
+    run(_session(fake, profile_id="bpf_1", save_profile=True, save_require_origins=("https://app.example.com",),
+                 save_min_cookies=2))
+    assert fake.body("POST", "/save-profile") == {"profile_id": "bpf_1", "require_origins": ["https://app.example.com"],
+                                                  "min_cookies": 2}
+
+
+def test_a_refused_guarded_save_keeps_the_profile_still_deletes_and_is_raised(fake: FakeBrowsers) -> None:
+    fake.fail[("POST", "/save-profile")] = httpx.Response(409, json={
+        "code": "profile_save_refused", "error": "save refused: the browser's cookie jar holds no cookie for https://app.example.com",
+        "missing_origins": ["https://app.example.com"], "cookie_count": 0})
+    with pytest.raises(ConflictError, match="save refused") as e:
+        run(_session(fake, profile_id="bpf_1", save_profile=True, save_require_origins=["https://app.example.com"]))
+    assert e.value.code == "profile_save_refused"
+    assert fake.paths()[-1] == "DELETE /v1/browsers/brw_1" and fake.status == {}
+
+
 def test_save_profile_then_pause(fake: FakeBrowsers) -> None:
     run(_session(fake, profile_id="bpf_1", save_profile=True, on_exit="pause"))
     assert fake.paths()[-3:] == ["POST /v1/browsers/brw_1/save-profile", "POST /v1/browsers/brw_1/cdp-url",
@@ -593,6 +610,8 @@ def test_dashboard_url_pairs_the_api_host_with_the_web_host(monkeypatch: pytest.
     ({"max_duration_minutes": True}, "max_duration_minutes"),
     ({"cdp_access": "read-only"}, "cdp_access"),
     ({"save_profile": True}, "profile_id"),
+    ({"profile_id": "bpf_1", "save_require_origins": ["https://app.example.com"]}, "save_profile=True"),
+    ({"profile_id": "bpf_1", "save_min_cookies": 2}, "save_profile=True"),
     ({"ttl_seconds": 30}, "ttl_seconds"),
     ({"ttl_seconds": 86401}, "ttl_seconds"),
     ({"browser_options": {"cdp_url": "wss://x"}}, "cdp_url"),

@@ -199,10 +199,13 @@ func replayBaseEpoch(mfs []*FlushManifest, headCommitID string) (epoch int, ok b
 // replayLostGeneration runs the replay on a freshly created mount.
 func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (ReplayResult, error) {
 	var res ReplayResult
-	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
-	if !ok || r == nil || r.Generation <= 0 || !m.st.writable() {
-		res.Skipped = "no chain store, no generation, or a read-only mount"
+	if r == nil || r.Generation <= 0 || !m.st.writable() {
+		res.Skipped = "no generation, or a read-only mount"
 		return res, nil
+	}
+	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
+	if !ok {
+		return res, ErrNoFlushChain
 	}
 	ctx, cancel := context.WithTimeout(ctx, replayTimeout)
 	defer cancel()

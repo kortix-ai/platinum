@@ -4,6 +4,7 @@ import { db } from './db/client';
 import { templates } from './db/schema';
 import type { AuthCtx } from './auth';
 import { isCrossOrgActor } from './api/_helpers';
+import { GPU_DRIVER_TEMPLATE, GPU_TEMPLATE, GPU_TEMPLATE_VERSION, GPU_VERSION_NAME } from './gpuTemplate';
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
 // ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
@@ -57,13 +58,44 @@ export async function lookupGlobalReadyTemplate(name: string) {
   return row ?? null;
 }
 
+/**
+ * What a create with GPUs that names no template boots: a READY `cuda-pytorch`, else a ready `cuda`, else null. In each
+ * the org's own comes first; of the published versions this release's, then the newest. Uncached: such a create is rare,
+ * and a version still building or gone must not be answered from memory.
+ */
+export async function lookupReadyGpuTemplate(orgId: string) {
+  const [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
+    .where(sqlExpr`state = 'ready' AND (org_id = ${orgId} OR org_id IS NULL)
+      AND (LOWER(name) IN (${GPU_TEMPLATE}, ${GPU_DRIVER_TEMPLATE}) OR (org_id IS NULL AND name ~* ${GPU_VERSION_NAME.source}))`)
+    .orderBy(sqlExpr`(LOWER(name) = ${GPU_DRIVER_TEMPLATE}), (org_id IS NULL), (LOWER(name) <> ${GPU_TEMPLATE_VERSION}), created_at DESC`)
+    .limit(1);
+  return row ?? null;
+}
+
 export async function lookupTemplate(key: string, auth: AuthCtx) {
   return lookupTemplateRow(key, auth, false);
+}
+/** lookupTemplate for a create of an org with spawnFewerRoundTrips (the route passes the setting it read): see REFRESH-AHEAD. */
+export async function lookupTemplateAhead(key: string, auth: AuthCtx, refreshAhead: boolean) {
+  return lookupTemplateRow(key, auth, false, false, refreshAhead && !isCrossOrgActor(auth));
 }
 export async function lookupFreshTemplate(key: string, auth: AuthCtx) {
   return lookupTemplateRow(key, auth, true);
 }
-async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean) {
+
+// REFRESH-AHEAD (lookupTemplateAhead: a create of an org with spawnFewerRoundTrips,
+// the setting read once by the route; off by default). A create
+// that misses this cache pays a ~20 ms round trip on prod before anything else
+// can start (prod 2026-12-05 [create-timing]: p_template 19-50 ms on about half
+// of one org's steady creates, the other half hit). For an org with the setting,
+// a hit on an entry at least half its TTL old also sends the same read in the
+// background, which replaces the entry when it answers. Nothing else changes:
+// the hit returns the row it always did, an entry is never served past its TTL,
+// and a read that fails leaves the entry to expire as before. Under steady
+// traffic the entry is then always younger than the TTL and the miss is gone.
+const refreshing = new Set<string>();
+
+async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean, refresh = false, refreshAhead = false) {
   const asked = performance.now();
   // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
   // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
@@ -76,7 +108,13 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean)
   const scopeKey = crossOrg ? '*' : auth.orgId;
   const cacheKey = `${scopeKey}:${k.toLowerCase()}`;
   const hit = tplCache.get(cacheKey);
-  if (!freshCaps && hit && hit.expires > Date.now()) return hit.row;
+  if (!freshCaps && !refresh && hit && hit.expires > Date.now()) {
+    if (refreshAhead && hit.expires - Date.now() <= TPL_CACHE_TTL_MS / 2 && !refreshing.has(cacheKey)) {
+      refreshing.add(cacheKey);
+      lookupTemplateRow(key, auth, false, true).catch(() => {}).finally(() => refreshing.delete(cacheKey));
+    }
+    return hit.row;
+  }
   // ORG SCOPE. A by-name lookup must resolve to a template the CALLER can use:
   // its own-org row, or a global/admin row (org_id IS NULL). It must NEVER pick a
   // different org's same-named row — names are per-org unique, so ordering by
@@ -111,7 +149,11 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean)
     .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
     .limit(1);
   let row = direct;
-  if (!row) {
+  // Only a template id can name a deprecated row: every id is `tpl_` + a ULID
+  // (api/templates.ts, since the first template). A name the direct read missed
+  // (`pt-base` where no such template is registered, the default create's
+  // fallback) used to pay a second round trip to look itself up as an id.
+  if (!row && k.startsWith('tpl_')) {
     // Fallback: maybe the caller pinned an id that's now deprecated. Pull
     // that row (respecting org scope), find a ready sibling under the same name.
     const [deprecated] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
@@ -123,6 +165,13 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean)
         .limit(1);
       row = sibling;
     }
+  }
+  // `cuda-pytorch` is the published version of it, unless the caller's org has a template of that very name.
+  if (!row && k.toLowerCase() === GPU_TEMPLATE) {
+    [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
+      .where(sqlExpr`org_id IS NULL AND name ~* ${GPU_VERSION_NAME.source} AND state IN ('ready', 'building')`)
+      .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END, CASE WHEN LOWER(name) = ${GPU_TEMPLATE_VERSION} THEN 0 ELSE 1 END, created_at DESC`)
+      .limit(1);
   }
   if (freshCaps) {
     if (row) freshRows.set(row, asked);

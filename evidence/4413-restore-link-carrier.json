@@ -1,0 +1,102 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restore-link-carrier",
+  "pr": 4413,
+  "commit": "3a5b1796500367026f956371f66d799ad1cac778",
+  "claim": "A restored guest's link settles 1-4 ms after its MAC restamp instead of about 1 s, which 2999 of 3968 Prod restores (76%) waited since #4365.",
+  "metrics": [
+    {
+      "name": "Prod restores whose settle loop waited for eth0 after the verify",
+      "unit": "restores",
+      "before": 2999,
+      "n_before": 3968,
+      "where": "prod",
+      "source": "journalctl -u platinum-host-agent on each Prod host since its agent started on the #4365 release (04:50-06:38 UTC) until 15:28 UTC 2026-12-10, grep 'net settle|restoreClone TOTAL'; a restore counts as waited when its sandbox logged 'net settle: waited N x 25 ms'. Hosts: 51.158.248.121/.125/.122/.126/.138, 23.29.127.142, 40.160.19.203 (51.158.248.124 and 162.19.127.112 restored nothing). Per host: node-5 198/215, us-east 1575/1908 and 574/652, the rest 50-57%. Waits 35-41 steps (p10-p90), median 39"
+    },
+    {
+      "name": "restoreClone TOTAL median, restores that waited vs not",
+      "unit": "ms",
+      "before": 1325,
+      "n_before": 3968,
+      "where": "prod",
+      "source": "journalctl -u platinum-host-agent on each Prod host since its agent started on the #4365 release (04:50-06:38 UTC) until 15:28 UTC 2026-12-10, grep 'net settle|restoreClone TOTAL'; a restore counts as waited when its sandbox logged 'net settle: waited N x 25 ms'. Hosts: 51.158.248.121/.125/.122/.126/.138, 23.29.127.142, 40.160.19.203 (51.158.248.124 and 162.19.127.112 restored nothing). The [perf] restoreClone TOTAL= of the 2999 restores that waited (median 1325 ms) against the 969 that did not (median 293 ms)"
+    },
+    {
+      "name": "time from `ip link set eth0 up` (after down) to operstate up, without and with a carrier read",
+      "unit": "ms",
+      "before": 1035,
+      "after": 11,
+      "n_before": 11,
+      "n_after": 6,
+      "where": "dev",
+      "source": "Dev sandbox sbx_01M9G9C58SSYTSNJYGXRC5EFE0 (pt-base, guest kernel 6.8.0-88-generic), POST /v1/sandboxes/:id/exec of a script: accept_dad 0; per run sleep 1.6 (or 0.05); ip link set eth0 down; ip link set eth0 up; [cat /sys/class/net/eth0/carrier]; poll operstate and an fe80 eth0 address every 5 ms. Without the read 930-1065 ms in 11 of 11 (median 1035), operstate down right after the up; with it 10-11 ms in 6 of 6. The settle loops themselves after down/address/up: gh/main 05276a454 (as on Prod) 37 steps, 1038 ms; this PR's loop 0 steps, 1-4 ms, 3 of 3"
+    },
+    {
+      "name": "time from a SIOCSIFFLAGS bounce (as the in-VM agent's ifSetMAC/ifUp) to settled, without and with linkSync",
+      "unit": "ms",
+      "before": 1020,
+      "after": 0,
+      "n_before": 4,
+      "n_after": 4,
+      "where": "dev",
+      "source": "same Dev sandbox: a static Go probe built from this PR's netconf.go linkSync and ifUp (CGO_ENABLED=0 go1.26.10), uploaded with PUT /v1/sandboxes/:id/files and run as root: without linkSync 1046, 1016, 1020 and 0 ms; with linkSync 0, 0, 0, 0 ms (polled every 1 ms for operstate up and an fe80 address on eth0)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guestmac_test.go::TestGuestLinkSettleLoopSyncsTheDeferredLinkEvent",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 ./cmd/host-agent/ (go1.26.10): pass in 715 s; the new test 30 of 30 under -race",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "snapshot.go reverted to gh/main 05276a454, this test file kept: FAIL, waited 60 steps (1.571321145s) for a link the carrier read would have settled at once"
+    },
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/netconf_order_test.go::TestWaitLinkSettledSyncsTheDeferredLinkEvent",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go vet ./... && go test -race -count=1 ./... (go1.26.10): pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the nlLinkSync call removed from waitLinkSettled: FAIL, settled=false after 403.257813ms (0 link syncs) for a link one sync settles at once"
+    },
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/netconf_order_test.go::TestLinkSyncIsAWellFormedEthtoolRequest",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -run TestLinkSync ./cmd/invm-agent/: pass (ETHTOOL_GLINK on lo answers, a missing interface errors)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_net_settled.py::browsers.fresh_restore_no_link_wait",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py list (registers, heavy, serial); 151 giga unit modules pass. Live, it reads each fresh browser restore's host-agent journal and fails on a missing restoreClone TOTAL line, a settle wait over 4 x 25 ms, or TOTAL less warm over 1000 ms (Prod link-watch waits: 1118 ms or more). Runs at the pre-prod gate",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "3a5b1796500367026f956371f66d799ad1cac778",
+      "result": "pass",
+      "detail": "This commit's settle loop and linkSync code, run in a Dev guest on the fleet's guest kernel (6.8.0-88) after a real MAC-restamp bounce: settled in 0 steps (1-4 ms) in 3 of 3 and 0 ms in 4 of 4, where main's loop and no sync waited 1016-1046 ms",
+      "source": "the commands in metrics[2] and metrics[3]; Dev sandbox sbx_01M9G9C58SSYTSNJYGXRC5EFE0, deleted after"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on this head and a lane run of browsers.fresh_restore_no_link_wait",
+      "why": "The lane runs the gate on staging's head after merge; no lane run of this PR head was made"
+    },
+    {
+      "what": "Prod restore latency after the change",
+      "why": "Needs the merge, a release and a host roll; this PR makes no Production write. The before numbers above are the baseline to compare against"
+    }
+  ],
+  "rollback": "Revert the commit and roll the hosts: restores wait about 1 s again where they do now. The in-VM half reaches guests only through re-baked templates and is harmless with either host agent.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/snapshot.go",
+    "hosts/invm-agent/cmd/invm-agent/netconf.go",
+    "verify/giga/checks_browsers_net_settled.py"
+  ]
+}

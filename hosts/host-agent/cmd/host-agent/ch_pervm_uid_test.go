@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -79,7 +80,7 @@ func newPerVMHarness(t *testing.T) *perVMHarness {
 		}
 		return out, true
 	}
-	chUIDKill = func(pid int) { h.killed = append(h.killed, pid) }
+	chUIDKill = func(pid int, _ func() bool) { h.killed = append(h.killed, pid) }
 	chUIDPidAlive = func(pid int) bool { return h.alive[pid] }
 	chUIDNow = func() time.Time { return h.now }
 	chPerVMGroups = func() []int { return []int{993, 988} }
@@ -162,19 +163,13 @@ func TestCHPerVMSetprivArgv(t *testing.T) {
 	want := []string{"/usr/bin/setpriv", "--reuid=1610612740", "--regid=1610612740", "--groups=993,988", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--"}
 	for _, env := range []string{"", "1"} {
 		t.Setenv(chUIDPerVMEnv, env)
-		if got := chPrivDropPrefixAs(nil, id); !reflect.DeepEqual(got, want) {
+		if got := chPrivDropPrefixAs(id); !reflect.DeepEqual(got, want) {
 			t.Fatalf("PT_CH_UID_PER_VM=%q:\n got %q\nwant %q", env, got, want)
 		}
 	}
 	none := &chVMIdentity{UID: 1610612740, GID: 1610612740}
-	if got := chPrivDropPrefixAs(nil, none); !reflect.DeepEqual(got[1:4], []string{"--reuid=1610612740", "--regid=1610612740", "--clear-groups"}) {
+	if got := chPrivDropPrefixAs(none); !reflect.DeepEqual(got[1:4], []string{"--reuid=1610612740", "--regid=1610612740", "--clear-groups"}) {
 		t.Fatalf("no kvm/platinum group on the host: want --clear-groups, got %q", got)
-	}
-	// VFIO stays on today's uid-0 path even when a uid was allocated.
-	t.Setenv(chPrivDropEnv, "1")
-	vfio := []string{"--api-socket", "/tmp/x.sock", "--device", "path=/sys/bus/pci/devices/0000:01:00.0,iommu=on"}
-	if got := chPrivDropPrefixAs(vfio, id); !reflect.DeepEqual(got, wantPrivDropVFIO) {
-		t.Fatalf("VFIO:\n got %q\nwant %q", got, wantPrivDropVFIO)
 	}
 	// Scope confirmation still finds CH behind the per-VM flags.
 	full := cat([]string{"systemd-run", "--scope", "--"}, want, []string{"/x/cloud-hypervisor", "--api-socket", "a"})
@@ -189,7 +184,7 @@ func TestLaunchCHAsRunsCHAsItsUID(t *testing.T) {
 	_, capFree := fakeCH(t)
 	t.Setenv(chUIDPerVMEnv, "1")
 	id := &chVMIdentity{UID: 1610612741, GID: 1610612741, Groups: []int{993}}
-	drop := chPrivDropPrefixAs(nil, id)
+	drop := chPrivDropPrefixAs(id)
 	boot := []string{"--api-socket", "/tmp/x.sock", "--seccomp", "true"}
 	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true, BuildSlice: true})
 	cmd := launchCHAs("sbx1", 2, 1024, boot, id)
@@ -220,18 +215,18 @@ func TestCHPerVMOffChangesNothing(t *testing.T) {
 	if chPerVMEnabled() || chDropEnabled() {
 		t.Fatal("flag unset must leave the drop off")
 	}
-	if got := chPrivDropPrefix(nil); got != nil {
+	if got := chPrivDropPrefix(); got != nil {
 		t.Fatalf("all flags off: prefix must be nil, got %q", got)
 	}
 	if chPerVMPrivateDirPerm() != 0o755 {
 		t.Fatalf("new jail dirs must stay 0755 with the flag off, got %o", chPerVMPrivateDirPerm())
 	}
 	t.Setenv(chPrivDropEnv, "1")
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantPrivDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantPrivDrop) {
 		t.Fatalf("privdrop only:\n got %q\nwant %q", got, wantPrivDrop)
 	}
 	pinCHUID(t)
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantUIDDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantUIDDrop) {
 		t.Fatalf("shared user:\n got %q\nwant %q", got, wantUIDDrop)
 	}
 	for _, v := range []string{"0", "true", "yes", " "} {
@@ -533,7 +528,10 @@ func TestCHPerVMReleaseOnExitHandsJailBack(t *testing.T) {
 	// could run e2fsprogs over it as capability-less uid 0).
 	delete(h.procs, old.UID)
 	h.alive[100] = false
-	chUIDJailReleased("sbx_a")
+	track(t, "sbx_a", &vmEntry{jailDir: j})
+	if err := endVM("sbx_a", true, "test", nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, p := range h.tree(j) {
 		if o := h.owner(p); o != [2]int{0, 0} {
 			t.Fatalf("after teardown %s still owned by %v", p, o)
@@ -566,6 +564,10 @@ func TestCHPerVMLeftoverProcessIsKilledBeforeRelease(t *testing.T) {
 	id, _ := chPerVMPrepareLaunch("sbx_a", bootArgs("sbx_a"))
 	chUIDs.bindPID(id.UID, 100)
 	h.now = h.now.Add(time.Hour)
+	h.procs[id.UID] = []chUIDProc{{PID: 555}, {PID: 556, Unread: true}}
+	if chUIDs.reconcile(); len(h.killed) != 0 {
+		t.Fatalf("killed %v, and one of them may be its CH", h.killed)
+	}
 	h.procs[id.UID] = []chUIDProc{{PID: 555}, {PID: 556}}
 	chUIDs.reconcile()
 	if !reflect.DeepEqual(h.killed, []int{555, 556}) {
@@ -579,6 +581,24 @@ func TestCHPerVMLeftoverProcessIsKilledBeforeRelease(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(chPerVMStateDir, strconv.Itoa(id.UID)+".json")); !os.IsNotExist(err) {
 		t.Fatal("not released once nothing ran as the uid")
 	}
+}
+
+// The number of such a process can be another's by the time it is killed.
+func TestCHPerVMKillsOnlyWhatStillRunsAsTheUID(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+	pid, uid := cmd.Process.Pid, os.Getuid()
+	p := openedVMProc(t, pid)
+	chUIDKill(pid, func() bool { return chUIDRunsAs(pid, uid+1) })
+	if ended, err := p.waitEnd(100 * time.Millisecond); ended || err != nil {
+		t.Fatalf("ended=%v, %v: it runs as another uid", ended, err)
+	}
+	chUIDKill(pid, func() bool { return chUIDRunsAs(pid, uid) })
+	endsWithin(t, p, 10*time.Second)
+	chUIDKill(pid, func() bool { t.Error("asked who a process is that has ended"); return true })
 }
 
 // A launch in flight (no pid yet, or the launcher not yet CH) is not released;
@@ -728,6 +748,27 @@ func TestCHPerVMBootScrub(t *testing.T) {
 	}
 }
 
+// A template's per-org images (restore_mmap.go) lose a dead uid's ACL entry at boot like its memory-ranges.
+func TestCHPerVMBootScrubCoversPerOrgImages(t *testing.T) {
+	h := newPerVMHarness(t)
+	src := h.template("tpl")
+	img := filepath.Join(src, orgImagePrefix+"org_A")
+	if err := os.WriteFile(img, []byte("image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dead, live := chPerVMUIDBase+20, chPerVMUIDBase+21
+	h.acls[img] = aclFromMode(0o600).withUser(uint32(dead), aclPermR).withUser(uint32(live), aclPermR)
+	h.procs[live] = []chUIDProc{{PID: 19, CH: true, Sandbox: "sbx_live"}}
+	h.jail("sbx_live")
+	chUIDStartup()
+	if _, ok := h.acls[img].userPerm(uint32(dead)); ok {
+		t.Fatal("boot scrub kept a dead uid's ACL entry on a per-org image")
+	}
+	if h.acls[img].effectiveUserPerm(uint32(live)) != aclPermR {
+		t.Fatal("boot scrub removed a live uid's ACL entry from a per-org image")
+	}
+}
+
 // A jail arriving from another host (or leaving for one) carries uid numbers
 // that may be a live VM's here: in-range owners no live VM holds go to root.
 func TestCHUIDNormalizeTree(t *testing.T) {
@@ -773,7 +814,7 @@ func TestCHPerVMRollbackKeepsRunningVMsWorking(t *testing.T) {
 
 	t.Setenv(chUIDPerVMEnv, "")
 	pinCHUID(t) // PT_CH_UID=platinum-vmm (421), as on prod
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantUIDDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantUIDDrop) {
 		t.Fatalf("after rollback a new launch must use the shared user:\n got %q\nwant %q", got, wantUIDDrop)
 	}
 	// The stop of the still-running per-VM VM.
@@ -805,7 +846,7 @@ func TestCHPerVMRollbackKeepsRunningVMsWorking(t *testing.T) {
 }
 
 // With the flag on, nothing is handed to a "configured user" before a launch:
-// the launch's own uid does not exist yet, and a VFIO launch runs as uid 0.
+// the launch's own uid does not exist yet.
 func TestCHPerVMNoConfiguredUserBeforeLaunch(t *testing.T) {
 	newPerVMHarness(t)
 	pinCHUID(t)
@@ -822,25 +863,31 @@ func TestCHPerVMNoConfiguredUserBeforeLaunch(t *testing.T) {
 	}
 }
 
-// A VFIO launch is never given a uid (CAP_IPC_LOCK): under the flag it runs as
-// uid 0 without capabilities, so it is handed its jail as root, whoever held it
-// (here the shared user, from a launch before the flag), and startCH does not
-// allocate for it.
-func TestCHPerVMVFIOLaunchOwnsItsJailAsRoot(t *testing.T) {
+// A launch with GPUs gets a uid of its own too, and that uid gets the VFIO nodes of
+// the devices it was assigned: recorded, and gone with the uid.
+func TestCHPerVMLaunchWithGPUs(t *testing.T) {
 	h := newPerVMHarness(t)
-	j := h.jail("sbx_gpu")
-	for _, p := range h.tree(j) {
-		h.owners[p] = [2]int{997, 987}
+	g := newGPUTree(t)
+	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+	g.device(gpuB, "0x030200", "2", "vfio-pci", "flr")
+	startGPUs()
+	waitGPU(t, "both free", func() bool { return gpuStateOf(gpuA) == "free" && gpuStateOf(gpuB) == "free" })
+	h.jail("sbx_gpu")
+	_, got, err := claimGPUs("sbx_gpu", 1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	chownJailForCH(j)
-	for _, p := range h.tree(j) {
-		if o := h.owner(p); o != [2]int{0, 0} {
-			t.Fatalf("VFIO jail %s owned by %v, want root (the uid it runs as)", p, o)
-		}
+	id, err := chPerVMPrepareLaunch("sbx_gpu", append(bootArgs("sbx_gpu"), gpuDeviceArgs(got)...))
+	if err != nil {
+		t.Fatal(err)
 	}
-	src := readSrc(t, "chlaunch.go")
-	if !strings.Contains(src, "if chPerVMEnabled() && len(chKeepCaps(args)) == 0 {") {
-		t.Fatal("startCH must not allocate a per-VM uid for a VFIO launch")
+	if !g.canOpen("vfio", id.UID) || !g.canOpen("1", id.UID) || g.canOpen("2", id.UID) {
+		t.Fatalf("uid %d: want the container and group 1 only", id.UID)
+	}
+	h.now = h.now.Add(chUIDLaunchGrace)
+	chUIDs.reconcile() // nothing runs as it: released
+	if g.canOpen("vfio", id.UID) || g.canOpen("1", id.UID) {
+		t.Fatal("a released uid still opens VFIO nodes")
 	}
 }
 
@@ -893,7 +940,13 @@ func TestCHUIDProcScanAt(t *testing.T) {
 	mk(12, "bash", "S (sleeping)", [4]int{0, 0, 0, 0}, "bash")
 	mk(13, "cloud-hyperviso", "Z (zombie)", [4]int{n + 1, n + 1, n + 1, n + 1}, "")
 	mk(14, "evil", "S (sleeping)", [4]int{1000, n + 2, 1000, 1000}, "evil")
-	got, ok := chUIDProcScanAt(proc, func(pid string) ([]byte, error) { return os.ReadFile(filepath.Join(proc, pid, "cmdline")) })
+	mk(15, "cloud-hyperviso", "D (disk sleep)", [4]int{n + 3, n + 3, n + 3, n + 3}, "")
+	got, ok := chUIDProcScanAt(proc, func(pid string) ([]byte, error) {
+		if pid == "15" {
+			return nil, errProcWedged
+		}
+		return os.ReadFile(filepath.Join(proc, pid, "cmdline"))
+	})
 	if !ok {
 		t.Fatal("scan failed")
 	}
@@ -903,6 +956,7 @@ func TestCHUIDProcScanAt(t *testing.T) {
 	want := map[int][]chUIDProc{
 		n:     {{PID: 10, CH: true, Sandbox: "sbx_a"}, {PID: 11}},
 		n + 2: {{PID: 14}},
+		n + 3: {{PID: 15, Unread: true}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("scan:\n got %+v\nwant %+v", got, want)
@@ -950,6 +1004,10 @@ func TestCHCanTraverse(t *testing.T) {
 	_ = os.MkdirAll(open, 0o755)
 	shut := filepath.Join(base, "shut", "vms")
 	_ = os.MkdirAll(shut, 0o755)
+	// Chmod, not MkdirAll's mode: a 077 umask would shut every one of them.
+	for _, p := range []string{filepath.Join(base, "open"), open, shut} {
+		_ = os.Chmod(p, 0o755)
+	}
 	_ = os.Chmod(filepath.Join(base, "shut"), 0o750)
 	id := &chVMIdentity{UID: chPerVMProbeUID, GID: chPerVMProbeUID, Groups: []int{4242424}}
 	if blocked, ok := chCanTraverse(open, id); !ok {

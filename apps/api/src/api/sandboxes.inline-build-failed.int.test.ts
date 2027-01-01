@@ -8,7 +8,8 @@
 // the caller saw neither the detail nor the log (Harbor integration build,
 // 2026-11-16). A failed build now answers 422 image_build_failed with the tail
 // of its log (503 when the fault is ours: a lost build host, or the platform's
-// default image); a wait that runs out stays the 502 it was. Real router, real
+// default image); a wait that runs out is a retryable 503 image_build_pending
+// (it was a 502, and the edge cut it at ~90 s anyway). Real router, real
 // Postgres, a ready build host that never runs the command: the test plays the
 // host by flipping the row to `failed`.
 import { expect, beforeAll, afterAll } from 'bun:test';
@@ -112,7 +113,7 @@ dbTest('a wait that runs out is still the timeout error', async () => {
   const tpl = await buildingRow(org, spec);
   const err = await resolveImageSpecToTemplate(spec, authOf(org), { waitTimeoutMs: 700 }).then(
     () => { throw new Error('resolved a build that never finished'); }, (e) => e);
-  expect(err.name).toBe('Error');
+  expect(err.name).toBe('InlineBuildPendingError');
   expect(err.message).toBe(`Template ${tpl} did not reach ready within 700ms`);
 }, 20_000);
 
@@ -209,10 +210,11 @@ dbTest('a build the reconciler failed for going silent on a live host stays the 
   expect(body.code).toBe('image_build_failed');
 }, 30_000);
 
-dbTest('a create whose build wait ends without a failed build still answers 502 with the timeout detail', async () => {
-  // The create's real deadline is 240 s. A row that disappears mid-wait ends the
-  // wait through the same `false` the deadline does, so it pins the message and
-  // status the deadline answers with (the real deadline is pinned above).
+dbTest('a create whose build wait ends without a failed build answers a retryable 503, inside the edge budget', async () => {
+  // The create waits at most 70 s for a build (the edge answers its own 504
+  // page at ~90-100 s; Dev 2026-12-04, the first node:22 create). A row that
+  // disappears mid-wait ends the wait through the same `false` the deadline
+  // does, so it pins the status and body the deadline answers with.
   ORG = await freshOrg();
   const spec = { base_image: 'alpine:3.18', steps: [] };
   const tpl = await buildingRow(ORG, spec);
@@ -221,10 +223,13 @@ dbTest('a create whose build wait ends without a failed build still answers 502 
   await pg!`DELETE FROM templates WHERE id = ${tpl}`;
   const r = await res;
   const body = await r.json() as any;
-  expect(r.status, JSON.stringify(body).slice(0, 300)).toBe(502);
+  expect(r.status, JSON.stringify(body).slice(0, 300)).toBe(503);
+  expect(r.headers.get('retry-after')).toBe('5');
   expect(body).toEqual({
-    error: 'inline-image build failed',
-    detail: `Template ${tpl} did not reach ready within 240000ms`,
+    error: 'the image is still building; retry the create',
+    code: 'image_build_pending', retryable: true, retry_after: 5,
+    template_id: tpl,
+    detail: `Template ${tpl} did not reach ready within 70000ms`,
   });
   // It waited on the row it found; it did not start a build of its own.
   expect((await pg!`SELECT count(*)::int AS n FROM templates WHERE org_id = ${ORG}`)[0].n).toBe(0);

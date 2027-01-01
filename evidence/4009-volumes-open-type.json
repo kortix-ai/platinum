@@ -1,0 +1,88 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volumes-open-type",
+  "pr": 4009,
+  "commit": "74a02ac74145cc7dc18472cc400dbdc048dcab08",
+  "claim": "The Python and TS SDKs' volumes.open now take a type: on the rig, 5 of 5 opens asking for block made block volumes, where the old SDK's open made 5 of 5 sharedfs.",
+  "rollback": "Revert this PR: volumes.open loses its type option again and sends only sync_mode; the API is unchanged and volumes already made keep their type.",
+  "metrics": [
+    {
+      "name": "new volumes made as block by a Python SDK volumes.open that asks for block, rig CP (a host serves shared volumes)",
+      "unit": "volumes",
+      "before": 0,
+      "after": 5,
+      "n": 5,
+      "where": "bench",
+      "source": "measure.py on the agents box against the rig CP http://127.0.0.1:3700 (dev org key), 5 fresh names each, 2026-12-05: before with origin/main's packages/sdk-py (open(name, type='block') raises TypeError, so open(name): 5 of 5 came back type sharedfs), after with this branch's SDK (open(name, type='block'): 5 of 5 type block); each volume deleted after"
+    },
+    {
+      "name": "Python SDK volumes.open(name, type='block') wall time on the rig CP, 201 create",
+      "unit": "ms",
+      "after": 84,
+      "n": 5,
+      "where": "bench",
+      "source": "same measure.py after-run, time.time() around pt.volumes.open, p50 of 182, 34, 107, 84, 31 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_volume_open_type.py::volume.open_type",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check volume.open_type, target rig = the rig CP http://127.0.0.1:3700 with the dev org key (5 runs, 5 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's packages/sdk-py/platinum/_volumes.py in place, the same check on the rig CP failed (run 20261205T000919-202cd2): volumes.open does not take ['type']: _Volumes.open() got an unexpected keyword argument 'type'."
+    },
+    {
+      "id": "packages/sdk-py/tests/test_volumes.py::test_open_type",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_volumes.py (35 passed)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's platinum/_volumes.py, test_open_type failed with TypeError: _Volumes.open() got an unexpected keyword argument 'type' (1 failed, 34 passed)."
+    },
+    {
+      "id": "packages/sdk-ts/test/volumes.test.ts::volume type > open sends type in the PUT body as create does, only when given",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/volumes.test.ts (33 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's src/volumes.ts the open test failed: Expected \"sharedfs\", Received \"block\", since open sent no type in the PUT body (32 pass, 1 fail)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "74a02ac74145cc7dc18472cc400dbdc048dcab08",
+      "result": "pass",
+      "detail": "On the rig CP, volume.open_type passed 5 of 5 runs with this tree's Python SDK: a block open made a block volume, reopening it as sharedfs returned the same block volume, and a sharedfs open made a sharedfs volume.",
+      "source": "python3 verify/giga/giga.py run --target rig --check volume.open_type, runs 20261205T000851-90b5bf, 20261205T000912-056aa8, 20261205T000913-60095b, 20261205T000915-254844, 20261205T000916-1a039a"
+    },
+    {
+      "kind": "ci",
+      "commit": "1033b838060d1dc487d929006e609f4cfb536fd6",
+      "result": "pass",
+      "detail": "The PR's sdk job passed on this commit: the TS open type test passed and sdk-py ran 381 passed, 2 skipped.",
+      "source": "gh run view 47225396036 --job 144699411325 --log (Tests workflow, sdk job)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run",
+      "why": "This change is SDK-only (packages/sdk-py, packages/sdk-ts) and touches no runtime path; the lane runs volume.open_type on this head."
+    },
+    {
+      "what": "TS SDK volumes.open against a live API",
+      "why": "The giga check drives the Python SDK; the TS side is covered by its unit test on the PUT body, which carries the same type field the API reads."
+    },
+    {
+      "what": "live-dev eval",
+      "why": "Not deployed to Development before merge; the rig CP on origin/main served the bench eval."
+    }
+  ],
+  "links": [
+    "packages/sdk-py/platinum/_volumes.py",
+    "packages/sdk-ts/src/volumes.ts",
+    "apps/api/src/api/volumes.ts"
+  ]
+}

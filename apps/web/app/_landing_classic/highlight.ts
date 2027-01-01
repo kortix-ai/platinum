@@ -32,7 +32,7 @@ const PLATINUM_THEME = {
   ],
 };
 
-const LANGS = ['bash', 'typescript', 'python', 'json'] as const;
+const LANGS = ['bash', 'typescript', 'python', 'json', 'yaml'] as const;
 export type SnippetLang = (typeof LANGS)[number];
 
 let highlighter: Promise<HighlighterGeneric<BundledLanguage, BundledTheme>> | null = null;

@@ -11,6 +11,8 @@ A sandbox host needs an x86_64 CPU with hardware virtualization, exposed as `/de
 | | Requirement |
 |---|---|
 | CPU | x86_64 with Intel VT-x or AMD-V, exposed as `/dev/kvm` |
+| RAM | 16 GB or more. The installer reserves 8 GB of it as huge pages. |
+| Disk | 200 GB or more for `/var/platinum/data`. See [Plan capacity](#plan-capacity). |
 | OS | Ubuntu 24.04 or 26.04. The installer needs `apt`. |
 | Where | Bare metal. Nested virtualization is for evaluation only. |
 | Network | `10.42.0.0/16` unused on your network. Sandboxes use it on the `pt-br0` bridge. |
@@ -56,8 +58,9 @@ For the best disk speed, install the OS on a small partition and leave the rest 
 | New sandboxes go to a host only while its allocated RAM is under this share | 0.8 | `overcommit.ram_alloc_ratio` |
 | No new sandboxes above this measured CPU use | 85% | `overcommit.host_cpu_refuse_pct` |
 | No new sandboxes above this measured memory use | 90% | `overcommit.host_ram_refuse_pct` |
+| No new sandboxes once their full disk sizes, plus the volume cache, pass this share of the data disk | 85% | Fixed |
 
-RAM usually decides how many sandboxes fit. The `overcommit.*` keys are runtime settings: see [Configuration](configuration.md#change-runtime-settings). After you change `host.env`, run `sudo systemctl restart platinum-host-agent`.
+RAM usually decides how many sandboxes fit. On a small data disk it is the disk: a sandbox counts at the full size of its disk, not at what it has written, and the host keeps 40 GB of that share free for the next one. The `overcommit.*` keys are runtime settings: see [Configuration](configuration.md#change-runtime-settings). After you change `host.env`, run `sudo systemctl restart platinum-host-agent`.
 
 ## Buy identical machines
 

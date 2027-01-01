@@ -19,7 +19,7 @@ let metad: TestMetad | null = null;
 beforeAll(async () => { if (hasGo) metad = await startTestMetad(); }, 120_000);
 afterAll(() => metad?.stop());
 
-function deps(bucket: MemBucket, records: MemRecords, total: Required<Progress>): MoverDeps {
+function deps(bucket: MemBucket, records: MemRecords, total: Required<Omit<Progress, 'checkpoint' | 'summary'>>): MoverDeps {
   return {
     bucket, records, prefix: 'data/', volume: sharedfsVolumeSide(VOL),
     progress: async (p) => {
@@ -28,7 +28,7 @@ function deps(bucket: MemBucket, records: MemRecords, total: Required<Progress>)
     },
   };
 }
-const zero = (): Required<Progress> => ({ copied: 0, copiedBytes: 0, unchanged: 0, skipped: 0, conflicts: 0, failed: 0, problems: [] });
+const zero = (): Required<Omit<Progress, 'checkpoint' | 'summary'>> => ({ copied: 0, copiedBytes: 0, unchanged: 0, skipped: 0, conflicts: 0, failed: 0, problems: [] });
 const text = async (path: string) => (await sfsFiles.read(VOL, path)).text();
 
 describe.skipIf(!hasGo)('sharedfs sync through the real file API', () => {

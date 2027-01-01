@@ -517,6 +517,23 @@ var benignFsckFix = regexp.MustCompile(`^(` +
 	// answer echo ("  Optimize? yes") trails on the same line. Both wordings in
 	// the class are covered — 1.47 emits "shorter", older builds "narrower".
 	`|Inode \d+ extent tree \(at level \d+\) could be (shorter|narrower)\.` +
+	// A superblock timestamp ahead of the host's clock: the guest wrote it (the
+	// freeze before a frozen capture, or a mount) with a clock ahead of the
+	// host's when e2fsck reads it. It is a clock reading, not a block of the
+	// filesystem, and says nothing about the image. Dev 2026-12-06, host
+	// 51.159.221.6: two boxes had every hourly frozen backup refused on
+	//
+	//   Superblock last write time is in the future.
+	//   	(by less than a day, probably due to the hardware clock being incorrectly set)
+	//
+	// and, like the extent optimization above, it could never heal: the fix lands
+	// on the throwaway clone and the next freeze writes the same skew again. Both
+	// e2fsck wordings are covered, the one under a day (statement plus the note
+	// line) and the one beyond it (the times in brackets, split over two lines).
+	`|Superblock last (mount|write) time is in the future\.` +
+	`|\(by less than a day, probably due to the hardware clock being incorrectly set\)` +
+	`|Superblock last (mount|write) time \([^)]*,$` +
+	`|now = [^)]*\) is in the future\.` +
 	`)`)
 
 // fsckNoiseLine matches e2fsck's own scaffolding — banners, pass headers, the

@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-sandbox-logs",
+  "pr": 4859,
+  "commit": "c3ab13655cb0adac5a96f28c5e9237f973292291",
+  "claim": "pt sandbox logs prints a process's output and the boot log: 3 of 3 reads on a Dev sandbox were right, where the CLI before it has no such command.",
+  "metrics": [
+    {
+      "name": "reads that printed what the sandbox had: a process's two streams, its last line, the boot log",
+      "unit": "reads",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "dev",
+      "source": "cli.sandbox_logs, run 20261223T114314-0687d5; before is run 20261223T111331-c1f2b3, with the CLI source of #4858: unknown command \"logs\" for \"pt sandbox\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_sandbox_process.py::cli.sandbox_logs",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the CLI source of #4858: unknown command \"logs\" for \"pt sandbox\""
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "c3ab13655cb0adac5a96f28c5e9237f973292291",
+      "result": "pass",
+      "detail": "one sandbox: stdout and stderr of a process came apart, --tail 1 gave its last line, the boot log file had the line that the check itself appends to it, and an unknown handle exited 1",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs, run 20261223T114314-0687d5"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "that a template's own boot command writes this file, live",
+      "why": "the check appends a line to /var/log/pt-app.log itself: it shows that the file is read, not who wrote it"
+    },
+    {
+      "what": "a sandbox runtime with more than one log file, live",
+      "why": "the check makes an ordinary sandbox; the unit test uses a mock answer for the other runtime"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. The API serves both logs as before."
+}

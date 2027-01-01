@@ -19,6 +19,12 @@ import (
 // ESTALE, and an open validates what the guest cached. Changed only lets a
 // reader that keeps a file open, or a cached directory, catch up at once.
 // It never blocks: a full queue drops the event (Session.Dropped).
+func (h *Hub) canonKey(root string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.canonLocked(root)
+}
+
 func (h *Hub) Changed(root string, paths []string) {
 	if h == nil || len(paths) == 0 {
 		return
@@ -26,6 +32,9 @@ func (h *Hub) Changed(root string, paths []string) {
 	h.mu.Lock()
 	g := h.groups[h.canonLocked(root)]
 	h.mu.Unlock()
+	if t := h.leasesOf(h.canonKey(root)); t.n.Load() > 0 {
+		h.endLeases(h.canonKey(root), paths)
+	}
 	if g == nil {
 		return
 	}
