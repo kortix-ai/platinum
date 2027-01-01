@@ -159,6 +159,8 @@ dbTest('a VM that wakes without its memory starts its app from nothing; with it,
   for (const [what, minutes, remembers, before, sick] of [
     ['asleep, without', LIMITS.start.max, false, asleep, 0], ['asleep, without, the usual time', null, false, asleep, 0],
     ['asleep, with', LIMITS.start.max, true, asleep, 1], ['asleep, not known', LIMITS.start.max, undefined, asleep, 1],
+    // It slept before it had answered well at all, seen asleep or not.
+    ['asleep as it started, with', null, true, { ...asleep, unhealthy_since: -30_000 }, 0],
     ['between two looks, without', null, false, was, 0], ['between two looks, with', null, true, was, 1],
     // A bad answer since its start, as a control plane from before this writes it for an app that says no time.
     ['seen sick by an older one', null, undefined, { ...was, healthy_since: null, unhealthy_since: 5_000 }, 1],

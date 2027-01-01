@@ -204,6 +204,18 @@ async function ask(app: AppRow, d: DeploymentRow, id: string): Promise<Answer> {
   return said.asked === false || !await on.vmAnswers(id) ? { ok: false, wrong: 'silent', detail: NOTHING_ANSWERS } : { ok: false, wrong: 'no_answer', detail: said.detail };
 }
 
+/** Whether that was since the app last started. A wake with its memory is no start. */
+const sinceStart = (at: Date | null, { started = null, remembers }: VmState, wakes = remembers === true): boolean => !!at && (started === null || wakes || at.getTime() >= started);
+/**
+ * Whether what was written of a VM says that its app was well since it last started. One that sleeps was, but for one
+ * that fell asleep before its first good answer: that one still has a bad answer, from before it woke.
+ */
+function wasWell(rt: VmRow, vm: VmState): boolean {
+  return sinceStart(rt.healthySince, vm)
+    || (rt.health === 'sleeping' && vm.remembers !== false && (!rt.unhealthySince || sinceStart(rt.unhealthySince, vm, false)))
+    || (sinceStart(rt.unhealthySince, vm) && (rt.health === 'healthy' || (rt.health === 'unhealthy' && rt.detail !== HOST_LOST)));
+}
+
 /** One look at one VM that serves. */
 async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clock: () => Date): Promise<void> {
   const seen = await look(app, at.id);
@@ -240,16 +252,13 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     // It has the time to start that a deploy gives it at every start, not only at its first: until the first good answer
     // of that start. What was written tells of one: `good`, or that it was well, or sick, since then. Woken with its
     // memory it goes on as it was, which is no start; without, it is one. Not known which: as with it.
-    const limitMs = startMs(releaseConfig(d, app)), started = vm.started ?? null;
-    const sinceStart = (at: Date | null) => !!at && (started === null || vm.remembers === true || at.getTime() >= started);
-    const good = sinceStart(rt.healthySince) || (rt.health === 'sleeping' && vm.remembers !== false)
-      || (sinceStart(rt.unhealthySince) && (rt.health === 'healthy' || (rt.health === 'unhealthy' && rt.detail !== HOST_LOST)));
+    const limitMs = startMs(releaseConfig(d, app)), started = vm.started ?? null, good = wasWell(rt, vm);
     if (answer.ok === null) {
       await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });
       return;
     }
     if (answer.ok) {
-      const since = rt.health === 'healthy' && rt.healthySince && sinceStart(rt.healthySince) ? rt.healthySince : now;
+      const since = rt.health === 'healthy' && rt.healthySince && sinceStart(rt.healthySince, vm) ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       const said = await conclude(seen, { health: 'healthy', detail: null, restart: restart === 'cold' ? restart : null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
       if (said && rt.health === 'sleeping') platformLine(app, `${id}:${now.getTime()}`, { what: 'awake' }, { vm: id, release: d.seq });
@@ -284,7 +293,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
   // is lost, and all there was of it.
   if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && !isRestarting(rt.restart) && !(away && !await on.wakesElsewhere(id))) {
     // Written once as it falls asleep, not on every look at a sleeping app.
-    if (rt.health !== 'sleeping' && await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: null, healthySince: null })) {
+    if (rt.health !== 'sleeping' && await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: wasWell(rt, vm) ? null : rt.unhealthySince, healthySince: null })) {
       platformLine(app, `${id}:${now.getTime()}`, { what: 'asleep', minutes: sleepMinutesOf(app) }, { vm: id, release: d.seq });
     }
     return;
