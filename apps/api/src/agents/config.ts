@@ -81,7 +81,15 @@ export const definitionZ = z.object({
     url: z.string().url().max(1024).refine((u) => u.startsWith('https://'), 'an MCP server url must be https'),
     // Header values may hold a placeholder the egress proxy replaces with a secret.
     headers: z.record(z.string(), z.string().max(4096)).optional(),
-  }).strict()).max(20).default([]),
+    // The organization secret that holds its key, bound to the session's
+    // sandbox as model_secret is: the egress proxy writes it onto requests.
+    secret: secretName.optional(),
+    // Its tools ask before each call unless this says always_allow.
+    permission_policy: permissionPolicy.optional(),
+  }).strict()).max(20)
+    // PI names a server's tools mcp__<name>__<tool>, with - as _.
+    .refine((ms) => new Set(ms.map((m) => m.name.replaceAll('-', '_'))).size === ms.length, 'MCP server names must be unique (- and _ count as the same)')
+    .default([]),
   skills: z.array(z.object({
     name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
     description: z.string().min(1).max(1024),
@@ -174,7 +182,7 @@ export function effectiveConfig(d: AgentDefinition, o: SessionOverrides): AgentD
 /** Every organization secret the session's sandbox is bound to. */
 export function boundSecrets(d: AgentDefinition, o: SessionOverrides): string[] {
   const model = o.model_secret ?? d.model_secret;
-  return [...new Set([...(model ? [model] : []), ...(o.secrets ?? [])])];
+  return [...new Set([...(model ? [model] : []), ...d.mcp_servers.flatMap((m) => m.secret ?? []), ...(o.secrets ?? [])])];
 }
 
 export type AgentDefinitionInput = z.input<typeof definitionZ>;

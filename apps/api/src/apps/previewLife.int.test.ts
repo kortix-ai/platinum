@@ -86,7 +86,7 @@ dbTest('a pull request is served at an address of its own, follows its commits, 
   expect(d).toMatchObject({ status: 'live', trigger: 'push', commit: { sha: A, branch: 'feature', message: 'Faster', author: 'ada' } });
   // Built from its commit with a token for the one repository, and with the variables of previews.
   expect(rig.built.get(d!.template_id)).toMatchObject({ op: 'template.build_from_git', repo: ADDRESS, commit: A, token: 'token-for-700', buildEnv: { ...about, STAGE: 'preview' } });
-  expect((await pg`SELECT env_vars FROM sandboxes WHERE id = ${first}`)[0]!.env_vars).toEqual({ PORT: '8080', ...about, RELEASE: 'preview' });
+  expect((await pg`SELECT env_vars FROM sandboxes WHERE id = ${first}`)[0]!.env_vars).toEqual({ PORT: '8080', PT_APP_URL: url, ...about, RELEASE: 'preview' });
   const listed = async () => (await rig.call('GET', `/${web.id}/previews`)).body.pull_requests.map((p: any) => [p.number, p.preview?.url, p.preview?.state, p.preview?.health, p.preview?.live_sha, p.preview?.deployment.status]);
   await rig.settled(d!.app_id);
   expect(await listed()).toEqual([[7, `${url}/`, 'running', 'healthy', A, 'live']]);

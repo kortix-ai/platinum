@@ -728,6 +728,23 @@ export const hostRecentReservations = pgTable('host_recent_reservations', {
   hostAtIdx: index('host_recent_reservations_host_at_idx').on(t.hostId, t.at),
 }));
 
+// A host's room given back by a delete's report and not yet folded into its counters (hosts.capacity_giveback_setwise,
+// scheduler.ts foldCapacityGivebacks): written in the report's own transaction instead of an UPDATE of the host's row
+// (one row lock per host, every report of a burst in line for it), and folded into the row's *_allocated counters per
+// host in one statement, or by the capacity recomputes, which take the rows they read in the same statement. One row per
+// command: a report sent twice gives back once. No foreign key: a reference to hosts would take a lock on the host row.
+export const hostCapacityGivebacks = pgTable('host_capacity_givebacks', {
+  commandId: text('command_id').primaryKey(),
+  hostId: text('host_id').notNull(),
+  cpu: integer('cpu').notNull(),
+  ramMb: integer('ram_mb').notNull(),
+  diskGb: integer('disk_gb').notNull(),
+  gpus: integer('gpus').notNull().default(0),
+  at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, (t) => ({
+  hostIdx: index('host_capacity_givebacks_host_idx').on(t.hostId),
+}));
+
 export const cloudProviders = pgTable('cloud_providers', {
   id:          text('id').primaryKey(),
   kind:        text('kind').notNull(),
@@ -2225,6 +2242,9 @@ export const volumePendingCommits = pgTable('volume_pending_commits', {
   nodes: text('nodes').array(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lostAt: timestamp('lost_at', { withTimezone: true }),
+  // What the commit's uploaded bytes count for these blocks, whole, while the writer may still replace it with what
+  // they really stored (vol/fastack.ts settledSql). Null: the whole count stays.
+  provisionalBytes: bigint('provisional_bytes', { mode: 'number' }),
 }, (t) => ({
   pk: primaryKey({ columns: [t.commitId, t.hostId] }),
   volumeIdx: index('volume_pending_commits_volume_idx').on(t.volumeId).where(sql`${t.lostAt} is null`),
@@ -5434,7 +5454,7 @@ export const leaderLease = pgTable('leader_lease', {
 // EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
-export { apps, appDeployments, appDeploymentLogs, appRuntime, appVms, appCustomDomains, appSites, appSiteFiles, appAlertEvents, appAlertState, appPullRequests } from '../apps/schema';
+export { apps, appDeployments, appDeploymentLogs, appRuntime, appVms, appCustomDomains, appSites, appSiteFiles, appAlertEvents, appAlertState, appPullRequests, appProjects, appLogTargets, appLogTargetState } from '../apps/schema';
 export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionBlobs } from '../agents/schema';
 
 // Org secrets (design v2). Same self-contained shape as apps/schema.ts above.

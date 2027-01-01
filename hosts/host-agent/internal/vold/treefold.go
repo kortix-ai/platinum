@@ -51,6 +51,7 @@ func (m *Mount) foldOnce() (done bool, err error) {
 // the layers below old is the image of next over old. The caller then drops
 // old from the stack. Callers hold commitMu and a pin on both.
 func foldInto(old, next *epoch) error {
+	next.unsure.Store(true) // old's tries and seeds were of these blocks
 	buf := make([]byte, UnitSize)
 	for _, blk := range old.bm.dirtyBlocks() {
 		changed := false

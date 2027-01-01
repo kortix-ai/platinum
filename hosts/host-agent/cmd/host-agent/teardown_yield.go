@@ -305,7 +305,7 @@ func (j *deferredTeardown) takeLocked() {
 	j.started = true
 }
 
-// runDeferredTeardown does what teardownVM would have: the TAP, then the address.
+// runDeferredTeardown does what endVM would have: the TAP, then the address.
 // The job leaves the registry and wakes its claimers however the TAP's teardown
 // ends: a start waiting on it in claim must never wait for ever. behindStarts:
 // the queue's own run lets queued starts go first on the network locks; a start
@@ -557,9 +557,9 @@ func recoverHeldTeardowns() int {
 	return n
 }
 
-// ── sandbox.delete's call into teardownVM ────────────────────────────────────
+// ── sandbox.delete's call into endVM ─────────────────────────────────────────
 
-// deleteTeardownPlan is one sandbox.delete's call into teardownVM (stopVM):
+// deleteTeardownPlan is one sandbox.delete's call into endVM (stopVM):
 // whether it defers, and what the teardown spent, for the delete's perf line.
 type deleteTeardownPlan struct {
 	deferNet bool      // the TAP and the address go to the deferred queue
@@ -572,9 +572,9 @@ type deleteTeardownPlan struct {
 }
 
 // deleteTeardownPlans: sandbox id -> its delete's plan, from planDeleteTeardown
-// until teardownVM takes it. The delete holds the sandbox's lifecycle lock and
-// has checked that no other command works on it, so the next teardownVM of this
-// id is its own stopVM.
+// until endVM takes it. The delete holds the sandbox's lifecycle lock and has
+// checked that no other command works on it, so the next endVM of this id is its
+// own stopVM.
 var deleteTeardownPlans sync.Map
 
 // planDeleteTeardown registers the plan the delete's stopVM will follow.
@@ -584,7 +584,7 @@ func planDeleteTeardown(sandboxID string, deferNet bool) *deleteTeardownPlan {
 	return p
 }
 
-// takeDeleteTeardownPlan is teardownVM's: the delete's plan, or a plain one
+// takeDeleteTeardownPlan is endVM's: the delete's plan, or a plain one
 // (inline, recorded nowhere) for every other caller. A keepDisk teardown (a
 // stop) never defers.
 func takeDeleteTeardownPlan(sandboxID string, keepDisk bool) *deleteTeardownPlan {
@@ -598,7 +598,7 @@ func takeDeleteTeardownPlan(sandboxID string, keepDisk bool) *deleteTeardownPlan
 	return &deleteTeardownPlan{start: time.Now()}
 }
 
-// dropDeleteTeardownPlan forgets a plan teardownVM did not take.
+// dropDeleteTeardownPlan forgets a plan endVM did not take.
 func dropDeleteTeardownPlan(sandboxID string) { deleteTeardownPlans.Delete(sandboxID) }
 
 // ── the jail's files ─────────────────────────────────────────────────────────

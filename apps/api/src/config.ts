@@ -31,6 +31,9 @@ import { capabilityLost } from './capabilityLoss';
 import { s3Cfg } from './s3';
 import { privateKeyProblem } from './github/client';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
+import { syncReliabilityMetrics } from './reliabilityMetrics';
+import { VOLUME_ID_RE } from './vol/paths';
+import { waitSamplingExpiryError } from './dbWaitSampling';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -296,7 +299,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
 // filesFastPath: one org's /files requests read the sandbox row from the exec cache (filesFastPathEnabled).
 // filesPutStreamNew: one org's plain PUT /files of a new file reaches the guest while it uploads (filesPutStreamNewEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'captchaHedge', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'restoreOneTrip', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'createReserveSetwise', 'sandboxPoolBatchClaim', 'filesFastPath', 'filesPutStreamNew']);
+// volSettleUploads: one org's commits stored behind the ack count what they really uploaded (volSettleUploadsEnabled).
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'captchaHedge', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'restoreOneTrip', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'createReserveSetwise', 'completeCrossProcess', 'deletePoolShare', 'capacityGivebackSetwise', 'sandboxPoolBatchClaim', 'filesFastPath', 'filesPutStreamNew', 'volSettleUploads']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -337,6 +341,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Live runner VMs one org may have at once (orgMaxRunners).
   'maxRunners',
   'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  'volStoredBudget',
+  // Volumes: a commit stored behind its ack counts what it uploaded once that is known (volSettleUploadsEnabled).
+  'volSettleUploads',
   'sfsWriteOpsPerSec',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
@@ -416,6 +423,13 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'createGateBatch',
   // One host's batch of burst reservations is one statement: flags.create_reserve_setwise, createReserveSetwiseEnabled().
   'createReserveSetwise',
+  // A boot reported to another control-plane process completes there in one round trip and wakes this one at that
+  // commit: hosts.complete_cross_process, completeCrossProcessEnabled().
+  'completeCrossProcess',
+  // One org's deletes and their reports hold at most a quarter of a process's request pool each: flags.delete_pool_share, deletePoolShareEnabled().
+  'deletePoolShare',
+  // One org's delete reports give their host's room back set-wise, per host: hosts.capacity_giveback_setwise, capacityGivebackSetwiseEnabled().
+  'capacityGivebackSetwise',
   // One org's pool claims that arrive together take their sandboxes in one transaction: flags.sandbox_pool_batch_claim, sandboxPoolBatchClaimEnabled().
   'sandboxPoolBatchClaim',
   // One org's /files requests skip the per-request sandbox row read: flags.files_fast_path, filesFastPathEnabled().
@@ -712,6 +726,11 @@ export function validateOrgOverrides(v: unknown): string | null {
       }
       if (ORG_BOOL_FIELDS.has(field)) {
         if (typeof raw !== 'boolean') return `${at}.${field} must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'volStoredBudget') {
+        const bad = volStoredBudgetError(raw);
+        if (bad) return `${at}.volStoredBudget ${bad}`;
         continue;
       }
       if (field === 'spawnBurstQueue') {
@@ -1561,6 +1580,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // missing/wrong-shape/wrong-host snapshot or attached volumes just give a
   // normal cold-boot. See docs/stateful-templates.md.
   'flags.stateful_templates': { type: 'boolean', default: true, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). ON by default; cold-boot is always the fallback (missing snapshot, shape mismatch, volumes attached).' },
+  'flags.db_wait_sampling_until_ms': { type: 'number', default: 0, min: 0, validate: waitSamplingExpiryError, category: 'flags', description: 'Opt-in region-leader DB wait sampling every 2s until this epoch-ms expiry (0=off, at most 60 min). Existing max-one diagnostics pool; 500ms statement timeout. Fixed aggregate categories only; process-local 1800 sample/4MiB history, wait-only logs at most once per 30s. No new grants, exports or storage.' },
   'flags.deletion_diagnostics': { type: 'boolean', default: false, category: 'flags', description: 'Admin-only bounded aggregate deletion-ledger diagnostics. Returns statement-shape candidates and backup presence, never identifiers or raw queries. Does not change deletion, recovery or alerts.' },
   'flags.memory_clone': { type: 'boolean', default: false, category: 'flags', description: 'POST /v1/sandboxes/:id/fork {memory: true} on a STOPPED sandbox starts new sandboxes from its stop snapshot (host op sandbox.clone with memory: true): processes continue from the stop. OFF by default; same host only.' },
   'flags.inline_guest_contract': { type: 'boolean', default: false, category: 'flags', description: 'Default and inline-image templates (`inline-<spec hash>`, what a create with no template or `pt-base` boots) include GUEST_CONTRACT (apps/api/src/guestContract.ts) in their cache key, so a guest-facing change to template-from-docker.sh (pt-init, env files, sysctl.d, entrypoint) reaches them. Without it they never rebuild: the cache is keyed by the image spec alone (giga eval 2026-10-16: ^C, HOME and snapshot scrub fixes merged and never reached any default template). On a bump the next create is served the previous ready build at once while the new one builds in the background; nobody waits a build. The in-VM agent itself reaches old templates through PT_PLATFORM_AGENT=1 on the host, not through this. Read per-call; OFF keeps the old names byte for byte.' },
@@ -1596,6 +1616,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
   'flags.exec_route_prime': { type: 'boolean', default: false, category: 'flags', description: 'PERF: when a host reports a sandbox running, the state UPDATE that records it also returns the row (without env_vars) and its host\'s address, in the same statement, and this control plane stores them in the three per-sandbox caches POST /:id/exec reads before it dials the host: the row (1 s), the host address (5 s) and the host region (30 s). Each holds exactly what its own read would have returned at that commit, for the same TTL as that read, and a lifecycle write in between wins (invalidateSbx). A host report that moves the sandbox to any other state drops the row and the address. A warm-pool claim (sandboxPool.ts) primes the same: its statement returns the host address and region, and it reads the row without waiting. The first exec after a create, start, resume or warm-pool claim then waits for no database round trip before its RPC instead of three (region, row, address; 14 ms each on prod, longer when the pool is busy). Per org: limits.org_overrides[org].execRoutePrime (true/false) wins over this. OFF (default) = every one of these reads as before.' },
   'flags.exec_wait_coming_up': { type: 'boolean', default: false, category: 'flags', description: 'POST /:id/exec on a sandbox in provisioning, starting, resuming or restoring waits for it (up to 30 s, inside the request budget) instead of answering 409 sandbox_not_running. Per org: limits.org_overrides[org].execWaitComingUp (true/false) wins over this. OFF = 409 at once, as before.' },
+  'flags.reliability_metrics': { type: 'boolean', default: false, category: 'flags', description: 'Fixed-class in-process reliability counts and durations on admin /metrics. No identifiers, SQL, paths, raw errors or customer content. Measurement only; no pool, deadline or routing change. Off stops collection and hides retained samples.' },
   'db.stall_overflow': { type: 'boolean', default: false, category: 'flags', description: 'RELIABILITY: while the request pool is stalled (db/acquireDeadline.ts: a statement waited past the deadline and nothing on the pool answered for it), a NEW request statement or transaction goes to a small pool of fresh connections (db/client.ts stallOverflowClient, at most STALL_OVERFLOW_DB_MAX = 4, closed after 5 s idle) instead of failing with 503. Prod EU 2026-12-25 10:50:03: the request pool answered SELECT 1 in 5,556 ms (re-check 5,008) while the status client answered in 131 ms; 33 request connections were silent at the provider. A statement already sent stays where it is, nothing is sent twice, a transaction stays on one connection, and if the overflow answers nothing either the statement fails 503 exactly as before. Not in the boot budget: the overflow takes a connection only when a reading of the database (status client, at most 10 s old) shows 4 + 10 free connections, else 503 as before (db/stallOverflowRoom.ts). While stalled, the pool (and the overflow) send one SELECT 1 of their own per deadline from outside any request, so a stall whose statements only expire still ends. The status probe stays on the request pool (its timings are the pool\'s); when it is slow, one more SELECT 1 goes the way requests go and decides the public verdict, so a stall users were served through reads operational and is warned in the journal. OFF = today: a request statement during a stall fails 503; no reading, no probe, no client.' },
   'db.background_pool': { type: 'boolean', default: false, category: 'flags', description: 'PERF: statements a timer, sweeper or leader loop sends from outside any request go to a small background pool (db/lane.ts, db/client.ts syncBackgroundPool) instead of the request pool, where they queued users behind them. Off: everything as before. Takes effect within one config refresh.' },
   'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
@@ -1711,6 +1732,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.answer_at_restore': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: a POST /v1/browsers with a managed proxy whose browser was restored from the template image answers once its sandbox runs and its CDP proxy listens, as a create with no proxy already does, instead of after the exit check (browsers/service.ts; Dev 2026-12-04: the exit check is 1.2-1.5 s of the create). The CDP proxy holds every client connection until the check has passed (and Chromium answers), at most 30 s, so no client reaches a browser whose exit is unchecked. The answer then reads status "starting" and no exit_ip; GET shows running and the exit once the check is done. A dead or out-of-country exit is no longer the create\'s error: held connections are refused (the edge answers 502), the browser becomes failed with the reason in last_error, and its sandbox is deleted. Off by default. Per-org: limits.org_overrides[orgId].browserAnswerAtRestore = true turns one org on while this is off, false turns one org off.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   'flags.durable_snapshots': { type: 'boolean', default: false, category: 'flags', description: 'User snapshots outlive their sandbox: deleting a sandbox keeps its snapshots (still billed as snapshot storage) until each is deleted, and POST /v1/sandboxes/from-snapshot creates sandboxes from them. Off by default; an org\'s own durableSnapshots wins either way (durableSnapshotsEnabled).' },
+  'flags.inference_ergo_fallback': { type: 'boolean', default: false, category: 'flags', description: 'ergo-1.0 gets a second vendor (inferenceModels.ts, KRTX-6358). On: a request Morph fails before answering (unreachable, 401-404, 408, 409, 424, 425, 429, 5xx, a silent stream) is retried once on OpenCode Zen, at the same price to the caller. A request over that vendor\'s token limits is not sent there: it keeps Morph\'s failure, and the error names the limit. OFF (default) = Morph alone. Per org: limits.org_overrides[org].inferenceErgoFallback (true/false) wins over this for that org.' },
   'flags.snapshot_route_fast': { type: 'boolean', default: false, category: 'flags', description: 'PERF: POST /v1/sandboxes/:id/snapshot waits fewer database round trips: its reads before the capture (the sandbox row, the credit gate, the root-volume and exclusive-mount checks) go out together (an org with durable snapshots still reads its host after them), the capture\'s count of held snapshots rides with its row lock, the snapshots row the host\'s completion already committed with the done is not inserted again (snapshotRecorded.ts; a completion handled by another control plane still gets the insert), and the sandbox.snapshot audit row\'s INSERT starts as the answer leaves instead of before it (as /expose writes its row: a crash between the 200 and that INSERT loses the row). Every refusal and answer is as before. OFF (default) = the route exactly as before. Per org: limits.org_overrides[org].snapshotRouteFast (true/false) wins over this for that org.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1961,6 +1983,9 @@ export const REGISTRY: Record<string, CfgDef> = {
   'create.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.create / restore_clone whose env JSON is at least this many bytes carries a reference instead of the env; the host command poll reads it from the sandbox row the spawn transaction inserted (hostCommandEnv.ts). One tenant\'s creates wrote 117-204 KB of env into the command (writes 168-223 ms p50, prod 2026-11-03). 0 = always copy the env (the old path).' },
   'hosts.poll_claim_deadline_ms': { type: 'number', default: 2000, min: 0, max: 30_000, category: 'limits', description: 'A host\'s command poll answers within this many ms of starting its first claim (hostCommandClaim.ts claimHostCommandsWithin; the host gives an answer 3 s to start): a claim with no answer by then (its database connection gone silent) is answered empty at once, so the host polls again on another connection; what the late claim took is made due again when it lands (releaseLateClaim: still in progress, picked_at moved past the 3 s redelivery line) and the host woken. The next poll of that host claims without a deadline, so a slow database never starves it. Prod 2026-12-09, 100 creates at once: one host\'s claim stalled 3.4 s on a dead connection after its poll had already timed out, and its commands reached it 12.5 s after their creates committed. Normal claims: p50 27 ms, p90 50 ms. 0 = wait for the claim however long it takes (the old path).' },
   'hosts.poll_claim_max': { type: 'number', default: 0, min: 0, max: 64, category: 'limits', description: 'PERF: the most commands one host command poll claims (POST /internal/hosts/:id/commands/poll, hostCommandClaim.ts pollClaimLimit), in place of the host agent\'s own ?max=4; at most 64, the most ids one ack takes. The agent asks for its next batch only once the last is in, so a host took its queue 4 commands per poll round trip: prod us-east 2026-12-15, 100 creates at once on 2 hosts, each host took its ~50 restores in 12-14 polls over ~0.8 s and a create waited p50 204 ms / p90 290 ms from its commit to the poll that handed it out. A larger batch hands a host what is due in one claim. It changes how many round trips a backlog takes, not what a host holds: an agent that got commands polls again at once. Archives and builds keep their own caps inside the claim. No host roll needed: the control plane decides. An integer; 0 (default) = the host\'s ask, as before.', validate: (v) => Number.isInteger(v) ? null : `must be an integer 0-64 (0: the host\'s own ask), got ${JSON.stringify(v)}` },
+  'hosts.capacity_giveback_setwise': { type: 'boolean', default: false, category: 'limits', description: 'PERF: a host\'s report of an org\'s delete gives the sandbox\'s room back set-wise per host (scheduler.ts foldCapacityGivebacks): the report\'s transaction writes one row of host_capacity_givebacks (one per command: a report sent twice gives back once) instead of an UPDATE of the host\'s row, and the rows of a host are folded into its *_allocated counters in one statement per host per batch, or by the capacity recomputes, which take the rows they read in the same statement, so the counters always equal what the per-report UPDATEs would have left. Prod us-east 2026-12-28, the board\'s c100 through NYC: 37-43% of NYC\'s busy request connections were delete reports waiting for their host\'s row (pg_stat_activity every 25 ms). Between a report and its fold (milliseconds; after a failed fold, until the next fold of the host or the recompute) the host shows the room still taken. The row holds what the old UPDATE would take off at the report (the sandbox\'s room, or less when the host has less booked once the unfolded rows are counted), so a host whose counter a recompute already lowered ends where it did before. Except when that recompute commits in the few milliseconds between a report\'s read and its commit (the old UPDATE waited for it): then, only on a host the recompute left booked below the room of the reports it caught, the host\'s shared counter ends lower than the old path left it, by at most the room reserved on that host between those reports and their fold and never more than the room of the reports caught (one sandbox\'s cpu, RAM and disk for one report). The next capacity recompute after those reservations run puts it back (the reconciler every 10 s, or at once on a placement refused for room); meanwhile the measured gates (overcommit.host_ram_refuse_pct, overcommit.vm_slice_refuse_pct, overcommit.host_cpu_refuse_pct) still refuse placement on a host whose real memory or CPU is full. Before rolling the code back past this setting, turn it off and wait for host_capacity_givebacks to be empty. Only for orgs that batch their create gates (createGateBatch). OFF (default) = every report gives back with its own UPDATE as before. Per org: limits.org_overrides[org].capacityGivebackSetwise (true/false) wins over this.' },
+  'flags.delete_pool_share': { type: 'boolean', default: false, category: 'flags', description: 'PERF: the DELETE /v1/sandboxes/:id transactions of the orgs with the setting may hold at most a quarter of a control-plane process\'s request pool at once, and the hosts\' reports of those deletes another quarter (deletePoolShare.ts); the next of each waits in order in the process, never in the pool\'s own queue ahead of a create\'s report, and fails 503 (53300) after the pool\'s 5 s connect deadline as a stalled pool does (a host retries its report at once, without a slot); a delete sent from outside a request (the TTL sweep) is never held. Prod us-east 2026-12-28, the board\'s c100 through NYC: of NYC\'s busy request connections, the hosts\' delete reports waiting for their host\'s row were 37-43%, the deletes\' own transactions 24-27%, the creates\' reports 0-1% (pg_stat_activity every 25 ms). Nothing is reserved and nothing added: no new connection, no change to any pool\'s size. Only for orgs that batch their create gates (createGateBatch). OFF (default) = every delete and report as before. Per org: limits.org_overrides[org].deletePoolShare (true/false) wins over this.' },
+  'hosts.complete_cross_process': { type: 'boolean', default: false, category: 'limits', description: 'PERF: a create, start or clone served by one control-plane process whose host reports to ANOTHER process of the region (a second node, the other blue-green colour) completes there as it would where it was served. (1) The boot hint that lets a report commit in one round trip (hosts.complete_pipelined, bootOrgHint.ts) is handed to the other processes over the region\'s LISTEN/NOTIFY wake (dbWake.ts pt_boot_hint, batched like the sandbox events): the process that hears it completes that command in one round trip instead of five. (2) A one-trip completion of such a boot tells the other processes its sandbox and command events with a NOTIFY inside its own transaction, delivered at its COMMIT, instead of a NOTIFY of its own behind it on the request pool (flags.sandbox_events_db_wake must be on). Prod us-east 2026-12-28, 100 creates at once served by the Ashburn node and reported to NYC: from the start of the report to its event reaching Ashburn p50 74 ms, p95 159 ms, 57-78 ms with no queue. Only for orgs that batch their create gates (createGateBatch) and have hosts.complete_pipelined; a hint is advisory, the completion\'s statement checks the command, the sandbox and the org. OFF (default) = no hint leaves its process, every event is notified after the commit as before. Per org: limits.org_overrides[org].completeCrossProcess (true/false) wins over this.' },
   'hosts.complete_pipelined': { type: 'boolean', default: false, category: 'limits', description: 'PERF: a host\'s completion of a sandbox.create, sandbox.restore_clone or sandbox.start that reports the sandbox running (POST /internal/hosts/:id/commands/complete) commits in ONE database round trip instead of four (five for a start) (api/hosts.ts completeRunningInOneTrip): the command\'s finalize, the sandbox row\'s lock, its running transition (guarded on that finalize having landed, on the host still owning the row, on the row being live and in a state that may become running, and for a start on it being the sandbox\'s newest start) and COMMIT go out as one pipelined batch, with the host.* audit row behind the COMMIT. Anything else, or any guard that does not hold, rolls the batch back and takes the ordinary path unchanged: a duplicate or late completion, a failure, any other op or state, a mounted create, carried mount reports. The drive-sync scan after a running report runs only when the sandbox has live mounts. OFF (default) = every completion exactly as before. Per org: limits.org_overrides[org].completePipelined (true/false) wins over this for that org. Only the completion of the very command a create or start sent by this control plane for an org with the setting tries it, once (bootOrgHint.ts): any other report, a duplicate or a late completion never does, and the statement checks the row\'s org again.' },
   'hosts.complete_pipelined_clone': { type: 'boolean', default: false, category: 'limits', description: 'PERF: hosts.complete_pipelined for a sandbox.clone too: the host\'s running report of a clone or a create from a snapshot (POST /v1/sandboxes/:id/clone, POST /v1/sandboxes/from-snapshot: a cold boot of the snapshot\'s disk, api/sandboxes.ts restoreSnapshotAsNewSandbox) commits in ONE database round trip instead of four, with the same statement, guards and fallback as a create\'s (api/hosts.ts completeRunningInOneTrip). The answer of a waited from-snapshot is woken by that commit, so it comes ~3 round trips sooner (prod: ~14 ms each). Needs hosts.complete_pipelined (or its org override) as well: the statement checks that one on the row. A memory fork\'s clone is never tried. OFF (default) = every clone completion exactly as before. Per org: limits.org_overrides[org].completePipelinedClone (true/false) wins over this for that org.' },
   'hosts.complete_pipelined_stop': { type: 'boolean', default: false, category: 'limits', description: 'PERF: the host\'s report that a POST /v1/sandboxes/:id/stop or /pause stopped its sandbox (sandbox.stop done, state stopped, its own capture token) commits in TWO database round trips instead of ten (api/hosts.ts completeStopInTwoTrips): the command finalize, the sandbox row lock and the billing settlement\'s reads go out together, then the settlement\'s writes, the host capacity given back and the stopped row go out with the COMMIT. The stop\'s waiter (?wait_for_state=stopped) is woken by that COMMIT, ~8 round trips sooner (prod us-east: ~7 ms each). Only the completion of a stop this control plane enqueued for an org with the setting, once; any guard that does not hold (a late or duplicate report, a row that moved on, a billing refusal) rolls back with nothing kept and the ordinary completion runs as before. OFF (default) = every stop completion exactly as before. Per org: limits.org_overrides[org].completePipelinedStop (true/false) wins over this for that org.' },
@@ -2190,6 +2215,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'placement.volume_affinity_ram_line_pct': { type: 'number', default: 100, min: 0, max: 150, category: 'placement', description: 'A create\'s volume locality (scheduler.ts: prefer the hosts that hold its volumes\' blocks) holds only while the preferred host\'s allocated RAM after this placement stays at or under this % of its RAW RAM. Above it the create goes to the free-RAM lottery like any other, which leaves the band between raw RAM and the overcommit ratio to the host\'s own resident restarts: a box with a private volume mount can only restart where it lives. Prod 2026-10-31: one org\'s creates all mounted one drive, packed one host to 473 of 490 GiB allocatable, and its stopped boxes\' restarts answered 118 503s in 2 min. 150 = the old behaviour (locality up to the ratio); 0 = no volume locality.' },
   'placement.prefer_polling_hosts': { type: 'boolean', default: false, category: 'placement', description: 'In new-placement, break ties toward a host that is RIGHT NOW holding an open command long-poll (commandWake waiter registry), ranked below the locality keys and above the queue-depth/RAM lottery. A create\'s post-commit wakeHost() only lands if its chosen host has an armed waiter; a host mid-execution of a heavy byte-mover (backup) is between polls, misses the wake, and the create waits a whole poll window (prod 2026-10-14: create pickup p50 0.7s but p90 10.6s / max 74s — the tail is creates whose host was not polling, NOT advisory-lock serialization, which a dev burst measures at ~10ms/tx). Steers creates to hosts that will claim them immediately. A reorder only, never a filter: no host is excluded, so it cannot empty the fleet; a no-op when all or no hosts are polling. Read per-call so it retunes live like ram_alloc_ratio; default OFF.' },
   'placement.repoll_grace_ms': { type: 'number', default: 0, min: 0, max: 10000, category: 'placement', description: 'With placement.prefer_polling_hosts on, a host whose /commands/poll this process answered within the last N ms still counts as polling (commandWake.ts BETWEEN TWO POLLS): its agent asks again within tens of ms, and without this a burst built in that gap sends every create to the other host (prod 2026-12-23: 71 / 31). 0 = off: only hosts with a live waiter count. 1000 covers the re-poll gap; a host whose poll loop stalls drops out N ms after its last answer.' },
+  'flags.volume_failure_evidence': { type: 'boolean', default: false, category: 'flags', description: 'KRTX-6409: report handled volume HTTP 500 failures, at most one per control-plane process per source per minute. Fixed gateway/control-plane source and suppressed count only; no request, path, provider text or retry change.' },
   'flags.sharedfs_metadata_evidence': { type: 'boolean', default: false, category: 'flags', description: 'KRTX-5758: bounded list/stat file API refusal evidence: operation, outcome, phase, cause class, elapsed/timeout, attempts, endpoint index and safe status/code. No volume IDs, paths, endpoint URLs, credentials or provider text. At most one event per operation/outcome/phase per minute; no retry or deadline change.' },
   'flags.db_zombie_evidence': { type: 'boolean', default: false, category: 'flags', description: 'KRTX-5496: attach up to 20 backend diagnostics (pid, fixed pool label, state, wait event, ages, write/termination booleans) to the existing zombie-reaper error, plus the omitted count. Never query text or raw application_name. No change to termination, severity, grouping or the existing context. Read each pass; off by default.' },
   'db.zombie_reaper_enabled': { type: 'boolean', default: true, category: 'flags', description: 'The control plane terminates its own database backends stranded mid-statement: active / ClientRead for over 60 s (db/zombieBackends.ts). postgres.js sends an unprepared parameterized statement as Parse + Describe + Flush, so a lost second half leaves the backend waiting forever while it holds the locks parsing took, and Postgres never ends it (statement_timeout is ignored while it waits for client input). Prod 2026-10-31: one such backend held ACCESS SHARE on hosts for 15 min, a deploy ALTER queued behind it, and every hosts query queued behind the ALTER (612 user 503s). Read per pass, so OFF stops it without a restart.' },
@@ -2348,6 +2374,7 @@ export const K = {
   INFERENCE_ENABLED: 'flags.inference_enabled',
   DURABLE_SNAPSHOTS: 'flags.durable_snapshots',
   SNAPSHOT_ROUTE_FAST: 'flags.snapshot_route_fast',
+  INFERENCE_ERGO_FALLBACK: 'flags.inference_ergo_fallback',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_GIT_DRAIN:    'flags.vol_git_drain_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -2398,6 +2425,7 @@ export const K = {
   TEMPLATE_HOT_REFINE: 'flags.template_hot_refine',
   DB_BACKGROUND_POOL: 'db.background_pool',
   DB_STALL_OVERFLOW: 'db.stall_overflow',
+  RELIABILITY_METRICS: 'flags.reliability_metrics',
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
   SCHED_BURST_SPREAD_ADAPTIVE: 'flags.sched_burst_spread_adaptive',
   ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
@@ -2613,6 +2641,9 @@ export const K = {
   COMPLETE_PIPELINED: 'hosts.complete_pipelined',
   COMPLETE_PIPELINED_CLONE: 'hosts.complete_pipelined_clone',
   COMPLETE_PIPELINED_STOP: 'hosts.complete_pipelined_stop',
+  COMPLETE_CROSS_PROCESS: 'hosts.complete_cross_process',
+  DELETE_POOL_SHARE: 'flags.delete_pool_share',
+  CAPACITY_GIVEBACK_SETWISE: 'hosts.capacity_giveback_setwise',
   CREATE_ENV_BY_REF_MIN_BYTES: 'create.env_by_ref_min_bytes',
 } as const;
 
@@ -2820,6 +2851,7 @@ async function loadConfigOnce(): Promise<void> {
   } catch (e: any) {
     console.warn(`[config] load failed (${e?.message ?? e}); using ${everLoaded ? 'last-known cache' : 'code defaults'}`);
   }
+  syncReliabilityMetrics(cfgBool(K.RELIABILITY_METRICS));
   // Auto-tier assignments live in their own table; refresh them on the same beat.
   await loadAutoTiers();
   // The default background lane follows db.background_pool on every refresh (db/client.ts). A test's partial stub
@@ -4201,6 +4233,19 @@ export function namedInferenceAllowed(orgId: string): boolean {
   catch { return true; }
 }
 
+/**
+ * May this org's ergo-1.0 requests fail over to its second vendor (inferenceModels.ts `optIn`)? The org's own
+ * `inferenceErgoFallback` override (true/false), else flags.inference_ergo_fallback (default off). Never throws.
+ */
+ORG_BOOL_FIELDS.add('inferenceErgoFallback');
+ORG_OVERRIDE_PATCH_FIELDS.add('inferenceErgoFallback');
+export function inferenceErgoFallbackEnabled(orgId: string): boolean {
+  try {
+    const override = cfgJson<Record<string, { inferenceErgoFallback?: unknown }>>(K.ORG_OVERRIDES)?.[orgId]?.inferenceErgoFallback;
+    return typeof override === 'boolean' ? override : cfgBool(K.INFERENCE_ERGO_FALLBACK);
+  } catch { return false; }
+}
+
 /** The flag browserAgentCompatEnabled reads (REGISTRY 'flags.browser_agent_compat'). */
 const BROWSER_AGENT_COMPAT = 'flags.browser_agent_compat';
 // browserAgentCompat turns agent-client compatibility on or off for one org's new browsers: a boolean and nothing
@@ -5091,6 +5136,52 @@ export function resumeViaStartEnabled(orgId: string | null | undefined): boolean
 }
 
 /**
+ * Does a host's report of this org's delete give the room back set-wise per host (hosts.capacity_giveback_setwise,
+ * scheduler.ts foldCapacityGivebacks)? Only an org that batches its create gates (createGateBatchEnabled), then its own
+ * `capacityGivebackSetwise` override (true/false), else the flag (default off). Never throws.
+ */
+export function capacityGivebackSetwiseEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId || !createGateBatchEnabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { capacityGivebackSetwise?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.capacityGivebackSetwise; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.CAPACITY_GIVEBACK_SETWISE); } catch { return false; }
+}
+
+/**
+ * Do this org's deletes, and their hosts' reports, hold at most a quarter of a process's request pool each (flags.delete_pool_share,
+ * deletePoolShare.ts)? Only an org that batches its create gates (createGateBatchEnabled), then its own
+ * `deletePoolShare` override (true/false), else the flag (default off). Never throws.
+ */
+export function deletePoolShareEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId || !createGateBatchEnabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { deletePoolShare?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.deletePoolShare; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.DELETE_POOL_SHARE); } catch { return false; }
+}
+
+/**
+ * Does a boot of this org reported to another control-plane process complete there in one round trip, waking the
+ * serving process at that commit (hosts.complete_cross_process)? Only an org that batches its create gates
+ * (createGateBatchEnabled) and whose completions may be pipelined (completePipelinedEnabled), then its own
+ * `completeCrossProcess` override (true/false), else the flag (default off). Never throws.
+ */
+export function completeCrossProcessEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId || !createGateBatchEnabled(orgId) || !completePipelinedEnabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { completeCrossProcess?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.completeCrossProcess; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.COMPLETE_CROSS_PROCESS); } catch { return false; }
+}
+
+/**
  * Does a host's running report of this org's create, restore or start commit in one round trip
  * (hosts.complete_pipelined, api/hosts.ts completeRunningInOneTrip)? The org's own `completePipelined`
  * override (true/false), else the flag (default off). Never throws.
@@ -5443,6 +5534,31 @@ const GIB_BYTES = 1024 ** 3;
  * "stored_bytes"); a mount commit is never refused. Per org: volMaxStoredGiB.
  */
 export const STORED_BYTES_FACTOR = 4;
+/** One bounded, exact-volume incident recovery grant per org; absent means the normal budget. */
+export const VOL_STORED_BUDGET_MAX = 10 * 1024 * GIB_BYTES;
+type VolStoredBudgetGrant = { volumeId: string; bytes: number };
+/**
+ * Whether the stored-bytes budgets count an org's commits stored behind the ack by what they really uploaded, once the
+ * writing host reports it (vol/fastack.ts settledSql), instead of every changed block whole until the next daily sweep.
+ * The org's volSettleUploads grant only (limits.org_overrides), off without it. Read when a commit lands. Billing is
+ * the same either way.
+ */
+export function volSettleUploadsEnabled(orgId: string): boolean {
+  return volOrgFlag(orgId, 'volSettleUploads', () => false);
+}
+
+export function volStoredBudgetError(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'must be {volumeId, bytes}';
+  const o = value as Record<string, unknown>;
+  if (Object.keys(o).length !== 2 || typeof o.volumeId !== 'string' || !VOLUME_ID_RE.test(o.volumeId)) return 'must name one immutable volumeId and bytes, with no other fields';
+  if (typeof o.bytes !== 'number' || !Number.isSafeInteger(o.bytes) || o.bytes < GIB_BYTES || o.bytes > VOL_STORED_BUDGET_MAX) return `bytes must be an integer from ${GIB_BYTES} to ${VOL_STORED_BUDGET_MAX}`;
+  return null;
+}
+/** No database read on a file write: the existing runtime-config refresh distributes the grant. */
+export function volumeStoredBudgetGrant(orgId: string, volumeId: string): number | null {
+  const value = cfgJson<Record<string, { volStoredBudget?: VolStoredBudgetGrant }>>(K.ORG_OVERRIDES)?.[orgId]?.volStoredBudget;
+  return value && !volStoredBudgetError(value) && value.volumeId === volumeId ? value.bytes : null;
+}
 export const volStoredBytesFactor = (): number => Math.max(1, retiredNumber(K.VOL_STORED_BYTES_FACTOR, STORED_BYTES_FACTOR));
 /** Folder cap for a sub_path mount's folder through the file API. Per org: volSubPathMaxGiB. */
 export const SUBDIR_MAX_BYTES = 10 * GIB_BYTES;
@@ -6139,6 +6255,17 @@ export async function patchOrgOverride(
   }
   for (const [field, value] of Object.entries(set)) {
     if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
+  }
+  if (set.volStoredBudget !== undefined) {
+    const bad = volStoredBudgetError(set.volStoredBudget);
+    if (bad) throw new Error(`set.volStoredBudget ${bad}`);
+    const grant = set.volStoredBudget as VolStoredBudgetGrant;
+    // volumes is regional; app_config is global. Validate here, never through dbGlobal.
+    // The resolver also binds org + immutable id + block type if the volume moves/deletes later.
+    const live = await db.execute(sql`SELECT id FROM volumes WHERE id = ${grant.volumeId}
+      AND org_id = ${orgId} AND driver = 'vold' AND fs_type = 'block'
+      AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/'`);
+    if (!live.length) throw new Error('volStoredBudget must name an existing live block data volume of this organization on this region');
   }
   const unlimited = unlimitedPoolWriteError('set', set);
   if (unlimited) throw new Error(unlimited);

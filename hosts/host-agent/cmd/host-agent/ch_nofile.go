@@ -120,7 +120,7 @@ func chFDGuardOnce() {
 	}
 	vmsMu.Lock()
 	targets := make([]target, 0, len(vms))
-	sockets := make(map[string]string, len(vms))
+	var adopted []string
 	live := make(map[string]bool, len(vms))
 	for id, v := range vms {
 		if v == nil {
@@ -132,8 +132,8 @@ func chFDGuardOnce() {
 		}
 		if pid > 0 {
 			targets = append(targets, target{id, pid})
-		} else if v.apiSock != "" {
-			sockets[id] = v.apiSock
+		} else {
+			adopted = append(adopted, id)
 		}
 	}
 	for id := range vms {
@@ -148,8 +148,8 @@ func chFDGuardOnce() {
 	})
 	// An adopted VM has no exec.Cmd: look its CH up outside vmsMu, since that
 	// reads /proc.
-	for id, sock := range sockets {
-		if pid, ok := chPidForSock(sock); ok && pid > 0 {
+	for _, id := range adopted {
+		if pid := vmPid(id); pid > 0 {
 			targets = append(targets, target{id, pid})
 		}
 	}

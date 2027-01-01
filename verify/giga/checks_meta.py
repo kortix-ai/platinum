@@ -912,3 +912,88 @@ def oauth_posts(ctx):
     ctx.metric("consent_forged_code", code)
     if bad:
         raise Fail("; ".join(bad))
+
+
+@check("meta.reliability_metrics", "meta", kind="correctness", cost="light")
+def reliability_metrics(ctx):
+    """Fixed-class CP diagnostics are admin-only and off by default. Never print the
+    scrape: other sections contain fleet identities. Enablement is an operator action,
+    not a test side effect. meta.reliability_metrics_enabled states the expected switch."""
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("reliability metrics needs the target's existing admin_key_file; no credential widening")
+    for key in (False, "giga-invalid-reliability-key"):
+        code, _, body = _http(ctx, "GET", "/metrics", key=key)
+        if code != 401 or b"platinum_request_db_" in body:
+            raise Fail("reliability metrics escaped the existing admin boundary")
+    # Exercise a read-only real request; no customers or resource bodies recorded.
+    code, _, _ = _http(ctx, "GET", "/v1/sandboxes?limit=1", key=admin)
+    if code != 200:
+        raise Fail(f"synthetic read returned {code}")
+    code, _, body = _http(ctx, "GET", "/metrics", key=admin)
+    if code != 200:
+        raise Fail(f"admin scrape returned {code}")
+    text = body.decode()
+    expected = 1 if ctx.t.meta.get("reliability_metrics_enabled") is True else 0
+    if f"platinum_reliability_metrics_enabled {expected}\n" not in text:
+        raise Fail("reliability switch does not match the target's explicit expectation")
+    if "platinum_request_db_server_execution_available 0\n" not in text:
+        raise Fail("client timing must not claim pure server SQL execution")
+    rows = [line for line in text.splitlines() if line.startswith("platinum_request_db_phase_seconds_count")]
+    if expected:
+        if not rows or not any('phase="driver_wait"' in r for r in rows) or not any('phase="assigned_round_trip"' in r for r in rows):
+            raise Fail("enabled request did not produce both measured phases")
+        pattern = r'platinum_request_db_phase_seconds_count\{pool="(request|overflow)",phase="(driver_wait|assigned_round_trip)",outcome="(ok|error)"\} [0-9.eE+\-]+'
+        if any(not re.fullmatch(pattern, r) for r in rows):
+            raise Fail("request DB diagnostic labels are not fixed classes")
+    elif rows:
+        raise Fail("disabled diagnostics exposed retained observations")
+    ctx.metric("enabled", expected)
+    ctx.metric("phase_series", len(rows))
+
+
+
+@check("meta.reliability_operation_stages", "meta", kind="correctness", cost="light")
+def reliability_operation_stages(ctx):
+    """No resource mutation: a fresh nonexistent synthetic sandbox must refuse expose.
+    Enabled operator-only diagnostics show actual API/DB work, never invented queues.
+    Opt-in because it sends a POST, even though its resource cannot exist."""
+    if ctx.t.meta.get("reliability_metrics_enabled") is not True:
+        raise Skip("operation diagnostics requires explicit enabled synthetic target")
+    mutating(ctx)
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("existing admin_key_file required; no credential widening")
+    def counts(text):
+        values = {}
+        for line in text.splitlines():
+            if line.startswith("platinum_operation_stage_seconds_count{"):
+                name, value = line.rsplit(" ", 1)
+                values[name] = float(value)
+        return values
+    before_code, _, before_body = _http(ctx, "GET", "/metrics", key=admin)
+    if before_code != 200:
+        raise Fail(f"operator baseline scrape returned {before_code}")
+    before = counts(before_body.decode())
+    name = "sbx_" + uuid.uuid4().hex[:26].upper()
+    code, _, _ = _http(ctx, "POST", f"/v1/sandboxes/{name}/expose", key=admin,
+                       data=b'{"port":8080,"public":false}', headers={"Content-Type": "application/json"})
+    if code != 404:
+        raise Fail(f"nonexistent synthetic expose returned {code}, expected 404")
+    code, _, body = _http(ctx, "GET", "/metrics", key=admin)
+    if code != 200:
+        raise Fail(f"operator scrape returned {code}")
+    text = body.decode()
+    rows = [r for r in text.splitlines() if r.startswith("platinum_operation_stage_seconds_count{")]
+    needed = ('operation="expose",stage="api_total",outcome="error"',
+              'operation="expose",stage="db_driver_wait",outcome="ok"',
+              'operation="expose",stage="db_assigned_round_trip",outcome="ok"')
+    after = counts(text)
+    if any(not any(n in key and after[key] > before.get(key, 0) for key in after) for n in needed):
+        raise Fail("synthetic request did not increase actual API and DB phase counts")
+    if 'platinum_operation_stage_available{operation="expose",stage="api_queue"} 0' not in text:
+        raise Fail("API pre-dispatch queue must be explicitly unavailable")
+    pattern = r'platinum_operation_stage_seconds_count\{operation="(expose|volume_attach)",stage="(api_total|db_driver_wait|db_assigned_round_trip|storage_gateway_round_trip|host_command_wait)",outcome="(ok|error|deadline)"\} [0-9.eE+\-]+'
+    if any(not re.fullmatch(pattern, r) for r in rows):
+        raise Fail("stage labels are not fixed classes")
+    ctx.metric("operation_series", len(rows))
