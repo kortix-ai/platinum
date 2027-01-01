@@ -66,8 +66,8 @@ import (
 //     to SCHED_OTHER (prefaultSchedNormalBeforeWait): pauseAndSave's snapshot
 //     gate (waitForUFFDPrefault, which waits while the guest still runs: a guest
 //     busy on every vCPU would starve an idle prefault until the gate's budget
-//     ran out and the stop discarded the guest's RAM), the kill gate
-//     (awaitUFFDPrefaultBeforeKill) and an orphan's deferred kill.
+//     ran out and the stop discarded the guest's RAM), and the kill
+//     gate (awaitUFFDPrefaultBeforeKill).
 //   - An agent restarted inside a watch leaves its threads at SCHED_IDLE; the
 //     next agent puts back every one it finds at start (sweepPrefaultSchedIdle,
 //     over the hypervisors' threads, found by comm alone). A second restore
@@ -112,10 +112,7 @@ var (
 	prefaultChLogEvery = 10
 	prefaultProcRoot   = "/proc"
 	// prefaultCHPid finds the CH on jailDir when no watch knows it.
-	prefaultCHPid = func(jailDir string) int {
-		pid, _ := chPidForSock(filepath.Join(jailDir, "api.sock"))
-		return pid
-	}
+	prefaultCHPid = func(jailDir string) int { return vmPid(filepath.Base(jailDir)) }
 )
 
 // threadSched sets and reads one thread's scheduling policy (priority 0).
