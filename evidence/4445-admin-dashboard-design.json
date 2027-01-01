@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "admin-dashboard-design",
+  "pr": 4445,
+  "commit": "4c00dfd0dc5e7d2de57078c2fde15744c4f9a905",
+  "claim": "The operator panel uses the dashboard's rail and top bar, and its smallest text goes from 9 px to 11 px on the organizations page.",
+  "metrics": [
+    {
+      "name": "smallest visible text on the page Orgs, Flags",
+      "unit": "px",
+      "before": 9,
+      "after": 11,
+      "n": 1,
+      "where": "local",
+      "source": "Chromium on a production build at 1440x1000, main b95a2dd65 against this commit: computed font size of every visible text, with sample data"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/test/admin-shell.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/admin-shell.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's panel: 1 fail. There is no such rail"
+    },
+    {
+      "id": "verify/giga/checks_web_admin.py::web.admin_panel",
+      "kind": "giga",
+      "command": "verify/giga run against `next start` of a production build of this commit on a Linux machine: web.admin_panel",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main b95a2dd65: the panel lacks ax-tabs, ax-rail-status and dx-rail-subitem"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "4c00dfd0dc5e7d2de57078c2fde15744c4f9a905",
+      "result": "pass",
+      "detail": "web.admin_panel passes, and web.site_chrome: the public pages' shared header is as before.",
+      "source": "verify/giga run against `next start` of a production build of this commit on a Linux machine: web.admin_panel web.site_chrome"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the panel against a real API",
+      "why": "it was opened with sample data."
+    },
+    {
+      "what": "every view of the panel in the new design",
+      "why": "only the page Orgs, Flags was opened again after the merge with main"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commits. Only the operator panel's look changes."
+}
