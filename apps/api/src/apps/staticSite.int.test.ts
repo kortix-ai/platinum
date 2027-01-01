@@ -80,7 +80,7 @@ describe('a static site', () => {
     expect(d.steps.map((s: any) => s.status)).toEqual(['done', 'skipped', 'skipped', 'skipped', 'done']);
     // Its health and state are written just after it is live.
     await rig.until('its state', async () => (await rig.call('GET', `/${a.id}`)).body.state === 'running');
-    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy', port: 80 });
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy', port: 80, size: null });
     expect([await rig.vms(), await rig.templates(), await rows(d.site_id), siteFiles(d.site_id).length]).toEqual([[], [], 3, 2]);
     expect(await rig.visit(a.slug)).toEqual({ status: 200, body: 'home' });
     await remove(a.id);

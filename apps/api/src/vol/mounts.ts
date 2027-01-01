@@ -2494,8 +2494,12 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       // (mountPlacement minSharedfsV); this is the backstop for a host that
       // stopped reporting it after placement.
       if (hostSharedfsV(await hostMetadata(ex, hostId)) < 1) {
-        if (row.required === false) continue; // optional: the boot goes on without it
-        throw new VolConflict(503, 'sharedfs_unavailable', `host ${hostId} does not run the shared-volume client`, { volume: row.volumeId, retry_after: 5 });
+        if (row.required !== false) throw new VolConflict(503, 'sharedfs_unavailable', `host ${hostId} does not run the shared-volume client`, { volume: row.volumeId, retry_after: 5 });
+        // Optional: the boot goes on without it, and its row says that no host has it (driveToShared.ts deviceless).
+        repoints.push(startQuery(guardedMountUpdate(ex, row.id, [row.state as MountState], { state: 'parked', hostId: null, updatedAt: new Date() },
+          { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(() => {}));
+        repoints[repoints.length - 1]!.catch(() => {});
+        continue;
       }
       // Its state stays as it is (a parked row until the host reports it
       // mounted), but a boot on another host (a start re-placed from its

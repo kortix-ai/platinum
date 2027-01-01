@@ -95,6 +95,9 @@ func TestReplayAfterHostLossKeepsEveryAckedFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(m2.closeFiles)
+	if !m2.ls.Load().active.unsure.Load() {
+		t.Fatal("the replayed epoch may report what it stored (settle.go)")
+	}
 	if got := deviceImage(t, m2); !bytes.Equal(got, acked) {
 		for blk := int64(0); blk < size/BlockSize; blk++ {
 			o := blk * BlockSize

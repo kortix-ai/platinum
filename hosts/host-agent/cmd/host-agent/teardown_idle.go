@@ -10,7 +10,7 @@ import (
 
 // A DYING VM YIELDS ITS CPU (PT_TEARDOWN_IDLE_WEIGHT=1, host.env; off by default).
 //
-// killCHAndWait signals the VM's hypervisor and waits for it. The kernel's
+// endVM signals the VM's hypervisor and waits for it. The kernel's
 // teardown of that process (unmapping the guest's memory, destroying its KVM
 // state) runs in the VM's own cgroup scope and took 124-270 ms of CPU per VM on
 // prod; the restore-storm profile (2026-12-15, us-node1) put the VMM's teardown
@@ -20,12 +20,12 @@ import (
 // waiting for.
 //
 // With the flag the scope drops to teardownIdleWeight just before the SIGTERM:
-// after killCHAndWait's prefault gate (an ondemand restore still prefaulting is
+// after its prefault gate (an ondemand restore still prefaulting is
 // paused and waited for first, by threads of this same scope, so that wait runs
 // at the scope's own weight), and only for chTermGrace: a hypervisor that has
 // not exited by then gets its weight back before the SIGKILL, so a starved exit
 // can never stretch into the reap timeout and read as a wedged survivor. An
-// exec-priority boost the VM still holds is ended before (teardownVM), so its
+// exec-priority boost the VM still holds is ended before, so its
 // put-back cannot overwrite the drop. Same signals, same waits, same order.
 const envTeardownIdleWeight = "PT_TEARDOWN_IDLE_WEIGHT"
 

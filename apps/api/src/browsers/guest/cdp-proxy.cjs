@@ -106,7 +106,9 @@
 //    document's start, a stand-in of the proxy's (stubFor, an init script on the client's session)
 //    keeps the page's calls, and they are made through the binding once it is in place, in order.
 //    Playwright's setContent waits for the console message it logs after document.open(): the
-//    proxy sends that one message itself, before the call runs.
+//    proxy sends that one message itself, before the call runs, with the tag it reads from the
+//    parsed call: an argument's value up to Playwright 1.65, a string literal of the code from
+//    1.66 (setContentTags).
 //    What the client no longer gets: the page's console calls and uncaught exceptions
 //    (Runtime.consoleAPICalled, exceptionThrown), which only exist with the domain on, and a
 //    context's uniqueId. Playwright's and Puppeteer's page.on("pageerror") never fires, and their
@@ -1733,8 +1735,37 @@ const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
 /** The force a mouse button press carries (part 6): what Chromium gives a mouse that reports none. */
 const MOUSE_FORCE = 0.5;
 /** What Playwright's setContent logs, from its utility world, right after document.open(), and
- *  waits for as a console message before it waits for the load (its frames.ts setContent). */
-const SET_CONTENT = /"(--playwright--set--content--[\w-]{1,128}--)"/;
+ *  waits for as a console message before it waits for the load (its frames.ts setContent): a tag
+ *  it makes for the call and passes in the call's argument, beside the html. Two framings of that
+ *  argument (setContentTags), the same tag in each:
+ *    - up to 1.65, a value of Runtime.callFunctionOn's arguments (params.arguments[5].value, as
+ *      {o: [{k: 'html', v: ...}, {k: 'tag', v: '<tag>'}]}): a string of its own (SET_CONTENT_VALUE);
+ *    - from 1.66, written into the code itself: functionDeclaration is
+ *      `(utilityScript, ...handles) => utilityScript.evaluate(true, true, "<fn>", [["o","html",...,"tag","<tag>"]], handles)`
+ *      and arguments only the utility script's object, so the tag is a string literal in the code
+ *      (SET_CONTENT_LITERAL), whose quotes the command's JSON escapes (\"<tag>\"). */
+const SET_CONTENT_VALUE = /^--playwright--set--content--[\w-]{1,128}--$/;
+/** A whole literal: its opening quote is not an escaped one (\"), which only a quote inside another
+ *  string is; the closing one follows the tag's last '-', so it is the literal's own. */
+const SET_CONTENT_LITERAL = /(?<!\\)"(--playwright--set--content--[\w-]{1,128}--)"/g;
+/** The setContent tags a Runtime.callFunctionOn or evaluate carries (q: its params, parsed), in the
+ *  order they come: whole string literals of its code, then whole string values of its arguments
+ *  (at most 12 levels deep: Playwright's tag is 5 down). A tag-shaped string inside the html is not
+ *  one (in the literal its quotes are escaped; the value is the whole html); html that is nothing
+ *  but a tag-shaped string is, and the client hears a debug message it did not register, which
+ *  Playwright passes on as a console message. At most the last 8: in both framings the tag comes
+ *  after the html. */
+function setContentTags(q) {
+  const tags = new Set();
+  for (const code of [q.functionDeclaration, q.expression]) {
+    if (typeof code === 'string' && code.includes('--playwright--set--content--')) for (const t of code.matchAll(SET_CONTENT_LITERAL)) tags.add(t[1]);
+  }
+  const values = (v, depth) => {
+    if (typeof v === 'string') { if (SET_CONTENT_VALUE.test(v)) tags.add(v); } else if (v && typeof v === 'object' && depth < 12) for (const x of Object.values(v)) values(x, depth + 1);
+  };
+  values(q.arguments, 0);
+  return [...tags].slice(-8);
+}
 
 /** A frame's header: FIN, the opcode, the length, and for Chromium a mask bit with an all-zero
  *  key, which leaves the payload as it is (the key guards caches on shared paths; this hop is
@@ -2067,10 +2098,12 @@ function hide(c, u, first, guarded) {
       }
       // Playwright's setContent waits for the console message it logs after document.open(),
       // which Chromium sends only with Runtime on: the proxy sends it, before the call runs.
-      const tag = s.on && /^Runtime\.(callFunctionOn|evaluate)$/.test(m.method) && SET_CONTENT.exec(text);
-      if (tag) {
+      // The tag is read from the parsed call (setContentTags), not its text: from Playwright 1.66
+      // it is a string literal inside the code, its quotes escaped on the wire.
+      const tags = s.on && /^Runtime\.(callFunctionOn|evaluate)$/.test(m.method) ? setContentTags(q) : [];
+      if (tags.length) {
         const context = q.executionContextId ?? q.contextId ?? contextOf(q);
-        if (context > 0) emit(m.sessionId, 'Runtime.consoleAPICalled', { type: 'debug', args: [{ type: 'string', value: tag[1] }], executionContextId: context, timestamp: Date.now() });
+        if (context > 0) for (const tag of tags) emit(m.sessionId, 'Runtime.consoleAPICalled', { type: 'debug', args: [{ type: 'string', value: tag }], executionContextId: context, timestamp: Date.now() });
       }
       if (m.method === 'Page.addScriptToEvaluateOnNewDocument' && q.worldName) s.worlds.add(q.worldName);
       if (m.method === 'Page.createIsolatedWorld') worlds.set(m.id, { sessionId: m.sessionId, frameId: q.frameId, name: q.worldName || '' });

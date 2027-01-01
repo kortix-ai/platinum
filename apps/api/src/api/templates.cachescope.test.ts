@@ -11,12 +11,13 @@
 // No database: the same stubs as templates.maxsize.test.ts.
 
 import { test, expect, mock } from 'bun:test';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { Hono } from 'hono';
 
 const enqueued: any[] = [];
 
-/** The host every pick finds. */
-const host = { count: 0, id: 'host_test', region: 'fr-par', state: 'ready', railpack: false };
+/** The host every pick finds; one that asks for `ownStoreV` only if it has it. */
+const host = { count: 0, id: 'host_test', region: 'fr-par', state: 'ready', railpack: false, ownStore: true };
 mock.module('../db/client', () => {
   const row = host;
   const selectChain: any = {
@@ -25,7 +26,7 @@ mock.module('../db/client', () => {
     limit() { return Promise.resolve([]); },   // no name collision, no cached inline build
   };
   const db = {
-    execute: async () => [row],
+    execute: async (q: any) => (row.ownStore || !new PgDialect().sqlToQuery(q).sql.includes('ownStoreV') ? [row] : []),
     select: () => selectChain,
     insert: () => ({ values: async () => undefined, onConflictDoUpdate: () => ({}) }),
     delete: () => ({ where: async () => undefined }),
@@ -39,7 +40,7 @@ mock.module('../hostCommandPolicy', () => ({
   policyFor: () => ({}),
 }));
 
-const { templatesRoute, resolveImageSpecToTemplate, RAILPACK_FENCE } = await import('./templates');
+const { templatesRoute, resolveImageSpecToTemplate, OWN_STORE_FENCE, RAILPACK_FENCE } = await import('./templates');
 const { buildCacheScope } = await import('../buildCacheScope');
 const { buildPathError } = await import('../buildPaths');
 
@@ -127,4 +128,39 @@ test('Railpack is said for an app\'s build that names no Dockerfile, on a host t
   // Not an app's: a plain template build, whatever its body says.
   expect(await said('/from-git', { ...git, builder: 'railpack', railpack: true })).toEqual([undefined, '']);
   expect(await said('/from-build', { ...folder, builder: 'railpack' })).toEqual([undefined, 'Dockerfile']);
+});
+
+test('a store of its own is asked for in a field and in the path, by an app\'s deploy and never by a request', async () => {
+  // Outside the clone from any subdir, whatever follows it: what a host agent that does not know `store` refuses it for.
+  for (const subdir of ['', 'a', 'a/'.repeat(100)]) {
+    for (const path of ['', 'Dockerfile', '../../Dockerfile', RAILPACK_FENCE]) expect(buildPathError(OWN_STORE_FENCE + path, subdir)).not.toBeNull();
+  }
+  const said = async (path: string, body: Record<string, unknown>, build?: { railpack: boolean; ownStore?: boolean }) => {
+    host.railpack = true; appBuild = build && { appId: 'app_a', commit: null, env: {}, envKey: '', secrets: [], ...build };
+    try {
+      const { payload } = (await post(ORG, path, body)).cmd;
+      return [payload.store, payload.builder, payload.dockerfile];
+    } finally { host.railpack = false; appBuild = undefined; }
+  };
+  const git = { name: 'os-git', repo: 'https://github.com/example/repo', dockerfile: 'deploy/Dockerfile', size_mb: 256 };
+  const folder = { name: 'os-ctx', context_s3_key: 'build-contexts/x.tar.gz', dockerfile: 'Dockerfile', size_mb: 256 };
+  expect(await said('/from-git', git, { railpack: false, ownStore: true })).toEqual(['own', undefined, `${OWN_STORE_FENCE}deploy/Dockerfile`]);
+  expect(await said('/from-git', git, { railpack: true, ownStore: true })).toEqual(['own', 'railpack', OWN_STORE_FENCE + RAILPACK_FENCE]);
+  expect(await said('/from-build', folder, { railpack: true, ownStore: true })).toEqual(['own', 'railpack', `${OWN_STORE_FENCE}Dockerfile`]);
+  // Any other app's, and a plain template build whatever its body says.
+  expect(await said('/from-git', git, { railpack: false })).toEqual([undefined, undefined, 'deploy/Dockerfile']);
+  const asked = { store: 'own', ownStore: true, own_store: true, appBuild: { ownStore: true } };
+  expect(await said('/from-git', { ...git, ...asked })).toEqual([undefined, undefined, 'deploy/Dockerfile']);
+  expect(await said('/from-build', { ...folder, ...asked })).toEqual([undefined, undefined, 'Dockerfile']);
+
+  // No host has such stores: such a build is to be asked for again, and nothing is queued. Any other goes on.
+  host.ownStore = false; appBuild = { appId: 'app_a', commit: null, env: {}, envKey: '', secrets: [], railpack: false, ownStore: true };
+  try {
+    for (const [path, body] of [['/from-git', git], ['/from-build', folder]] as const) {
+      const { res, cmd } = await post(ORG, path, body);
+      expect([res.status, await res.json(), cmd]).toEqual([503, expect.objectContaining({ code: 'unavailable', error: 'no healthy host available for a build with a store of its own' }), undefined]);
+    }
+    appBuild.ownStore = false;
+    expect((await post(ORG, '/from-git', git)).res.status).toBe(202);
+  } finally { host.ownStore = true; appBuild = undefined; }
 });

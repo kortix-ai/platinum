@@ -243,6 +243,15 @@ export async function waitForHealth(endpoint: WorkerEndpoint, timeoutMs = WORKER
   throw new ProvisionError(`the worker did not answer within ${Math.round(timeoutMs / 1000)}s (${last})`, 504, 'worker_not_ready');
 }
 
+/** The last error in a worker's log lines (pi-worker log.ts writes JSON); null when it logged none. */
+export function workerError(lines: string[] | null): string | null {
+  for (const line of [...(lines ?? [])].reverse()) {
+    const json = line.slice(Math.max(line.indexOf('{'), 0));
+    try { const e = JSON.parse(json); if (e?.event === 'error' && typeof e.message === 'string') return e.message.slice(0, 500); } catch { /* not the worker's */ }
+  }
+  return null;
+}
+
 /** Refusals that are the caller's own (spend, scope, rate): never worked around. */
 const CALLERS_REFUSAL = [402, 403, 429];
 /**
@@ -419,8 +428,10 @@ export class PlatinumProvisioner implements Provisioner {
       await input.onSandbox?.({ sandboxId, imageKey: key });
       return await this.answering(auth, sandboxId, key, { how: 'built', reason: reason ?? 'first', ...(s.sandboxId ? { replaced: s.sandboxId } : {}) }, endpoint);
     } catch (e) {
+      // Why, from the worker's own log, before the sandbox that holds it goes.
+      const why = e instanceof ProvisionError && e.code === 'worker_not_ready' ? workerError(await this.sandboxLog(auth, { ...s, sandboxId }, 50).catch(() => null)) : null;
       await this.deleteSandbox(auth, sandboxId).catch(() => {});
-      throw e;
+      throw why ? new ProvisionError(`the worker could not start: ${why}`, 504, 'worker_not_ready') : e;
     }
   }
 

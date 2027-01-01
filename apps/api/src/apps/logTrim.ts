@@ -26,6 +26,7 @@ import { db } from '../db/client';
 import { upkeepInvm, type ReadinessProxyRow } from '../invmAgent';
 import { regionScope } from '../regionSql';
 import { APP_LOG } from '../sandboxLogs';
+import { Places } from './places';
 
 export const LOG_TRIM = {
   /** Every VM is looked at once a tick: 10 s apart at most, its wait for a slot (statMs) included. */
@@ -171,14 +172,16 @@ async function takeTurn(turn: Turn, run: () => Promise<void>): Promise<void> {
   Object.assign(turn, { busy: false, slow: again || (!turn.failures && took > LOG_TRIM.slowMs), dueAt: again ? Date.now() + took * LOG_TRIM.rest : 0 });
 }
 
-let ticking = false;
+const lists = new Places();
 /** Lines up a look at every VM whose time has come, and starts what there is room for. Waits for none of them. */
 export async function logTrimTick(isLeader: () => boolean = () => true): Promise<void> {
   leads = isLeader;
-  if (ticking || !isLeader()) return;
-  ticking = true;
+  if (!isLeader()) return;
+  const [place] = lists.take();
+  if (!place) return;
   try {
     const vms = await running(), ids = new Set(vms.map((v) => v.id)), now = Date.now();
+    if (!place.keep()) return;
     for (const id of seen.keys()) if (!ids.has(id)) seen.delete(id);
     for (const vm of vms) {
       let at = seen.get(vm.id);
@@ -190,7 +193,7 @@ export async function logTrimTick(isLeader: () => boolean = () => true): Promise
     for (const to of lanes.look) { to.queue.sort((a, b) => a.look.failures - b.look.failures || a.look.dueAt - b.look.dueAt || b.grew - a.grew); pump(to); }
     hour.since ||= now;
     report();
-  } finally { ticking = false; }
+  } finally { place.leave(); }
 }
 
 // ── once an hour: how much the apps print, and whose log is not trimmed ───

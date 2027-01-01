@@ -44,7 +44,7 @@ import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type BrokenRoot, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { platformSweepIO } from './platformSweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, verifyHeldMeta, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
-import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
+import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck, settledUploads } from './fastack';
 import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
@@ -3193,6 +3193,9 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_subimage_derive_enqueued_total', 'sub_path image derivations enqueued (this process)', subimageDerives.enqueued),
     ...counter('aec_vol_subimage_derive_coalesced_total', 'Head reads that waited on a derivation of the folder already in flight instead of enqueuing one (this process)', subimageDerives.coalesced),
     ...counter('aec_vol_sync_subimage_behind_total', 'Drive syncs of sub_path mounts that caught up to an earlier head\'s image while the head\'s was derived (this process)', syncSubimageServed.behind),
+    ...counter('aec_vol_settled_commits_total', 'Commits stored behind their ack whose stored-bytes count became what they uploaded (this process; volSettleUploads)', settledUploads.settled),
+    ...counter('aec_vol_settled_freed_bytes_total', 'Bytes those commits no longer count against the stored-bytes budgets before the next sweep (this process)', settledUploads.freedBytes),
+    ...counter('aec_vol_settle_kept_whole_total', 'Commits that could settle and kept every changed block counted whole: their last report carried no certain figure (this process)', settledUploads.keptWhole),
     ...counter('aec_vol_mount_fenced_drops_total', 'Mount generations a takeover fenced that reported dropping unsaved writes (this process)', fencedDrops.reports),
     ...counter('aec_vol_mount_fenced_dropped_bytes_total', 'Unsaved bytes those fenced generations dropped (this process)', fencedDrops.bytes),
     ...rpo,

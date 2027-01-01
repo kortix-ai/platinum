@@ -1,0 +1,12 @@
+# Drawings stay in the visitor's browser: the app has nothing to keep, and may sleep.
+# Its releases have no image tag that stays, hence the digest.
+name = "Excalidraw"
+about = "A whiteboard for quick sketches and diagrams"
+docs = "https://docs.excalidraw.com"
+image = "docker.io/excalidraw/excalidraw@sha256:f7ee194addd607bf831d2af0f0a34463dd4225e426cf35199ef0b12a803398e9"
+port = 80
+health_path = "/"
+cpu = 1
+ram = 512
+sleep = 15
+access = "public"

@@ -20,7 +20,8 @@ import { audit, sourceOf as clientOf } from '../audit';
 import { browserSandboxSealed, pooledBrowserSandbox, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled } from '../config';
+import { captureMessage, observabilityEnabled } from '../observability';
+import { cfgBool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled } from '../config';
 import { enqueueHostCommand, enqueueHostCommandUnless, hostCommandInsert } from '../hostCommandPolicy';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
@@ -174,9 +175,25 @@ export const authorOf = (auth: AuthCtx, said?: Attribution): Author => ({
   ...(said ? { onBehalfOf: said.onBehalfOf, message: said.message } : {}),
 });
 
+// Two fixed slots, independent of tenant, path or error text. These handled
+// 500s never reach apiOnError; report without forwarding upstream secrets.
+const lastFailureEvidence = new Map<string, { at: number; suppressed: number }>();
+function recordFailureEvidence(e: VolConflict | GatewayError): void {
+  if (e.status !== 500 || !cfgBool('flags.volume_failure_evidence') || !observabilityEnabled()) return;
+  try {
+    const source = e instanceof GatewayError ? 'gateway' : 'control_plane';
+    const now = Date.now();
+    const prev = lastFailureEvidence.get(source);
+    if (prev && now - prev.at < 60_000) { prev.suppressed++; return; }
+    lastFailureEvidence.set(source, { at: now, suppressed: 0 });
+    captureMessage('handled volume server failure', 'error', { alertKey: 'vol_handled_failure', source, suppressed: prev?.suppressed ?? 0 });
+  } catch { /* diagnostics must not change the original response */ }
+}
+
 /** Map every error this surface can raise onto the {error, code, ...extra} envelope. */
 export function fail(c: any, e: unknown) {
   if (e instanceof VolConflict || e instanceof GatewayError) {
+    recordFailureEvidence(e);
     // The gateway names its own wait (retryAfterSeconds) on a full or
     // per-org-capped upload table; the CP's own refusals use retry_after.
     const x = (e.extra ?? {}) as Record<string, unknown>;
@@ -2717,6 +2734,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
   .delete('/:id/volumes/:mount', wrap(async (c) => {
     const sbx = await loadSandbox(c);
     const [m] = await Promise.all([findSandboxMount(sbx.id, mountParam(c)), notAnAppVm(sbx)]);
+    const { inMove, leaveMove } = await import('../vol/driveToShared');
+    // A change of its volume's type takes a mount off and puts it back within
+    // seconds. Detached in between, it came back all the same.
+    if ((!m || m.state === 'unmounting') && await inMove(sbx.id, mountParam(c))) {
+      throw new VolConflict(503, 'volume_converting', 'the volume is changing storage type and this mount is off for a moment; retry the detach', { retryable: true, retry_after: 5 });
+    }
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
     if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
@@ -2749,17 +2772,20 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // state before it.
     const changed = () => new VolConflict(409, 'mount_state_changed', 'the mount changed state while the detach was deciding; retry', { retryable: true });
     if (sbx.state !== 'running' || !sbx.hostId || !attached) {
-      const ended = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() })
-        .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
-      if (!ended.length) {
-        const [now] = await db.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
+      await db.transaction(async (tx: any) => {
+        await leaveMove(tx, m);
+        const ended = await tx.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() })
+          .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
+        if (ended.length) return;
+        const [now] = await tx.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
         if (now && !now.ended) throw changed();
-      }
+      });
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
     const { cmdId, since } = await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
+      await leaveMove(tx, m);
       // A shared-volume attachment commits nothing of its own: the host only
       // takes the share out of the guest.
       const id = m.shareEffective === 'node'

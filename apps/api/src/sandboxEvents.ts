@@ -137,11 +137,14 @@ export type SandboxEventPayload = { state: string; lastStart?: unknown; lastStop
  * database for the value the writer just committed. Without it the waiter
  * re-reads, exactly as before.
  */
-export function notifySandbox(sandboxId: string, committed?: SandboxEventPayload): void {
+export function notifySandbox(sandboxId: string, committed?: SandboxEventPayload, opts?: EventOpts): void {
   stamp(sandboxId);
   notify(`sbx:${sandboxId}`, committed);
-  toPeers(`sbx:${sandboxId}`);
+  if (!opts?.peersTold) toPeers(`sbx:${sandboxId}`);
 }
+/** peersTold: the transaction that committed the event already told the other processes (a NOTIFY in it,
+ *  dbWake.ts peerEventNotifyText), so it is not handed to them again. */
+export type EventOpts = { peersTold?: boolean };
 /**
  * A host command reached a terminal status. Called after the write COMMITS.
  * Stamped like a sandbox (see NOTIFY CLOCK): a completion that lands between a
@@ -149,10 +152,10 @@ export function notifySandbox(sandboxId: string, committed?: SandboxEventPayload
  * Pass the committed row when the caller has it (the RETURNING row of the
  * finalize UPDATE): a waiter that receives it does not read it back.
  */
-export function notifyCommand(commandId: string, committed?: Record<string, unknown>): void {
+export function notifyCommand(commandId: string, committed?: Record<string, unknown>, opts?: EventOpts): void {
   stamp(`cmd:${commandId}`);
   notify(`cmd:${commandId}`, committed);
-  toPeers(`cmd:${commandId}`);
+  if (!opts?.peersTold) toPeers(`cmd:${commandId}`);
 }
 /** True when notifyCommand(commandId) ran at or after `sinceMs`. */
 export function commandNotifiedSince(commandId: string, sinceMs: number): boolean {

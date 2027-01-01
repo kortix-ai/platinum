@@ -58,7 +58,7 @@ export const TASKS = {
   'reconcile': { everyMs: 15 * 60_000, needsApp: true, run: () => reconcileInstallations() },
   'retention': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ ...(await prune(testsConfig().retentionDays)), tokens: await pruneTokens() }) },
   'mining-pools': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ addresses: await resolvePools() }) },
-  'trace-retention': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ spans: await pruneSpans() }) },
+  'trace-retention': { everyMs: 60 * 60_000, needsApp: false, run: async (signal) => ({ spans: await pruneSpans(signal) }) },
   'cache-upload-lag': { everyMs: 60_000, needsApp: false, run: async () => ({ behind: await checkLag() }) },
   'images': { everyMs: 60_000, needsApp: false, run: async (signal) => (await pipeline()).cycle(await imageBackend(), signal) },
   'warm-templates': { everyMs: 60_000, needsApp: true, run: async (signal) => { const w = await warm(); return { built: await w.warmCycle(await imageBackend(), w.githubSource(), signal) }; } },

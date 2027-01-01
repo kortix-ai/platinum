@@ -77,9 +77,13 @@ beforeAll(async () => {
   // Every pass looks at every VM, however long `docker exec` took.
   Object.assign(LOG_TRIM, { rest: 0, maxBytes: 16 * MIB, keepBytes: 8 * MIB });
 });
-afterEach(async () => { for (const id of made.splice(0)) { await rig.call('DELETE', `/${id}`); await rig.settled(id); } });
-afterAll(async () => {
+afterEach(async () => {
+  // First of all: the app of a test that is over writes on for as long as its container is there.
   if (containers.size) await sh(['docker', 'rm', '-f', ...containers.values()]);
+  containers.clear();
+  for (const id of made.splice(0)) { await rig.call('DELETE', `/${id}`); await rig.settled(id); }
+});
+afterAll(async () => {
   if (DB_READY && !why) await rig.down();
   await pg.end();
 });
@@ -93,16 +97,20 @@ const live = async () => {
   return { app: a.id, id: d.sandbox_id as string };
 };
 
-// Lines of 100 bytes that count up from 0, about 40 MB/s, through one file held open. /hold pauses it.
+// Lines of 100 bytes that count up from 0, about 40 MB/s, through one file held open. /hold pauses it. After 1 GB, many
+// times what a test waits for, it writes no more: nobody trims the log of a test that was killed.
 const APP = `n=0; while :; do while [ -e /hold ]; do touch /held; sleep .05; done; rm -f /held
+if [ $n -ge 10000000 ]; then sleep .05; continue; fi
 awk -v s=$n 'BEGIN { for (i = s; i < s + 40000; i++) printf "%099d\\n", i }'; n=$((n + 40000)); sleep .05; done`;
 
+let ran = 0;
 class Vm {
   constructor(readonly app: string, readonly id: string, readonly c: string) {}
   static async live(image: string): Promise<Vm> {
-    const { app, id } = await live(), c = `log-trim-${process.pid}-${containers.size}`;
+    const { app, id } = await live(), c = `log-trim-${process.pid}-${ran++}`;
     containers.set(id, c);
-    expect((await sh(['docker', 'run', '-d', '--name', c, '--network', 'none', image, 'sleep', '3600'])).exit_code).toBe(0);
+    // A little longer than a test can take, and then it is gone by itself: a test that was killed ends nothing.
+    expect((await sh(['docker', 'run', '-d', '--rm', '--name', c, '--network', 'none', image, 'sleep', '150'])).exit_code).toBe(0);
     return new Vm(app, id, c);
   }
   async in(script: string): Promise<string> {
@@ -116,6 +124,14 @@ class Vm {
   async stop() {
     await sh(['docker', 'restart', '-t', '0', this.c]);
     await pg`UPDATE sandboxes SET started_at = now() WHERE id = ${this.id}`;
+  }
+  /**
+   * What is in a file, and whether all of it is on disk. Not how many blocks that takes: a disk whose free room is in
+   * pieces adds one of its own after the file was written.
+   */
+  async content(path: string) {
+    const [sum, size, blocks] = (await this.in(`sha256sum <${path} | cut -c 1-64; stat -L -c '%s %b' ${path}`)).split(/\s+/);
+    return { sum, whole: Number(blocks) * 512 >= Number(size) };
   }
   async size() { const [size, blocks] = (await this.in(`stat -c '%s %b' ${APP_LOG}`)).split(' ').map(Number); return { size: size!, disk: blocks! * 512 }; }
   async grown(to: number) { await rig.until(`the log to reach ${to}`, async () => (await this.size()).size >= to, 60_000); }
@@ -202,11 +218,11 @@ vmTest('a link in its place, or a file with another name as well, is left alone'
   for (const put of [`ln -sf /data ${APP_LOG}`, `ln -f /data ${APP_LOG}`]) {
     const vm = await Vm.live(DEBIAN);
     await vm.in(`head -c ${20 * MIB} /dev/urandom >/data; ${put}`);
-    const was = await vm.in('sha256sum /data; stat -c %b /data');
+    const { sum } = await vm.content('/data');
     punches = [];
     await pass(); await pass();
     expect(punches).toEqual([vm.id]);
-    expect(await vm.in('sha256sum /data; stat -c %b /data')).toBe(was);
+    expect(await vm.content('/data')).toEqual({ sum, whole: true });
   }
 });
 
@@ -217,13 +233,13 @@ for (const line of ['exec 3<', 'f=/proc', '[ "$(stat', '[ "$n"']) {
     vmTest(`a log rotated before \`${line}\`, by ${put}: the file in its place keeps every byte`, async () => {
       const vm = await Vm.live(DEBIAN);
       await vm.in(`head -c ${20 * MIB} /dev/urandom >${APP_LOG}; head -c ${(put === 'mv' ? 10 : 24) * MIB} /dev/urandom >/new`);
-      const was = await vm.in('sha256sum </new; stat -c %b /new');
+      const { sum } = await vm.content('/new');
       punches = [];
       meanwhile = { line, run: `mv ${APP_LOG} /old; ${put} /new ${APP_LOG}` };
       try { await pass(); } finally { meanwhile = null; }
       expect(punches).toEqual([vm.id]);
       await vm.in('test -e /old');
-      expect(await vm.in(`sha256sum <${APP_LOG}; stat -L -c %b ${APP_LOG}`)).toBe(was);
+      expect(await vm.content(APP_LOG)).toEqual({ sum, whole: true });
     });
   }
 }
