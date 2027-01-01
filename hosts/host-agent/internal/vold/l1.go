@@ -527,7 +527,7 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 // batch that claimed its block.
 func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error), demand bool) ([]byte, error) {
 	key := l1Key(org, sha)
-	var c *l1Call
+	c := &l1Call{done: make(chan struct{})}
 	// A caller that joined another's fetch and saw it fail fetches for
 	// itself: the other may have used a narrower fetch (a readahead reads S3
 	// only, and a fast-acked block is not there yet).
@@ -535,9 +535,11 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		if l.lookup(key) != nil {
 			return nil, nil
 		}
-		l.mu.Lock()
-		if other := l.flight[key]; other != nil {
-			l.mu.Unlock()
+		other, landed := l.claim(key, c)
+		if landed {
+			return nil, nil
+		}
+		if other != nil {
 			var grace <-chan time.Time
 			if demand && other.batch {
 				t := time.NewTimer(l.joinGrace(other))
@@ -559,9 +561,6 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 				return nil, ctx.Err()
 			}
 		}
-		c = &l1Call{done: make(chan struct{})}
-		l.flight[key] = c
-		l.mu.Unlock()
 		break
 	}
 
@@ -597,6 +596,23 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		}
 		return raw, nil
 	})
+}
+
+// claim makes c the one fetch of a block that lookup did not find. It does not
+// if another fetch is in flight, which it returns, or if the block has landed
+// since that lookup: a fetch stores its block before it leaves flight, so a
+// caller that saw neither would fetch it again.
+func (l *L1) claim(key string, c *l1Call) (other *l1Call, landed bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if other = l.flight[key]; other != nil {
+		return other, false
+	}
+	if e := l.entries[key]; e != nil && !e.unchecked {
+		return nil, true
+	}
+	l.flight[key] = c
+	return nil, false
 }
 
 type giveUpKey struct{}

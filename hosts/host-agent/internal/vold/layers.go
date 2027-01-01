@@ -92,6 +92,10 @@ type epoch struct {
 	// epoch). Its next try looks the commit up before writing the commit's
 	// files (lookupLanded).
 	tried atomic.Bool
+	// unsure: something of this epoch may have been stored outside its
+	// commit's own write (settle.go): opened from an earlier process's state,
+	// replayed from another host's, or folded from an older epoch.
+	unsure atomic.Bool
 	// landed: the epoch's commit landed (or it held nothing), so the base
 	// holds it. A fold into the next epoch does not set it.
 	landed atomic.Bool

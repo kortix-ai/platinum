@@ -41,6 +41,8 @@ export class Rig {
   answers = new Map<string, AppPlan>();
   /** VMs do not finish booting while this is set. */
   holdBoots = false;
+  /** What becomes of a new VM on a host: it runs, or never does, as its image cannot be fetched there, or is being fetched without end. */
+  boot: (host: string) => 'runs' | 'no image' | 'fetching' = () => 'runs';
   /** Deleted VMs do not end while this is set. */
   holdDeletes = false;
   /** What each build was sent, by template. */
@@ -193,7 +195,13 @@ export class Rig {
         else await pg`UPDATE templates SET state = 'ready', manifest_s3_key = ${`templates/${p.templateId}/manifest.json`}, build_logs = build_logs || 'done' || chr(10) WHERE id = ${p.templateId} AND state = 'building'`;
         await done();
       } else if (c.op === 'sandbox.create') {
-        if (this.holdBoots) continue;
+        const boot = this.boot(host);
+        if (this.holdBoots || boot === 'fetching') continue;
+        if (boot === 'no image') {
+          await pg`UPDATE sandboxes SET state = 'failed-start', error_message = 'template materialize failed: manifest: 403 Forbidden' WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
+          await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE id = ${c.id}`;
+          continue;
+        }
         await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = ${this.address()} WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
         await done();
       } else if (c.op === 'sandbox.stop') {

@@ -766,7 +766,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		timing.markFailurePhase("transaction_recovery")
 		return fmt.Errorf("recover prior snapshot publication: %w", err)
 	}
-	if snapshotSandboxRunning(sandboxID, jailDir) {
+	if !vmGone(sandboxID) {
 		return errors.New("refusing to publish a restored snapshot while the sandbox is running")
 	}
 	if localSnapshotMatchesRefs(jailDir, refs) {

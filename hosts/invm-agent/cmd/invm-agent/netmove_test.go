@@ -241,6 +241,11 @@ func TestGARPFrame(t *testing.T) {
 	}
 }
 
+// No test runs on the main thread. One that leaves its thread in a namespace of
+// its own counts on Go ending that thread, and Go cannot end the main one:
+// /proc/self would show the namespaces of that test to every test after it.
+func init() { runtime.LockOSThread() }
+
 // The live move on a real kernel: a veth (which, like virtio-net, takes a new MAC
 // on a running link) in a private network namespace. The carrier does not change,
 // the new MAC's link-local address is there when the call returns (and the old
