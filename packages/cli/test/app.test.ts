@@ -364,7 +364,8 @@ describe('pt app', () => {
   });
 
   test('set --health-cmd is run by a shell, --clear-health-cmd takes it away, and --health-path none leaves it on, as the help says', async () => {
-    expect((await pt('set', '--help')).err.replace(/\s+/g, ' ')).toContain('A health command the app has is still what is asked; --clear-health-cmd takes it away');
+    const help = await ptWith({ NODE_ENV: '' }, 'set', '--help');   // no help is printed in a test
+    expect((help.out + help.err).replace(/\s+/g, ' ')).toContain('A health command the app has is still what is asked; --clear-health-cmd takes it away');
     for (const [flags, body] of [
       [['--health-cmd', 'pg_isready -q'], { health_cmd: ['sh', '-c', 'pg_isready -q'] }], [['--clear-health-cmd'], { health_cmd: null }], [['--health-path', 'none'], { health_path: null }],
     ] as const) {
