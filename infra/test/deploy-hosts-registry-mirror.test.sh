@@ -58,8 +58,12 @@ done
 
 [ "$(CODE=200 GUEST='{ 5000, 7470 }' block check)" = '    docker mirror: answers on 10.42.0.1:5000, open to guests
 ROLLED ON' ] || fail 'a working mirror is not one line'
-CODE=200 GUEST='{ 15000, 7470 }' block check | grep -q 'WARN: docker mirror: HTTP 200 .*open to guests: no' || fail 'a closed port is not said'
-CODE=503 GUEST=5000 block check | grep -q 'WARN: docker mirror: HTTP 503 .*open to guests: yes' || fail 'a mirror that answers 503 is not said'
-block check | grep -q 'WARN: docker mirror: HTTP 000 .*open to guests: no' || fail 'a mirror that is not there is not said'
+# The whole output first: piped into grep -q, a block that writes on after the match would die of the closed pipe.
+out="$(CODE=200 GUEST='{ 15000, 7470 }' block check)"
+grep -q 'WARN: docker mirror: HTTP 200 .*open to guests: no' <<<"$out" || fail "a closed port is not said: $out"
+out="$(CODE=503 GUEST=5000 block check)"
+grep -q 'WARN: docker mirror: HTTP 503 .*open to guests: yes' <<<"$out" || fail "a mirror that answers 503 is not said: $out"
+out="$(block check)"
+grep -q 'WARN: docker mirror: HTTP 000 .*open to guests: no' <<<"$out" || fail "a mirror that is not there is not said: $out"
 
 echo 'deploy-hosts registry mirror: ok'

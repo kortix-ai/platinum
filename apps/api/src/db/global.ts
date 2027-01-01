@@ -20,7 +20,7 @@
 import * as client from './client';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import * as schema from './schema';
-import { withCircuitBreaker, type BreakerState } from './breaker';
+import { breakerHealth, withCircuitBreaker, type BreakerHealth, type BreakerState } from './breaker';
 const db = client.db;
 const sql = client.sql;
 const url: string | undefined = (client as { url?: string }).url;
@@ -55,12 +55,32 @@ const guarded = separate
     })
   : null;
 
+// While the breaker is tripped, one call every TRIAL_EVERY_MS so the trial happens
+// without waiting for traffic: the breaker reads open until a call succeeds, and a
+// process with few global calls kept reading open (and alerting) long after the
+// link was back. A read; refused at once while the cooldown runs.
+const TRIAL_EVERY_MS = 15_000;
+if (guarded) {
+  setInterval(() => {
+    if (guarded.state().open) void (guarded.client as typeof sql)`select 1`.catch(() => {});
+  }, TRIAL_EVERY_MS).unref();
+}
+
 /** Drizzle handle for WRITES to global tables. Reads stay on `db`. */
 export const dbGlobal = guarded ? drizzle(guarded.client, { schema }) : db;
 /** postgres.js handle for raw writes to global tables. */
 export const sqlGlobal = guarded ? guarded.client : sql;
 /** Breaker state for /metrics; null when there is no separate global database. */
 export function globalDbBreaker(): BreakerState | null { return guarded ? guarded.state() : null; }
+
+/**
+ * This process's view of the global database, for GET /health (breaker.ts
+ * breakerHealth). Prod us-east 2026-12-29: one process refused every global call
+ * for 2 h 46 min while its /health read ok.
+ */
+export function globalDbHealth(now = Date.now()): BreakerHealth {
+  return breakerHealth(globalDbBreaker(), now);
+}
 
 /** A transaction handle. Both databases share one schema, so one type. */
 export type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];

@@ -174,7 +174,7 @@ func parseProcStatusFSIDs(status string) (uid, gid int, ok bool) {
 }
 
 // runningCHPid is the CH serving apiSock, or 0. A var so tests pin it.
-var runningCHPid = func(apiSock string) int { return findCHPidForSock(apiSock) }
+var runningCHPid = chPidOfSock
 
 // chOwnerForRunningCH is who a path for the CH on apiSock must belong to: the
 // running CH's own identity (uid 0 included), else the configured user when

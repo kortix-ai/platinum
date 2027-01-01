@@ -1,5 +1,6 @@
-Platinum patch revision 21. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 26. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..10c090f121c82f1e4b81ade5af962038c7e655c2 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -75,6 +75,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -79,7 +80,7 @@ diff --git a/src/connection.js b/src/connection.js
      x.on('close', closed)
      x.on('drain', drain)
      return x
-@@ -163,14 +201,40 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -163,14 +201,42 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (q.cancelled)
        return
  
@@ -92,6 +93,8 @@ diff --git a/src/connection.js b/src/connection.js
 +    // Now that statement alone fails, and nothing was written for it.
 +    let buffer
      try {
++      // Assignment includes pipelined statements, not their server start.
++      try { q.ptObserver && q.ptObserver.assigned() } catch { /* telemetry only */ }
        q.state = backend
 +      q.ptConnection = connection
 +      build(q)
@@ -122,7 +125,7 @@ diff --git a/src/connection.js b/src/connection.js
          && !q.describeFirst
          && !q.cursorFn
          && sent.length < max_pipeline
-@@ -197,6 +261,46 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -197,6 +263,60 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
            : unnamed(q)
    }
  
@@ -162,14 +165,28 @@ diff --git a/src/connection.js b/src/connection.js
 +    query.resolve(results || result)
 +    query = results = null
 +    result = new Result()
-+    while (sent.length && (query = sent.shift()) && (query.active = true, query.cancelled))
-+      Connection(options).cancel(query.state, query.cancelled.resolve, query.cancelled.reject)
++    nextInFlight()
++  }
++
++  // Platinum: the next statement written behind the one that just finished is
++  // the one in flight, even when it was cancelled while it waited (index.js
++  // cancel: `cancelled = { resolve, reject }` once a connection has taken it). It
++  // was already written, so its reply is the next one: the CancelRequest goes out
++  // and the statement stays in flight to receive it. Stock code skipped it, so its
++  // reply went to the statement behind it and every later reply one statement
++  // late, to other callers.
++  function nextInFlight() {
++    if (!sent.length)
++      return
++    query = sent.shift()
++    query.active = true
++    query.cancelled && Connection(options).cancel(query.state, query.cancelled.resolve, query.cancelled.reject)
 +  }
 +
    function describe(q) {
      return Buffer.concat([
        Parse(q.statement.string, q.parameters, q.statement.types, q.statement.name),
-@@ -235,12 +339,231 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -235,12 +355,231 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      q.onlyDescribe && (delete statements[q.signature])
      q.parameters = q.parameters || parameters
      q.prepared = q.prepare && q.signature in statements
@@ -403,7 +420,7 @@ diff --git a/src/connection.js b/src/connection.js
    }
  
    function write(x, fn) {
-@@ -252,9 +575,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,9 +591,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function nextWrite(fn) {
@@ -429,7 +446,7 @@ diff --git a/src/connection.js b/src/connection.js
      return x
    }
  
-@@ -286,9 +625,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -286,19 +641,37 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        Object.assign(options, ssl)
  
      socket.removeAllListeners()
@@ -448,7 +465,7 @@ diff --git a/src/connection.js b/src/connection.js
      socket.on('close', closed)
      socket.on('drain', drain)
    }
-@@ -296,9 +643,19 @@ function Postgres(a, b) {
+ 
    /* c8 ignore next 3 */
    function drain() {
 -    !query && onopen(connection)
@@ -469,7 +486,7 @@ diff --git a/src/connection.js b/src/connection.js
      if (incomings) {
        incomings.push(x)
        remaining -= x.length
-@@ -320,6 +677,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -320,6 +693,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          break
        }
  
@@ -477,7 +494,7 @@ diff --git a/src/connection.js b/src/connection.js
        try {
          handle(incoming.subarray(0, length + 1))
        } catch (e) {
-@@ -330,6 +688,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -330,6 +704,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -522,7 +539,7 @@ diff --git a/src/connection.js b/src/connection.js
    }
  
    async function connect() {
-@@ -365,9 +761,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -365,9 +777,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function connected() {
      try {
        statements = {}
@@ -534,7 +551,7 @@ diff --git a/src/connection.js b/src/connection.js
        lifeTimer.start()
        socket.on('data', data)
        keep_alive && socket.setKeepAlive && socket.setKeepAlive(true, 1000 * keep_alive)
-@@ -378,7 +776,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -378,7 +792,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      }
    }
  
@@ -555,7 +572,7 @@ diff --git a/src/connection.js b/src/connection.js
      if (connection.queue === queues.connecting && options.host[retries + 1])
        return
  
-@@ -425,6 +836,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +852,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
@@ -564,7 +581,7 @@ diff --git a/src/connection.js b/src/connection.js
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +846,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +862,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -670,23 +687,22 @@ diff --git a/src/connection.js b/src/connection.js
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +954,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +970,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
 +    warming !== null && (warmSkip = true)
      if (initial)
 -      return reconnect()
--
--    !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
 +      return (reset(), reconnect())
-+
+ 
+-    !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
 +    !hadError && (query || sent.length) && lost(Errors.connection('CONNECTION_CLOSED', options, socket))
 +    reset()
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -459,6 +968,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -459,6 +984,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* Handlers */
    function handle(xs, x = xs[0]) {
@@ -697,7 +713,7 @@ diff --git a/src/connection.js b/src/connection.js
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -533,11 +1046,28 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,11 +1062,28 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -727,7 +743,7 @@ diff --git a/src/connection.js b/src/connection.js
              ? retry(query, errorResponse)
              : errored(errorResponse)
        } else {
-@@ -549,7 +1079,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,8 +1095,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
      query = results = errorResponse = null
      result = new Result()
@@ -736,30 +752,47 @@ diff --git a/src/connection.js b/src/connection.js
 +    // the next statement's rows start at this index, behind empty slots.
 +    rows = 0
      connectTimer.cancel()
-+
+ 
 +    while (skipped && sent.length && sent.peek().grouped)
 +      queryError(sent.shift(), skipped)
- 
++
      if (initial) {
        if (target_session_attrs) {
-@@ -561,8 +1098,11 @@
+         if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
+@@ -561,21 +1114,42 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
        if (needsTypes) {
          initial.reserve && (initial = null)
 -        return fetchArrayTypes()
 +        return fetchArrayTypes().catch(noop) // Platinum: no caller holds it; a socket lost under it is reported by closed()
        }
-+
+ 
 +      if (!warmed && (warmed = true) && startWarm())
 +        return
- 
++
++      // Platinum: the statement this connection was opened for was cancelled
++      // while it connected (index.js cancel: `cancelled = true`, no state). There
++      // is nothing to run, and the connection is the pool's: stock code skipped
++      // the statement and returned, so the connection was never handed back and
++      // its pool slot was lost until max_lifetime.
++      if (initial && initial.cancelled === true && !initial.reserve) {
++        initial = null
++        options.shared.retries = retries = 0
++        return ending ? terminate() : onopen(connection)
++      }
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
-@@ -575,6 +1115,15 @@
+       initial = null
+       return
+     }
+ 
+-    while (sent.length && (query = sent.shift()) && (query.active = true, query.cancelled))
+-      Connection(options).cancel(query.state, query.cancelled.resolve, query.cancelled.reject)
++    nextInFlight()
  
      if (query)
        return // Consider opening if able and sent.length < 50
-+
+ 
 +    // Platinum: a simple COMMIT in a pipelined BEGIN's group answers before the
 +    // group's Sync does. The connection is not free until that Sync is answered:
 +    // the next transaction would open its group on it, and this answer, a round
@@ -768,10 +801,11 @@ diff --git a/src/connection.js b/src/connection.js
 +    // on each other until the zombie reaper ended it. The answer comes back here.
 +    if (groupZ && x[5] === 73 && connection.reserved && !connection.reserved.release)
 +      return
- 
++
      connection.reserved
        ? !connection.reserved.release && x[5] === 73 // I
-@@ -600,10 +1149,17 @@
+         ? ending
+@@ -600,11 +1174,18 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        }
      }
  
@@ -781,15 +815,16 @@ diff --git a/src/connection.js b/src/connection.js
  
      if (result.command === 'BEGIN' && max !== 1 && !connection.reserved)
        return errored(Errors.generic('UNSAFE_TRANSACTION', 'Only use sql.begin, sql.reserved or max: 1'))
-+
+ 
 +    if (query.flushed) {
 +      query.options.pipelinedBegin && group !== null && group.open && closeGroup()
 +      return complete()
 +    }
- 
++
      if (query.options.simple)
        return BindComplete()
-@@ -630,6 +1186,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+@@ -630,6 +1211,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        !query.statement.types[i] && (query.statement.types[i] = x.readUInt32BE(7 + i * 4))
  
      query.prepare && (statements[query.signature] = query.statement)
@@ -797,7 +832,7 @@ diff --git a/src/connection.js b/src/connection.js
      query.describeFirst && !query.onlyDescribe && (write(prepared(query)), query.describeFirst = false)
    }
  
-@@ -763,6 +1320,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -763,6 +1345,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function BackendKeyData(x) {
      backend.pid = x.readUInt32BE(5)
      backend.secret = x.readUInt32BE(9)
@@ -805,7 +840,7 @@ diff --git a/src/connection.js b/src/connection.js
    }
  
    async function fetchArrayTypes() {
-@@ -810,11 +1368,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1393,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -830,7 +865,7 @@ diff --git a/src/connection.js b/src/connection.js
      }
    }
  
-@@ -855,6 +1423,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1448,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
@@ -851,7 +886,7 @@ diff --git a/src/connection.js b/src/connection.js
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1445,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1470,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -864,7 +899,7 @@ diff --git a/src/connection.js b/src/connection.js
          final = callback
          stream = null
        }
-@@ -921,7 +1505,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1530,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {
@@ -874,9 +909,18 @@ diff --git a/src/connection.js b/src/connection.js
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..9439e6dffc0c09d2678c177a968c38bde33068f9 100644
 --- a/src/index.js
 +++ b/src/index.js
-@@ -107,9 +107,14 @@ function Postgres(a, b) {
+@@ -85,6 +85,7 @@ function Postgres(a, b) {
+ 
+   function Sql(handler) {
+     handler.debug = options.debug
++    handler.observer = options.queryObserver
+ 
+     Object.entries(options.types).reduce((acc, [name, type]) => {
+       acc[name] = (x) => new Parameter(x, type.to)
+@@ -107,9 +108,14 @@ function Postgres(a, b) {
        return new Parameter(value, type)
      }
  
@@ -892,7 +936,7 @@ diff --git a/src/index.js b/src/index.js
          : typeof strings === 'string' && !args.length
            ? new Identifier(options.transform.column.to ? options.transform.column.to(strings) : strings)
            : new Builder(strings, args)
-@@ -118,11 +123,11 @@ function Postgres(a, b) {
+@@ -118,11 +124,11 @@ function Postgres(a, b) {
  
      function unsafe(string, args = [], options = {}) {
        arguments.length === 2 && !Array.isArray(args) && (options = args, args = [])
@@ -906,7 +950,7 @@ diff --git a/src/index.js b/src/index.js
        return query
      }
  
-@@ -237,45 +242,173 @@ function Postgres(a, b) {
+@@ -237,45 +243,175 @@ function Postgres(a, b) {
      let savepoints = 0
        , connection
        , prepare = null
@@ -919,6 +963,8 @@ diff --git a/src/index.js b/src/index.js
 +      , tailRegistered = false
 +      , commitAcknowledged = false
 +      , commitEnded = false
++      , aborted = false
++      , ended = false
  
      try {
 -      await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
@@ -1091,7 +1137,7 @@ diff --git a/src/index.js b/src/index.js
        }
  
        return result
-@@ -290,6 +423,35 @@ function Postgres(a, b) {
+@@ -290,18 +426,99 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -1120,14 +1166,59 @@ diff --git a/src/index.js b/src/index.js
 +          // statement that cannot be pipelined (a describe round trip, a full
 +          // pipeline): the rest wait in `queries` exactly as before, so no
 +          // statement ever overtakes another.
-+          c.execute(q) || (behindBegin = false)
++          send(c, q) || (behindBegin = false)
 +          return
 +        }
 +        behindBegin = false
          c.queue === full
            ? queries.push(q)
-           : c.execute(q) || move(c, full)
-@@ -299,9 +461,19 @@ function Postgres(a, b) {
+-          : c.execute(q) || move(c, full)
++          : send(c, q) || move(c, full)
+       }
+     }
+ 
++    // Platinum: a statement of this transaction cancelled before a connection
++    // took it (index.js cancel: no state, so `cancelled = true` and a 57014 to
++    // its caller) is still in `queries`: cancel() looks for it in the pool's
++    // queue, not this one. connection.js execute() skips it and returns
++    // nothing, which the drain below read as "written, wait for its reply":
++    // nothing more of the transaction was sent, its ROLLBACK included, and
++    // begin() held its connection until max_lifetime (#5602, reachable through
++    // db/lane.ts withStatementDeadline).
++    //
++    // Here it takes its turn like a statement the server cancelled: nothing is
++    // written for it, the transaction is aborted from that point, and every
++    // later statement of it fails with 25P02, as the server would fail it,
++    // until a ROLLBACK or a ROLLBACK TO SAVEPOINT. So its COMMIT never runs,
++    // even one already queued behind it, and a savepoint around it can still
++    // recover the transaction. After COMMIT has gone out there is no
++    // transaction left to abort (commitWithTail's statements run on their
++    // own), and a cancelled statement only fails itself.
++    //
++    // Returns like connection.js execute(): falsy only when a statement went
++    // out and the next must wait for its reply. Nothing written is true: the
++    // caller goes on to the next statement.
++    function send(c, q) {
++      if (q.cancelled) {
++        ended || (aborted = true)
++        return true
++      }
++      if (aborted) {
++        if (!/^\s*rollback\b/i.test(q.strings[0])) {
++          q.reject(Errors.postgres({
++            severity: 'ERROR',
++            code: '25P02',
++            message: 'current transaction is aborted, commands ignored until end of transaction block'
++          }))
++          return true
++        }
++        aborted = false
++      }
++      if (q.strings.length === 1 && /^\s*(commit|rollback)\s*;?\s*$/i.test(q.strings[0]) || /^\s*prepare\s+transaction\b/i.test(q.strings[0]))
++        ended = true
++      return c.execute(q)
++    }
++
      function onexecute(c) {
        connection = c
        move(c, reserved)
@@ -1143,14 +1234,14 @@ diff --git a/src/index.js b/src/index.js
 +      // connection takes statements directly again, as before.
 +      c.reserved = ownReserved = () => {
 +        while (queries.length)
-+          if (!c.execute(queries.shift()))
++          if (!send(c, queries.shift()))
 +            return
 +        move(c, reserved)
 +      }
      }
    }
  
-@@ -495,7 +667,49 @@ function parseOptions(a, b) {
+@@ -495,7 +712,51 @@ function parseOptions(a, b) {
      socket          : o.socket,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
@@ -1195,13 +1286,61 @@ diff --git a/src/index.js b/src/index.js
 +    // the bytes the server sent for it (connection.js rx); statement is null
 +    // for bytes no statement was in flight for.
 +    egress          : typeof o.egress === 'function' ? o.egress : null,
++    // Fixed-phase timing only: the observer receives no SQL, parameters or connection.
++    queryObserver   : typeof o.queryObserver === 'function' ? o.queryObserver : null,
 +    // Platinum: `onbackendlost(pid, on)` is called when a socket goes away other
 +    // than by this side's own close (connection.js reportLost).
 +    onbackendlost   : typeof o.onbackendlost === 'function' ? o.onbackendlost : null,
      ...mergeUserTypes(o.types)
    }
  }
+diff --git a/src/query.js b/src/query.js
+index 0d44a15cd9e42beaf11d4be6ccde60223e09508a..28fc3f4861e8e1e10154a7795356031274917c2a 100644
+--- a/src/query.js
++++ b/src/query.js
+@@ -49,8 +49,14 @@ export class Query extends Promise {
+     return Promise
+   }
+ 
++  // Platinum: the cancel's promise is returned and never left unhandled. Stock
++  // code dropped it: a CancelRequest whose own connection failed (refused,
++  // reset) was an unhandled rejection.
+   cancel() {
+-    return this.canceller && (this.canceller(this), this.canceller = null)
++    const p = this.canceller && this.canceller(this)
++    this.canceller = null
++    p && typeof p.catch === 'function' && p.catch(() => { /* the statement's own outcome reports it */ })
++    return p
+   }
+ 
+   simple() {
+@@ -137,6 +143,24 @@ export class Query extends Promise {
+   }
+ 
+   async handle() {
++    // Platinum: start only when executed, not when a lazy Query is made. Cursor
++    // iterators replace the resolvers between batches and are not measured.
++    if (!this.executed && !this.cursorRows && this.handler.observer) {
++      try {
++        this.ptObserver = this.handler.observer()
++        if (this.ptObserver) {
++          const resolve = this.resolve, reject = this.reject
++          let done = false
++          const finish = outcome => {
++            if (done) return
++            done = true
++            try { this.ptObserver.done(outcome) } catch { /* telemetry cannot fail a query */ }
++          }
++          this.resolve = x => { finish('ok'); return resolve(x) }
++          this.reject = x => { finish('error'); return reject(x) }
++        }
++      } catch { /* telemetry cannot fail a query */ }
++    }
+     !this.executed && (this.executed = true) && await 1 && this.handler(this)
+   }
+ 
 diff --git a/src/queue.js b/src/queue.js
+index c4ef97164f057db99dce1b9af3401dbb1af37e31..482fe95645c2f4222b83f42a640c8c9649e133b1 100644
 --- a/src/queue.js
 +++ b/src/queue.js
 @@ -15,6 +15,7 @@ function Queue(initial = []) {
@@ -1212,3 +1351,18 @@ diff --git a/src/queue.js b/src/queue.js
      shift: () => {
        const out = xs[index++]
  
+diff --git a/types/index.d.ts b/types/index.d.ts
+index 13c3432f761e2c2ee5b7dc1bdafe93e49f993dc7..192c0049cbbe6b9a5c8f9e3484ee3c4cbd09f59e 100644
+--- a/types/index.d.ts
++++ b/types/index.d.ts
+@@ -50,6 +50,10 @@ interface BaseOptions<T extends Record<string, postgres.PostgresType>> {
+    * @default 10
+    */
+   max: number;
++  /** Maximum statements pipelined on a connection (postgres.js option). */
++  max_pipeline: number;
++  /** Platinum fixed-phase observer; no statement or connection is exposed. */
++  queryObserver: () => { assigned(): void; done(outcome: 'ok' | 'error'): void } | null;
+   /**
+    * Idle connection timeout in seconds
+    * @default process.env['PGIDLE_TIMEOUT']

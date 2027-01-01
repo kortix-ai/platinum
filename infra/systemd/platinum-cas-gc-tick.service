@@ -13,6 +13,10 @@ Type=oneshot
 # reads the same database and the same bucket.
 EnvironmentFile=-/etc/platinum.env
 EnvironmentFile=-/etc/platinum/node.env
+# A script's own pools (db/client.ts): node.env sizes the API (PT_DB_POOL_MAX,
+# PT_DB_POOL_MIN), and this unit loads it. The tick opens one client of its own
+# today; set here like every script unit's, so an import of db/client stays small.
+Environment=PT_DB_SCRIPT_POOL_MAX=4
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun scripts/cas-sweep-tick.ts
 Nice=10
