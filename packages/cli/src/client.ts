@@ -41,9 +41,9 @@ const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
 
 // `--debug` echoes request bodies, and bodies carry credentials: `pt sandbox
 // create --env K=V` (envVars), `pt template build --token`, `pt api -d
-// '{"value":…}'`, app runtime_env. Security review 2026-10-22 reproduced the
+// '{"value":…}'`, app runtime_env, a log target's address and headers. Security review 2026-10-22 reproduced the
 // first three in plaintext on stderr. Values under a credential-shaped key, and every
-// value of an env map, are replaced; key names stay, since they are the
+// value of an env map or of headers, are replaced, and of a `url` all but its host is; key names stay, since they are the
 // debugging signal. A body that is not JSON cannot be inspected, so only its
 // size is logged.
 const REDACTED = '[redacted]';
@@ -59,7 +59,7 @@ const ACCEPTS_INVITE = new RegExp(`${INVITES}${inPath('accept')}(?:${inPath('/')
 /** Takes the id of an invitation out of any path in `s`: the id is the code that accepts the invitation, and what a
  *  server, a proxy or fetch says can repeat the path. */
 const hideInviteIds = (s: string) => s.replace(INVITE_ID, `$1${REDACTED}`);
-const ENV_MAP_KEYS = new Set(['env', 'envs', 'envvars', 'runtimeenv', 'environment']);
+const ENV_MAP_KEYS = new Set(['env', 'envs', 'envvars', 'runtimeenv', 'environment', 'headers']);
 const SECRET_KEY = /token|secret|password|passwd|passphrase|apikey|privatekey|accesskey|credential|cookie|authorization/;
 const IDENTIFIER_KEY = /(id|ids|name|names)$/;
 
@@ -71,7 +71,12 @@ function redactValue(key: string, v: unknown): unknown {
       : Object.fromEntries(Object.keys(v).map((name) => [name, REDACTED]));
   }
   if (k === 'value' || (SECRET_KEY.test(k) && !IDENTIFIER_KEY.test(k))) return v === null || v === undefined ? v : REDACTED;
+  if (k === 'url' && typeof v === 'string') return hostOf(v);
   return redactTree(v);
+}
+/** The path or the user of an address can be a token. */
+function hostOf(url: string): string {
+  try { const u = new URL(url); return u.href === `${u.origin}/` ? url : `${u.origin}/${REDACTED}`; } catch { return REDACTED; }
 }
 
 function redactTree(v: unknown): unknown {

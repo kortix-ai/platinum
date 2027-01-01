@@ -19,6 +19,7 @@ import { db } from '../db/client';
 import { GitHubError } from '../github/client';
 import { configuredPublicAppOrigin } from '../publicUrl';
 import { GitHubWait, callRepo, githubAppConfigured, mayNot, type AppRepo } from './github';
+import { Places } from './places';
 import type { DeployErrorCode, DeployStep } from './schema';
 import { PENDING, served, type DeploymentStatus } from './state';
 
@@ -165,16 +166,20 @@ export class CommitStatuses {
   private readonly since = Date.now();
   private readonly lines = new Map<string, Line>();
   private readonly installations = new Map<number, Installation>();
-  private reading = false;
+  private readonly reads = new Places();
   private tooMany = false;
 
   /** Read the releases, and for STATUS.everyMs send what GitHub does not show. The next pass need not wait for this one to end. */
   async pass(): Promise<void> {
-    if (this.reading) return;
-    this.reading = true;
+    const [place] = this.reads.take();
+    if (!place) return;
     const until = Date.now() + STATUS.everyMs;
     let work: Map<number, Line[]>;
-    try { work = this.compare(await releases()); } finally { this.reading = false; }
+    try {
+      const rows = await releases();
+      if (!place.keep()) return;
+      work = this.compare(rows);
+    } finally { place.leave(); }
     for (const [id, i] of this.installations) if (!i.busy && !work.has(id)) this.installations.delete(id);
     for (const id of work.keys()) if (!this.installations.has(id)) this.installations.set(id, { id, busy: false, restUntil: 0, servedAt: 0 });
     // The one served longest ago first. One whose request still hangs is left out until that has ended.

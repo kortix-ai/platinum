@@ -24,6 +24,14 @@ const BATCH_EVENTS = 500;
 const BATCH_BYTES = 2 * 1024 * 1024;
 const RETRY_MAX_MS = 30_000;
 
+/**
+ * How the worker names itself to the control plane. Not by `authorization`
+ * alone: a session whose model or connector is on the control plane's own host
+ * (Platinum's inference gateway) has a secret bound there, and the egress proxy
+ * writes that over `authorization` on every request to the host.
+ */
+export const tokenHeaders = (token: string) => ({ 'x-agent-token': token, authorization: `Bearer ${token}` });
+
 export class Journal {
   private acked: number;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -105,7 +113,7 @@ export class Journal {
   private async call(method: string, path: string, body: string | Uint8Array, type: string): Promise<Response> {
     const res = await fetch(`${this.opts.apiUrl}/agent-worker/v1${path}`, {
       method,
-      headers: { authorization: `Bearer ${this.opts.token}`, 'content-type': type },
+      headers: { ...tokenHeaders(this.opts.token), 'content-type': type },
       body: body as any,
       signal: AbortSignal.timeout(30_000),
     });

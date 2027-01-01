@@ -1,4 +1,5 @@
 """disk_faults.py on a platform of processes and folders: one that does it right passes, and what each wrong one does is found."""
+import http.client
 import os
 import shutil
 import subprocess
@@ -89,7 +90,7 @@ class Fake:
         try:
             with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{vm.port}{path}", method=method), timeout=10) as r:
                 return r.status, r.read().decode()
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:  # the second: killed in the middle of its answer
             return 0, str(e)
 
     def deploy(self, image="serves", cmd="serves", env="serves"):
@@ -101,9 +102,12 @@ class Fake:
                 self.restore(self.last())
             time.sleep(0.2)
         was = self.content()
+        if self.wrong == "both at once":
+            self.vm = None  # SQLite lets one write at a time: under load the new one waited in vain, and ended
         vm = self.boot(new)
         if self.wrong == "both at once":
-            time.sleep(0.2)  # the old one serves until the new one is found healthy
+            self.vm = old
+            self.say("POST", "/commit?n=0")  # the old one serves on until the new one is found healthy
             self.end(old)
         self.between = False
         if vm:

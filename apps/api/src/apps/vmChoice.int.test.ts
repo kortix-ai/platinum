@@ -140,6 +140,17 @@ dbTest('the metrics of three: their memory and its limit together, their CPU on 
   await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${a.vms[2]!}`;
   await monitorPass();
   expect((await rig.call('GET', `/${a.id}/metrics`)).body.points).toEqual([{ t: expect.any(Number), cpu_pct: 43.33, mem_mb: 400, vms: 2, mem_limit_mb: 1024, ...noDisk }]);
+  // What their own kernels count is in the point once each of them says it, and apart from what their hosts see.
+  const says = (vm: string, usedMb: number) => pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ vmMem: { totalBytes: 490 * 1048576, availBytes: (490 - usedMb) * 1048576, at: new Date().toISOString() } })} WHERE id = ${vm}`;
+  const last = async () => { await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`; await monitorPass(); return (await rig.call('GET', `/${a.id}/metrics`)).body.points; };
+  await says(a.vms[0]!, 40);
+  const two = { t: expect.any(Number), cpu_pct: 43.33, mem_mb: 400, vms: 2, mem_limit_mb: 1024, ...noDisk };
+  expect(await last()).toEqual([two]);
+  // Nor is what is no number taken for one: nothing left would be all of it.
+  await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ vmMem: { totalBytes: 490 * 1048576, availBytes: null, at: new Date().toISOString() } })} WHERE id = ${a.vms[2]!}`;
+  expect(await last()).toEqual([two]);
+  await says(a.vms[2]!, 60);
+  expect(await last()).toEqual([{ ...two, mem_own_mb: 100, mem_own_limit_mb: 980 }]);
   // None of them does: the point is of no VM's memory.
   for (const vm of a.vms) await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ res: { cpuPct: 10, at: new Date().toISOString() } })} WHERE id = ${vm}`;
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;

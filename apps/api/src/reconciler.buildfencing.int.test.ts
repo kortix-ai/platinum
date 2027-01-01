@@ -140,7 +140,9 @@ dbTest('recovery is atomic: old command failed + EXACTLY ONE replacement (crash-
 
 // ── Phase 4: private-repo credential safety ─────────────────────────────────
 
-dbTest('a private-repo token is NEVER replayed to a replacement + is scrubbed from terminal history', async () => {
+// Whole in the command, or sealed in it for a host that asks (buildToken.ts).
+for (const [how, secret] of [['', { token: 'FAKE-REPO-TOKEN-not-a-real-credential' }], [', sealed', { token: '', tokenSealed: { n: 'fake', c: 'fake' } }]] as const)
+dbTest(`a private-repo token${how} is NEVER replayed to a replacement + is scrubbed from terminal history`, async () => {
   const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(15 * MIN_MS), region: 'fr-par' });
   const freshHost = await host({ state: 'ready', lastHeartbeat: new Date(), region: 'fr-par' });
   const t = await tpl({ state: 'building', hostId: deadHost, region: 'fr-par' });
@@ -149,7 +151,7 @@ dbTest('a private-repo token is NEVER replayed to a replacement + is scrubbed fr
   const cmd = await makeHostCommand(pg!, { hostId: deadHost, templateId: t }, { op: 'template.build_from_git' });
   // A clearly-fake, non-secret-shaped placeholder (must not look like a real PAT
   // or the secret scanner would flag this test file).
-  await pg!`UPDATE host_commands SET payload = payload || ${pg!.json({ token: 'FAKE-REPO-TOKEN-not-a-real-credential' })}::jsonb WHERE id = ${cmd}`;
+  await pg!`UPDATE host_commands SET payload = payload || ${pg!.json(secret)}::jsonb WHERE id = ${cmd}`;
 
   await reconcileWedgedTemplateBuilds();
 
@@ -164,6 +166,7 @@ dbTest('a private-repo token is NEVER replayed to a replacement + is scrubbed fr
   const [oldCmd] = await pg!`SELECT status, payload FROM host_commands WHERE id = ${cmd}`;
   expect(oldCmd.status).toBe('failed');
   expect(oldCmd.payload?.token, 'the raw token must be scrubbed from the terminalized command').toBeUndefined();
+  expect(oldCmd.payload).not.toHaveProperty('tokenSealed');
 });
 
 // ── Phase 4: region / control-plane boundary ────────────────────────────────

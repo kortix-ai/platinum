@@ -1,9 +1,10 @@
 // Named-model routing through /v1/inference, driven over HTTP against fake
 // Morph, Zen and OpenRouter upstreams. No database: the caller is an admin
 // (no spend gate) and config is never loaded, so the meter records nothing.
-import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { inferenceRoute } from './inference';
+import { __setConfigValueForTest, configValidationError, inferenceErgoFallbackEnabled, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
 import { __resetBreakersForTest } from '../inferenceBreaker';
 import { costMicros, inferenceModel, tokenCounts, upstreamRequest, upstreamSession } from '../inferenceModels';
 
@@ -85,6 +86,7 @@ afterAll(() => {
   for (const n of ['MORPH', 'ZEN', 'OPENROUTER']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
 });
 beforeEach(() => { hits = []; plan = {}; __resetBreakersForTest(); });
+afterEach(() => { __setConfigValueForTest(K.ORG_OVERRIDES, undefined); __setConfigValueForTest(K.INFERENCE_ERGO_FALLBACK, undefined); });
 
 // deepseek-v4.1-flash at µ$/1M 300_000 in, 6_000 cached, 1_200_000 out:
 // 600 uncached + 400 cached + 200 out = (600*0.3 + 400*0.006 + 200*1.2) / 1e6 USD.
@@ -240,6 +242,172 @@ test('Amazon Ergo: Morph serves it as morph-ergo; the caller sees the public id 
   const j = await res.json() as any;
   expect(j.model).toBe('ergo-1.0');
   expect(j.usage.cost).toBeCloseTo(ERGO_COST, 12);
+});
+
+test('a 424 from an upstream is its own dependency failing, not the request: the next upstream serves', async () => {
+  plan.morph = 424;
+  const res = await chat({ model: 'deepseek-v4.1-flash' });
+  expect(res.status).toBe(200);
+  expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+});
+
+// ── Ergo's second vendor (flags.inference_ergo_fallback) ────────────────────
+const grantErgoFallback = () => __setConfigValueForTest(K.ORG_OVERRIDES, { org_test: { inferenceErgoFallback: true } });
+
+test('Ergo fallback: off by default; the flag turns it on; a boolean org override wins either way', () => {
+  expect(REGISTRY[K.INFERENCE_ERGO_FALLBACK]?.default).toBe(false);
+  expect(inferenceErgoFallbackEnabled('org_a')).toBe(false);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { inferenceErgoFallback: true }, org_b: { inferenceErgoFallback: false } });
+  expect(inferenceErgoFallbackEnabled('org_a')).toBe(true);
+  expect(inferenceErgoFallbackEnabled('org_c')).toBe(false);
+  __setConfigValueForTest(K.INFERENCE_ERGO_FALLBACK, true);
+  expect(inferenceErgoFallbackEnabled('org_b')).toBe(false);
+  expect(inferenceErgoFallbackEnabled('org_c')).toBe(true);
+  expect(ORG_OVERRIDE_PATCH_FIELDS.has('inferenceErgoFallback')).toBe(true);
+  expect(configValidationError(REGISTRY[K.ORG_OVERRIDES]!, { org_a: { inferenceErgoFallback: 'yes' } })).toContain('inferenceErgoFallback must be a boolean');
+});
+
+test('Ergo without the grant stays on Morph alone: a 424 is a 503 that names no limit, after one attempt', async () => {
+  plan.morph = 424;
+  const res = await chat({ model: 'ergo-1.0' });
+  expect(res.status).toBe(503);
+  expect(((await res.json()) as any).error).toEqual({ message: 'The model is temporarily unavailable. Retry shortly.', type: 'upstream_error', code: 503 });
+  expect(hits.map((h) => h.upstream)).toEqual(['morph']);
+});
+
+for (const stream of [false, true]) {
+  const how = stream ? 'streamed' : 'not streamed';
+  test(`Ergo with the grant, ${how}: Morph serves while it is healthy`, async () => {
+    grantErgoFallback();
+    const res = await chat({ model: 'ergo-1.0', stream });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('"model":"ergo-1.0"');
+    expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['morph', 'morph-ergo']]);
+  });
+
+  test(`Ergo with the grant, ${how}: Morph's 424 is served by Zen under the public id, at Platinum's price`, async () => {
+    grantErgoFallback();
+    plan.morph = 424;
+    const res = await chat({ model: 'ergo-1.0', stream, max_tokens: 131_072, ...(stream ? { stream_options: { include_usage: true } } : {}) });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['morph', 'morph-ergo'], ['zen', 'amazon-ergo-1.0']]);
+    // The caller's token budget reaches the fallback as it was asked, never cut.
+    expect(hits[1]!.body.max_tokens).toBe(131_072);
+    expect(text).not.toContain('amazon-ergo');
+    const body = stream ? JSON.parse(text.split('\n\n').find((f) => f.includes('"usage"'))!.slice(6)) : JSON.parse(text);
+    expect(body.model).toBe('ergo-1.0');
+    expect(body.usage.cost).toBeCloseTo(ERGO_COST, 12);
+    if (stream) expect(text.trimEnd().endsWith('data: [DONE]')).toBe(true);
+  });
+
+  test(`Ergo with the grant, ${how}: both vendors failing is one explicit error after one attempt each`, async () => {
+    grantErgoFallback();
+    for (const [zen, status, type] of [[424, 503, 'upstream_error'], [429, 429, 'rate_limit_error']] as const) {
+      hits = []; plan = { morph: 424, zen };
+      const res = await chat({ model: 'ergo-1.0', stream });
+      expect(res.status).toBe(status);
+      expect(((await res.json()) as any).error).toMatchObject({ type, code: status });
+      expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+    }
+  });
+
+  test(`Ergo with the grant, ${how}: a request over Zen's token limits is never sent there or cut; the error says which limit`, async () => {
+    grantErgoFallback();
+    plan.morph = 424;
+    // The context limit is checked on the body's bytes, which no tokenizer can exceed: the largest prompt that fits, and one byte more.
+    const sized = (bytes: number, unit = 'x') => {
+      const body = (content: string) => ({ messages: [{ role: 'user', content }], reasoning: { effort: 'high' }, model: 'ergo-1.0', stream, max_tokens: 1_000 });
+      const room = bytes - Buffer.byteLength(JSON.stringify(body('')));
+      return body(unit.repeat(Math.floor(room / Buffer.byteLength(unit))) + 'x'.repeat(room % Buffer.byteLength(unit)));
+    };
+    const max = 1_048_576 - 1_000;
+    for (const [body, limit] of [
+      [{ max_tokens: 131_073 }, /at most 131072 output tokens and this request asks for 131073/],
+      [{ max_completion_tokens: 131_073 }, /at most 131072 output tokens/],
+      [sized(max + 1), /at most 1048576 prompt plus output tokens and this request can need up to 1048577/],
+      // Token-dense text: at 4 characters a token its 349,000 characters would pass as 87,000 tokens.
+      [sized(max + 1, '字'), /at most 1048576 prompt plus output tokens/],
+      // No output limit asked for: the vendor's whole output is counted.
+      [{ ...sized(max), max_tokens: undefined }, /can need up to 11\d{5}/],
+    ] as const) {
+      hits = [];
+      const res = await chat(Object.assign({ model: 'ergo-1.0', stream }, body));
+      expect(res.status).toBe(503);
+      const { error } = await res.json() as any;
+      expect(error).toMatchObject({ type: 'upstream_error', code: 503 });
+      expect(error.message).toMatch(limit);
+      expect(error.message).not.toMatch(VENDOR_TRACE);
+      expect(hits.map((h) => h.upstream)).toEqual(['morph']);
+    }
+    for (const unit of ['x', '字']) {
+      hits = []; __resetBreakersForTest();
+      const body = sized(max, unit);
+      expect((await chat(body)).status).toBe(200);
+      expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+      expect(hits[1]!.body.messages[0].content).toBe(body.messages[0]!.content);
+    }
+    // The limits are the fallback's: a healthy Morph gets the same request untouched.
+    hits = []; plan = {}; __resetBreakersForTest();
+    expect((await chat({ model: 'ergo-1.0', stream, max_tokens: 131_073 })).status).toBe(200);
+    expect(hits.map((h) => [h.upstream, h.body.max_tokens])).toEqual([['morph', 131_073]]);
+  });
+}
+
+test('with a fallback that cannot take the request, Morph is the last upstream: a slow stream is not abandoned', async () => {
+  grantErgoFallback();
+  process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS = '200';
+  try {
+    plan.morph = 'hang';
+    expect((await chat({ model: 'ergo-1.0', stream: true, max_tokens: 131_073 })).status).toBe(200);
+    expect(hits.map((h) => h.upstream)).toEqual(['morph']);
+    hits = [];
+    expect((await chat({ model: 'ergo-1.0', stream: true })).status).toBe(200);
+    expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+  } finally {
+    delete process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS;
+  }
+});
+
+test('an agent-shaped Ergo request reaches Zen without the fields Bedrock, whose price Zen charges, refuses', async () => {
+  grantErgoFallback();
+  plan.morph = 424;
+  expect((await chat({ model: 'ergo-1.0', top_k: 20, frequency_penalty: 0.1, parallel_tool_calls: false })).status).toBe(200);
+  expect(hits[0]!.body).toMatchObject({ top_k: 20, frequency_penalty: 0.1 });
+  for (const f of ['top_k', 'frequency_penalty', 'parallel_tool_calls', 'reasoning']) expect(hits[1]!.body[f]).toBeUndefined();
+  expect(hits[1]!.body.reasoning_effort).toBe('high');
+});
+
+test('x-platinum-upstream sends an operator\'s request to that vendor alone, grant or not; an org\'s is ignored', async () => {
+  const pin = { 'x-platinum-upstream': 'zen' };
+  expect((await chat({ model: 'ergo-1.0' }, pin)).status).toBe(200);
+  expect(hits.map((h) => h.upstream)).toEqual(['zen']);
+  hits = []; plan.zen = 503;
+  expect((await chat({ model: 'ergo-1.0' }, pin)).status).toBe(503);
+  expect(hits.map((h) => h.upstream)).toEqual(['zen']);
+  // `inference: true` lets an org past the paid gate without a database.
+  hits = []; plan = {};
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_plain: { inference: true } });
+  const org = new Hono<{ Variables: { auth: any } }>()
+    .use('*', async (c, next) => { c.set('auth', { orgId: 'org_plain', userId: 'u1', role: 'org' }); await next(); })
+    .route('/v1/inference', inferenceRoute);
+  const res = await org.request('/v1/inference/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', ...pin },
+    body: JSON.stringify({ model: 'ergo-1.0', messages: [{ role: 'user', content: 'hi' }] }) });
+  expect(res.status).toBe(200);
+  expect(hits.map((h) => h.upstream)).toEqual(['morph']);
+});
+
+test('Ergo is listed only while a vendor this org may reach has a key', async () => {
+  const saved = process.env.PT_INFERENCE_MORPH_API_KEY;
+  delete process.env.PT_INFERENCE_MORPH_API_KEY;
+  const ids = async () => ((await (await app.request('/v1/inference/models')).json()) as any).data.map((m: any) => m.id);
+  try {
+    expect(await ids()).not.toContain('ergo-1.0');
+    grantErgoFallback();
+    expect(await ids()).toContain('ergo-1.0');
+  } finally {
+    process.env.PT_INFERENCE_MORPH_API_KEY = saved;
+  }
 });
 
 test('a Bedrock step (wired, in no chain for now) gets only what Bedrock accepts, with the Bedrock API key', () => {

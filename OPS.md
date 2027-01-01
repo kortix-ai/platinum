@@ -476,6 +476,23 @@ which lanes are braked.
 
 **Absorbed work per org (never billed):** `GET /v1/admin/billing/internal-costs?days=7[&org_id=<org>][&limit=200]` lists, heaviest first, what Platinum does for an org and bills nobody for: every finished host command by op and outcome (`volume.gateway.subimage` derivations, `volume.gateway.merge`, node-share replica ops, `sandbox.create` boots that failed, and their `retries`), plus the volume block sweep (`vol_gc`, `units` = objects listed). `run_secs` is picked-to-finished time. The billing loop rolls `host_commands` into `org_internal_costs` every 10 minutes (`internalCosts.ts`, cursor `internal_costs.host_commands` in `region_state`); the first run backfills the 7 days `host_commands` keeps, one day per pass. A derivation re-enqueued every 45 s for 5 h (2026-11-01) reads as ~400 `volume.gateway.subimage` events on one org.
 
+**One block volume's stored-byte recovery allowance (off unless granted):** this raises only its platform allowance, not filesystem size, retention, measured storage, billing or the org's independent stored-byte budget. A client's `retention.max_stored_bytes` still restricts it. One grant per org, exact immutable `vol_…` ID, 1 GiB through 10 TiB; no wildcard or unlimited value. It applies only to a live block data volume, never a shared volume or sandbox root disk. Use the volume's owning regional API for validation.
+
+1. Read `GET /v1/volumes/{name-or-id}` and save its `id`, `size_limit_bytes`, `retention`, `limits.stored_bytes`, `usage.stored_bytes` and head. Save the prior `volStoredBudget` from `GET /internal/admin/config.json` → key `limits.org_overrides` → `value[orgId]` (absence means inherit). The org-volume-limits endpoint's `override` contains numeric fields only, not this grant.
+2. As platform admin, `PATCH /internal/admin/org-overrides/{orgId}` with `{"set":{"volStoredBudget":{"volumeId":"vol_01KZE200000000000000000010","bytes":1099511627776}}}` (the ID is synthetic; use the exact returned ID). The existing config transaction preserves unrelated org settings. Response `old`/`entry` and audit `config.org_override_patch.metadata.vol_stored_budget.from/to` record the change. No data or history is removed.
+3. Poll normal `GET /v1/volumes/{id}` until `limits.stored_bytes` reads the effective grant, allowing runtime refresh (~20 seconds) and regional replication. Check size, retention and head remain unchanged; retry the original file save and verify its content. A still-full org or a smaller client maximum can continue refusing the save: do not raise either implicitly.
+4. Undo with `PATCH /internal/admin/org-overrides/{orgId}` and `{"unset":["volStoredBudget"]}`, or restore the exact saved prior object through `set`. Poll effective readback again. Reset may refuse future writes when the inherited allowance is already exceeded; it does not delete data. A code revert also ignores the grant and restores the prior budget formula. No migration or promotion is part of granting/resetting it.
+
+This is incident headroom, not a diagnosis of measured storage. It never runs retention, a sweep, GC or deletes; investigate the growth separately.
+
+**Block volumes' stored bytes settle after a save (off unless granted):** a commit acknowledged before its blocks reach object storage counts every changed 1 MiB block whole in `usage.stored_bytes` and the volume and org budgets, until the next daily sweep. With `volSettleUploads` the writing host's last flush report replaces that count with what it uploaded. Billing, retention, caps and the sweep are unchanged.
+
+- On for one org: `PATCH /internal/admin/org-overrides/{orgId}` with `{"set":{"volSettleUploads":true}}`; off: `{"unset":["volSettleUploads"]}`. It is read when a commit lands: commits made before it keep the whole count until the sweep, and those already recorded with it still settle after it is turned off.
+- The whole count stays wherever the upload is not certain: an older host-agent, a commit that was retried or recovered, blocks another host copied, a write resumed after a host-agent restart, saves of much new data at once (64 MiB or more, which the host may store ahead), volumes with durability `fsync`, and format 1 volumes.
+- Grant it only once every control plane of the region runs this version: an older one can hand a silent host's blocks to another host without keeping the whole count.
+- `/metrics` of each control plane counts how these commits ended since it started: `aec_vol_settled_commits_total`, `aec_vol_settled_freed_bytes_total` and `aec_vol_settle_kept_whole_total`. Grant one org first: settled commits rise within a minute of its next saves. Only kept-whole rising means the reports carry no certain figure. Neither rising means its hosts run an older host-agent or its saves are stored before they are acknowledged.
+- A settled save counts only the chunks it added. Data another volume of the org already stored is not counted again, as for a save stored before its ack. If that volume is deleted, or the data was first stored by a save that never landed, the budgets read low by those bytes until the next sweep.
+
 **Pause the warm pool (e.g. during maintenance):** edit `POOL_CONFIGS` in `apps/api/src/warmPool.ts` (set `size: 0`) + restart CP.
 
 ---
@@ -961,3 +978,87 @@ URLs of the ones still live and restarts a running one's CDP proxy. Production h
 - "How do I ship new code without dropping users (blue-green, rolling, rollback)?" → `UPGRADE.md`.
 
 If a file you need isn't here, it isn't load-bearing. Read the code.
+
+### Fixed-class request reliability diagnostics (KRTX-6310)
+
+`flags.reliability_metrics` is **off by default**. An existing operator can enable
+it with `PUT /internal/admin/config/flags.reliability_metrics {"value":true}`;
+`{"value":false}` stops collection and hides retained samples on the next
+config refresh. This is deployment-wide, not a per-customer flag. Do not enable
+it on Production as part of a development task.
+
+The existing admin-only `/metrics` publishes process-local counters and bucketed
+seconds, with fixed classes only (no SQL, raw error, token, sandbox/customer id,
+URL, path or content):
+
+- `platinum_request_db_phase_seconds{pool,phase,outcome}`: `request` or
+  `overflow`, `driver_wait` (lazy execution requested → connection assigned) and
+  `assigned_round_trip` (assignment → settlement), `ok` or `error`. The first
+  includes pool queue, connection establishment and warm-up. The second includes
+  pipelining behind earlier statements, Describe round trips, transport, server
+  execution and server waits. **Neither is pure server SQL execution**:
+  `platinum_request_db_server_execution_available 0` says it is unavailable,
+  not zero. Each driver Query is one observation, including any internal prepared-plan
+  retry; application retry/hedge proxies create separate Queries and observations; transactions,
+  savepoints and reserved statements use the same hooks, not an extra reserve
+  or query. Cursor iterators are not measured (they replace their resolvers).
+- `platinum_revocation_lookup_seconds{outcome}`: `ok`, `error` or `deadline`
+  at the existing 2 second bound. Concurrent reads of one token count once;
+  completed answers are never cached. `ok` includes a revoked answer.
+- `platinum_preview_revocation_requests_total{verdict}` counts requests at the
+  guard: `public`, `unverified`, `bad_token`, `allowed`, `revoked`, `error`,
+  `deadline`. Error and deadline still answer 503 before guest forwarding;
+  revoked still answers 404. Count requests separately from coalesced reads.
+
+Scrape every CP process and sum counters; a scrape of one load-balanced node is
+not a fleet total. Histograms are cumulative since process start and reset on
+exit. Disabled and pre-instrumentation windows are **unknown**, never zero.
+No sampling, new timer, statement replay, pool/timeout/admission change, or
+per-query log/export is added. Off: one hook boolean read and no observer/clock
+allocation. Already-running observations are dropped on switch-off.
+
+Visibility boundary: ordinary operational logs remain in the systemd journals;
+`PT_SENTRY_DSN` sends explicit errors to the Sentry-compatible Better Stack
+backend, not every metric/journal line. `PT_TELEMETRY_WRITE_URL` spools tenant
+`app_*` telemetry to its ClickHouse store; it is not a shared operations sink.
+The authorized Better Stack inventory checked for this investigation has five
+Kortix API/canary sources and **no Platinum Production source**, so these
+Platinum measurements cannot be queried there, nor recovered historically.
+The smallest existing-pipeline fix is an operator's sanitized read-only ops
+view if a collector already retains these series; otherwise allowlist only the
+new fixed-class series from an existing admin-authorized scrape into shared ops
+storage. Do not grant the whole `/metrics` response (other sections contain IP,
+fleet and billing data), forward raw journals, create a second telemetry stack,
+or confuse tenant app telemetry with operator diagnostics. Collection/access
+setup is not part of this change.
+
+### Expose and volume-attach stages (KRTX-6310, step 2)
+
+The same default-off `flags.reliability_metrics` adds
+`platinum_operation_stage_seconds{operation,stage,outcome}`. Operations are only
+`expose` (`POST /v1/sandboxes/:id/expose`) and `volume_attach`
+(`POST /v1/sandboxes/:id/volumes/:mount`); no id or mount path is retained.
+
+- `api_total`: first Hono middleware entry to response, including auth/gates,
+  for accepted and refused requests. Bun exposes no pre-dispatch arrival
+  timestamp, so **API scheduler/ingress queue is unavailable**, not zero.
+- `db_driver_wait` / `db_assigned_round_trip`: actual request-pool Query hooks
+  from step 1 scoped to the operation, including transaction work; no inferred
+  SQL server duration. Internal driver retries stay within their logical Query.
+- `storage_gateway_round_trip`: each actual volume gateway fetch to response
+  headers, including TLS/transport and host storage handling. JSON/body decode,
+  streaming completion and the host's internal S3/disk times are **not measured**.
+  Existing connect-refusal retries stay unchanged and count their actual attempts.
+- `host_command_wait`: the actual existing `waitForCommand` invocation until
+  terminal row/event, error or unchanged deadline. Includes DB rereads, poll
+  backstop and command pickup/execution, NOT pure host execution or queue time.
+
+These are overlapping histograms, **not an additive request decomposition**;
+concurrent DB work and host-command polling must not be summed into API total.
+Storage is emitted only if a gateway RPC actually runs; a head-only block-volume
+attach can make no storage call. HTTP expose has no storage/host-command stage.
+`platinum_operation_stage_available` explicitly marks API queue, pure host and
+storage server execution, and expose's non-existent storage/host stages as 0
+(unavailable). Absence of a sample is never a measured zero-duration stage.
+No new queue, scheduling, retry, deadline, request header or response behavior.
+Same process-local scrape, privacy, disable and visibility boundaries as step 1.

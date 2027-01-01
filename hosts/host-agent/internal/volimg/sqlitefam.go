@@ -157,6 +157,32 @@ func SQLiteSame(a, b SQLiteFiles) (bool, error) {
 	return true, nil
 }
 
+// SQLiteOpens reports whether the files read as one whole database: a database
+// file with something in it, and every page that its first one or its log counts.
+func SQLiteOpens(f SQLiteFiles) (bool, error) {
+	if f.DB == nil || f.DB.Size() == 0 {
+		return false, nil // SQLite does not read a log without it
+	}
+	v, err := sqliteView(f)
+	if errors.Is(err, ErrNotSQLite) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	for pg := f.DB.Size()/int64(v.pageSize) + 1; pg <= v.nPages; pg++ {
+		if _, ok := v.over[uint32(pg)]; !ok && (pg-1)*int64(v.pageSize) != sqliteLockByte {
+			return false, nil
+		}
+	}
+	p := make([]byte, v.pageSize)
+	if err := v.page(1, p); err != nil {
+		return false, err
+	}
+	// The count in the header holds only when its writer counted itself there.
+	pages := int64(binary.BigEndian.Uint32(p[28:32]))
+	return string(p[:16]) == sqliteMagic && (!bytes.Equal(p[24:28], p[92:96]) || pages <= v.nPages), nil
+}
+
 // SQLiteImage is a database's committed content as one self-contained
 // database file: its WAL's committed frames applied, or its hot journal
 // rolled back, cut to the size that left it. It is what a connection's full
@@ -250,7 +276,11 @@ func readAt(f SQLiteFile, n int, off int64) ([]byte, error) {
 	return b, nil
 }
 
-const sqliteMagic = "SQLite format 3\x00"
+const (
+	sqliteMagic        = "SQLite format 3\x00"
+	sqliteWALMagic     = 0x377f0682 // or with the lowest bit set: the byte order of its checksums
+	sqliteJournalMagic = "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+)
 
 // validPageSize reports a SQLite page size (a power of two, 512..65536).
 func validPageSize(n int) bool { return n >= 512 && n <= 65536 && n&(n-1) == 0 }
@@ -310,6 +340,9 @@ func sqliteView(f SQLiteFiles) (*sqlView, error) {
 // since 3.45; smaller before). It keeps every page number a uint32.
 const maxSQLitePages = 0xfffffffe
 
+// sqliteLockByte is the offset of the page that SQLite never writes.
+const sqliteLockByte = 1 << 30
+
 // pagesInFiles is the most pages f's files can hold between them: each
 // member's size in pages, plus the lock-byte page.
 func pagesInFiles(f SQLiteFiles, pageSize int) int64 {
@@ -331,7 +364,7 @@ func (v *sqlView) applyWAL(w SQLiteFile) error {
 		return nil // shorter than a header: no frames
 	}
 	magic := binary.BigEndian.Uint32(h[0:4])
-	if magic != 0x377f0682 && magic != 0x377f0683 {
+	if magic&^1 != sqliteWALMagic {
 		return nil // no valid header: SQLite ignores the file
 	}
 	var order binary.ByteOrder = binary.LittleEndian
@@ -403,14 +436,13 @@ func walChecksum(order binary.ByteOrder, b []byte, s1, s2 uint32) (uint32, uint3
 // the database had before the transaction. A journal with no valid header
 // (zeroed by journal_mode=PERSIST, or empty) is not hot and changes nothing.
 func (v *sqlView) rollback(j SQLiteFile) error {
-	const magic = "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
 	first := true
 	for hdr := int64(0); hdr+28 <= j.Size(); {
 		h, err := readAt(j, 28, hdr)
 		if err != nil {
 			return err
 		}
-		if string(h[:8]) != magic {
+		if string(h[:8]) != sqliteJournalMagic {
 			if first {
 				return nil
 			}

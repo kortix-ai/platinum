@@ -9,7 +9,7 @@ export type AppAlertEmailProps = {
   kind: AppAlertKind;
   step: 'fired' | 'resolved';
   app: string;
-  /** What we saw. Of CPU and disk only that a VM said nothing: then `value` is the least it can be. */
+  /** What we saw. Of CPU, memory and disk only that a VM said nothing: then `value` is the least it can be. */
   detail: string | null;
   /** What was measured as it fired and its limit, in percent; null for a kind without a number. */
   value: number | null;
@@ -30,8 +30,8 @@ const took = (ms: number) => { const m = Math.max(1, Math.round(ms / 60_000)), h
 
 type Says = { subject: string; figure: string; label: string; body: [string, string]; cta: string };
 function level(p: AppAlertEmailProps, over: Date | null): Says {
-  const what = p.kind === 'cpu' ? 'CPU' : 'disk', label = p.kind === 'cpu' ? 'of its cpu' : 'of its disk';
-  const whose = p.kind === 'cpu' ? 'its CPU, on average over its VMs' : 'the disk of its fullest VM';
+  const what = p.kind === 'cpu' ? 'CPU' : p.kind, label = `of its ${p.kind}`;
+  const whose = p.kind === 'cpu' ? 'its CPU, on average over its VMs' : `the ${p.kind} of its fullest VM`;
   const least = p.detail ? 'at least ' : '';
   return over // Not under which: its owner may have raised it since.
     ? { subject: `${p.app} is back under its ${what} limit`, figure: 'OK', label: what.toLowerCase(), body: ['', ` is back under the limit for ${whose}, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
@@ -45,7 +45,7 @@ export function renderAppAlertEmail(p: AppAlertEmailProps): { subject: string; h
     app_down: () => (over
       ? { subject: `${p.app} is up again`, figure: 'Up', label: 'app', body: ['', ` answers its health check again, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
       : { subject: `${p.app} is down`, figure: 'Down', label: 'app', body: ['', ` does not answer its health check. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' }),
-    cpu: () => level(p, over), disk: () => level(p, over),
+    cpu: () => level(p, over), memory: () => level(p, over), disk: () => level(p, over),
   };
   if (!Object.hasOwn(texts, p.kind)) throw new Error(`no mail is written for the alert "${p.kind}"`);
   const says = texts[p.kind]();

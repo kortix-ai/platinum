@@ -31,6 +31,7 @@ import { checkResidentialExit, type SandboxExit } from '../residentialExit';
 import { hasTargeting, targetOf } from '../residentialTargeting';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
+import { acquireDeleteSlot, noteGatedDelete } from '../deletePoolShare';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { hotResumeClaimSql, prepareHotResidentTerminal, prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
@@ -101,7 +102,7 @@ import {
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
   newBurstSpread, settleBurstSpread, lastSpreadHost, noteCreateArrival,
-  type CapacityReconcileDeferral, type ReservedHostFacts,
+  type CapacityReconcileDeferral, type KeepApart, type ReservedHostFacts,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
   hostInflightUnarchiveCount, unarchiveHomeSpillMax, guestRamMb,
@@ -123,7 +124,7 @@ import type { SSEStreamingApi } from 'hono/streaming';
 import { forgetBoot, noteBoot } from '../bootOrgHint';
 import { noteStopCommand } from '../stopCompletionHint';
 import { completePipelinedStopEnabled } from '../config';
-import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, restoreOneTripPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, createReserveSetwiseEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate, hotPauseSecondsFor, hotPauseStopSecondsFor } from '../config';
+import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, restoreOneTripPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, createReserveSetwiseEnabled, deletePoolShareEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate, hotPauseSecondsFor, hotPauseStopSecondsFor } from '../config';
 import { HOT_PAUSE_HOLD_MAX_S, hotPauseHeld } from '../hotPause';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
@@ -5382,7 +5383,9 @@ type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; clientRequest?: boo
   appMarks?: Record<string, string | number>;
   /** The id of the audit row that says there was no room for this sandbox: whoever asks again until there is gives the
    *  same one each time, and it is written once (apps/platform.ts; no request can set it). */
-  noRoomAuditId?: string };
+  noRoomAuditId?: string;
+  /** The sandboxes this one is to run on another host than: a wish that refuses nothing (scheduler.ts; no request can set it). */
+  keepApart?: KeepApart };
 /**
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
@@ -7297,7 +7300,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // create's placements count in each host's depth for every later pick of
     // this process until it settles below: when its spawn transaction ends.
     const arrival = noteCreateArrival(auth.orgId);
-    const burstSpread = schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread() : null;
+    // A VM of an app that has several (KEPT APART, scheduler.ts) takes it whatever the setting: only this pick knows
+    // where the others are, and those being made at the same moment.
+    const apart = c.get('keepApart') ?? null;
+    const burstSpread = apart || schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread(apart) : null;
     // PER-ORG RAM OVERCOMMIT (org setting ramOvercommit, unset = 1; scheduler.ts
     // ramOvercommitOf). Decided once per create, so the early reservation, the
     // in-transaction placement and the refusal's diagnosis judge the same line.
@@ -15486,6 +15492,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // audit row then goes first behind the COMMIT (deleteTailAuditFirst), and the transaction answers
     // at its acknowledged COMMIT (answerAtCommit) while the checkout stays the tail's until it drains.
     const settleLater = terminalOptions !== null && deleteSettleAfterAnswerEnabled(auth.orgId);
+    // flags.delete_pool_share (deletePoolShare.ts): this delete's transaction, and its host's report of it, hold slots.
+    // The report's is noted after the commit (noteGatedDelete), only for a delete that committed, on a host.
+    const deletePoolShare = deletePoolShareEnabled(auth.orgId);
     let terminalDone: Promise<boolean> | undefined;
     let terminalAudit: (() => Promise<void>) | undefined;
     try {
@@ -15550,7 +15559,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           payload: { sandboxId: id },
           admission,
         }, tx, tombstone);
-      }, { answerAtCommit: settleLater });
+      }, { answerAtCommit: settleLater, ...(deletePoolShare ? { slot: acquireDeleteSlot } : {}) });
       const sbx = prev?.sandbox;
       const children: string[] = prev?.children ?? [];
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -15569,6 +15578,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         'the sandbox lifetime changed after the expiry sweep read it; nothing was deleted');
       // Wake only after the terminal batch made tombstone and command durable.
       const hostId: string | null = prev?.host_id ?? null;
+      if (hostId && deletePoolShare) noteGatedDelete(id);
       if (hostId) wakeHost(hostId);
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
       // A browser's open CDP sockets close now (browsers/cdpClose.ts): judged

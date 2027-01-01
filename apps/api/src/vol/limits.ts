@@ -22,7 +22,7 @@
 //   4. Every refusal names the limit and its numbers: {code, limit, max,
 //      used, requested}, never a bare message (limitRefusal).
 import { VolConflict, type VolumeRecord } from './commits';
-import { volLimits } from '../config';
+import { volLimits, volumeStoredBudgetGrant } from '../config';
 import { neverExpireStoredCeiling } from './retention';
 
 const GIB = 1024 ** 3;
@@ -74,20 +74,26 @@ export function subPathImageMaxBytes(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' 
  *   - never_expire with retention.max_stored_bytes: the smaller of that value
  *     and the budget without it. A client's value only lowers its own
  *     volume's budget, never raises it past the platform's.
+ *   - an exact block-volume grant in limits.org_overrides[org].volStoredBudget
+ *     raises only its platform allowance; a client's max_stored_bytes still restricts it.
  * So an operator who lowers limits.vol_never_expire_stored_bytes lowers at
  * once every never_expire volume whose budget comes from it, never below size
  * cap x factor. The org's budget applies on top of each.
  */
-export function volumeStoredBudget(v: Pick<VolumeRecord, 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number): number {
+export function volumeStoredBudget(v: Pick<VolumeRecord, 'maxBytes' | 'sizeGb' | 'retention'> & Partial<Pick<VolumeRecord, 'id' | 'orgId' | 'fsType' | 'mountPath' | 'deletedAt'>>, storedFactor: number): number {
   const sized = volumeSizeCap(v) * storedFactor;
   const r = v.retention;
-  if (r?.mode !== 'never_expire') return sized;
-  const without = Math.max(neverExpireStoredCeiling(), sized);
-  return r.max_stored_bytes != null ? Math.min(Number(r.max_stored_bytes), without) : without;
+  const normal = r?.mode === 'never_expire' ? Math.max(neverExpireStoredCeiling(), sized) : sized;
+  // An operator grant only raises this exact block volume's platform allowance.
+  // It never changes the filesystem, retention or org budget, nor lifts a client's own max.
+  const grant = v.id && v.orgId && v.fsType === 'block' && v.mountPath !== '/' && !v.deletedAt
+    ? volumeStoredBudgetGrant(v.orgId, v.id) : null;
+  const without = Math.max(normal, grant ?? 0);
+  return r?.mode === 'never_expire' && r.max_stored_bytes != null ? Math.min(Number(r.max_stored_bytes), without) : without;
 }
 
 /** The per-volume limits a client needs before it writes (GET /v1/volumes/:v `limits`). */
-export function volumeLimitsOf(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number) {
+export function volumeLimitsOf(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb' | 'retention'> & Partial<Pick<VolumeRecord, 'id' | 'fsType' | 'mountPath' | 'deletedAt'>>, storedFactor: number) {
   const size = volumeSizeCap(v);
   return {
     size_bytes: size,

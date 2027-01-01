@@ -176,8 +176,10 @@ func TestMergeWritesOverNoOtherConflictCopy(t *testing.T) {
 		b, m    spec   // of the database in the job's base and in the job
 		notOwn  bool   // the job's base is not the mount's own commit
 		stays   bool
+		broken  bool // the job's version does not open
 	}{
 		{name: "the copy", H: cp(3)},
+		{name: "the mount's version does not open", H: cp(3), stays: true, broken: true},
 		{name: "the copy of a version with a -journal", H: spec{cp3: db, cp3 + "-journal": wal},
 			b: spec{"": db, "-journal": wal}, m: spec{"": db, "-journal": "f:" + side + "@6:60"}},
 		{name: "the mount has the copy too", H: cp(3), M: cp(3)},
@@ -242,7 +244,13 @@ func TestMergeWritesOverNoOtherConflictCopy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: true, SameBytes: sameTime, SideVid: vidOf(side), BaseVid: vidOf(own), BaseOwn: !c.notOwn}); err != nil {
+			if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: true, SameBytes: sameTime, SideVid: vidOf(side), BaseVid: vidOf(own), BaseOwn: !c.notOwn,
+				SQLiteOpens: func(_ context.Context, m SQLiteEntries) (bool, error) {
+					if m.DB == nil || m.DB.Path != p {
+						t.Errorf("asked about %+v", m)
+					}
+					return !c.broken, nil
+				}}); err != nil {
 				t.Fatal(err)
 			}
 			sizes := map[uint64]int{}
