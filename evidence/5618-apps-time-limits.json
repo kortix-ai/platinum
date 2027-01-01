@@ -1,0 +1,160 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-time-limits",
+  "pr": 5618,
+  "commit": "7b75412b524115156a653ceae714043130969e52",
+  "claim": "The owner of an app sets how long it may take to start (1 to 15 min) and its release command may run (1 to 30 min), and it has its time to start at every start, not only on a deploy.",
+  "metrics": [
+    {
+      "name": "starts after its program was killed, of an app that needs 150 s and has no limit set",
+      "unit": "starts",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 1 January 2027: a control plane and a real host agent of their own in a throwaway machine, nginx behind a sleep of 150 s, its program killed with pkill. Before: the control plane of 06bc8f3077. After: that of bc8bbe95be"
+    },
+    {
+      "name": "time until that app was well again after its program was killed",
+      "unit": "s",
+      "before": 364,
+      "after": 239,
+      "n": 1,
+      "where": "local",
+      "source": "The same two runs"
+    },
+    {
+      "name": "starts after its program was killed, of an app that needs 100 s and has no limit set; then well for 100 s",
+      "unit": "starts",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 1 January 2027: a control plane and a real host agent of their own in a throwaway machine, nginx behind a sleep of 100 s, its program killed with pkill. At commit 7b75412b52; its deploy went live after 113 s, and it was well 194 s after the kill"
+    },
+    {
+      "name": "starts after its program was killed, of an app that needs 240 s with a limit of 6 minutes; then well for 100 s",
+      "unit": "starts",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 1 January 2027: a control plane and a real host agent of their own in a throwaway machine, nginx behind a sleep of 240 s, its program killed with pkill. At commit 7b75412b52; its deploy went live after 251 s, and it was well 325 s after the kill"
+    },
+    {
+      "name": "restarts of an app that needs 100 s, woken without the memory of its VM and asleep once more on the way",
+      "unit": "restarts",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "The same rig; the VM was stopped with POST /v1/sandboxes/:id/stop and memory discard, and its host reported the start as one without memory. Before: commit bc8bbe95be, well after 189 s. After: commit 7b75412b52, well after 110 s"
+    },
+    {
+      "name": "first byte of a waited deploy that is still under way, through a proxy with the 90 s limit of infra/caddy",
+      "unit": "s",
+      "before": 90,
+      "after": 40,
+      "n": 1,
+      "where": "local",
+      "source": "curl on POST /v1/apps/:id/deploy?wait_for_state=live. Before, 06bc8f3077: HTTP 504 at 90.0 s. After, 4800d6e149: HTTP 202 at 40.0 s, still open when curl was ended at 110 s"
+    },
+    {
+      "name": "how long a waited deploy was held for fetch in Node 22 before it ended",
+      "unit": "s",
+      "before": 300,
+      "after": 330,
+      "n": 1,
+      "where": "local",
+      "source": "Before: fetch gave up with UND_ERR_HEADERS_TIMEOUT at 300.7 s, on a server that does not answer. After, 4800d6e149: waitForLive of the TypeScript SDK through the proxy, answered at 330.4 s because the deploy was cancelled at 330 s"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_time_limits.py::apps.time_limits",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.time_limits",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the control plane of main e498054919, run 20270101T214535-bc0e4a: PATCH /v1/apps/:id -> HTTP 400, start_timeout_minutes: not available yet"
+    },
+    {
+      "id": "apps/api/src/apps/limits.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55981/q bun test src/apps/limits.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with 60 s for an app with no limit set in monitor.ts: 3 of 8 fail; without the look at whether the memory came back: 1 fails; with the monitor of 794c57428a, one that slept as it started is restarted: 1 fails"
+    },
+    {
+      "id": "apps/api/src/api/apps.limits.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55981/q bun test src/api/apps.limits.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "1 of 4 fails with each of these taken out: the limits in NOT_IN_RELEASE, the answer that begins after 40 s, the field in the hint of a failed health command"
+    },
+    {
+      "id": "packages/mcp/test/appTimeLimits.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTimeLimits.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of the merge commit 06bc8f3077: 1 of 3 fails; app_deploy with only a time limit also deploys"
+    },
+    {
+      "id": "packages/cli/test/app-time-limits.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-config.test.ts test/app-time-limits.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of the merge commit 06bc8f3077: 3 of 19 fail; start_timeout in platinum.toml is not known"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the dashboard sources of the merge commit 06bc8f3077: 3 fail: two on what the save bar says, one on the fields of New app"
+    },
+    {
+      "id": "apps/web/test/apps.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the dashboard sources of the merge commit 06bc8f3077: 1 fails; a rollback in the dev tools mock leaves the health settings as they were"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7b75412b524115156a653ceae714043130969e52",
+      "result": "pass",
+      "detail": "1 of 1 check passed on real VMs: apps.time_limits (204.6 s), run 20270101T213158-7d97b1, with a control plane of this commit and a real host agent in a throwaway machine.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.time_limits"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a wait of 57 minutes, the longest there is",
+      "why": "the longest run over HTTP was 330 s; the ceiling itself is covered by a unit assertion in apps.limits.int.test.ts"
+    },
+    {
+      "what": "the proxy in front of production",
+      "why": "the proxy run used the 90 s limit from infra/caddy/Caddyfile on a proxy of its own; production was not touched"
+    },
+    {
+      "what": "a stop without memory that the platform chose itself",
+      "why": "it was asked for through the sandbox API; the host and the monitor then take the same path as for any start without memory"
+    },
+    {
+      "what": "the dashboard in a browser against a real API",
+      "why": "its tests answer for the API"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the merge. No migration. Limits that are stored stay stored and are still used by the server part that was on main before."
+}
