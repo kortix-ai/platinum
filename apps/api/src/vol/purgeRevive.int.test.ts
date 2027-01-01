@@ -232,18 +232,40 @@ dbTest('a whole page of rows that must stay does not hold up the rows behind it'
   }
 }, 60_000);
 
-dbTest('a file that cannot be deleted keeps its row only; a bucket that refuses a page ends the pass', async () => {
+dbTest('a file that cannot be deleted keeps its row only; a bucket that refuses page after page ends the pass', async () => {
   const { runRetention, __setReapLimits } = await import('./gc');
   const { volumeId, commits, keys } = await reapable(9);
-  __setReapLimits({ page: 3 });
+  __setReapLimits({ page: 3, refused: 1 });
   try {
     refuse.add(keys(commits[0]!)[1]!);
     for (const c of commits.slice(3, 6)) refuse.add(keys(c)[0]!);
     await runRetention(Date.now(), noVisit);
     expect(await rowsLeft(volumeId)).toEqual([commits[0]!, ...commits.slice(3)].sort());
     refuse.clear();
+    // On behind the refused page first, then again from the oldest.
+    await runRetention(Date.now(), noVisit);
+    expect(await rowsLeft(volumeId)).toEqual([commits[0]!, ...commits.slice(3, 6)].sort());
     await runRetention(Date.now(), noVisit);
     expect(await rowsLeft(volumeId)).toEqual([]);
+  } finally { refuse.clear(); __setReapLimits(null); }
+}, 60_000);
+
+dbTest('oldest rows that always refuse their deletes, whole pages of them, do not hold up the rows behind them', async () => {
+  const { runRetention, __setReapLimits } = await import('./gc');
+  const { volumeId, commits, keys } = await reapable(14);
+  for (const c of commits.slice(0, 8)) refuse.add(keys(c)[0]!);
+  const pass = async () => { await runRetention(Date.now(), noVisit); return rowsLeft(volumeId); };
+  try {
+    // Fewer refused pages than end a pass: it goes past them.
+    __setReapLimits({ page: 2, refused: 5, max: 2 });
+    expect(await pass()).toEqual([...commits.slice(0, 8), ...commits.slice(10)].sort());
+    // More of them: each pass goes on where the last one ended.
+    __setReapLimits({ page: 2, refused: 3 });
+    expect(await pass()).toEqual([...commits.slice(0, 8), ...commits.slice(10)].sort());
+    expect(await pass()).toEqual(commits.slice(0, 8).sort());
+    // And they go once the bucket takes their deletes.
+    refuse.clear();
+    expect(await pass()).toEqual([]);
   } finally { refuse.clear(); __setReapLimits(null); }
 }, 60_000);
 

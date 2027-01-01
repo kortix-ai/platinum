@@ -923,14 +923,21 @@ async function reapEndedRows(): Promise<number> {
 
 /**
  * What one pass reaps of the purged commit rows: pages of `page`, until none
- * is left, `max` rows went or `budgetMs` ran out. 5000 an hour was less than
- * a busy fleet purges in one, so the rows past their window only grew. The
- * cap is on the bucket's account: every row costs a delete per file.
+ * is left, `max` rows went, `budgetMs` ran out or the bucket refused `refused`
+ * pages in a row. 5000 an hour was less than a busy fleet purges in one, so
+ * the rows past their window only grew. The cap is on the bucket's account:
+ * every row costs a delete per file.
  */
-const REAP_LIMITS = { page: 1000, max: 50_000, budgetMs: 10 * 60_000 };
+const REAP_LIMITS = { page: 1000, max: 50_000, budgetMs: 10 * 60_000, refused: 5 };
 let reapLimits = REAP_LIMITS;
-/** Test seam: smaller limits, so a few rows make several pages (null: REAP_LIMITS). */
-export function __setReapLimits(l: Partial<typeof REAP_LIMITS> | null): void { reapLimits = { ...REAP_LIMITS, ...l }; }
+/**
+ * The last row a pass read that did not get to the newest one: the next pass
+ * goes on behind it, so rows that never go do not keep the same place at the
+ * front of every pass. Null (also after a restart): from the oldest.
+ */
+let reapedTo: { at: string; id: string } | null = null;
+/** Test seam: smaller limits, so a few rows make several pages (null: REAP_LIMITS), and a pass that starts at the oldest row. */
+export function __setReapLimits(l: Partial<typeof REAP_LIMITS> | null): void { reapLimits = { ...REAP_LIMITS, ...l }; reapedTo = null; }
 
 /**
  * Purged commit rows past the cutoff: their files are deleted again, then the
@@ -943,13 +950,15 @@ export function __setReapLimits(l: Partial<typeof REAP_LIMITS> | null): void { r
  * something is badly wrong; those rows stay, the rest go.
  *
  * Oldest first, each page after the last row of the one before, so a row that
- * stays is passed once and never holds up the rows behind it. A page that
- * lost half its deletes or more ends the pass: the bucket is refusing them.
+ * stays is passed once and never holds up the rows behind it. Several pages in
+ * a row that lost half their deletes or more end the pass: the bucket is
+ * refusing them. The next pass goes on behind them, and they have their turn
+ * again once a pass has reached the newest row.
  */
 async function reapPurgedCommits(cutoff: ReturnType<typeof sql>): Promise<number> {
   const sdb = sweepDb();
   const s3 = volS3();
-  const { page, max, budgetMs } = reapLimits;
+  const { page, max, budgetMs, refused } = reapLimits;
   const kept = sql`NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id)
           AND NOT EXISTS (SELECT 1 FROM volume_tags t WHERE t.commit_id = c.id)`;
   // A redacted version (vol/redact.ts) is purged and stays while its volume
@@ -958,13 +967,14 @@ async function reapPurgedCommits(cutoff: ReturnType<typeof sql>): Promise<number
   const due = sql`c.purged_at IS NOT NULL AND c.purged_at < ${cutoff}
           AND (c.redacted_at IS NULL OR EXISTS (SELECT 1 FROM volumes v WHERE v.id = c.volume_id AND v.deleted_at IS NOT NULL))`;
   const started = Date.now();
-  let after = sql``;
-  let n = 0;
-  while (n < max && Date.now() - started < budgetMs) {
+  let n = 0, refusals = 0, at = reapedTo;
+  while (n < max && refusals < refused && Date.now() - started < budgetMs) {
+    const after = at ? sql`AND (c.purged_at, c.id) > (${at.at}::timestamptz, ${at.id})` : sql``;
     const rows = await sdb.execute(sql`SELECT c.id, c.org_id, c.volume_id, c.purged_at::text AS at, (${kept}) AS free
         FROM volume_commits c WHERE ${due} ${after}
         ORDER BY c.purged_at, c.id LIMIT ${page}`) as unknown as Array<{ id: string; org_id: string; volume_id: string; at: string; free: boolean }>;
-    if (!rows.length) break;
+    const last = rows[rows.length - 1];
+    at = last && rows.length === page ? { at: last.at, id: last.id } : null;
     const todo = rows.filter((r) => r.free);
     const gone: string[] = [];
     await eachLimit(todo, 16, async (r) => {
@@ -984,14 +994,11 @@ async function reapPurgedCommits(cutoff: ReturnType<typeof sql>): Promise<number
         SELECT count(*)::int AS n FROM d`) as any[];
       n += Number(r?.n ?? 0);
     }
-    if (rows.length < page) break;
-    if (todo.length && (todo.length - gone.length) * 2 >= todo.length) {
-      console.warn(`[vol-gc] reap purged commits: ${todo.length - gone.length} of ${todo.length} kept their files; the rest waits for the next pass`);
-      break;
-    }
-    const last = rows[rows.length - 1]!;
-    after = sql`AND (c.purged_at, c.id) > (${last.at}::timestamptz, ${last.id})`;
+    if (!at) break;
+    refusals = todo.length && (todo.length - gone.length) * 2 >= todo.length ? refusals + 1 : 0;
   }
+  reapedTo = at;
+  if (refusals >= refused) console.warn(`[vol-gc] reap purged commits: the bucket kept the files of ${refusals} pages in a row; the next pass goes on behind them`);
   return n;
 }
 
