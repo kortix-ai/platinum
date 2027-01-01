@@ -338,8 +338,9 @@ def test_detach_sends_nothing_past_the_callers_timeout_and_no_request_outlasts_i
         clock[0] += 3
         return _DETACHING if r.method == "DELETE" else (200, _LEAVING)
 
-    # The module's own clock only: an event loop runs on the real one.
+    # The SDK's own clocks only: an event loop runs on the real one.
     monkeypatch.setattr("platinum._volumes.time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None))
+    monkeypatch.setattr("platinum._retry.runtime.now", lambda: clock[0])
     e, calls = detach([answer], timeout=5)
     assert isinstance(e, PlatinumTimeoutError) and e.body == {"command_id": "cmd_7"}
     assert waits == [5, 2] and len(calls) == 2
