@@ -133,6 +133,10 @@
   ],
   "not_measured": [
     {
+      "what": "the real VMs and the live checks since main was brought in on 2 January",
+      "why": "main has a new way to end a VM, and a build VM now ends by it. The tests with stand-in hypervisors that are real processes ran again, the real VMs not"
+    },
+    {
       "what": "the builds of a host of production size",
       "why": "the hosts used had 24 and 30 GB, so a build VM had 5 to 7 GiB there; the largest is 16 GiB"
     },
