@@ -389,6 +389,18 @@ export async function appsBehind(of: AppRow[], shared: Shared): Promise<Set<stri
 export const behindIn = async (p: ProjectRow): Promise<Set<string>> =>
   appsBehind(await dbGlobal.select().from(apps).where(and(eq(apps.projectId, p.id), isNull(apps.deletedAt))), p);
 
+/**
+ * A release of an app of project `id` as it and the project are now, of the code it has; null when what it runs, or is
+ * about to, is that already. Nor of one that is stopped, which has it all when it starts, or that was never deployed.
+ */
+export async function catchUp(x: Acting, id: string, by: AuthCtx): Promise<DeploymentRow | null> {
+  if (x.app.projectId !== id || x.app.stoppedAt) return null;
+  const base = await pendingRelease(x.app.id, x.tx) ?? await liveRelease(x.app, x.tx);
+  return base && editedSince(base, x.app, x.shared) ? queueEdited(x, by, by.userId ?? null) : null;
+}
+
+export const isRelease = async (id: string): Promise<boolean> => (await db.select({ id: appDeployments.id }).from(appDeployments).where(eq(appDeployments.id, id))).length > 0;
+
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
 export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
   const last = await newestRelease(x.app.id, x.tx);

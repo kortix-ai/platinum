@@ -3,13 +3,18 @@
 // access rules of apps, with the same grant, scopes and spend gate.
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { behindIn } from '../apps/deploys';
+import { act, behindIn, catchUp, deploymentRef, isRelease } from '../apps/deploys';
 import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
 import { MAX_SHARED_BYTES, ProjectGone, ProjectHasApps, SharesTooMuch, TooManyProjects, appsIn, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type AppIn, type ProjectRow } from '../apps/projects';
+import type { DeploymentRow } from '../apps/state';
+import { spendRefusal } from '../apps/spend';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { isUniqueViolation } from '../db/pgErrors';
-import { gate } from './apps';
+import { gate, refusals } from './apps';
+
+/** The most apps that one call to deploy a project makes a release for or is refused for; the next call goes on. */
+export const DEPLOY = { atOnce: 100 };
 
 const NameZ = z.string().trim().min(1).max(64).refine((s) => !s.includes('\0'), 'must not contain NUL');
 const CreateBody = z.object({ name: NameZ, runtime_env: EnvInZ.optional(), build_env: EnvInZ.optional() }).strict();
@@ -68,6 +73,42 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }));
     await audit(c, 'app_project.update', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(await viewOf(p));
+  }))
+  // Deploys the apps that an edit of the project waits for, each with the code it has. One that is refused, or fails,
+  // keeps none of the others from it.
+  .post('/:id/deploy', (c) => answered(c, async (auth) => {
+    const p = await projectOf(auth.orgId, c.req.param('id'));
+    if (!p) throw new ProjectGone();
+    const behind = await behindIn(p), deployments: object[] = [], refused: object[] = [];
+    const waiting = (await appsIn(auth.orgId, p.id)).filter((a) => behind.has(a.id));
+    let asked = 0;
+    for (const { id, slug } of waiting) {
+      if (deployments.length + refused.length >= DEPLOY.atOnce) break;
+      asked++;
+      const got: { release?: DeploymentRow | null; spent?: Awaited<ReturnType<typeof spendRefusal>> } = {};
+      const r = await refusals(c, async () => {
+        // Before each: the ones before it may have used up what was left.
+        got.spent = await spendRefusal(auth.orgId, auth.userId ?? null);
+        if (got.spent) return Response.json(got.spent.body, { status: got.spent.status });
+        await act(id, async (x) => { got.release = await catchUp(x, p.id, auth); });
+        return Response.json(null);
+      }).catch(async (e: unknown) => {
+        console.error(`[apps] ${id} was not deployed with its project:`, e);
+        // It may have failed after the release was made.
+        if (got.release && await isRelease(got.release.id).catch(() => false)) return Response.json(null);
+        return Response.json({ error: 'something went wrong on our side and the app was not deployed; try again', code: 'internal' }, { status: 500 });
+      });
+      if (!r.ok) {
+        // Nothing was done yet, and it is not about this app.
+        if (got.spent && !deployments.length && !refused.length) return c.json(got.spent.body, got.spent.status);
+        refused.push({ app_id: id, slug, ...await r.json() as object });
+      } else if (got.release) {
+        await audit(c, 'app.deploy', { resourceType: 'app', resourceId: id, metadata: { project: p.id }, sync: true });
+        deployments.push({ app_id: id, slug, deployment: deploymentRef(got.release) });
+      }
+    }
+    const left = waiting.length - asked;
+    return c.json({ deployments, refused, ...(left ? { not_asked: left } : {}) }, deployments.length ? 202 : refused.length ? 409 : 200);
   }))
   .delete('/:id', (c) => answered(c, async (auth) => {
     const id = c.req.param('id');
