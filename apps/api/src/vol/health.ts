@@ -89,8 +89,8 @@ export type MountFact = {
   heldCode?: string | null;
   /** Commits on the head after the mounted one that this mount did not write; null when not known (pinned, or no mounted seq). */
   behind: number | null; behindSince: Date | null;
-  /** Of a mount behind: its last sync since the first commit it misses. openDatabase: kept at the mount's version, because a program there has it open. An old guest agent that could not look says so too. */
-  lastSync?: { openDatabase: string | null; error: string | null } | null;
+  /** Of a mount behind: its last sync since the first commit it misses. openDatabase: kept at the mount's version, because a program there has it open. unsureDatabase: kept too, because the look for such a program did not finish. */
+  lastSync?: { openDatabase: string | null; unsureDatabase?: string | null; error: string | null } | null;
   /** The live host command deciding a transitional mount (mount, pull, detach). */
   command: { id: string; op: string; status: string; createdAt: Date; pickedAt: Date | null } | null;
 };
@@ -136,7 +136,10 @@ const guestText = (s: string, max: number) => {
 /** What holds a mount back from the head, for its mount_stale message; null when its last sync does not say. */
 function whyBehind(m: MountFact): string | null {
   if (m.lastSync?.openDatabase) {
-    return `a program in the sandbox has the database ${guestText(`${m.mountPath}/${m.lastSync.openDatabase}`, 200)} open, as far as can be told, and its newer version waits until the program closes it`;
+    return `a program in the sandbox has the database ${guestText(`${m.mountPath}/${m.lastSync.openDatabase}`, 200)} open, and its newer version waits until the program closes it`;
+  }
+  if (m.lastSync?.unsureDatabase) {
+    return `it could not be told whether a program in the sandbox has the database ${guestText(`${m.mountPath}/${m.lastSync.unsureDatabase}`, 200)} open, so its newer version waits; it is tried again every minute`;
   }
   return m.lastSync?.error ? `its last sync failed: ${m.lastSync.error}` : null;
 }
@@ -398,7 +401,7 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
            m.last_commit_at, m.updated_at, m.error, m.share_effective, count(*) OVER () AS total,
            CASE WHEN m.retry_at IS NOT NULL THEN COALESCE(m.error_code, 'held') END AS held_code,
            mc.seq AS mounted_seq, b.behind, b.behind_since,
-           sy.open_database, sy.sync_error,
+           sy.open_database, sy.unsure_database, sy.sync_error,
            cmd.id AS cmd_id, cmd.op AS cmd_op, cmd.status AS cmd_status, cmd.created_at AS cmd_created, cmd.picked_at AS cmd_picked
       FROM volume_mounts m
       ${shownJoins}
@@ -420,6 +423,7 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
       ) cmd ON true
       LEFT JOIN LATERAL (
         SELECT CASE WHEN hc.status = 'done' THEN hc.result->>'openDatabase' END AS open_database,
+               CASE WHEN hc.status = 'done' THEN hc.result->>'unsureDatabase' END AS unsure_database,
                CASE WHEN hc.status = 'failed' THEN hc.error_message END AS sync_error
           FROM host_commands hc
          WHERE b.behind > 0 AND m.state = 'mounted' AND hc.sandbox_id = m.sandbox_id AND hc.op = 'volume.sync'
@@ -437,7 +441,7 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
       updatedAt: toDate(r.updated_at)!, error: mountOwnerError({ error: r.error ?? null, errorCode: r.held_code ?? null }), shareEffective: r.share_effective ?? null, heldCode: r.held_code ?? null,
       behind: r.pinned_commit_id || r.mounted_seq === null || r.mounted_seq === undefined ? null : num(r.behind),
       behindSince: toDate(r.behind_since),
-      lastSync: r.open_database || r.sync_error ? { openDatabase: r.open_database ?? null, error: ownerError(r.sync_error, 'it did not complete on its host') } : null,
+      lastSync: r.open_database || r.unsure_database || r.sync_error ? { openDatabase: r.open_database ?? null, unsureDatabase: r.unsure_database ?? null, error: ownerError(r.sync_error, 'it did not complete on its host') } : null,
       command: r.cmd_id ? { id: r.cmd_id, op: r.cmd_op, status: r.cmd_status, createdAt: toDate(r.cmd_created)!, pickedAt: toDate(r.cmd_picked) } : null,
     })),
   };

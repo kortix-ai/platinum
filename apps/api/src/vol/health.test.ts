@@ -171,8 +171,10 @@ describe('judgeHealth', () => {
     const says = (o: Partial<MountFact>) => judgeHealth(facts({ mounts: { total: 1, rows: [mount({ behind: 3, behindSince: ago(600), ...o })] } }), NOW).reasons.map((r) => r.message);
     const open = (path: string) => says({ lastSync: { openDatabase: path, error: null } });
     const start = 'mount vm_1 (/home/dev on sbx_1) is 3 commits behind the head on changes it did not write: ';
-    expect(open('app/notes.db')).toEqual([`${start}a program in the sandbox has the database /home/dev/app/notes.db open, as far as can be told, and its newer version waits until the program closes it`]);
+    expect(open('app/notes.db')).toEqual([`${start}a program in the sandbox has the database /home/dev/app/notes.db open, and its newer version waits until the program closes it`]);
     expect(says({ lastSync: { openDatabase: null, error: 'guest did not answer' } })).toEqual([`${start}its last sync failed: guest did not answer`]);
+    expect(says({ lastSync: { openDatabase: null, unsureDatabase: 'app/notes.db', error: null } }))
+      .toEqual([`${start}it could not be told whether a program in the sandbox has the database /home/dev/app/notes.db open, so its newer version waits; it is tried again every minute`]);
     // The name is the guest's: one visible line, cut to a length.
     expect(open('a\nb\u202e\u0007\u2028.db')[0]).toContain('/home/dev/a?b???.db open');
     expect(open('\u{1f600}'.repeat(4000))[0]!.length).toBeLessThan(700);

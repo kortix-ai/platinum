@@ -336,8 +336,10 @@ dbTest('a mount behind says why, from its last sync since the first commit it mi
   await sync(30, 'done', { coalesced: true });
   await sync(20, 'pending', null);
   await sync(10, 'done', { behind: 1, openDatabase: 'twin.db' }, { mount: twin });
-  const open = (p: string) => `: a program in the sandbox has the database ${p} open, as far as can be told, and its newer version waits until the program closes it`;
+  const open = (p: string) => `: a program in the sandbox has the database ${p} open, and its newer version waits until the program closes it`;
   expect(await why()).toEqual({ [m]: open('/home/dev/app/notes.db'), [twin]: open('/twin/twin.db') });
+  await sync(5, 'done', { behind: 1, unsureDatabase: 'app/notes.db' });
+  expect((await why())[m]).toMatch(/^: it could not be told whether a program in the sandbox has the database \/home\/dev\/app\/notes\.db open/);
   // At the head, which the host reports without a command: nothing is left.
   await pg`UPDATE volume_mounts SET mounted_commit_id = ${v.head} WHERE id = ${m}`;
   expect(await why()).toEqual({ [twin]: open('/twin/twin.db') });

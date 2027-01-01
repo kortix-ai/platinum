@@ -258,8 +258,8 @@ type volSQLiteSrc struct {
 	record  func(ctx context.Context, entries []vold.AdoptEntry) error
 	settled func(tmps []string)
 	// open, when set, hears of a database that stays behind because a
-	// program in the guest has it open, or the script could not tell.
-	open func(key string)
+	// program in the guest has it open. unsure: the script could not tell.
+	open func(key string, unsure bool)
 }
 
 // volSQLiteSet is one database's guarded set: no member may be held open,
@@ -572,10 +572,15 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		for j, a := range set.acts {
 			r := res[i][j]
 			if !r.done {
-				if all && r.tag == "HELD" {
+				if all && r.tag == "UNSURE" {
+					log.Printf("[host-agent] %s: sync: whether %s is open in the guest could not be told; it stays at the guest's version until a later sync", g.sandboxID, set.key)
+					if src.open != nil {
+						src.open(set.key, true)
+					}
+				} else if all && r.tag == "HELD" {
 					log.Printf("[host-agent] %s: sync: %s is open in the guest; it stays at the guest's version until a later sync", g.sandboxID, set.key)
 					if src.open != nil {
-						src.open(set.key)
+						src.open(set.key, false)
 					}
 				} else if all && r.tag != "KEPT" {
 					log.Printf("[host-agent] %s: sync: %s stays at the guest's version until a later sync: %s", g.sandboxID, set.key, r.tag)
@@ -658,8 +663,9 @@ func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vol
 // process's fdinfo (mnt_id, ino) and its own mountinfo (mnt_id to device),
 // so a process in another mount namespace (a container with the volume
 // bind-mounted) counts too. Without awk it falls back to the open paths
-// (this namespace only). A scan that cannot finish counts as held. Bound the
-// inventory to 10s (plus 1s to kill it), inside the existing 60s guest budget.
+// (this namespace only). A scan that cannot finish counts as held, and
+// the answer is UNSURE. Bound the inventory to 10s (plus 1s to kill it), inside
+// the existing 60s guest budget.
 // Its output goes to a file, not a command-substitution pipe: a reader stuck
 // in the kernel must not keep that pipe open after timeout kills its group.
 // Only absolute file targets can hold a SQLite inode. List the fd symlinks
@@ -716,7 +722,7 @@ isopen() {
 while [ $# -gt 0 ]; do
   nh=$1; ng=$2; na=$3; shift 3; ok=1; why=KEPT; last=
   while [ "$nh" -gt 0 ]; do
-    if [ $ok = 1 ] && isopen "$1"; then ok=0; why=HELD; fi
+    if [ $ok = 1 ] && isopen "$1"; then ok=0; why=${scan:+HELD}; why=${why:-UNSURE}; fi
     shift; nh=$((nh-1))
   done
   while [ "$ng" -gt 0 ]; do
