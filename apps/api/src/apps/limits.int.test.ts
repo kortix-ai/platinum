@@ -181,6 +181,49 @@ dbTest('a VM that wakes without its memory starts its app from nothing; with it,
   await remove(a.id);
 });
 
+dbTest('an app that was never well has its one time to start over all its short wakes: the time it slept is not of it, and a wake without its memory begins it anew', async () => {
+  const { monitorPass } = await import('./monitor');
+  const a = await rig.create('web:naps', 'naps', { sleep_after_minutes: 1 });
+  const vm = (await rig.ended(a.d)).sandbox_id as string;
+  await rig.settled(a.id);
+  await limit(a.id, null, null);
+  const restarts = async () => (await pg`SELECT restarts FROM app_runtime WHERE app_id = ${a.id}`)[0]!.restarts as number;
+  const hour = 3_600_000;
+  for (const [what, nap, ways, forgets] of [
+    ['seen asleep', hour, [], false], ['seen on its way down and up', hour, ['stopping', 'starting'], false],
+    // Too short for a look to find it asleep.
+    ['not seen asleep', 8_000, null, false], ['woken without its memory', hour, [], true],
+  ] as const) {
+    const t0 = Date.now(), at = (ms: number) => new Date(t0 + ms);
+    const state = (s: string) => pg`UPDATE sandboxes SET state = ${s} WHERE id = ${vm}`;
+    const wake = async (ms: number, memory: boolean) => {
+      await pg`UPDATE sandboxes SET state = 'running', started_at = ${at(ms)}, metadata = COALESCE(metadata, '{}'::jsonb)
+        || ${pg.json({ last_start: { restore: memory ? 'memory' : 'disk_only', ram_restored: memory, at: at(ms).toISOString() } })}::jsonb WHERE id = ${vm}`;
+    };
+    await pg`UPDATE app_runtime SET health = 'unknown', healthy_since = NULL, unhealthy_since = NULL, checked_at = NULL, detail = NULL, restarts = 0, next_restart_at = NULL WHERE app_id = ${a.id}`;
+    rig.answers.set('naps', { status: 503 });
+    // Awake for a minute at a time, of the three that an app has to start. Seen so for 50 s the first time, as its first bad answer was at 10 s.
+    const seen: number[] = [];
+    let ms = 0;
+    for (const run of [1, 2, 3, 4]) {
+      await wake(ms, run > 1 && !(forgets && run === 3));
+      for (let s = 10; s <= 60; s += 10) { await monitorPass(at(ms + s * 1000)); if (await restarts()) break; }
+      seen.push(await restarts());
+      if (seen.at(-1)) break;
+      ms += 62_000;
+      if (ways?.[0]) { await state(ways[0]); await monitorPass(at(ms)); }
+      if (ways) { await state('stopped'); await monitorPass(at(ms + 5_000)); await monitorPass(at(ms + nap / 2)); }
+      ms += nap;
+      if (ways?.[1]) { await state(ways[1]); await monitorPass(at(ms - 500)); }
+    }
+    expect([what, seen]).toEqual([what, forgets ? [0, 0, 0, 0] : [0, 0, 0, 1]]);
+    rig.answers.clear();
+    if (forgets) await state('running');
+    await rig.until('it to run and be well', async () => { await monitorPass(at(ms + 70_000)); return (await pg`SELECT 1 FROM app_runtime r, sandboxes s WHERE r.app_id = ${a.id} AND s.id = ${vm} AND s.state = 'running' AND r.health = 'healthy'`).length; });
+  }
+  await remove(a.id);
+});
+
 dbTest('its last health check is asked for as its time ends: a good answer to that one goes live, and none is asked later', async () => {
   const a = await rig.create('web:last', 'last');
   await rig.ended(a.d);

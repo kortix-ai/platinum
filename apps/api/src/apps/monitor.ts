@@ -148,8 +148,17 @@ const MOVING: string[] = SANDBOX_STATES.filter((s) => s !== 'running' && s !== '
 export const hasEnded = (state: string | null) => state === null || state === 'deleted' || DOWN.includes(state);
 /** Said of a VM when neither its app nor its agent answers: that may as well be the network between them and here, so no alert goes by it (alerts.ts). */
 export const NOTHING_ANSWERS = 'neither the app nor its VM answered';
-/** The app was not asked, so a bad answer from before does not go on. One waiting for a cold restart keeps it: visitors go by it (well). */
-const notAsked = (v: Vm) => (v.restart === 'cold' ? {} : { unhealthySince: null });
+/**
+ * The app was not asked, so a bad answer from before does not go on. One waiting for a cold restart keeps it: visitors go
+ * by it (well). So does one that is `early`: not well yet since its start, with only so long to get there (checkVm).
+ */
+const notAsked = (v: Vm, early: boolean, now: Date) => (v.restart === 'cold' ? {} : { unhealthySince: early ? unasked(v, now.getTime()) : null });
+/**
+ * Its first bad answer, later by the time from the last look to `until`, in which it was asleep or not asked: so from it
+ * to now is the time its app was seen awake and not well.
+ */
+const unasked = ({ unhealthySince: since, checkedAt }: VmRow, until: number): Date | null =>
+  since && new Date(since.getTime() + Math.max(0, until - Math.max(since.getTime(), checkedAt?.getTime() ?? 0)));
 
 /** Looks under way that are at work, over all apps. */
 let working = 0;
@@ -253,8 +262,14 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     // of that start. What was written tells of one: `good`, or that it was well, or sick, since then. Woken with its
     // memory it goes on as it was, which is no start; without, it is one. Not known which: as with it.
     const limitMs = startMs(releaseConfig(d, app)), started = vm.started ?? null, good = wasWell(rt, vm);
+    // A bad answer from before it last woke, of an app that was not well yet: with its memory it is still at that start,
+    // and has what is left of its time. That is time awake: who only slept has used up none. Without, it starts anew.
+    const before = started !== null && !good && rt.unhealthySince && rt.unhealthySince.getTime() < started ? rt.unhealthySince : null;
+    const woken = before && vm.remembers !== false;
+    // Moved once for each wake, at the first look since; and never past it, which is what tells it from an answer of this wake.
+    const first = !woken ? null : (rt.checkedAt?.getTime() ?? 0) >= started! ? before : new Date(Math.min(unasked(rt, started!)!.getTime(), started! - 1));
     if (answer.ok === null) {
-      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });
+      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt, !!woken, now), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });
       return;
     }
     if (answer.ok) {
@@ -267,8 +282,8 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       return;
     }
     const detail = answer.wrong === 'silent' ? NOTHING_ANSWERS : storable(answer.detail, d);
-    const since = rt.unhealthySince ?? now;
-    const starting = started !== null && !good && now.getTime() - started < limitMs;
+    const since = first ?? (before ? now : rt.unhealthySince ?? now);
+    const starting = started !== null && !good && now.getTime() - (first?.getTime() ?? started) < limitMs;
     const sick = lost || answer.sure || (!starting && now.getTime() - since.getTime() >= HEALTH.unhealthyMs);
     // One bad answer is not an outage: it reads unhealthy once it has lasted. Well before this start says nothing of it.
     const health = sick ? 'unhealthy' : starting && rt.health === 'healthy' ? 'unknown' : rt.health;
@@ -285,7 +300,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
   }
   const now = clock(), away = leftBehind(app, d, vm);
   if (MOVING.includes(vm.state) && !away) {
-    await conclude(seen, { health: 'unknown', detail: isRestarting(rt.restart) ? null : `the VM is ${vm.state}`, checkedAt: now, ...notAsked(rt) });
+    await conclude(seen, { health: 'unknown', detail: isRestarting(rt.restart) ? null : `the VM is ${vm.state}`, checkedAt: now, ...notAsked(rt, !wasWell(rt, vm), now) });
     return;
   }
   // Asleep: stopped for idleness, with its memory. The next request wakes it,
@@ -293,7 +308,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
   // is lost, and all there was of it.
   if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && !isRestarting(rt.restart) && !(away && !await on.wakesElsewhere(id))) {
     // Written once as it falls asleep, not on every look at a sleeping app.
-    if (rt.health !== 'sleeping' && await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: wasWell(rt, vm) ? null : rt.unhealthySince, healthySince: null })) {
+    if (rt.health !== 'sleeping' && await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: wasWell(rt, vm) ? null : unasked(rt, now.getTime()), healthySince: null })) {
       platformLine(app, `${id}:${now.getTime()}`, { what: 'asleep', minutes: sleepMinutesOf(app) }, { vm: id, release: d.seq });
     }
     return;
