@@ -2,6 +2,7 @@
 // install lines, the product map (one card per product, its icon in an accent circle like the page eyebrow), then
 // every sidebar group as a compact column of links. Server component, zero JS.
 import Link from 'next/link';
+import { DocsHeroMorph } from '@/components/docs-hero-morph';
 import type { ComponentType } from 'react';
 import {
   ArrowRight, Browser, BracketsAngle, Buildings, Command, CubeFocus, GithubLogo, HardDrive, Lightbulb, Lightning,
@@ -88,6 +89,7 @@ export function DocsIndex() {
   return (
     <main className="pt-index">
       <header className="pt-index-hero">
+        <div className="pt-index-hero-copy">
         <span className="pt-docs-eyebrow pt-index-chip">
           <span className="pt-docs-eyebrow-icon" aria-hidden><BracketsAngle /></span>
           <span>Documentation</span>
@@ -108,6 +110,8 @@ export function DocsIndex() {
           <code><span className="pt-index-prompt">$</span> pip install platinum-sdk</code>
           <code><span className="pt-index-prompt">$</span> npm i -g @platinum-dev/cli</code>
         </div>
+        </div>
+        <DocsHeroMorph />
       </header>
 
       <section className="pt-index-section" aria-label="Products">

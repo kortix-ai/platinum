@@ -123,8 +123,10 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
       <Eyebrow page={page} />
       {page.data.title ? <DocsTitle>{page.data.title}</DocsTitle> : null}
       {page.data.description ? <DocsDescription>{page.data.description}</DocsDescription> : null}
-      <LastUpdated iso={updated} />
-      <PageActions mdUrl={mdUrl} />
+      <div className="pt-docs-meta">
+        <LastUpdated iso={updated} />
+        <PageActions mdUrl={mdUrl} />
+      </div>
       <DocsBody>
         <MDX
           components={{
