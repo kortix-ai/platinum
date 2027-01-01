@@ -1,0 +1,108 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-dashboard-settings",
+  "pr": 5589,
+  "commit": "8fff2901c842cc9f48c03156ab94377c73e3e5f7",
+  "claim": "The dashboard sets how many VMs an app has, wakes an app, takes watch paths, manages the deploy hook, and says how many VMs are healthy.",
+  "metrics": [
+    {
+      "name": "forms of the dashboard with the number of VMs",
+      "unit": "forms",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Measured in #5261 on the head it had then: the new test in apps/web/test/apps-pages.test.tsx, which types it in both and reads the requests. Before: main 9b7b341c0"
+    },
+    {
+      "name": "places on an app's pages that wake it while it is asleep",
+      "unit": "places",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Measured in #5268 on the head it had then: the new test in apps/web/test/apps-pages.test.tsx, which presses it on the overview and in the logs. Before: main 9b7b341c0"
+    },
+    {
+      "name": "places of the dashboard that show or change the watched paths",
+      "unit": "places",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Measured in #5291 on the head it had then: the two new tests in apps/web/test/apps-pages.test.tsx, for the field and for the row of the list. Before: main 9b7b341c0"
+    },
+    {
+      "name": "things a user can do with a deploy hook in the dashboard",
+      "unit": "actions",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "Measured in #5298 on the head it had then: the new test in apps/web/test/apps-pages.test.tsx, which makes, replaces and removes one and reads the requests. Before: main 9b7b341c0"
+    },
+    {
+      "name": "Overview of an app with 5 VMs, 3 of them healthy: numbers it says",
+      "unit": "numbers",
+      "before": 1,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5334 on the head it had then: the new test in apps/web/test/apps-pages.test.tsx: '3 of 5 healthy'. Before: the pages of #5261, 1dfd885e3, say '5 VMs'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 9b7b341c0: the dashboard lacks 'ap-three ap-four'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's pages: 87 pass, 1 fail. There is no such field"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8fff2901c842cc9f48c03156ab94377c73e3e5f7",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit's dashboard.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "changing it from the browser against a real API",
+      "why": "the unit test covers the request; the live check apps.several_vms covers what the API does with it"
+    },
+    {
+      "what": "waking a real VM from the browser",
+      "why": "the build machine has no VM host. An integration test wakes a sleeping app with the same request, on a real Postgres with a stand-in for the host"
+    },
+    {
+      "what": "a push from a real code host, seen in the browser",
+      "why": "the build machine has no account with an App installed. The page was looked at with sample data"
+    },
+    {
+      "what": "making a hook from the browser against a real API",
+      "why": "the unit test covers the requests; the live check apps.deploy_hook covers what the API does with them"
+    },
+    {
+      "what": "the page against a real API",
+      "why": "the unit test covers what is shown for each state of the VMs; the API has said state and health of each VM since before this"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert the commit that is wrong. Only the dashboard changes."
+}

@@ -1,0 +1,13 @@
+// How long a release may take over what its owner knows better than the platform, in minutes (ReleaseConfig).
+import type { ReleaseConfig } from './schema';
+
+/**
+ * `start`: from when a VM of the app runs until it passes its health check. `release`: the release command, once its VM
+ * runs. A stuck command costs the app one more VM of its size for that long, and newer deploys of the app wait for it.
+ */
+export const LIMITS = { start: { usual: 3, max: 15 }, release: { usual: 5, max: 30 } };
+
+/** The start limit that this release sets, or `usualMs`. */
+export const startMs = (cfg: ReleaseConfig, usualMs: number): number => (cfg.start_timeout_minutes ? cfg.start_timeout_minutes * 60_000 : usualMs);
+/** The limit of its release command, or `usualMs`. */
+export const releaseCmdMs = (cfg: ReleaseConfig, usualMs = LIMITS.release.usual * 60_000): number => (cfg.release_timeout_minutes ? cfg.release_timeout_minutes * 60_000 : usualMs);

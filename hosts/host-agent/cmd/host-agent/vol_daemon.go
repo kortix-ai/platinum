@@ -567,18 +567,17 @@ func runVoldChild() {
 // hypervisor that dies, so its next start recovers it. A volume that is not
 // the root disk only fails its own I/O; its sandbox runs on.
 func voldFailRootVM(sandboxID string) {
-	procs, ok := scanCHProcs()
-	if !ok {
+	procs, sure := vmLook(sandboxID)
+	if len(procs) == 0 && !sure {
 		log.Printf("[vold] %s: its root disk's device is gone, but the hypervisors could not be listed; not failing the VM", sandboxID)
 		return
 	}
-	pid := procs[filepath.Join(jailDirFor(sandboxID), "api.sock")]
-	if pid <= 0 {
-		return
-	}
-	log.Printf("[vold] %s: its root disk's device is gone; failing the VM (hypervisor pid %d)", sandboxID, pid)
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
-		log.Printf("[vold] %s: kill hypervisor pid %d: %v", sandboxID, pid, err)
+	for _, p := range procs {
+		log.Printf("[vold] %s: its root disk's device is gone; failing the VM (hypervisor pid %d)", sandboxID, p.pid)
+		if err := p.kill(); err != nil {
+			log.Printf("[vold] %s: kill hypervisor pid %d: %v", sandboxID, p.pid, err)
+		}
+		p.release()
 	}
 }
 

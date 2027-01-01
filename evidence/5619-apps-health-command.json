@@ -1,0 +1,155 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-health-command",
+  "pr": 5619,
+  "commit": "3657d2cee24bfd418e8446739a1ac5977dc81af1",
+  "claim": "An app that answers no HTTP is well while its health command exits 0 within 5 s, or while its program runs, and needs no port without an address; in the API, CLI, TypeScript SDK, MCP and dashboard.",
+  "metrics": [
+    {
+      "name": "live checks of the health command that pass: API and command line",
+      "unit": "checks",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.health_cmd,apps.cli_health_cmd. A control plane with Postgres 17, its host and VMs played by apps/api/src/apps/standInHost.fixture.ts. After: commit 6783b41c4c, run 20270101T195409-9b0451. Before: the API and command line of main 60a8b231a6 with the same two checks, run 20270101T195557-0dd587; it refuses the create without a port, and a null health path"
+    },
+    {
+      "name": "lines in /etc/passwd for a user without an entry, after a command of the app was run twice",
+      "unit": "lines",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/apps/releaseCmd.test.ts, 'a user without an entry is given one once, however often a command is run'. Before: the same test with apps/api/src of main 60a8b231a6"
+    },
+    {
+      "name": "time an app stayed healthy in the same VM while its health command printed 200,000 bytes and exited 0",
+      "unit": "s",
+      "after": 100,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 1 January 2027, at the earlier commit 7a6db73275: a control plane and a real host agent of their own in a throwaway machine. The uptime of the VM went from 2 s to 104 s, with no restart"
+    },
+    {
+      "name": "bytes that 7 more health checks added to /etc/passwd in a live VM whose image has no working setpriv",
+      "unit": "bytes",
+      "after": 0,
+      "n": 7,
+      "where": "local",
+      "source": "A script over the public API on 1 January 2027, at the earlier commit 7a6db73275, on a real VM: setpriv was removed in the running VM; the file had 1 pt-release line and 790 bytes at check 4 and at check 11"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_health.py::apps.health_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.health_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 60a8b231a6: POST /v1/apps -> HTTP 400, port: Required, for an app with no address and no port"
+    },
+    {
+      "id": "verify/giga/checks_apps_health_cli.py::apps.cli_health_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_health_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane and command line of main 60a8b231a6: POST /v1/apps -> HTTP 400, health_path: expected string, received null"
+    },
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/health.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres:t@127.0.0.1:55619/t bun test src/apps/health.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main 60a8b231a6 in apps/api/src: 3 of 7 fail; health_cmd is answered 400, not available yet"
+    },
+    {
+      "id": "apps/api/src/apps/health.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/health.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main 60a8b231a6 in apps/api/src: 2 fail; a command that exits 0 and prints over the limit is cmd_failed, printed too much"
+    },
+    {
+      "id": "apps/api/src/apps/releaseCmd.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/releaseCmd.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of main 60a8b231a6 in apps/api/src: 1 fails; /etc/passwd has a second pt-release line after the second run"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the three fixes of 35a7202b5a taken out of this head's sources: 1 fails; an app with two arguments of 3,000 characters cannot have its display name saved"
+    },
+    {
+      "id": "apps/web/test/apps.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the three fixes of 35a7202b5a taken out of this head's sources: 2 fail; health_allow_auth is sent beside a health command, and a command is measured as one line"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the three fixes of 35a7202b5a taken out of this head's sources: 1 fails; the help of pt app set does not say that a health command stays on"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6783b41c4c41a9ca35d86583579e9a37a3b4711b",
+      "result": "pass",
+      "detail": "3 of 3 checks passed: apps.health_cmd (243.8 s) and apps.cli_health_cmd on a control plane of this commit with a stand-in for the VM host, run 20270101T195409-9b0451, and web.apps_pages on a production build of the dashboard, run 20270101T200103-32227d. The head after it changes one test of the command line and nothing else.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.health_cmd,apps.cli_health_cmd,web.apps_pages"
+    },
+    {
+      "kind": "giga",
+      "commit": "3643f42dc811fff2c9ceb7e4dcbc85d3b2388c4d",
+      "result": "pass",
+      "detail": "2 of 2 checks passed on real VMs: apps.health_cmd (364.7 s) and apps.cli_health_cmd, run 20270101T192725-cfd923. The checks were those of this commit, the control plane ran 7a6db73275, whose API is the same. This was before main 60a8b231a6 was merged.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.health_cmd,apps.cli_health_cmd"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app on a real VM at this head",
+      "why": "the real VMs ran 7a6db73275, before the merge of main 60a8b231a6. At this head the VM host was a stand-in, which boots nothing"
+    },
+    {
+      "what": "a restart after a crash on a real VM",
+      "why": "only the tests with a stand-in for the host cover it"
+    },
+    {
+      "what": "the dashboard in a browser against a real API",
+      "why": "its tests answer for the API"
+    },
+    {
+      "what": "web.apps_pages on main's dashboard",
+      "why": "it was run on this branch alone"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert the merge. No migration. Apps that have a health command or no health path keep it, as the engine behind it was on main before; no client can change it then."
+}
