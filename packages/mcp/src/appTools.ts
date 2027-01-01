@@ -96,6 +96,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   project_name_taken: 'another project of the organization has that name',
   project_limit_exceeded: 'the organization has the most projects it may have: delete one first',
   project_has_apps: 'the project still has apps: take each out with app_deploy and project_id null, or delete it, first',
+  project_env_too_large: 'the variables a project shares are too large together: at most 64 KiB',
   invalid_hostname: 'that is not a hostname an app can have',
   domain_taken: 'that hostname is verified for another app',
   domain_exists: 'that hostname is already added to this app',
@@ -431,7 +432,7 @@ export const appIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid app 
 const deploymentIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid deployment id').describe('Release id (dpl_…).');
 /** Names that reach an object's prototype instead of naming a variable. */
 const RESERVED_KEYS = ['__proto__', 'constructor', 'prototype'];
-const envKey = z.string().min(1).max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit')
+export const envKey = z.string().min(1).max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit')
   .refine((k) => !RESERVED_KEYS.includes(k), 'this name is reserved');
 const envValue = z.union([
   z.string().max(64 * 1024),
@@ -451,7 +452,7 @@ export const firstIssue = <T extends z.ZodType>(schema: T) => z.preprocess((v, c
   }
   return v;
 }, schema);
-const envSet = firstIssue(z.record(envKey, envValue).refine((o) => Object.keys(o).length <= 200, 'at most 200 variables'));
+export const envSet = firstIssue(z.record(envKey, envValue).refine((o) => Object.keys(o).length <= 200, 'at most 200 variables'));
 const repoSchema = z.string().min(1).max(512).superRefine((v, ctx) => {
   const problem = repoUrlProblem(v);
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
@@ -516,11 +517,11 @@ const SETTINGS = [
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
 const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'project_id', 'auto_deploy', 'replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret']);
 
-const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
+export const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
   app_id: z.string(), slug: z.string(), name: z.string().nullable(), state: z.string(), health: z.string(), url: z.string(),
 };
-type EnvKeys = Record<string, 'secret' | 'plain'>;
+export type EnvKeys = Record<string, 'secret' | 'plain'>;
 
 /** Key → 'secret' | 'plain': what an app holds, never a value. */
 export function envKeys(env: Record<string, AppEnvView> | undefined): EnvKeys {
@@ -533,7 +534,7 @@ export function namesLine(names: string[], max = 10_000): string {
   const shown = names.slice(0, n).join(', ');
   return n < names.length ? `${shown}${n ? ', ' : ''}… (${names.length - n} more not shown)` : shown || 'none';
 }
-const keysLine = (e: EnvKeys) => namesLine(Object.entries(e).map(([k, t]) => `${k}${t === 'secret' ? ' (secret)' : ''}`));
+export const keysLine = (e: EnvKeys) => namesLine(Object.entries(e).map(([k, t]) => `${k}${t === 'secret' ? ' (secret)' : ''}`));
 
 /** The env edit for env_mode 'merge': only the keys named, `null` for each removed. */
 export function envDelta(set: Record<string, AppEnvEdit> = {}, unset: string[] = []): Record<string, AppEnvEdit> {
@@ -555,8 +556,8 @@ const appSummary = (a: AppInfo) => ({
 });
 
 /** A release reference: id, number and status, never its error text. */
-const refOf = (d: AppDeploymentRef | undefined | null) => (d ? { id: d.id, seq: d.seq, status: String(d.status) } : null);
-const refLine = (d: ReturnType<typeof refOf>) => (d ? `release ${d.seq} (${d.id}): ${d.status}` : 'no release queued');
+export const refOf = (d: AppDeploymentRef | undefined | null) => (d ? { id: d.id, seq: d.seq, status: String(d.status) } : null);
+export const refLine = (d: ReturnType<typeof refOf>) => (d ? `release ${d.seq} (${d.id}): ${d.status}` : 'no release queued');
 
 /** A waited release that is not live: the SDK throws for it, and this catches any answer that still carries one. */
 function waitedNotLive(d: AppDeploymentRef | undefined | null, waited: boolean): AppDeploymentNotLiveError | null {
@@ -591,7 +592,8 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
-  if (a.project_id) lines.push(`project: ${a.project_id}`);
+  if (a.project_id) lines.push(`project: ${a.project_id} (its shared variables are in app_project_get)`);
+  if (a.changes_not_deployed) lines.push('changes not deployed: an edit of the app or of its project waits for the next release');
   if (a.watch_paths?.length) lines.push(`watch_paths: ${namesLine(a.watch_paths)}`);
   const left = skippedPush(a);
   if (left) lines.push(`last push not deployed: ${left.sha.slice(0, 7)} at ${left.at}, none of its ${left.files} files is in watch_paths`);
@@ -651,7 +653,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath, size: a.size ?? null, replicas: a.replicas ?? 1,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by, watch_paths: a.watch_paths ?? [], skipped_push: skippedPush(a), deploy_hook: a.deploy_hook ?? null,
-        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, health_cmd: a.health_cmd, ports: a.ports ?? {}, port_urls: a.port_urls ?? {}, project_id: a.project_id ?? null, runtime_env: rt, build_env: bt, deployments,
+        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, health_cmd: a.health_cmd, ports: a.ports ?? {}, port_urls: a.port_urls ?? {}, project_id: a.project_id ?? null, ...(a.changes_not_deployed === undefined ? {} : { changes_not_deployed: a.changes_not_deployed }), runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'health_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
       return data?.volumes && Object.keys(data.volumes).length < mounts.length ? { ...r, structuredContent: { ...data, volumes_cut: true } } : r;
@@ -835,7 +837,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       to_deployment_id: deploymentIdSchema.optional(),
       wait: z.boolean().default(false).describe('Answer once the release has gone live; one that did not is an error.'),
     },
-    outputSchema: { app_id: z.string(), restoring: z.number().nullable(), deployment: refOut, release_cmd_may_have_run: ranOut },
+    outputSchema: { app_id: z.string(), restoring: z.number().nullable(), deployment: refOut, no_longer_shared: z.array(z.string()).optional(), release_cmd_may_have_run: ranOut },
     annotations: { destructiveHint: true, idempotentHint: false },
   }, async ({ app_id, to_release, to_deployment_id, wait }) => {
     try {
@@ -844,7 +846,11 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       if (notLive) throw notLive;
       const deployment = refOf(r.deployment);
       const restoring = typeof (r.rolled_back_to ?? r.rolling_back_to) === 'number' ? (r.rolled_back_to ?? r.rolling_back_to)! : null;
-      return answer([`rolling ${app_id} back to release ${restoring ?? '?'}: ${refLine(deployment)}`, ...ranLines(r)], { app_id, restoring, deployment, ...ranOf(r) });
+      const gone = [...new Set([...r.no_longer_shared?.runtime_env ?? [], ...r.no_longer_shared?.build_env ?? []])];
+      return answer([
+        `rolling ${app_id} back to release ${restoring ?? '?'}: ${refLine(deployment)}`,
+        ...(gone.length ? [`from a project that does not share them any more, so the next release is without them: ${namesLine(gone)}`] : []), ...ranLines(r),
+      ], { app_id, restoring, deployment, ...(gone.length ? { no_longer_shared: gone } : {}), ...ranOf(r) });
     } catch (e) { return errResult(e, app_id); }
   });
 
@@ -913,7 +919,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         + "null: the image's own."),
       ports: portsSchema.optional().describe('A port beside the main one, by name: { "admin": 9000 }. The app answers on it at an address of its own '
         + '(app_get has it in port_urls), to whom it lets in on the main one. At most one. Left out, an app keeps the one it has. null: none.'),
-      project_id: projectIdSchema.nullable().optional().describe('The project to put the app in, from app_projects_list. null takes it out.'),
+      project_id: projectIdSchema.nullable().optional().describe('The project to put the app in, from app_projects_list. Its releases from then on also get the variables '
+        + 'the project shares. null takes it out.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
