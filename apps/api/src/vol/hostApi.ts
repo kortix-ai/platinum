@@ -1524,9 +1524,9 @@ async function afterMountedByCompletion(mountId: string, got: typeof volumeMount
   void db.update(volumes).set({ tempHeartbeatAt: new Date() }).where(and(eq(volumes.id, got.volumeId), eq(volumes.temporary, true)))
     .catch((e: any) => console.warn(`[vol] heartbeat of ${got.volumeId} on mount ${mountId}: ${e?.message ?? e}`));
   void scheduleMountSync(mountId).catch((e: any) => console.warn(`[vol] sync of mount ${mountId}: ${e?.message ?? e}`));
-  // An optional mount the retry loop attached is announced
-  // (optionalMounts.ts retryHeld).
-  if (got.required === false) {
+  // A mount the retry loop attached is announced (optionalMounts.ts
+  // retryHeld): every optional one, and a required one that waited.
+  if (got.required === false || got.attempts) {
     const { emitMountState } = await import('./optionalMounts');
     emitMountState(got.orgId, got.sandboxId, got.id);
   }

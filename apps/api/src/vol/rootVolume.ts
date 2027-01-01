@@ -414,7 +414,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   if (sole.length) {
     locks.push(send(tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`)));
   }
-  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at, sync_mode, head_commit_id FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null; sync_mode: string; head_commit_id: string | null }>>));
+  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at, sync_mode, fs_type, head_commit_id FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null; sync_mode: string; fs_type: string; head_commit_id: string | null }>>));
   // Whether the volume has a live root or exclusive mount, and whether it has more than one live
   // mount: the two facts the checks below use, not every live row. A shared Kortix drive carries
   // 1,245 live mounts of 17,157 rows (prod 2026-11-04): reading them all was 15.5 ms and 782
@@ -466,7 +466,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     if (!row || row.deleted_at) {
       throw new VolConflict(404, 'volume_not_found', `volume ${prepared[i].vol.name} was deleted`, { volume: prepared[i].vol.name });
     }
-    if (prepared[i].vol.syncMode !== undefined && row.sync_mode !== prepared[i].vol.syncMode) throw syncModeChanged(prepared[i].vol.name);
+    if (preparedForAnother(prepared[i].vol, row)) throw volumeChanged(prepared[i].vol.name);
   }
   for (let i = 0; i < prepared.length; i++) {
     const p = prepared[i];
@@ -502,10 +502,15 @@ async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
   await releaseOwnershipQuery(tx, volumeId);
 }
 
-// Preparation predates the rootvol lock. Never send a stale host policy
-// when the drain (or rollback) won the lock first.
-function syncModeChanged(name: string): VolConflict {
-  return new VolConflict(409, 'base_changed', `volume ${name} changed sync mode while the mount was prepared; retry`, { retryable: true, retry_after: 1 });
+// Preparation predates the locks. Never send a stale host policy when the
+// drain (or rollback) won the lock first, nor a mount made for a block volume
+// once it is a shared one (driveToShared.ts), or the other way round: a private
+// device on a shared volume saves where nobody else looks.
+function preparedForAnother(vol: { syncMode?: string; fsType?: string }, now: { sync_mode: string; fs_type: string }): boolean {
+  return now.sync_mode !== (vol.syncMode ?? now.sync_mode) || now.fs_type !== (vol.fsType ?? now.fs_type);
+}
+function volumeChanged(name: string): VolConflict {
+  return new VolConflict(409, 'base_changed', `volume ${name} changed its type or sync mode while the mount was prepared; retry`, { retryable: true, retry_after: 1 });
 }
 
 // A volume's one writer saves only onto the head (commits.ts checkRootWriter).
@@ -522,7 +527,7 @@ function headMoved(name: string): VolConflict {
  * sandbox's ownership. A mount pinned to a version is allowed beside a root
  * disk, as when it was prepared (prepareMounts).
  */
-export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; syncMode?: string; deleteWithSandbox?: boolean }, opts: { pinned?: boolean } = {}): Promise<void> {
+export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; syncMode?: string; fsType?: string; deleteWithSandbox?: boolean }, opts: { pinned?: boolean } = {}): Promise<void> {
   const c = attachBesideChecks(vol, opts);
   c.check(await Promise.all(inOrder(tx, c.queries)));
   if (vol.deleteWithSandbox !== false) await releaseOwnership(tx, vol.id);
@@ -535,7 +540,7 @@ export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string
  * lock is taken before the reads run on the server, as when each was awaited.
  * The ownership release (releaseOwnership) is the caller's, after the check.
  */
-export function attachBesideChecks(vol: { id: string; name: string; syncMode?: string }, opts: { refuseInSql?: boolean; pinned?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
+export function attachBesideChecks(vol: { id: string; name: string; syncMode?: string; fsType?: string }, opts: { refuseInSql?: boolean; pinned?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
   const deleted = () => new VolConflict(404, 'volume_not_found', `volume ${vol.name} was deleted`, { volume: vol.name });
   const held = (mountPath: string | null) => (mountPath === ROOT_MOUNT_PATH
     ? new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`)
@@ -551,12 +556,17 @@ export function attachBesideChecks(vol: { id: string; name: string; syncMode?: s
       // (db/pipeline.ts refuseWhen), so the caller can send its writes and
       // COMMIT behind these in the same batch. The rows and the refusals are
       // the same as without it.
+      //
+      // KEY SHARE, which the mount row's foreign key takes a moment later: a
+      // move that changes the volume's type (driveToShared.ts, FOR UPDATE)
+      // either waits for this mount, or is waited for here and its type read.
       opts.refuseInSql
-        ? sql`SELECT v.deleted_at, v.sync_mode,
-                 ${refuseWhen(sql`v.id IS NULL OR v.deleted_at IS NOT NULL ${vol.syncMode === undefined ? sql`` : sql`OR v.sync_mode IS DISTINCT FROM ${vol.syncMode}`}`,
-                   sql`CASE WHEN v.id IS NULL OR v.deleted_at IS NOT NULL THEN 'deleted' ELSE 'mode' END`)} AS refused
-                FROM (SELECT 1) one LEFT JOIN volumes v ON v.id = ${vol.id}`
-        : sql`SELECT deleted_at, sync_mode FROM volumes WHERE id = ${vol.id}`,
+        ? sql`SELECT v.deleted_at, v.sync_mode, v.fs_type,
+                 ${refuseWhen(sql`v.id IS NULL OR v.deleted_at IS NOT NULL OR v.sync_mode IS DISTINCT FROM ${vol.syncMode ?? sql`v.sync_mode`}
+                     OR v.fs_type IS DISTINCT FROM ${vol.fsType ?? sql`v.fs_type`}`,
+                   sql`CASE WHEN v.id IS NULL OR v.deleted_at IS NOT NULL THEN 'deleted' ELSE 'changed' END`)} AS refused
+                FROM (SELECT 1) one LEFT JOIN (SELECT id, deleted_at, sync_mode, fs_type FROM volumes WHERE id = ${vol.id} FOR KEY SHARE) v ON true`
+        : sql`SELECT deleted_at, sync_mode, fs_type FROM volumes WHERE id = ${vol.id} FOR KEY SHARE`,
       sql`SELECT ${opts.refuseInSql ? refuseWhen(sql`true`, sql`mount_path`) : sql`mount_path`} AS held_at
             FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND ${oneWriter} LIMIT 1`,
     ],
@@ -565,7 +575,7 @@ export function attachBesideChecks(vol: { id: string; name: string; syncMode?: s
         // A read that refused by failing (refuseInSql): the refusal its
         // answer would have given. Any other failure is not judged.
         if (refusalDetail(failed) === null) return;
-        if (rows.length === 1) throw refusalDetail(failed) === 'mode' ? syncModeChanged(vol.name) : deleted();
+        if (rows.length === 1) throw refusalDetail(failed) === 'changed' ? volumeChanged(vol.name) : deleted();
         if (rows.length === 2) throw held(refusalDetail(failed));
         return;
       }
@@ -575,9 +585,9 @@ export function attachBesideChecks(vol: { id: string; name: string; syncMode?: s
       // this transaction may have been deleted since. Refused, so the create
       // or attach rolls back instead of handing a host a mount whose commits
       // the CP answers with volume_not_found forever.
-      const row = live?.[0] as { deleted_at: Date | null; sync_mode: string } | undefined;
+      const row = live?.[0] as { deleted_at: Date | null; sync_mode: string; fs_type: string } | undefined;
       if (!row || row.deleted_at) throw deleted();
-      if (vol.syncMode !== undefined && row.sync_mode !== vol.syncMode) throw syncModeChanged(vol.name);
+      if (preparedForAnother(vol, row)) throw volumeChanged(vol.name);
       if (holder?.length) throw held((holder[0] as { held_at: string }).held_at);
     },
   };
@@ -713,9 +723,10 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
   const now = opts.now ?? Date.now();
   if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
   const [sbx] = await db.select({ state: sandboxes.state, metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting'
-  // before it re-points the root mount): never a sandbox that runs.
-  if (!sbx || !['stopped', 'starting', 'failed-start'].includes(sbx.state)) return 'skipped';
+  // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting',
+  // or 'unarchiving' for an archived one, before it re-points the root mount):
+  // never a sandbox that runs.
+  if (!sbx || !['stopped', 'starting', 'unarchiving', 'failed-start'].includes(sbx.state)) return 'skipped';
   const rs = (sbx.metadata as any)?.restart;
   const [h] = await db.execute(sql`SELECT state, last_heartbeat AS "lastHeartbeat" FROM hosts WHERE id = ${m.hostId}`) as any[];
   const force = fencedRelease({

@@ -412,7 +412,8 @@ func conflictName(path, label string, n int) string {
 		suffix += fmt.Sprintf(" %d", n)
 	}
 	suffix += ")" + ext
-	return stem[:min(len(stem), 255-keptPrefix-len(suffix))] + suffix
+	// Cut between characters: a name that is not UTF-8 reaches the host changed.
+	return strings.ToValidUTF8(stem[:min(len(stem), 255-keptPrefix-len(suffix))], "") + suffix
 }
 
 // conflictCopy renames from to the first free name of a conflict copy of path.
