@@ -1701,7 +1701,8 @@ _pt_run() {   # exec "\$@" as _APP_USER if set+resolvable, else as root
   if [ -z "\${_APP_USER:-}" ]; then exec "\$@"; fi
   if id "\$_APP_USER" >/dev/null 2>&1; then
     if command -v setpriv >/dev/null 2>&1; then
-      exec setpriv --reuid "\$_APP_USER" --regid "\$_APP_USER" --init-groups -- "\$@" \\
+      # Its group by number: a user need not have a group of its own name.
+      exec setpriv --reuid "\$_APP_USER" --regid "\$(id -g "\$_APP_USER")" --init-groups -- "\$@" \\
         || exec setpriv --reuid "\$_APP_USER" --clear-groups -- "\$@" || exec "\$@"
     elif command -v runuser >/dev/null 2>&1; then
       exec runuser -u "\$_APP_USER" -- "\$@" || exec "\$@"
