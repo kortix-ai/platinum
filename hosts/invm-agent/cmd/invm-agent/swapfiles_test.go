@@ -445,13 +445,7 @@ func TestSwapFilesWithNoWatchLeft(t *testing.T) {
 					g.put(path, "guest")
 					close(wrote)
 				}()
-				d, err := beneathDir(g.dir, path, false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer d.close()
-				st, _ := d.lstat(path)
-				for end := time.Now().Add(10 * time.Second); !d.openForWriting(path, st); time.Sleep(time.Millisecond) {
+				for end := time.Now().Add(10 * time.Second); !leaseWaitedFor(t, path); time.Sleep(time.Millisecond) {
 					if time.Now().After(end) {
 						t.Fatal("the program does not wait")
 					}
@@ -654,10 +648,15 @@ func TestSwapFilesEndsInTime(t *testing.T) {
 // so that the kept name fits as well.
 func TestSwapFilesNames(t *testing.T) {
 	g := newGapGuest(t)
+	room := 255 - keptPrefix - len(" ("+swapLabel+")") // for the stem of a long name
 	for name, want := range map[string]string{
 		"f (conflict 2026-12-01 0900).txt":                         swapConflict,
 		"f (conflict 2026-12-01 0900) (conflict 2026-12-02 1).txt": swapConflict,
-		strings.Repeat("a", 255):                                   strings.Repeat("a", 255-keptPrefix-len(" ("+swapLabel+")")) + " (" + swapLabel + ")",
+		strings.Repeat("a", 255):                                   strings.Repeat("a", room) + " (" + swapLabel + ")",
+		// Cut between two characters, of two to four bytes each.
+		strings.Repeat("\u00e9", 126) + ".md":    strings.Repeat("\u00e9", (room-3)/2) + " (" + swapLabel + ").md",
+		"a" + strings.Repeat("\u6f22", 84):       "a" + strings.Repeat("\u6f22", (room-1)/3) + " (" + swapLabel + ")",
+		"abc" + strings.Repeat("\U0001f600", 63): "abc" + strings.Repeat("\U0001f600", (room-3)/4) + " (" + swapLabel + ")",
 	} {
 		g.f = g.dir + "/" + name
 		s := g.change("old", false)
@@ -859,6 +858,27 @@ func (g *gapGuest) put(p, s string) {
 }
 
 func (g *gapGuest) write(s string) { g.put(g.f, s) }
+
+// leaseWaitedFor: a program waits for a lease on the file at path to end. That
+// a lease is refused does not say so: a child that another test starts holds
+// what this process has open for writing until it runs its program.
+func leaseWaitedFor(t *testing.T, path string) bool {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	locks, err := os.ReadFile("/proc/locks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(locks), "\n") {
+		if strings.Contains(l, " BREAKING ") && strings.Contains(l, fmt.Sprintf(":%d ", st.Ino)) {
+			return true
+		}
+	}
+	return false
+}
 
 // writeNonblock is a program that would fail rather than wait for a lease.
 func (g *gapGuest) writeNonblock() {

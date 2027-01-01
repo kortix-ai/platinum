@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -182,25 +183,30 @@ func volBusyMount(path string) (string, bool) {
 	// The mount that path resolves through: the deepest mount point above
 	// it, and of those mounted there, the last.
 	best := ""
-	anyHold := false
 	for _, m := range mounts {
-		anyHold = anyHold || isHold(m)
 		if pathWithin(p, m.mountPoint) && len(m.mountPoint) >= len(best) {
 			best = m.mountPoint
 		}
 	}
-	if !anyHold {
-		// Under the lock, so a hold begun meanwhile keeps the flag set.
-		volHoldMu.Lock()
-		if len(volHoldPending) == 0 {
-			volHoldMaybe.Store(false)
-		}
-		volHoldMu.Unlock()
+	if !slices.ContainsFunc(mounts, isHold) {
+		volHoldNone()
 	}
 	if best != "" && volHeldAt(mounts, best) {
 		return best, true
 	}
 	return "", false
+}
+
+// volHoldNone ends the mountinfo reads if there is no hold. It looks for
+// itself, under the lock: a pull may have begun, mounted its hold and ended its
+// mark since the caller read the table.
+func volHoldNone() {
+	volHoldMu.Lock()
+	defer volHoldMu.Unlock()
+	mounts, err := volHoldMountinfo()
+	if err == nil && len(volHoldPending) == 0 && !slices.ContainsFunc(mounts, isHold) {
+		volHoldMaybe.Store(false)
+	}
 }
 
 func volBusyErr(mountPath string) string {

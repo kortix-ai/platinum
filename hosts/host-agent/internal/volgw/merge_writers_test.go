@@ -38,6 +38,7 @@ func TestDriveConcurrentWritersOfOneFileKeepEveryVersion(t *testing.T) {
 			}
 			g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 			r.must(err)
+			t.Cleanup(g.WaitAudits)
 			batch, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(), Jobs: jobs})
 			r.must(err)
 			cur := head

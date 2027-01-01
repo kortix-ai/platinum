@@ -105,6 +105,7 @@ function AlertRow({ a, base, channels, change, open, setOpen }: { a: AppAlert; b
               {channels.webhook !== false ? <Checkbox label="Webhook" checked={f.webhook} onChange={(e) => form.edit({ ...f, webhook: e.target.checked })} /> : <a className="ap-link" href="#webhooks">Add a webhook</a>}
             </fieldset>
           </div>
+          {alertKind(a.kind).note && <p className="ui-help">{alertKind(a.kind).note}</p>}
           <InlineError msg={form.err} busy={form.saving} alert className="" />
           <div className="ap-alert-act">
             <Button type="submit" variant="accent" size="sm" loading={form.saving}>Save</Button>

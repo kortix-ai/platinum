@@ -52,7 +52,7 @@ func TestOwnStoreE2E(t *testing.T) {
 		}
 		rootfs := filepath.Join(dataRoot, "templates", id, "rootfs.ext4")
 		_ = os.RemoveAll(filepath.Dir(rootfs))
-		logs, err := buildTemplateFromGit(context.Background(), id, testCacheScope, id, repo, "", "", "", df, "", railpack, s, buildEnv{}, 0, 0, rootfs)
+		logs, err := buildTemplateFromGit(context.Background(), id, testCacheScope, id, repo, "", "", "", df, repoToken{}, railpack, s, buildEnv{}, 0, 0, rootfs)
 		if err == nil && !there(rootfs) {
 			t.Errorf("%s: no rootfs", id)
 		}
@@ -68,7 +68,7 @@ func TestOwnStoreE2E(t *testing.T) {
 		}
 		rootfs := filepath.Join(dataRoot, "templates", id, "rootfs.ext4")
 		_ = os.RemoveAll(filepath.Dir(rootfs))
-		logs, err := buildTemplateFromImage(id, id, image, "", s, 0, 0, rootfs)
+		logs, err := buildTemplateFromImage(context.Background(), id, id, image, "", "", s, 0, 0, rootfs)
 		return logs, s.explain(err, logs)
 	}
 	if image := os.Getenv("PT_STORE_E2E_CHILD_IMAGE"); image != "" {
@@ -362,6 +362,13 @@ func TestOwnStoreE2E(t *testing.T) {
 		_, err := build("st-refused", shared, "", ownStore)
 		if err == nil || !strings.Contains(err.Error(), "no room on this host") {
 			t.Error(err)
+		}
+		unchanged(t)
+	})
+	t.Run("more than its memory", func(t *testing.T) {
+		buildMemory(t, 1)
+		if logs, err := build("st-memory", dockerfile("a=x; while :; do a=$a$a; done"), "", ownStore); err != (errBuildMemory{1}) {
+			t.Errorf("%v\n%s", err, logs)
 		}
 		unchanged(t)
 	})

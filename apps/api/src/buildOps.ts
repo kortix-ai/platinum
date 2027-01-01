@@ -127,11 +127,13 @@ export const ENDED_PAYLOAD_SQL = sql`CASE WHEN op IN ${BUILD_GATED_OPS_LITERAL_S
 
 /**
  * When a command's run began, for what a build is billed that its host did not report on: null when it did not.
- * A host that asks for the build's token (buildToken.ts) does nothing for the build before it has it. The two fields
- * read here stay in the payload when it ends, so the UPDATE that ends it can return this.
+ * A host that asks for the build's token (buildToken.ts) or the login of its image (apps/imageLogin.ts) does nothing for
+ * the build before it has it. The fields read here stay in the payload when it ends, so the UPDATE that ends it can
+ * return this. A run that an older control plane told has no givenAt.
  */
-export const RUN_BEGAN_SQL = sql`CASE WHEN NOT payload ? 'tokenGiven' THEN picked_at
-  WHEN payload->>'tokenGiven' = extract(epoch FROM picked_at)::text THEN to_timestamp((payload->>'givenAt')::float8) END`;
+export const RUN_BEGAN_SQL = sql`CASE WHEN NOT payload ? 'tokenGiven' AND payload->'login' IS DISTINCT FROM 'true'::jsonb THEN picked_at
+  WHEN COALESCE(payload->>'tokenGiven', payload->>'loginGiven') = extract(epoch FROM picked_at)::text
+    THEN COALESCE(to_timestamp((payload->>'givenAt')::float8), picked_at) END`;
 
 // Parse an integer env var SAFELY: reject NaN / non-finite / out-of-range and
 // fall back to the default with a warning, instead of silently propagating a NaN

@@ -819,8 +819,8 @@ const HeartbeatBody = z.object({
   // still has in progress and the list lacks died with an earlier process
   // (failVolCommandsOfDeadAgent).
   heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
-  // Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive here
-  // (host-agent wedged_vmm.go: the 6.8.0-88 UFFD-release deadlock). /start
+  // Sandboxes whose cloud-hypervisor was killed here and has not ended
+  // (host-agent vm_end.go: the 6.8.0-88 UFFD-release deadlock). /start
   // relocates a listed box through its S3 stop-snap, or refuses it with
   // host_wedged_for_sandbox, instead of sending it a start this host can never
   // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
@@ -1874,6 +1874,24 @@ export function resumedSnapshotIdentity(result: unknown): ResumedSnapshotIdentit
   return { captureToken, generation, from };
 }
 
+/**
+ * A host's JSON with its text as Postgres takes it. A build prints what it likes
+ * and the host sends it as it is, but Postgres refuses a NUL (text, jsonb) and
+ * half an emoji (jsonb), and with it the whole write, at every resend. A NUL
+ * shows nothing in a log, so it goes; the half becomes U+FFFD. Not in a queued
+ * exec's output (guestExec, vsockclient.go): its caller gets what the command
+ * printed or an error, never a part of it.
+ */
+function parseHostJson(text: string): unknown {
+  if (!/\\u(?:0000|d[89a-f])/i.test(text)) return JSON.parse(text);
+  return JSON.parse(text, (key, v) => {
+    if (typeof v !== 'string' || key === 'stdout' || key === 'stderr') return v;
+    // A log is known as cut by its length: marked before it gets shorter.
+    const said = key === 'buildLogs' ? buildLogsForCompletion(true, v) ?? v : v;
+    return said.replaceAll('\0', '').toWellFormed();
+  });
+}
+
 type BoundedJsonBody =
   | { ok: true; value: unknown; rawBodyHash: string; byteLength: number }
   | { ok: false; tooLarge: boolean; reason?: string };
@@ -1974,7 +1992,7 @@ async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
     return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
   }
   try {
-    return { ok: true, value: JSON.parse(text), rawBodyHash: hash.digest('hex'), byteLength: total };
+    return { ok: true, value: parseHostJson(text), rawBodyHash: hash.digest('hex'), byteLength: total };
   } catch (error: any) {
     return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
   }
@@ -2443,13 +2461,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
     // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM), railpackV (host-agent
-    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go) and repoTokenV (host-agent repo_token.go) are capabilities that have to be able to fall:
+    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go), repoTokenV (host-agent repo_token.go) and vmBuildV (host-agent build_vm_room.go) are capabilities that have to be able to fall:
     // an agent rolled back below one registers without it, and a merged key never falls. Dropped here, so only the
     // registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam,
     // templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -3453,6 +3471,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   -- From when cpuPct is the average: the report before, which is longer ago if one was missed.
+                   'since', s.metadata->'res'->'at',
                    -- memLimitBytes is memory.max for the same scope, so a
                    -- consumer has a denominator from the same domain as
                    -- memCurrentBytes. COALESCE keeps the last known limit when
@@ -4873,7 +4893,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await tx.update(sandboxes).set({
             metadata: sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + RESTORE_FALLBACK_META_KEY + '}'}::text[], ${JSON.stringify({
               at: new Date().toISOString(), from: body.commandId, to: retryId,
-              reason: String(body.errorMessage ?? '').slice(0, 300),
+              reason: String(body.errorMessage ?? '').slice(0, 300).toWellFormed(),
             })}::jsonb)`,
           }).where(eq(sandboxes.id, origCmd.sandboxId));
         }
@@ -4895,7 +4915,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           } : movedTo ? {
             hostId: movedTo,
             payload: sql`${hostCommands.payload} || ${JSON.stringify({
-              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300) },
+              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300).toWellFormed() },
             })}::jsonb`,
           } : {}),
         }).where(and(
@@ -4959,7 +4979,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
             context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
-              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300),
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300).toWellFormed(),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
@@ -6344,7 +6364,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // bumps liveness — but such agents don't send heartbeats at all, and a real
       // output chunk still counts as progress via the `|| chunk<>''` below.
       progress:   z.boolean().optional(),
-    }).parse(await c.req.json());
+    }).parse(parseHostJson(await c.req.text()));
     const { templates } = await import('../db/schema');
     // A real (non-empty) output chunk is ALWAYS progress, regardless of the flag
     // (covers agents that ship output without setting progress). An empty chunk

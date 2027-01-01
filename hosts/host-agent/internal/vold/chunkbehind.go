@@ -169,6 +169,9 @@ type behindJob struct {
 	// Prepared are recipes seeds made of its blocks (stagebehind.go), kept
 	// in memory only: a restart plans those blocks again.
 	Prepared map[Sha][]byte `json:"-"`
+	// receipt, when set, lets a clean first write report what it stored
+	// (settle.go). In memory only: a restart reports nothing.
+	receipt *settleReceipt `json:"-"`
 }
 
 func (j *behindJob) bytes() int64 { return int64(len(j.Blocks)) * BlockSize }
@@ -199,6 +202,8 @@ type behindRun struct {
 	pins map[string]int
 	// counted: the bytes charged to the gate and the host.
 	counted int64
+	// stored is what the job uploaded, when its receipt holds (settle.go).
+	stored *int64
 }
 
 func (d *Daemon) behindDir() string { return filepath.Join(d.cfg.DataDir, "behind") }
@@ -659,6 +664,9 @@ func (d *Daemon) runBehind(r *behindRun) {
 			res, err = d.behindWrite(j)
 			if err == nil {
 				d.logBehind(j, res, t0, "")
+				if round == 0 && try == 0 {
+					r.stored = j.receipt.stored(res)
+				}
 				finish()
 				return
 			}
@@ -1001,7 +1009,7 @@ func (d *Daemon) finishBehind(r *behindRun) {
 		}
 	}
 	for _, b := range j.Blocks {
-		d.noteFlushed(j.Ref.CommitID, b.Sha)
+		d.noteFlushedStored(j.Ref.CommitID, b.Sha, r.stored)
 	}
 	// This try's files only: another try of the commit has its own.
 	d.dropBehindFiles(j.key)

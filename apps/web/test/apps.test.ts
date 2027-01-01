@@ -8,10 +8,11 @@ import {
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment, type Step,
   accessProblem, cmdWords, cmdLine, cmdProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
   needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
+  extraPortProblem, imageRepository, portUrl,
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
 import { draftOf, settingsPatch } from '../app/dashboard/_apps/settings';
-import { formOf } from '../app/dashboard/_apps/source-fields';
+import { formOf, sourceOf, sourceProblem } from '../app/dashboard/_apps/source-fields';
 import { MockReply, mockApps, mockAppsWrite } from '../app/dashboard/devtools-apps';
 
 const d = (p: Partial<Deployment>): Deployment => ({ id: 'dpl', seq: 1, status: 'live', ...p });
@@ -120,11 +121,12 @@ describe('who can open it', () => {
     assert.deepEqual(patch(app, { mode: 'password', secret: '' }).body, {}, 'left blank: the stored one stays');
     assert.deepEqual(patch(app, { mode: 'password', secret: 'swordfish' }).body, { access_secret: 'swordfish' });
     assert.deepEqual(patch(app, { mode: 'public', secret: 'swordfish' }).body, { access_mode: 'public' });
+    assert.deepEqual(patch(app, { mode: 'none', secret: 'swordfish' }).body, { access_mode: 'none' });
     assert.deepEqual(patch({ ...app, access_mode: undefined }, { mode: 'token', secret: 'swordfish' }).body, {}, 'an API that does not know it');
   });
   test('a secret is needed once, is 8 to 512 characters, and a token must fit in a header', () => {
     const says = (mode: AccessForm['mode'], secret: string | null, stored = false) => accessProblem({ mode, secret }, stored);
-    assert.equal(says('public', ''), null); assert.equal(says('password', '', true), null); assert.match(says('token', '')!, /Enter a token/);
+    assert.equal(says('public', ''), null); assert.equal(says('none', null), null); assert.equal(says('password', '', true), null); assert.match(says('token', '')!, /Enter a token/);
     assert.match(says('password', '1234567')!, /8 to 512/); assert.match(says('password', 'x'.repeat(513))!, /8 to 512/);
     assert.equal(says('password', ' pass wörd '), null); assert.equal(says('token', 'to ken~42'), null);
     for (const t of [' token-42', 'token-42 ', 'tökentöken', 'token\t4242']) assert.ok(says('token', t), t);
@@ -165,7 +167,18 @@ describe('start and release command', () => {
     }
     assert.equal(cmdWords('  '), null); assert.equal(cmdLine(null), '');
     assert.equal(cmdLine(['bash', '-c', "it's $1", '']), `bash -c 'it'\\''s $1' ''`);
-    assert.match(cmdProblem('start', 'x'.repeat(4097))!, /start command under 4,096/); assert.equal(cmdProblem('start', 'node server.js'), null);
+  });
+  test('a command is held to what the API takes: 4,096 characters an argument, and 16 KiB in all', () => {
+    const says = (line: string) => cmdProblem('start', cmdWords(line)), x = (n: number) => 'x'.repeat(n);
+    for (const line of ['', 'node server.js', x(4096), `${x(3000)} ${x(3000)}`, `a && ${x(4091)}`, [4096, 4096, 4096, 4096].map(x).join(' ')]) assert.equal(says(line), null);
+    assert.match(says(`run ${x(4097)}`)!, /^Keep each word of the start command under 4,096/);
+    assert.match(says(`a && ${x(4092)}`)!, /^Keep the start command under 4,096/);
+    assert.match(says([4096, 4096, 4096, 4096, 1].map(x).join(' '))!, /^Keep the start command under 16 KiB/);
+  });
+  test('healthy on 401 and 403 is sent only while the app is asked over HTTP', () => {
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, health_cmd: null, health_allow_auth: false }, ticked = { ...draftOf(app), allowAuth: true };
+    assert.deepEqual(settingsPatch(app, ticked).body, { health_allow_auth: true });
+    assert.deepEqual(settingsPatch(app, { ...ticked, health: 'pg_isready' }).body, { health_cmd: ['pg_isready'] });
   });
   test('changing it redeploys, clearing it sends null, and leaving it alone sends nothing', () => {
     const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, release_cmd: ['bash', '-c', 'a b'], start_cmd: ['node', 'a b'] };
@@ -184,6 +197,26 @@ describe('start and release command', () => {
     assert.ok(!names({ ...of('skipped'), source: { kind: 'static', bundle_s3_key: 'k' } }, true).includes('release'), 'a static site has nowhere to run one');
     assert.ok(!names(of('skipped')).includes('release')); assert.ok(!names(of('pending', 'queued')).includes('release')); assert.ok(!names(d({ status: 'live' }), true).includes('release'), 'an older API');
     assert.deepEqual(['[release] $ npm run fail', '[release] exited 0', '[release] exited 1'].map(lineTone), ['step', 'step', 'error']);
+  });
+});
+
+describe('extra port', () => {
+  const app: App = { id: 'a', slug: 'shop', state: 'running', port: 80, url: 'https://shop.apps.test/', ports: { admin: 9000 } };
+  test('changing it redeploys, clearing it sends null, and leaving it alone sends nothing', () => {
+    const patch = (a: App, name: string, port: string) => settingsPatch(a, { ...draftOf(a), extra: { name, port } });
+    assert.deepEqual(draftOf(app).extra, { name: 'admin', port: '9000' });
+    assert.deepEqual(settingsPatch(app, draftOf(app)).body, {});
+    assert.deepEqual(patch(app, 'admin', '9001'), { body: { ports: { admin: 9001 } }, deploys: true });
+    assert.deepEqual(patch({ ...app, ports: {} }, 'admin', '9000').body, { ports: { admin: 9000 } });
+    assert.deepEqual(patch(app, '', '').body, { ports: null });
+    assert.deepEqual(patch({ ...app, ports: undefined }, 'admin', '1').body, {}, 'an API that does not know it');
+  });
+  test('its name goes behind the app\'s own, and what the API refuses is said before it is sent', () => {
+    assert.equal(portUrl(app, 'admin'), 'https://shop--admin.apps.test/'); assert.equal(portUrl(app, ''), ''); assert.equal(portUrl({ url: '' }, 'admin'), '');
+    const problem = (name: string, port: string) => extraPortProblem({ name, port }, '80', 'shop');
+    assert.equal(problem('', ''), null); assert.equal(problem('admin', '9000'), null); assert.equal(problem('a'.repeat(57), '9000'), null);
+    for (const [name, port, why] of [['', '9000', /Name the extra port/], ['admin', '', /from 1 to 65535/], ['admin', '70000', /from 1 to 65535/], ['admin', '80', /80 is the main port/],
+      ['a--b', '9000', /single hyphens/], ['a_b', '9000', /single hyphens/], ['a'.repeat(58), '9000', /at most 57 characters/]] as const) assert.match(problem(name, port)!, why);
   });
 });
 
@@ -283,6 +316,8 @@ describe('the dev tools mock', () => {
     assert.deepEqual([open.access_mode, open.has_access_secret, open.redeploy_queued], ['public', false, false]);
     assert.equal(patch({ access_mode: 'token' }).body.code, 'access_secret_required');
     assert.equal(patch({ access_mode: 'token', access_secret: 'long-enough' }).has_access_secret, true);
+    const none = patch({ access_mode: 'none' });
+    assert.deepEqual([none.access_mode, none.has_access_secret, none.url], ['none', false, '']);
   });
   test('a release command runs before the start, stops a deploy that it fails, and a cancel says it may have run', () => {
     const real = Date.now; let now = real(); Date.now = () => now;
@@ -305,4 +340,39 @@ describe('the dev tools mock', () => {
     const tools = readFileSync(resolve(import.meta.dirname, '../app/dashboard/devtools.tsx'), 'utf8');
     assert.ok(tools.includes("export const DEVTOOLS_ON = process.env.NODE_ENV === 'development';")); assert.ok(tools.includes('if (!DEVTOOLS_ON || installed || !isLocal()) return;'));
   });
+});
+
+test('an image with a login: what is saved, kept, changed and removed, and what is asked for', () => {
+  const image = 'r.example.com/acme/web:1', blank = { ...formOf(), kind: 'image' as const, image }, kept = formOf({ kind: 'image', image, username: 'robot', has_token: true });
+  assert.deepEqual([kept.user, kept.password, kept.stored], ['robot', '', { user: 'robot', image }]);
+  assert.deepEqual(sourceOf(blank), { kind: 'image', image });
+  for (const [form, source, problem] of [
+    [{ ...blank, user: ' robot ', password: ' p ' }, { kind: 'image', image, username: 'robot', token: ' p ' }, null],
+    [kept, { kind: 'image', image, username: 'robot' }, null],
+    [{ ...kept, password: 'new' }, { kind: 'image', image, username: 'robot', token: 'new' }, null],
+    // A login is removed from the image the app has by then; one that is changed with it is named.
+    [{ ...kept, user: '' }, { kind: 'image', token: null }, null],
+    [{ ...kept, user: '', image: 'nginx:1.27' }, { kind: 'image', image: 'nginx:1.27', token: null }, null],
+    // Kept for another tag, asked for again for another repository.
+    [{ ...kept, image: 'r.example.com/acme/web:2' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }, null],
+    [{ ...kept, image: 'r.example.com/acme/api:1' }, { kind: 'image', image: 'r.example.com/acme/api:1', username: 'robot' }, 'Enter the password or access token.'],
+    [{ ...kept, image: 'r.example.com/acme/api:1', password: 'p' }, { kind: 'image', image: 'r.example.com/acme/api:1', username: 'robot', token: 'p' }, null],
+    [{ ...kept, user: 'eve' }, { kind: 'image', image, username: 'eve' }, 'Enter the password or access token.'],
+    [{ ...blank, password: 'p' }, { kind: 'image', image }, 'Enter the user name.'],
+    [{ ...blank, user: 'a:b', password: 'p' }, { kind: 'image', image, username: 'a:b', token: 'p' }, 'A user name has no colon.'],
+  ] as const) assert.deepEqual([sourceOf(form), sourceProblem(form)], [source, problem]);
+  // No release has the login, so with the same image nothing is deployed for it.
+  const app = (source: any) => ({ id: 'app_1', slug: 'shop', state: 'running', port: 80, url: '', source } as App);
+  const open = app({ kind: 'image', image }), locked = app({ kind: 'image', image, username: 'robot', has_token: true });
+  for (const [a, edit, more, deploys] of [
+    [open, { user: 'robot', password: 'p' }, {}, false], [locked, { password: 'new' }, {}, false], [locked, { user: '' }, {}, false], [locked, { user: '' }, { name: 'Shop' }, false],
+    [locked, { user: '', image: 'nginx:1.27' }, {}, true], [locked, { password: 'new', image: 'r.example.com/acme/web:2' }, {}, true], [locked, { password: 'new' }, { start: 'node a.js' }, true],
+  ] as const) {
+    const d = draftOf({ ...a, start_cmd: null }), patch = settingsPatch({ ...a, start_cmd: null }, { ...d, ...more, source: { ...d.source, ...edit } });
+    assert.deepEqual([!!patch.body.source, patch.deploys], [true, deploys], JSON.stringify([edit, more]));
+  }
+  for (const one of ['web:1', 'docker.io/library/web:2', 'index.docker.io/web@sha256:ab']) assert.equal(imageRepository(one), 'docker.io/library/web');
+  assert.equal(imageRepository('R.example.com:5000/acme/web'), 'r.example.com:5000/acme/web');
+  // A token typed for a repository is not sent to a registry, nor the other way round.
+  assert.doesNotMatch(JSON.stringify([sourceOf({ ...blank, token: 'of-the-repository' }), sourceOf({ ...formOf(), repo: 'https://github.com/a/b', user: 'u', password: 'of-the-registry' })]), /of-the-/);
 });
