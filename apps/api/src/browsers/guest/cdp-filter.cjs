@@ -959,7 +959,8 @@ function selfSignedCert() {
   const ecdsaSha256 = der(0x30, hex('06082a8648ce3d040302'));
   const name = der(0x30, der(0x31, der(0x30, hex('0603550403'), der(0x0c, Buffer.from('pt-policy-proof')))));
   const utc = (d) => der(0x17, Buffer.from(d.toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z'));
-  const serial = crypto.randomBytes(8); serial[0] &= 0x7f;
+  // Positive, and with no zero byte in front: DER forbids one that is not needed, and TLS takes no such certificate.
+  const serial = crypto.randomBytes(8); serial[0] = (serial[0] & 0x7f) || 1;
   const tbs = der(0x30,
     der(0xa0, der(0x02, hex('02'))), der(0x02, serial), ecdsaSha256, name,
     der(0x30, utc(new Date(Date.now() - 3600e3)), utc(new Date(Date.now() + 86400e3))), name,

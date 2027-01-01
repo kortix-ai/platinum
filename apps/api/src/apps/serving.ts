@@ -3,10 +3,14 @@
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
+import { headBytes } from './log';
 import { appRuntime, appVms, apps, type AppHealth } from './schema';
 import { byRows, type AppRow } from './state';
 
-export type ServingVm = { id: string; state: string; health: AppHealth };
+/** Most of what a check saw, in bytes, that an answer of the API holds. */
+const DETAIL_MAX = 500;
+/** `detail`: why it is unhealthy, as the monitor keeps it: without the release's secrets (log.ts storable). Null for one that is not. */
+export type ServingVm = { id: string; state: string; health: AppHealth; detail: string | null };
 
 /**
  * Whether sandbox `id` serves app `a` for its live release, as both are when
@@ -23,12 +27,13 @@ export const servesApp = (id: SQL | typeof sandboxes.id): SQL => sql`(CASE WHEN 
  */
 export async function servingVms(a: Pick<AppRow, 'id' | 'currentDeploymentId' | 'currentSandboxId'>): Promise<ServingVm[]> {
   const current = sql`${a.currentSandboxId}::text`, own = byRows(sql`${a.currentDeploymentId ?? ''}`);
-  const rows = await db.select({ id: sql<string | null>`CASE WHEN ${own} THEN ${appVms.sandboxId} ELSE ${current} END`, health: sql<AppHealth | null>`CASE WHEN ${own} THEN ${appVms.health} ELSE ${appRuntime.health} END`, state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+  const rows = await db.select({ id: sql<string | null>`CASE WHEN ${own} THEN ${appVms.sandboxId} ELSE ${current} END`, health: sql<AppHealth | null>`CASE WHEN ${own} THEN ${appVms.health} ELSE ${appRuntime.health} END`,
+    detail: sql<string | null>`CASE WHEN ${own} THEN ${appVms.detail} ELSE ${appRuntime.detail} END`, state: sandboxes.state, deletedAt: sandboxes.deletedAt })
     .from(apps).leftJoin(appRuntime, eq(appRuntime.appId, apps.id))
     .leftJoin(appVms, and(own, eq(appVms.appId, apps.id), eq(appVms.deploymentId, a.currentDeploymentId ?? ''), eq(appVms.state, 'serving')))
     .leftJoin(sandboxes, eq(sandboxes.id, sql`CASE WHEN ${own} THEN ${appVms.sandboxId} ELSE ${current} END`))
     .where(and(eq(apps.id, a.id), isNull(apps.deletedAt))).orderBy(appVms.createdAt, appVms.id);
-  return rows.flatMap((r) => (r.id ? [{ id: r.id, state: !r.state || r.deletedAt ? 'gone' : r.state, health: r.health ?? 'unknown' }] : []));
+  return rows.flatMap((r) => (r.id ? [{ id: r.id, state: !r.state || r.deletedAt ? 'gone' : r.state, health: r.health ?? 'unknown', detail: r.health === 'unhealthy' && r.detail ? headBytes(r.detail, DETAIL_MAX) : null }] : []));
 }
 
 /** The state of each VM that serves each of these apps. One read for all of them. */

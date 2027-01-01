@@ -465,6 +465,13 @@ func TestDownloadReleasesTransferGateBeforeLifecyclePublication(t *testing.T) {
 	}
 	jail := t.TempDir()
 	writeRestoreTestGeneration(t, jail, "old")
+	track(t, sandboxID, &vmEntry{})
+	if err := downloadVMDirFromS3(context.Background(), sandboxID, jail, refs); err == nil || publicationObserved {
+		t.Fatalf("published over the disk of a running VM (%v)", err)
+	}
+	vmsMu.Lock()
+	delete(vms, sandboxID)
+	vmsMu.Unlock()
 	if err := downloadVMDirFromS3(context.Background(), sandboxID, jail, refs); err != nil {
 		t.Fatal(err)
 	}

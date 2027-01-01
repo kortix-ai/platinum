@@ -49,6 +49,7 @@ const HERO: Array<[string, string]> = ([
     ['deploy failed', { kind: 'deploy_failed', step: 'fired', detail: 'the build failed', untold: 0 }],
     ['cpu high', { kind: 'cpu', step: 'fired', detail: null, value: 97.4, limit: 90, untold: 0 }],
     ['cpu high at least', { kind: 'cpu', step: 'fired', detail: '1 of its 2 VMs said nothing, so it may be more', value: 50, limit: 40, untold: 0 }],
+    ['memory high', { kind: 'memory', step: 'fired', detail: null, value: 95, limit: 90, untold: 0 }],
     ['disk fine again', { kind: 'disk', step: 'resolved', detail: null, value: 88, limit: 80, untold: 0 }],
   ] as Array<[string, any]>)
     .map(([n, p]) => [n, renderAppAlertEmail({
