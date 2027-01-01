@@ -91,12 +91,12 @@ describe('the error shape bun actually produces', () => {
     }
   }
 
-  it('THE INCIDENT: no listener ⇒ code ConnectionRefused, and we retry it', async () => {
+  it('THE INCIDENT: no listener ⇒ a code that says refused, and we retry it', async () => {
     const caught = await fetch(`https://127.0.0.1:${await closedPort()}/v1/vsock-rpc/sbx_x`, {
       method: 'POST', body: 'frame',
     }).then(() => null, (e) => e);
     expect(caught).not.toBeNull();
-    expect(caught.code).toBe('ConnectionRefused');
+    expect(['ConnectionRefused', 'ECONNREFUSED']).toContain(caught.code);
     // The exact string the customer got at 12:42:05.
     expect(caught.message).toContain('Unable to connect');
     expect(isConnectionRefused(caught)).toBe(true);
@@ -211,8 +211,14 @@ describe('a keep-alive socket that dies WITH its listener', () => {
 });
 
 describe('isConnectionRefused', () => {
+  it.each(['ConnectionRefused', 'ECONNREFUSED'])('matches %s, as one Bun or another says it', async (code) => {
+    const e = err('Unable to connect. Is the computer able to access the url?', { code });
+    expect(isConnectionRefused(e)).toBe(true);
+    let n = 0;
+    expect(await retryWhileHostAgentRestarts(async () => { if (++n < 2) throw e; return 'reply'; }, { ...fast, what: 'exec sbx_1', hostHeartbeating: true })).toBe('reply');
+  });
+
   it('matches the code and nothing else', () => {
-    expect(isConnectionRefused(err('Unable to connect. Is the computer able to access the url?', { code: 'ConnectionRefused' }))).toBe(true);
     // Prose is not evidence: an error that merely talks about connections is not
     // proof that no connection happened.
     expect(isConnectionRefused(err('connection refused'))).toBe(false);

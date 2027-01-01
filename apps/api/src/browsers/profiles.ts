@@ -152,7 +152,7 @@ export function normalize(input: unknown): { state: StorageState; json: string }
 export const PROFILE_AAD_DOMAIN = 'pt.browser_profile.v1';
 
 /** `uint32be(len) || utf8(field)` per field: the row a ciphertext belongs to. */
-function profileAad(orgId: string, profileId: string): Buffer {
+export function profileAad(orgId: string, profileId: string): Buffer {
   return Buffer.concat([PROFILE_AAD_DOMAIN, 'AES-256-GCM', orgId, profileId].map((s) => {
     const body = Buffer.from(s, 'utf8');
     const len = Buffer.alloc(4);

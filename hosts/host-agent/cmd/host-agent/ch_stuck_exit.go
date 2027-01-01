@@ -11,24 +11,20 @@ package main
 // is delivered and cannot be acted on: only that bio ending, or a reboot, ends
 // the process.
 //
-// The agent restarted 90 s after the kill, so killCHAndWait's own 60 s survivor
-// report (wedged_vmm.go) died with it, and nothing on or off the host knew the
-// process was there. This file is the watchdog for that class:
+// The other way in is a VM restored with on-demand paging: on 6.8.0-88 the release
+// of its userfaultfd races KVM's async page-fault worker, and exit_mm never ends
+// (procread.go has the 2026-09-24 incident).
 //
-//   - every CH the agent kills is checked chStuckExitAfter later; one still
-//     present is a stuck exit, probed from /proc without ever touching its mm
-//     (stat, wchan and per-task stat only; never cmdline, which blocks behind
-//     a task in D state), each probe bounded;
-//   - at agent start, every CH on the host that belongs to no VM the agent runs
-//     and is exiting (zombie / PF_EXITING main thread, or no fds left) is
-//     registered too, so a stuck exit survives an agent restart;
-//   - each stuck exit is reported on every heartbeat (chStuckExits, and the
-//     sandbox id in wedgedSandboxes so /start relocates or refuses it) and
-//     alerted once per pid (ch.stuck_exit).
+// What clears either is the block device under it (vold's orphan-device reaper) or a
+// reboot, both decisions made elsewhere. endVM (vm_end.go) goes on with such a VM,
+// also after a restart of this agent. This file is what others hear of it:
 //
-// The watchdog never signals or kills anything it finds: a CH stuck like this
-// already has SIGKILL pending. What clears it is the block device under it
-// (vold's orphan-device reaper) or a reboot, both decisions made elsewhere.
+//   - a hypervisor still there chStuckExitAfter after its end began is a stuck exit,
+//     probed from /proc without ever touching its mm (stat, wchan and per-task stat
+//     only; never cmdline, which blocks behind a task in D state), each probe bounded;
+//   - it is on every heartbeat (chStuckExits) and alerted once per VM (ch.stuck_exit);
+//   - its sandbox is on every heartbeat too (wedgedSandboxes), so that /start
+//     relocates or refuses it.
 
 import (
 	"fmt"
@@ -36,21 +32,18 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// chStuckExitAfter is how long a killed CH may take to exit before it is a
+// chStuckExitAfter is how long the end of a VM may take before its hypervisor is a
 // stuck exit. Matches chReapTimeout: past it the teardown has already given up.
 var chStuckExitAfter = 60 * time.Second
 
-// chStuckExitRecheck paces the re-probe of a registered stuck exit (its wchan
-// and D count are refreshed; it leaves the registry when the pid goes).
+// chStuckExitRecheck paces the re-probe of a stuck exit: what it waits on changes.
 var chStuckExitRecheck = 30 * time.Second
 
 // chStuckProbeTimeout bounds one /proc probe of a stuck CH. stat and wchan are
@@ -62,14 +55,11 @@ var chStuckProbeTimeout = 3 * time.Second
 // chStuckReportCap bounds the heartbeat field.
 const chStuckReportCap = 100
 
-// stuckProcRoot is /proc; a test points it at a fake tree.
-var stuckProcRoot = "/proc"
-
 // chStuckAlert raises the one alert a stuck exit gets; a test counts calls.
 var chStuckAlert = func(e chStuckExit) {
 	captureErr(fmt.Errorf("cloud-hypervisor pid %d of %s has not finished exiting %s after it was killed (wchan %s, %d threads in uninterruptible sleep): "+
 		"SIGKILL is pending and cannot act until the I/O it waits on ends; usually a volume's ublk device that no longer completes requests. "+
-		"The box cannot start on this host until it is gone; the agent will not touch it",
+		"The box cannot start on this host until it is gone, and nothing but the end of that I/O or a reboot brings that about",
 		e.PID, e.SandboxID, time.Since(e.since).Round(time.Second), e.Wchan, e.ThreadsInD),
 		"ch.stuck_exit", map[string]string{"sandboxId": e.SandboxID, "pid": strconv.Itoa(e.PID), "wchan": e.Wchan, "threadsInD": strconv.Itoa(e.ThreadsInD)})
 }
@@ -78,36 +68,19 @@ var chStuckAlert = func(e chStuckExit) {
 type chStuckExit struct {
 	SandboxID  string `json:"sandboxId"`
 	PID        int    `json:"pid"`
-	Since      string `json:"since"` // RFC3339: when it was killed (or first seen exiting)
+	Since      string `json:"since"` // RFC3339: when its end began here
 	Wchan      string `json:"wchan"`
 	ThreadsInD int    `json:"threadsInD"`
 
-	since   time.Time
-	alerted bool
+	since time.Time
 }
-
-var (
-	chStuckMu   sync.Mutex
-	chStuckPids = map[int]*chStuckExit{}
-	// chWatching holds the pids a watcher goroutine already follows.
-	chWatching sync.Map
-)
 
 // chProbe is what one bounded look at a process found.
 type chProbe struct {
 	present    bool
-	state      byte
-	exiting    bool
 	wchan      string
 	threadsInD int
-	fds        int // -1 when unknown
-	timedOut   bool
 }
-
-// probeCH looks at pid under stuckProcRoot, bounded by chStuckProbeTimeout. A probe
-// that does not come back in time reports present (a process whose /proc
-// does not answer is not gone) with timedOut set.
-func probeCH(pid int) chProbe { return currentStuckWatch().probe(pid) }
 
 // stuckWatch is the watchdog's settings, read ONCE in the caller's goroutine
 // (currentStuckWatch) and carried by value into every goroutine it starts. A
@@ -116,15 +89,40 @@ func probeCH(pid int) chProbe { return currentStuckWatch().probe(pid) }
 // package var a test is restoring, or a later setting it was not started with.
 // Same rule as ublk.DeleteWithin.
 type stuckWatch struct {
-	root                         string
-	after, recheck, probeTimeout time.Duration
-	alert                        func(chStuckExit)
+	root                                string
+	every, after, recheck, probeTimeout time.Duration
+	alert                               func(chStuckExit)
 }
 
 func currentStuckWatch() stuckWatch {
-	return stuckWatch{root: stuckProcRoot, after: chStuckExitAfter, recheck: chStuckExitRecheck, probeTimeout: chStuckProbeTimeout, alert: chStuckAlert}
+	return stuckWatch{root: chProcRoot, every: endingEvery, after: chStuckExitAfter, recheck: chStuckExitRecheck, probeTimeout: chStuckProbeTimeout, alert: chStuckAlert}
 }
 
+// watch looks at what the hypervisors of a VM whose end takes this long wait on. For the
+// one with the turn.
+func (e *endingVM) watch(w stuckWatch) {
+	if time.Since(e.since) < w.after || time.Since(e.probed) < w.recheck {
+		return
+	}
+	e.probed = time.Now()
+	var stuck []chStuckExit
+	for _, pid := range e.pids() {
+		if p := w.probe(pid); p.present {
+			stuck = append(stuck, chStuckExit{SandboxID: e.sandboxID, PID: pid, Since: e.since.UTC().Format(time.RFC3339),
+				Wchan: p.wchan, ThreadsInD: p.threadsInD, since: e.since})
+		}
+	}
+	vmsMu.Lock()
+	e.stuck = stuck
+	vmsMu.Unlock()
+	if len(stuck) > 0 && !e.alerted {
+		e.alerted = true
+		w.alert(stuck[0])
+	}
+}
+
+// probe looks at pid, bounded by chStuckProbeTimeout. One that does not come back in
+// time reports it present: a process whose /proc does not answer is not gone.
 func (w stuckWatch) probe(pid int) chProbe {
 	root := w.root
 	done := make(chan chProbe, 1)
@@ -135,7 +133,7 @@ func (w stuckWatch) probe(pid int) chProbe {
 	case p := <-done:
 		return p
 	case <-t.C:
-		return chProbe{present: true, wchan: "probe_timeout", fds: -1, timedOut: true}
+		return chProbe{present: true, wchan: "probe_timeout"}
 	}
 }
 
@@ -144,13 +142,7 @@ func probeCHAt(root string, pid int) chProbe {
 	if _, err := os.Stat(dir); err != nil {
 		return chProbe{}
 	}
-	p := chProbe{present: true, fds: -1}
-	if b, err := os.ReadFile(filepath.Join(dir, "stat")); err == nil {
-		if st, fl, ok := parseProcStat(string(b)); ok {
-			p.state = st
-			p.exiting = st == 'Z' || st == 'X' || st == 'x' || fl&pfExiting != 0
-		}
-	}
+	p := chProbe{present: true}
 	tasks, _ := os.ReadDir(filepath.Join(dir, "task"))
 	wchans := map[string]int{}
 	for _, t := range tasks {
@@ -183,153 +175,42 @@ func probeCHAt(root string, pid int) chProbe {
 		}
 	}
 	p.wchan = best
-	if ents, err := os.ReadDir(filepath.Join(dir, "fd")); err == nil {
-		p.fds = len(ents)
-	}
 	return p
 }
 
-// noteCHStuckExit registers (or refreshes) a stuck exit and alerts once per pid.
-func noteCHStuckExit(sandboxID string, pid int, since time.Time, p chProbe) {
-	currentStuckWatch().note(sandboxID, pid, since, p)
-}
-
-func (w stuckWatch) note(sandboxID string, pid int, since time.Time, p chProbe) {
-	chStuckMu.Lock()
-	e, ok := chStuckPids[pid]
-	if !ok {
-		e = &chStuckExit{SandboxID: sandboxID, PID: pid, since: since, Since: since.UTC().Format(time.RFC3339)}
-		chStuckPids[pid] = e
-	}
-	if p.wchan != "" {
-		e.Wchan = p.wchan
-	}
-	e.ThreadsInD = p.threadsInD
-	alert := !e.alerted
-	e.alerted = true
-	snap := *e
-	chStuckMu.Unlock()
-	if !ok && sandboxID != "" {
-		// /start relocates or refuses a box listed here (wedgedSandbox.ts).
-		noteWedgedVMM(sandboxID, []int{pid}, "stuck exit")
-	}
-	if alert {
-		w.alert(snap)
-	}
-}
-
-func dropCHStuckExit(pid int) {
-	chStuckMu.Lock()
-	delete(chStuckPids, pid)
-	chStuckMu.Unlock()
-}
-
-// watchKilledCHExit follows a CH that was just sent SIGKILL. Never blocks its caller.
-func watchKilledCHExit(sandboxID string, pid int) {
-	if pid <= 0 {
-		return
-	}
-	if _, dup := chWatching.LoadOrStore(pid, true); dup {
-		return
-	}
-	killedAt := time.Now()
-	w := currentStuckWatch()
-	go func() {
-		defer chWatching.Delete(pid)
-		time.Sleep(w.after)
-		w.follow(sandboxID, pid, killedAt)
-	}()
-}
-
-// follow probes pid until it is gone, keeping its registry entry fresh.
-func (w stuckWatch) follow(sandboxID string, pid int, since time.Time) {
-	for {
-		p := w.probe(pid)
-		if !p.present {
-			dropCHStuckExit(pid)
-			return
-		}
-		w.note(sandboxID, pid, since, p)
-		time.Sleep(w.recheck)
-	}
-}
-
 // chStuckExitsReport is the heartbeat's chStuckExits: nil (omitted) when empty.
-func chStuckExitsReport() []chStuckExit {
-	chStuckMu.Lock()
-	defer chStuckMu.Unlock()
-	if len(chStuckPids) == 0 {
-		return nil
-	}
-	out := make([]chStuckExit, 0, len(chStuckPids))
-	for _, e := range chStuckPids {
-		out = append(out, chStuckExit{SandboxID: e.SandboxID, PID: e.PID, Since: e.Since, Wchan: e.Wchan, ThreadsInD: e.ThreadsInD})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
-	if len(out) > chStuckReportCap {
-		out = out[:chStuckReportCap]
-	}
-	return out
-}
-
-var sbxInCgroup = regexp.MustCompile(`sbx_[0-9A-Za-z]{26}`)
-
-// scanStuckCHAtStart registers every CH on the host that no VM of this agent
-// owns and that is exiting (zombie or PF_EXITING leader, or no fds left: a
-// running CH always holds its KVM, tap and disk fds). owned reports whether a
-// sandbox is a VM the agent runs. Report only: nothing is signalled. The scan
-// is bounded per process (probeCH), and the whole pass by maxDur.
-func scanStuckCHAtStart(owned func(sandboxID string) bool, maxDur time.Duration) int {
-	w := currentStuckWatch()
-	ents, err := os.ReadDir(w.root)
-	if err != nil {
-		return 0
-	}
-	deadline := time.Now().Add(maxDur)
-	n := 0
-	for _, de := range ents {
-		if time.Now().After(deadline) {
-			break
-		}
-		pid, err := strconv.Atoi(de.Name())
-		if err != nil || pid <= 0 {
-			continue
-		}
-		comm, ok := procCommAt(w.root, de.Name())
-		if !ok || !commMayBeCH(comm) {
-			continue
-		}
-		cg, _ := os.ReadFile(filepath.Join(w.root, de.Name(), "cgroup"))
-		sbx := sbxInCgroup.FindString(string(cg))
-		if sbx != "" && owned(sbx) {
-			continue
-		}
-		p := w.probe(pid)
-		if !p.present || !(p.exiting || p.fds == 0 || p.timedOut) {
-			continue
-		}
-		if _, dup := chWatching.LoadOrStore(pid, true); dup {
-			continue
-		}
-		n++
-		since := time.Now()
-		w.note(sbx, pid, since, p)
-		go func(sbx string, pid int) {
-			defer chWatching.Delete(pid)
-			time.Sleep(w.recheck)
-			w.follow(sbx, pid, since)
-		}(sbx, pid)
-	}
-	return n
-}
-
-// agentOwnsSandbox reports whether sandboxID is a VM this agent runs or is
-// still adopting.
-func agentOwnsSandbox(sandboxID string) bool {
+func chStuckExitsReport() (out []chStuckExit) {
 	vmsMu.Lock()
-	_, ok := vms[sandboxID]
+	for _, e := range endingVMs {
+		out = append(out, e.stuck...)
+	}
 	vmsMu.Unlock()
-	return ok || isPendingRecovery(sandboxID)
+	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
+	return out[:min(len(out), chStuckReportCap)]
+}
+
+// wedgedReportCap bounds the heartbeat field; a host with more of them than this needs
+// a reboot, not a longer list.
+const wedgedReportCap = 200
+
+// wedgedSandboxIDs is the heartbeat's wedgedSandboxes, sorted: the sandboxes whose VM
+// runs no more and has not let go of what it had. Every beat carries it, empty
+// included, so the CP clears a box the moment its VM is gone. The CP relocates such a
+// box on its next /start, or answers host_wedged_for_sandbox, instead of sending it a
+// start this host can never complete (prod 2026-10-16: 38 starts in 24 h hit the 5-min
+// timeout, all on two such boxes). Not one that may still run: a start elsewhere would
+// make it two.
+func wedgedSandboxIDs() []string {
+	ids := []string{}
+	vmsMu.Lock()
+	for id, e := range endingVMs {
+		if e.followed && e.over {
+			ids = append(ids, id)
+		}
+	}
+	vmsMu.Unlock()
+	sort.Strings(ids)
+	return ids[:min(len(ids), wedgedReportCap)]
 }
 
 // ── never depend on the control plane's rollout order ─────────────────────

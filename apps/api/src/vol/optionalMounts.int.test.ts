@@ -304,6 +304,22 @@ dbTest('a pending mount is attached by the retry loop once its image is derived,
   expect((await get.json() as any).mounts[0]).toMatchObject({ state: 'mounted', required: false, code: null, retry_at: null, attempts: 1 });
 });
 
+dbTest('a pending mount pinned to a version is attached beside the sandbox that boots from the volume', async () => {
+  const { retryHeldMounts } = await import('./optionalMounts');
+  const drive = await volume();
+  await failedDerivation(drive.volId, drive.c1, 'Company');
+  const sbx = (await (await create({})).json() as any).id as string;
+  await running(sbx);
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${`vm_root_${drive.volId}`}, ${drive.volId}, ${ORG}, ${`sbx_root_${drive.volId}`}, ${HOST}, '/', 1, ${drive.c2}, ${drive.c2}, 'mounted')`;
+  const res = await quiet(() => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/old')}`, { volume: drive.name, subdir: '/Company', ref: drive.c1, read_only: true, required: false }));
+  expect(res.status, await res.clone().text()).toBe(202);
+  await subimage(drive.volId, drive.c1, 'Company');
+  await pg`UPDATE volume_mounts SET retry_at = now() - interval '1 second' WHERE sandbox_id = ${sbx}`;
+  expect(await quiet(() => retryHeldMounts())).toMatchObject({ claimed: 1, attached: 1 });
+  expect((await row(sbx, '/old')).retry_at).toBeNull();
+});
+
 dbTest('a retry that fails again backs off: attempts grow and retry_at moves out', async () => {
   const { retryHeldMounts } = await import('./optionalMounts');
   const empty = await volume({ noHead: true });

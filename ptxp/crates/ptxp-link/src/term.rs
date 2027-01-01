@@ -98,8 +98,13 @@ impl Lifeline {
         self.boot.subscribe()
     }
 
+    /// Since the box's agent last beat (None: never on this run).
+    pub fn quiet_for(&self) -> Option<Duration> {
+        self.beat_at.lock().unwrap().map(|t| t.elapsed())
+    }
+
     /// No heartbeat for this long: the box is gone.
-    fn quiet_limit(&self) -> Duration {
+    pub(crate) fn quiet_limit(&self) -> Duration {
         let every = match self.every_ms.load(Ordering::Relaxed) {
             // Not seen yet: an agent of any build.
             0 => super::protocol::HEARTBEAT_OLD_MS,
@@ -263,6 +268,10 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
     if head.path == "/ready" {
         let live = s.ports_live.load(std::sync::atomic::Ordering::Relaxed);
         return reply(sock, if live { "200 OK" } else { "503 Service Unavailable" }, "").await;
+    }
+    // `GET /status`: the link end to end ([`Session::health`]), JSON.
+    if head.path == "/status" {
+        return reply(sock, "200 OK", &s.health().to_string()).await;
     }
     let is_ws = head.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
     let Some(key) = head.header("sec-websocket-key").filter(|_| is_ws && head.path == "/pty") else {

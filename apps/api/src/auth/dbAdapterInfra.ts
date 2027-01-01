@@ -47,7 +47,7 @@
 // credential, a bug in our schema mapping all stay what they were.
 
 import { APIError } from 'better-auth/api';
-import { isInfrastructureDbError, DB_UNAVAILABLE_CODE } from '../dbErrors';
+import { isDbOutcomeUnknownError, isInfrastructureDbError, DB_UNAVAILABLE_CODE } from '../dbErrors';
 
 export { DB_UNAVAILABLE_CODE };
 
@@ -82,6 +82,9 @@ const SOCKET_CODES = new Set([
 ]);
 
 function isAdapterInfrastructureFailure(err: unknown): boolean {
+  // A write the global database may have applied (db/breaker.ts) is not a
+  // retryable 503: sending it again could apply it twice.
+  if (isDbOutcomeUnknownError(err)) return false;
   if (isInfrastructureDbError(err)) return true;
   const code = (err as { code?: unknown } | null | undefined)?.code;
   return typeof code === 'string' && SOCKET_CODES.has(code);
