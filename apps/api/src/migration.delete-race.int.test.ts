@@ -28,6 +28,7 @@ import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { sandboxesRoute } from './api/sandboxes';
 import { db } from './db/client';
+import * as policy from './hostCommandPolicy';
 import { migrateSandbox } from './migration';
 import { rebalanceFleet, reconcileDrainingHosts } from './reconciler';
 import * as scheduler from './scheduler';
@@ -214,6 +215,24 @@ describe('POST /:id/migrate, the operator\'s move (so the cases below cannot pas
     }
   }, 15000);
 });
+
+dbTest('the source\'s cleanup cannot be queued: the move has happened all the same, and is not reported as failed', async () => {
+  const fam = family();
+  const src = await host(fam), tgt = await host(fam);
+  const id = await sandbox(src, 'stopped');
+  const stopAgent = agent(id);
+  const enqueue = policy.enqueueHostCommand;
+  const queue = spyOn(policy, 'enqueueHostCommand').mockImplementation(async (cmd, tx) => {
+    if (cmd.op === 'sandbox.delete_dir') throw new Error('write CONNECTION_CLOSED');
+    return enqueue(cmd, tx);
+  });
+  try {
+    const moved = await move(id, tgt);
+    expect(moved.status).toBe(200);
+    expect(await moved.json()).toMatchObject({ ok: true, targetHostId: tgt, finalState: 'stopped' });
+    expect(await row(id)).toMatchObject({ state: 'stopped', host_id: tgt });
+  } finally { await stopAgent(); queue.mockRestore(); }
+}, 15000);
 
 describe('DELETE while a sandbox is migrating', () => {
   dbTest('during the target fetch (before the flip): tombstone and host untouched, target copy cleaned', async () => {

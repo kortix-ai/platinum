@@ -38,7 +38,7 @@ import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal, inGlobalHalf, GLOBAL_DB_IS_SEPARATE } from '../db/global';
-import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys, browsers as browserRows } from '../db/schema';
+import { sandboxes, templates, hosts, hostCommands, snapshots, sandboxIdempotencyKeys, browsers as browserRows } from '../db/schema';
 import { UNLOCKED_ENV } from '../browsers/image';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
@@ -14738,6 +14738,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // target has already been refusing placements for up to a cycle.
           const unbookTarget = () =>
             releaseCapacity(target, sbx.cpu, guestRamMb(sbx), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+          // A read that fails below ends this request before the move owns the booking.
+          const unbookAndThrow = async (e: unknown): Promise<never> => {
+            await unbookTarget();
+            await dropStartClaim(id, claim).catch(() => {});
+            throw e;
+          };
           // NEVER 200 A MOVE THAT CANNOT HAPPEN. Between hosts the only transport
           // is the box's CURRENT stop-snapshot in S3 (crossHostTransferRefusal: no
           // host-to-host rsync on this fleet). A box stopped or paused moments ago
@@ -14750,7 +14756,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // a retryable 503 and leave the box exactly where it was.
           let moveRow = sbx;
           const [tgtAddr] = await db.select({ publicIp: hosts.publicIp, internalIp: hosts.internalIp })
-            .from(hosts).where(eq(hosts.id, target)).limit(1);
+            .from(hosts).where(eq(hosts.id, target)).limit(1).catch(unbookAndThrow);
           // migrateSandbox's own same-box test: equal internal IPs count only when both are set.
           const sameBox = !!srcHost && !!tgtAddr && (srcHost.publicIp === tgtAddr.publicIp
             || (!!srcHost.internalIp && !!tgtAddr.internalIp && srcHost.internalIp === tgtAddr.internalIp));
@@ -14768,7 +14774,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             const deadline = Date.now() + RESUME_SNAPSHOT_WAIT_MS;
             while (refusal && Date.now() < deadline) {
               await Bun.sleep(250);
-              const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+              const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).catch(unbookAndThrow);
               if (!r || r.deletedAt) break;
               moveRow = r;
               refusal = transferRefusal();
@@ -14796,6 +14802,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // that start. A claim lost before the move (a stuck-'starting' reap,
             // a delete) is not ours to move, and migrateSandbox refuses.
             let held = claim;
+            // Known before the start commits, so that a commit whose answer is lost can be looked up.
+            let startCommand = '';
             try {
               // The start below follows: the source keeps its copy until the
               // target runs the box (relocationOrigin.ts).
@@ -14808,7 +14816,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               if (byApp) {
                 const [again] = await db.execute(sqlExpr`
                   UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW(), metadata = metadata || ${(await import('../apps/sleep')).VISIT_CLAIM}
-                   WHERE id = ${id} AND state = 'stopped' AND deleted_at IS NULL AND ${byApp.claim()}
+                   WHERE id = ${id} AND ${from} AND deleted_at IS NULL AND ${byApp.claim()}
                   RETURNING extract(epoch from lifecycle_claimed_at)::text AS token`) as unknown as Array<{ token: string }>;
                 if (again) held = { state: 'starting', token: again.token };
                 const stands = !!again && await byApp.stands();
@@ -14820,7 +14828,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // booting the box on the target (migration.ts, the same race).
               const queued = await db.transaction(async (tx) => {
                 const r = await tx.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` })
-                  .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`, from)).returning({ id: sandboxes.id });
+                  .where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, target), sqlExpr`deleted_at IS NULL`, from)).returning({ id: sandboxes.id });
                 if (!r.length) return false;
                 // No egress payload spread here: `sandbox.start` is classified
                 // fresh-TAP, so enqueueHostCommand replays the policy itself. The
@@ -14831,7 +14839,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                 // Refs only when they are complete and describe the current stop
                 // (moveHasOffHostSnapshot); otherwise the migrated local capture is
                 // the only copy the target may resume.
-                await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
+                startCommand = await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
                   payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
                     ...(moveHasOffHostSnapshot ? { snapRefs: {
                       rootfsManifestKey: moveRow.snapRefsRootfsKey, rootfsSizeBytes: moveRow.snapRefsRootfsSize ?? 0,
@@ -14846,6 +14854,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               invalidateSbx(id);
               if (!queued) {
                 console.warn(`[resume] ${id}: deleted${byApp ? ', or its app no longer to be woken,' : ''} or taken by another operation after the migrate, start not queued; releasing capacity on ${target}`);
+                // A visit's own claim, when its leave went after the claim.
+                await dropStartClaim(id, held).catch(() => {});
                 await unbookTarget();
                 return;
               }
@@ -14858,8 +14868,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // The row goes back to 'stopped' only while it is under this
               // resume's own claim: by now a delete, another start or another
               // move may own it.
-              await transitionSandboxState(db, id, { from: [held.state, 'migrating'], to: 'stopped', claimToken: held.token }).catch(() => {});
+              const settled = await transitionSandboxState(db, id, { from: [held.state, 'migrating'], to: 'stopped', claimToken: held.token }).then(() => true, () => false);
               invalidateSbx(id);
+              // A failed commit may have landed: then the box boots on the target and
+              // its booking stays. The write above waited for such a commit to end, so
+              // what the lookup says is final. Unanswered, the booking is left for the
+              // reconciler's recompute: too much booked for a cycle, never a VM without one.
+              const landed = !!startCommand && (!settled || await db.select({ id: hostCommands.id }).from(hostCommands)
+                .where(eq(hostCommands.id, startCommand)).limit(1).then((rows) => rows.length > 0, () => true));
+              if (landed) { wakeHost(target); return; }
               await unbookTarget();
             }
           })();

@@ -776,7 +776,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     throw e;
   }
 
-  // Step 5: cleanup source's dir (best-effort). Queued on source host-agent
+  // Step 5: cleanup source's dir (best-effort: the move has committed, so nothing
+  // from here on may report it as failed). Queued on source host-agent
   // because it has the file perms; result not awaited. Not for a move whose
   // start is still to come (keepSourceUntilRunning): the source's copy is the
   // fallback until the target runs the box, and releasing it is the start
@@ -796,10 +797,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
         // still names this exact stopped incarnation.
         expectedCaptureToken: cleanupCaptureToken,
       },
-    });
+    }).catch((e: any) => console.warn(`[migrate] ${sandboxId}: cleanup on ${src.id} not queued (${e?.message ?? e}); the heartbeat reaper collects it`));
   }
-
-  const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
 
   // FAA observability: single summary line per migration. Operator + future
   // metrics scraper can answer "is the fast path actually winning?" without
@@ -811,9 +810,9 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const via = fastPathOk ? 'fast' : 'rsync';
   console.log(
     `[migrate] ${sandboxId}: ${src.id} → ${tgt.id} via=${via} fetch_ms=${fetchMs} ` +
-    `rootfs_bytes=${fr.rootfsBytes ?? 0} mem_bytes=${fr.memBytes ?? 0} final=${final!.state}`,
+    `rootfs_bytes=${fr.rootfsBytes ?? 0} mem_bytes=${fr.memBytes ?? 0} final=stopped`,
   );
-  return { ok: true, targetHostId: tgt.id, finalState: final!.state };
+  return { ok: true, targetHostId: tgt.id, finalState: 'stopped' };
 }
 
 async function waitCommand(cmdId: string, timeoutMs: number): Promise<boolean> {

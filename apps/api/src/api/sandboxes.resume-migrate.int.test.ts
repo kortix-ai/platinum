@@ -285,7 +285,7 @@ describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', 
     await setConfig(K.APPS_ENABLED, true, 'resume-migrate-test');
     await setConfig(K.ORG_OVERRIDES, { [ORG]: { apps: 5 } }, 'resume-migrate-test');
     try {
-      for (const end of ['started', 'app stopped', 'not queued']) {
+      for (const end of ['started', 'app stopped', 'not queued', 'sleep turned off after its claim', 'moved on to another host']) {
         const fam = uniqFamily();
         const src = await readyHost(fam, { alive: false });
         const tgt = await readyHost(fam, { alive: true });
@@ -301,6 +301,26 @@ describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', 
         edge.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: src, orgId: 'org_admin', apiKeyId: 'k' }); await next(); });
         edge.route('/v1/sandboxes', sandboxesRoute);
         await arm(tgt);
+        const at = [src, tgt];
+        const migrate = migration.migrateSandbox;
+        const move = spyOn(migration, 'migrateSandbox').mockImplementation(async (sandboxId, opts) => {
+          const moved = await migrate(sandboxId, opts);
+          if (end === 'moved on to another host') {
+            at.push(await readyHost(fam));
+            await migrate(sandboxId, { targetHostId: at[2]! });
+          }
+          if (end === 'sleep turned off after its claim') {
+            // The next transaction is the one that publishes the start.
+            const transaction = db.transaction.bind(db) as any;
+            const publish = spyOn(db, 'transaction').mockImplementationOnce((async (...args: any[]) => {
+              publish.mockRestore();
+              expect((await sbxRow(id)).state).toBe('starting');
+              await pg!`UPDATE apps SET sleep_after_minutes = 0 WHERE id = ${a}`;
+              return transaction(...args);
+            }) as any);
+          }
+          return moved;
+        });
         const res = await edge.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
         expect(await res.json()).toMatchObject({ state: 'migrating', host_id: tgt });
         // The move waits for its hosts, which answer only from here.
@@ -311,13 +331,13 @@ describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', 
           return enqueue(cmd, ex);
         });
         const booked = (await hostAlloc(tgt)).cpu;
-        const agent = fakeAgent([src, tgt], 'done');
+        const agent = fakeAgent(at, 'done');
         try {
           if (end === 'started') await waitUntil('its start', async () => (await cmdOps(tgt)).includes('sandbox.start'));
           else await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu < booked);
-          expect(await sbxRow(id)).toMatchObject({ host_id: tgt, state: end === 'started' ? 'starting' : 'stopped' });
+          expect(await sbxRow(id)).toMatchObject({ host_id: at.at(-1), state: end === 'started' ? 'starting' : 'stopped' });
           expect((await cmdOps(tgt)).includes('sandbox.start')).toBe(end === 'started');
-        } finally { await agent(); queue.mockRestore(); }
+        } finally { await agent(); queue.mockRestore(); move.mockRestore(); }
       }
     } finally {
       await pg!`DELETE FROM apps WHERE org_id = ${ORG}`;
@@ -776,6 +796,49 @@ describe('cross-host resume: another start or an archive beside the move', () =>
       await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu === 0);
       expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: src });
     } finally { move.mockRestore(); }
+  });
+
+  for (const [what, lands] of [['landed', true], ['did not land', false]] as const) {
+    dbTest(`the answer to the start's commit is lost, and it ${what}: its room is ${lands ? 'kept' : 'given back'}`, async () => {
+      const { src, tgt, id } = await quietSource();
+      let tried = false;
+      const move = beside({ after: async () => {
+        const transaction = db.transaction.bind(db) as any;
+        const publish = spyOn(db, 'transaction').mockImplementationOnce((async (run: any, ...o: any[]) => {
+          publish.mockRestore();
+          const lost = () => { tried = true; throw new Error('write CONNECTION_CLOSED'); };
+          await transaction(async (tx: any) => { const r = await run(tx); if (!lands) lost(); return r; }, ...o);
+          lost();
+        }) as any);
+      } });
+      const agent = fakeAgent([src, tgt], 'done');
+      try {
+        expect((await resume(id)).status).toBe(200);
+        await waitUntil('the commit', async () => tried);
+        if (lands) await Bun.sleep(150);   // past the release that used to follow
+        else await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu === 0);
+        expect(await sbxRow(id)).toMatchObject({ state: lands ? 'starting' : 'stopped', host_id: tgt });
+        expect([await starts(tgt), (await hostAlloc(tgt)).cpu]).toEqual(lands ? [1, 2] : [0, 0]);
+      } finally { await agent(); move.mockRestore(); }
+    });
+  }
+
+  dbTest('a read that fails once the new host is booked: its room and the box are given back', async () => {
+    const { src, tgt, id } = await quietSource();
+    const select = db.select.bind(db) as any;
+    let booked = -1;
+    const spy = spyOn(db, 'select').mockImplementation(((fields: any) => {
+      if (Object.keys(fields ?? {}).join() !== 'publicIp,internalIp') return select(fields);
+      spy.mockRestore();
+      const gone = { from: () => gone, where: () => gone, limit: async () => {
+        booked = (await hostAlloc(tgt)).cpu;
+        throw new Error('write CONNECTION_CLOSED');
+      } };
+      return gone;
+    }) as any);
+    try { expect((await resume(id)).status).toBe(500); } finally { spy.mockRestore(); }
+    expect([booked, (await hostAlloc(tgt)).cpu]).toEqual([2, 0]);
+    expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: src });
   });
 
   dbTest('archived while this resume reads it: it moves and starts all the same', async () => {
