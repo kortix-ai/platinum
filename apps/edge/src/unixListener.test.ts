@@ -64,6 +64,43 @@ onLinux('another one is about to take the leftover\'s place: this one gives up a
   expect(files(path)).toEqual(['c.sock', 'c.sock.1a2b3c4d']);
 });
 
+onLinux('two replace the leftover at once and each sees the other: one of them listens in the end', async () => {
+  const path = await leftover(), meet = mkdtempSync('/tmp/edu-');
+  // Each waits for the other after it has bound its own name, and again before it steps back, so both have looked
+  // while the other was there. Only the first time.
+  const contender = (me: string) => Bun.spawn([process.execPath, '-e', `
+    import { existsSync, writeFileSync } from 'node:fs';
+    import { listenUnix } from ${JSON.stringify(join(import.meta.dir, 'unixListener.ts'))};
+    const [path, meet, me, other] = ${JSON.stringify([path, meet, me, me === 'a' ? 'b' : 'a'])};
+    const wait = (what) => {
+      if (existsSync(meet + '/' + what + me)) return;
+      writeFileSync(meet + '/' + what + me, '');
+      for (let i = 0; i < 2_000 && !existsSync(meet + '/' + what + other); i++) Bun.sleepSync(5);
+    };
+    const bind = (unix) => {
+      const server = Bun.serve({ unix, fetch: () => new Response(me) });
+      if (unix === path) return server;
+      wait('bound-');
+      return { stop(force) { wait('saw-'); return server.stop(force); } };
+    };
+    console.log(await listenUnix(path, bind).then(() => 'listens', (e) => e.code));
+    setInterval(() => {}, 1e6);`], { stdout: 'pipe', stderr: 'inherit' });
+  const said = await Promise.all(['a', 'b'].map(async (me) => {
+    const p = contender(me);
+    others.push(p);
+    const out = p.stdout.getReader();
+    for (let text = ''; ;) {
+      const { value, done } = await out.read();
+      text += new TextDecoder().decode(value);
+      if (done || /^(listens|E[A-Z]+|undefined)$/m.test(text)) return text.includes('listens') ? 'listens' : text.trim();
+    }
+  }));
+  expect(readdirSync(meet).sort()).toEqual(['bound-a', 'bound-b', 'saw-a', 'saw-b']);   // both did step back
+  expect(said.sort()).toEqual(['EADDRINUSE', 'listens']);
+  expect(['a', 'b']).toContain(await ask(path));
+  expect(files(path)).toEqual(['c.sock']);
+}, 20_000);
+
 test('a file that is no socket stays', async () => {
   const path = newPath();
   writeFileSync(path, 'keep');

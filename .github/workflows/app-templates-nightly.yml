@@ -1,0 +1,43 @@
+name: App templates, for real
+
+# Each app template made into an app, asked for its health and deleted again (apps/api/scripts/try-app-templates.ts), on
+# the installation the two secrets name. It runs only when somebody starts it: it costs a VM for a few minutes each. To
+# have it every night, add the secrets and
+#
+#   schedule:
+#     - cron: '30 2 * * *'
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Templates to try, by id, with a space between them; empty: all'
+        required: false
+
+concurrency:
+  group: app-templates-nightly
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    env:
+      PLATINUM_API_URL: ${{ secrets.APP_TEMPLATES_API_URL }}
+      PLATINUM_API_KEY: ${{ secrets.APP_TEMPLATES_API_KEY }}
+      # A Postgres server with a database tpl_<id> for each template that needs one; without it those are left out.
+      TEMPLATE_DATABASE_URL: ${{ secrets.APP_TEMPLATES_DATABASE_URL }}
+      ONLY: ${{ inputs.only }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.2 }
+      - name: every template as a real app
+        working-directory: apps/api
+        # ONLY is split into words here on purpose, and read by nothing but the script.
+        run: |
+          bun install --frozen-lockfile
+          read -ra ids <<< "$ONLY"
+          bun scripts/try-app-templates.ts "${ids[@]}"

@@ -3,6 +3,7 @@
 // control plane in the byte path. The control plane is a fake bindings feed.
 import { test, expect, afterEach } from 'bun:test';
 import { createDirectTcp, DIRECT_TCP_KEEPALIVE_MS, type DirectBinding, type DirectReport } from './directTcp';
+import { unfinished } from './endSocket';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -36,7 +37,7 @@ function binding(over: Partial<DirectBinding> & { port: number; public_port: num
 }
 
 test('a client on the public port reaches the guest and back, with the control plane only asked for bindings', async () => {
-  const guest = echoGuest();
+  const guest = echoGuest(), open = unfinished.size;
   const pub = freePort();
   const reports: DirectReport[] = [];
   const d = createDirectTcp({ hostname: '127.0.0.1', log: () => {},
@@ -47,6 +48,8 @@ test('a client on the public port reaches the guest and back, with the control p
   // The next poll reports the connection: one opened, for this sandbox.
   await d.refresh();
   expect(reports.at(-1)!.opened).toEqual({ sbx_TEST1: 1 });
+  for (let i = 0; i < 40 && unfinished.size > open; i++) await Bun.sleep(25);
+  expect(unfinished.size).toBeLessThanOrEqual(open);   // it has closed
 });
 
 test('proxy_protocol: the guest reads a PROXY v1 line with the client address before the client bytes', async () => {

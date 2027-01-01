@@ -9,6 +9,8 @@
 // the old loop issued one per tick.
 
 import { test, expect, describe, afterEach, mock } from 'bun:test';
+import { Hono } from 'hono';
+import { operationMetrics, operationStageSeconds, syncReliabilityMetrics } from './reliabilityMetrics';
 import {
   notifySandbox, notifyCommand, waitForSandboxEvent, waitForCommandEvent,
   eventWaiterCount, resetSandboxEventsForTests, COMMAND_BACKSTOP_MS, sandboxNotifiedSince,
@@ -219,4 +221,21 @@ describe('other processes (flags.sandbox_events_db_wake)', () => {
     setCrossProcessEventHook(() => { throw new Error('down'); });
     expect(() => notifySandbox('sbx_t', { state: 'running' })).not.toThrow();
   });
+});
+
+
+test('scoped host-command wait records completion/failure/deadline without command identities', async () => {
+  const { waitForCommand } = await import('./api/_helpers');
+  syncReliabilityMetrics(true); operationStageSeconds.reset();
+  let status = 'done';
+  const app = new Hono(); app.use('*', operationMetrics);
+  app.post('/v1/sandboxes/:id/volumes/:mount', async (c) => {
+    const handle = { select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ id: 'private-command', status }] }) }) }) } as any;
+    return c.json({ terminal: !!await waitForCommand('private-command', 20, 10, handle) });
+  });
+  try {
+    for (status of ['done', 'failed', 'pending']) expect((await app.request('/v1/sandboxes/private-box/volumes/%2Fprivate-data', { method: 'POST' })).status).toBe(200);
+    for (const outcome of ['ok', 'error', 'deadline']) expect(operationStageSeconds.count({ operation: 'volume_attach', stage: 'host_command_wait', outcome })).toBe(1);
+    expect(operationStageSeconds.render().join('\n')).not.toMatch(/private-command|private-box|private-data/);
+  } finally { syncReliabilityMetrics(false); operationStageSeconds.reset(); }
 });

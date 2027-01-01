@@ -77,8 +77,8 @@ func TestVMRateLimitsOnProduceExactCHOptions(t *testing.T) {
 	if len(got) != 2 || got[0] != rlRoot+opts || got[1] != rlVol+opts {
 		t.Errorf("--disk = %q\n  want each spec + %q", got, opts)
 	}
-	// The tap stays the first option: recovery.ParseCHArgvTapIP and
-	// forceKillWedgedCHFromDisk read it up to the first comma.
+	// The tap stays the first option: recovery.ParseCHArgvTapIP reads it up to
+	// the first comma.
 	if !strings.HasPrefix(chNetSpec(rlTap, rlMac, lim), "tap="+rlTap+",") {
 		t.Error("tap= must stay first in the --net spec")
 	}

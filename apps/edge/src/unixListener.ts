@@ -5,20 +5,32 @@
 // this network namespace's.
 import { lstatSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 
+/** How often to look for a leftover that nobody else is replacing: about 1 s in all. */
+const TRIES = 10;
+
 type Listener = { stop(force?: boolean): unknown };
 
 /** A listener at `path`, made by `bind`. Throws what `bind` throws, also when somebody else has the path. */
 export async function listenUnix(path: string, bind: (path: string) => Listener): Promise<Listener> {
   let at = path, listener: Listener;
-  try { listener = bind(at); } catch (e: any) {
-    if (e?.code !== 'EADDRINUSE' || !(await refusesConnections(path))) throw e;
-    // Listen under a name of its own, look who else is there, then take the leftover's place in one step. In this
-    // order: of two that start at once, at least one sees the other and gives up.
-    at = `${path}.${crypto.randomUUID().slice(0, 8)}`;
-    listener = bind(at);
-    if (somebodyElseHas(path, at)) { listener.stop(true); throw e; }
-    renameSync(at, path);
-    console.log(`[edge] replaced ${path}: the process that listened there is gone`);
+  for (let tries = 1; ; tries++) {
+    try { listener = bind(at = path); break; } catch (e: any) {
+      if (e?.code !== 'EADDRINUSE' || !(await refusesConnections(path))) throw e;
+      // Listen under a name of its own, look who else is there, then take the leftover's place in one step. In this
+      // order: of two that start at once, at least one sees the other and steps back.
+      at = `${path}.${crypto.randomUUID().slice(0, 8)}`;
+      listener = bind(at);
+      if (!somebodyElseHas(path, at)) {
+        renameSync(at, path);
+        console.log(`[edge] replaced ${path}: the process that listened there is gone`);
+        break;
+      }
+      // Both may have stepped back, and then nobody listens: look again, each after a time of its own. Whoever has
+      // the path by then answers, or is still in the list after the last look.
+      listener.stop(true);
+      if (tries === TRIES) throw e;
+      await Bun.sleep(20 + Math.random() * 180);
+    }
   }
   const own = inodeOf(path);
   return {

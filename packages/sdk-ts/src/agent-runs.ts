@@ -9,9 +9,10 @@
 // The event log is kept in the sandbox, so a stream resumes exactly where it
 // stopped and one opened late still starts at the first event.
 
-import { PlatinumConnectionError, PlatinumError, errorFromResponse } from './errors.js';
+import { PlatinumConnectionError, PlatinumError } from './errors.js';
 import type { Platinum } from './index.js';
 import { resourceIdSegment } from './resource-id.js';
+import { sseFrames } from './sse.js';
 
 export type AgentName = 'claude-code' | 'codex' | 'opencode' | 'pi';
 export type AgentRunStatus = 'running' | 'idle' | 'completed' | 'failed' | 'cancelled';
@@ -78,8 +79,6 @@ export interface AgentRunEventsOptions {
 }
 
 const ENDED: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled']);
-/** The server ends a connection after 30 minutes; this only catches one that stalled. */
-const CONNECTION_MS = 31 * 60_000;
 const MAX_FAILURES = 5;
 
 export class AgentRun {
@@ -129,37 +128,9 @@ export class AgentRun {
   }
 
   private async *connect(after: number, signal?: AbortSignal): AsyncGenerator<AgentRunEvent, void, unknown> {
-    const ctl = new AbortController();
-    const abort = () => ctl.abort();
-    const timer = setTimeout(abort, CONNECTION_MS);
-    if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort);
-    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    try {
-      const path = `${this.path}/events`;
-      const res = await this.client.requestOnce<Response>('GET', path, undefined, { query: { after }, rawResponse: true, signal: ctl.signal });
-      if (!res.ok) throw errorFromResponse('GET', path, res.status, await res.json().catch(() => null));
-      reader = res.body!.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) return;
-        buf += decoder.decode(value, { stream: true });
-        const frames = buf.split('\n\n');
-        buf = frames.pop()!;
-        for (const frame of frames) {
-          const data = frame.split('\n').find((l) => l.startsWith('data:'));
-          if (!data) continue;   // a keepalive
-          const e = JSON.parse(data.slice(5));
-          if (e.type === 'stream_error') throw new Error(e.error);
-          yield e as AgentRunEvent;
-        }
-      }
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
-      ctl.abort();
-      reader?.cancel().catch(() => {});
+    for await (const e of sseFrames(this.client, `${this.path}/events`, { after }, signal)) {
+      if (e.type === 'stream_error') throw new Error(e.error);
+      yield e as AgentRunEvent;
     }
   }
 }

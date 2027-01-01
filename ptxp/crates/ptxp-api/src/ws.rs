@@ -286,6 +286,27 @@ pub async fn link_ready(box_name: &str) -> bool {
     matches!(tokio::time::timeout(Duration::from_secs(2), ask).await, Ok(Ok(true)))
 }
 
+/// The link daemon's own view of the link end to end (`GET /status` on its
+/// terminal endpoint: `connected`, `why`, `down_s`, `heartbeat_ms`), within
+/// `wait`. None: no daemon answered (none runs, or an older build). Blocking:
+/// `ptxp link --status` and doctor's local row, which have no runtime to spare.
+pub fn link_health(box_name: &str, wait: Duration) -> Option<serde_json::Value> {
+    use std::io::{Read, Write};
+    let t = LinkTerm::read(box_name)?;
+    let mut c = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], t.port)), wait).ok()?;
+    c.set_read_timeout(Some(wait)).ok()?;
+    c.set_write_timeout(Some(wait)).ok()?;
+    c.write_all(format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", t.token).as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = c.take(64 * 1024).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    serde_json::from_str(body.trim()).ok()
+}
+
 fn upgrade_error(w: &str, e: tungstenite::Error) -> ApiError {
     match e {
         tungstenite::Error::Http(res) => {

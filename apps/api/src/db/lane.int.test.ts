@@ -45,3 +45,24 @@ dbTest('a statement past the lane\'s deadline is cancelled, in or out of a trans
   });
   expect(Date.now() - t0).toBeLessThan(4_000);
 });
+
+dbTest('a deadline that fires on a statement queued behind another in its transaction fails the transaction and frees its connection (#5602)', async () => {
+  // One connection, so a connection the transaction kept would leave nothing to
+  // answer the statement after it. A fresh client: the first statement has a
+  // parameter this client never described, so it needs a describe round trip and
+  // the transaction's next statement waits in the transaction's own queue.
+  const one = makeClient(url, 1, `${APP}-one`, { statementDeadlineMs: 400 });
+  const answer = (p: PromiseLike<unknown>, ms = 4_000) => Promise.race([
+    Promise.resolve(p).then(() => 'ok', (e: any) => `error ${e?.code ?? e?.message}`),
+    Bun.sleep(ms).then(() => 'no answer'),
+  ]);
+  try {
+    const t0 = Date.now();
+    // Both deadlines fire together: the head's cancel goes to the server, the
+    // queued one's is the driver's own.
+    const tx = (one.sql as any).begin((tx: any) => Promise.all([tx`SELECT pg_sleep(${5})`, tx`SELECT 2 AS two`]));
+    expect(await answer(tx)).toBe('error 57014');                          // revision 22: no answer
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    expect(await answer((one.sql as any)`SELECT 1 AS one`)).toBe('ok');    // revision 22: no answer
+  } finally { await one.sql.end({ timeout: 1 }); }
+}, 30_000);
