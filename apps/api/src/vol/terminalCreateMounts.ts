@@ -34,7 +34,7 @@ export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId
   for (let v = VOL_V_INLINE_META; v <= VOL_V_CHUNK_BEHIND; v++) {
     variants[v] = rows.map((r, i) => ({ r, p: prepared[i]! }))
       .sort((a, b) => a.r.mountPath < b.r.mountPath ? -1 : a.r.mountPath > b.r.mountPath ? 1 : 0)
-      .map(({ r, p }) => volMountPayload(r as MountRow, p.commit, v, p.vol.syncMode,
+      .map(({ r, p }) => volMountPayload(r as unknown as MountRow, p.commit, v, p.vol.syncMode,
         p.vol.volFormat ?? 1, p.vol.durability, !!p.vol.forkedFromVolumeId));
   }
   // Do not serialize hostId: on terminal placement it is a SQL expression.
