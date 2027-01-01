@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-motion",
+  "pr": 4088,
+  "commit": "979a1a3a04f5bcaba03858a63b8b442963c7b176",
+  "claim": "Four docs pages show 7 animated scenes of what a sandbox does, and every one of the 26 published posts has such a scene as its cover.",
+  "metrics": [
+    {
+      "name": "scenes on the pages sandboxes, sandboxes-lifecycle, snapshots and volumes",
+      "unit": "scenes",
+      "before": 0,
+      "after": 7,
+      "n": 4,
+      "where": "local",
+      "source": "Chromium on a production build at 1440x1000, main b95a2dd65 against this commit: count of figure .sx-svg"
+    },
+    {
+      "name": "scenes on the page /blog",
+      "unit": "scenes",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Chromium on a production build at 1440x1000, main b95a2dd65 against this commit: count of .sx-svg"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/test/sandbox-motion.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/sandbox-motion.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main: Cannot find module '../lib/remark-sandbox-motion'"
+    },
+    {
+      "id": "verify/giga/checks_web_blog.py::web.blog",
+      "kind": "giga",
+      "command": "verify/giga run against `next start` of a production build of this commit on a Linux machine: web.blog",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "979a1a3a04f5bcaba03858a63b8b442963c7b176",
+      "result": "pass",
+      "detail": "web.blog, web.docs_seo, web.site_chrome and web.grid_pages pass: posts, feed, share cards, docs titles and the shared header are as before.",
+      "source": "verify/giga run against `next start` of a production build of this commit on a Linux machine: web.blog web.docs_seo web.site_chrome web.grid_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the cost of the animation on a phone",
+      "why": "only looked at in a desktop browser"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the two commits. No data, no setting."
+}
