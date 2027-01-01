@@ -179,6 +179,11 @@ export function checkSettings<T extends Record<string, unknown>>(body: T, at: (s
   return body;
 }
 
+/** A health path is asked on a port, and an app that is made with neither an address nor a port has none to ask it on. The API says so too, but only once a folder is uploaded. */
+export function pathNeedsPort(body: Record<string, unknown>, at = '--health-path: '): void {
+  if (body.port === undefined && typeof body.health_path === 'string') throw new CliError(`${at}which port does the app answer it on?`, 'give --port 3000, or leave the health path out: the app is then well while its program runs');
+}
+
 const camel = (k: string) => k.replace(/_(\w)/g, (_, c) => c.toUpperCase());
 /**
  * What of `settings` the app (as GET answers it) does not have yet: the edit that gives it that and leaves everything

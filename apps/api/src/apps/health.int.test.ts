@@ -69,9 +69,15 @@ dbTest('a program that ends fails its release at once and says why; the one befo
 
 dbTest('a health command that keeps failing fails the release when its time is up', async () => {
   const a = await live(READY);
-  rig.inside = { is: 'cmd_failed', detail: 'the health command exited 2: no response' };
-  const d = await deploy(a.id);
+  await rig.ended((await rig.call('PATCH', `/${a.id}`, { runtime_env: { KEY: { value: 'hunter2-made-up', secret: true } } })).body.deployment.id);
+  rig.inside = { is: 'cmd_failed', detail: 'the health command exited 2: no response', exit: 2, printed: { stdout: `${'x'.repeat(5000)}\nasked with hunter2-made-up\n`, stderr: 'no response\n' } };
+  const d = await rig.ended((await rig.call('PATCH', `/${a.id}`, { health_cmd: ['pg_isready'] })).body.deployment.id);
   expect([d.status, d.error_message]).toEqual(['failed', 'the health command exited 2: no response']);
+  // Both of what it printed, with no secret in it, and no more than the end of a long one.
+  const [log] = await pg`SELECT build_log FROM app_deployment_logs WHERE deployment_id = ${d.id}`, said = log!.build_log.slice(log!.build_log.indexOf('\n[health] '));
+  expect(said).toStartWith('\n[health] $ pg_isready\n…\nxxx');
+  expect(said).toMatch(/xxx\nasked with \S+\nno response\n\[health\] the health command exited 2: no response\n$/);
+  expect([said.includes('hunter2'), Buffer.byteLength(said)]).toEqual([false, 3072]);
   await remove(a.id);
 });
 
@@ -120,7 +126,9 @@ dbTest('the API takes a command, or no path, and a rollback brings back what tha
   expect([p.status, p.template_id, rig.looks.at(-1)!.health, await view()]).toEqual(['live', first.template_id, { by: 'program' }, [null, null]]);
   await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: first.seq })).body.deployment.id);
   expect(await view()).toEqual(['/', READY.cmd]);
-  for (const bad of [[], [''], 'pg_isready']) expect((await rig.call('PATCH', `/${a.id}`, { health_cmd: bad })).status).toBe(400);
+  for (const bad of [[], [''], ['-q'], 'pg_isready']) expect((await rig.call('PATCH', `/${a.id}`, { health_cmd: bad })).status).toBe(400);
+  const e = await rig.ended((await rig.call('PATCH', `/${a.id}`, { health_cmd: ['ask', ''] })).body.deployment.id);
+  expect([e.status, (await view())[1]]).toEqual(['live', ['ask', '']]);
   const d = await rig.call('POST', `/${a.id}/deploy`, { health_cmd: ['true'] });
   expect([d.status, JSON.stringify(d.body)]).toEqual([400, expect.stringContaining('change that with PATCH')]);
   await remove(a.id);

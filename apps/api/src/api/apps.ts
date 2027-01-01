@@ -687,8 +687,8 @@ const LONG_CMD = `at most ${CMD_MAX_BYTES} bytes in all; put a longer one in a s
 const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
   .refine(fitsCmd, LONG_CMD);
 /**
- * What starts the app in place of the image's own command, as an argv: in the image's folder, as its user. The image's
- * /bin/sh starts it and interprets nothing in it (apps/startCmd.ts); to have it read by a shell, name one. An argument
+ * What starts the app in place of the image's own command, or asks it whether it is well, as an argv: in the image's
+ * folder, as its user. The image's /bin/sh starts it and interprets nothing in it (apps/startCmd.ts, releaseCmd.ts); to have it read by a shell, name one. An argument
  * may be empty; the program may not, and one that starts with "-" would be an option to that shell.
  */
 const StartCmdZ = z.array(execWord(4096)).min(1).max(64)
@@ -746,7 +746,7 @@ const CreateBody = z.object({
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
   project_id: NoProjectYetZ,
-  health_cmd: ReleaseCmdZ.nullable().optional(),
+  health_cmd: StartCmdZ.nullable().optional(),
   start_timeout_minutes: NoLimitYetZ,
   release_timeout_minutes: NoLimitYetZ,
   autoscale: NoAutoscaleYetZ,
@@ -798,7 +798,7 @@ const PatchBody = z.object({
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
   project_id: NoProjectYetZ,
-  health_cmd: ReleaseCmdZ.nullable().optional(),
+  health_cmd: StartCmdZ.nullable().optional(),
   start_timeout_minutes: NoLimitYetZ,
   release_timeout_minutes: NoLimitYetZ,
   autoscale: NoAutoscaleYetZ,

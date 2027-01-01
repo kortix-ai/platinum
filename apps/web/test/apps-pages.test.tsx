@@ -311,6 +311,42 @@ test('an app that nobody opens shows a port, and what HTTP answers will do, only
   });
 });
 
+test('the health path an app gets with an address is the one the page shows, and one that has an address already keeps what it has', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', healthPath: null, health_cmd: null, health_allow_auth: false };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  const path = (node: any) => [...node.querySelectorAll('input')].find((i: any) => i.closest('.ui-field')?.textContent.startsWith('Health path'))?.placeholder;
+  const opens = async (typed: string | null, want: object) => mount(api, page('settings'), async ({ node, type, press, text }) => {
+    assert.equal(path(node), 'None: its program runs');
+    await press(/^Public$/); assert.equal(path(node), '/'); assert.match(text(), /Healthy on 401/);
+    if (typed) await type('Health path', typed);
+    await press(/^Save/); assert.deepEqual(sent.pop(), want);
+  });
+  await opens(null, { access_mode: 'public', health_path: '/' }); await opens('/up', { access_mode: 'public', health_path: '/up' });
+  now = { ...now, health_cmd: ['ask'] };
+  await mount(api, page('settings'), async ({ node, press }) => {
+    await press(/^Public$/); assert.equal(path(node), undefined, 'not asked while there is a command');
+    await press(/^Save/); assert.deepEqual(sent.pop(), { access_mode: 'public' });
+  });
+  now = { ...now, access_mode: 'public', url: 'https://shop.apps.test', health_cmd: null };
+  await mount(api, page('settings'), async ({ node, type, press, text }) => {
+    assert.equal(path(node), 'None: its program runs'); assert.doesNotMatch(text(), /Healthy on 401/);
+    await type('Display name', 'Shop'); await press(/^Save/); assert.deepEqual(sent.pop(), { name: 'Shop' });
+  });
+});
+
+test('an app that nobody opens has an extra port only if it has one saved, and that is not held against a port it does not show', async () => {
+  const sent: any[] = []; let now: App = { ...APP, port: 8080, access_mode: 'none', url: '', healthPath: null, health_cmd: null, ports: null };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  await mount(api, page('settings'), async ({ text, press }) => {
+    assert.doesNotMatch(text(), /Extra port/); await press(/^Public$/); assert.match(text(), /Extra port/);
+  });
+  now = { ...now, ports: { admin: 8080 } };
+  await mount(api, page('settings'), async ({ text, type, press }) => {
+    assert.match(text(), /Extra port/);
+    await type('Name', 'ops'); await press(/^Save/); assert.deepEqual(sent, [{ ports: { ops: 8080 } }]);
+  });
+});
+
 test('how an app is asked whether it is well: a command, or whether its program runs, for one that nobody opens', async () => {
   const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', health_cmd: null };
   const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, ...(body.health_cmd !== undefined ? { health_cmd: body.health_cmd } : {}), ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}) }; return { ...now, redeploy_queued: false }; };

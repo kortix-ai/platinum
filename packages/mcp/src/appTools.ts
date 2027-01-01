@@ -864,7 +864,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       source: sourceSchema.optional(),
       port: z.number().int().min(1).max(65535).optional().describe('The port the app serves HTTP on. A new app from a git repository can leave it out: the one its Dockerfile exposes, else 3000. Nor does one with access_mode none need it.'),
       health_path: z.string().min(1).max(512).nullable().optional().describe('Must answer 2xx or 3xx (default /). null: not asked over HTTP; without a health_cmd the app is well while its program runs.'),
-      health_cmd: releaseCmdSchema.optional().describe('A command run in the app to see whether it is well, in place of health_path (pg_isready for a database): '
+      health_cmd: startCmdSchema.optional().describe('A command run in the app to see whether it is well, in place of health_path (pg_isready for a database): '
         + 'the program and its arguments, not a shell line; it must exit 0 within 5 s. app_get masks credentials in it, so do not send that back. null: none.'),
       health_allow_auth: z.boolean().optional().describe('Let the health path answer 401 or 403 too.'),
       auto_deploy: z.boolean().optional().describe("Deploy on a push to the source's branch (default true)."),

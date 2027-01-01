@@ -863,6 +863,17 @@ describe('pt app deploy <folder>', () => {
     expect([open.code, open.err.includes('which port does the app listen on?'), open.err.includes('--access none'), calls]).toEqual([1, true, true, []]);
   });
 
+  test('a health path with neither an address nor a port is refused before anything is sent', async () => {
+    const asked = ['--access', 'none', '--health-path', '/up'], toml = folder('hp-toml', { ...APP, 'platinum.toml': 'access = "none"\nhealth_path = "/up"\n' });
+    for (const [args, says] of [[['create', 'bot', '--image', 'nginx:1.27', ...asked], '--health-path: which port'], [['deploy', folder('hp-folder', APP), ...asked], '--health-path: which port'], [['deploy', toml], 'platinum.toml']] as const) {
+      calls = []; uploaded = null;
+      const r = await pt(...args);
+      expect([r.code, r.err.includes(says), r.err.includes('which port does the app answer it on?'), calls.filter((c) => c.method !== 'GET'), uploaded]).toEqual([1, true, true, [], null]);
+    }
+    expect((await pt('create', 'bot', '--image', 'nginx:1.27', ...asked, '--port', '80')).code).toBe(0);
+    expect((await pt('create', 'bot', '--image', 'nginx:1.27', '--access', 'none', '--health-path', 'none')).code).toBe(0);
+  }, 30_000);
+
   test('a first deploy with --start-cmd sends its source only once the answer shows the command; any other API is left with no app', async () => {
     const dir = folder('sc-first', APP), start_cmd = ['sh', '-c', 'node worker.js'], source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' };
     const made = { method: 'POST', path: '/v1/apps', body: { slug: 'sc-first', port: 8080, start_cmd } };

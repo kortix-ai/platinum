@@ -11,7 +11,7 @@ import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
 import { appLogTarget } from './appLogTarget';
-import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
+import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
 import { envFileOf, setFrom } from './appEnvFile';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -183,6 +183,7 @@ const create = defineCommand({
     if (args.port === undefined && source.kind !== 'git' && args.access !== 'none') throw new CliError('which port does the app listen on?', 'give --port 80; only an app from a repository can leave it out, or one that nobody opens: --access none');
     if (args['watch-path'] && !args.repo) throw new CliError('--watch-path goes with --repo: only an app from a repository is deployed by a push');
     const fromFile = envFileOf(args), { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args, {}, fromFile) });
+    if (args.access === 'none' && source.kind !== 'git') pathNeedsPort(settings);
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     saySet(ctx, args, fromFile, settings);
@@ -270,6 +271,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   // All that will be sent; of an app that exists, what differs is.
   const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', health_cmd: 'health-cmd', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', ports: 'extra-port', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, ...(port === undefined ? {} : { port }), ...settings, source: from }, (k) => written(FLAG[k] ?? k));
+  if (!app && noPort) pathNeedsPort(body, written('health-path') || undefined);
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
   // One that is named and one that is not differ even when both are `Dockerfile`: only the second may be missing.

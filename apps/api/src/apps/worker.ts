@@ -52,7 +52,7 @@ import { healthOf, type Health } from './health';
 import { exposedPort, takesPort } from './expose';
 import { listensInstead, notListening } from './listening';
 import { platformLine, type Why } from './platformLines';
-import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
+import { HEALTH_LOG_MAX, NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { LIMITS, releaseCmdMs, startMs } from './limits';
 import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
@@ -746,7 +746,8 @@ export function platformSaid(printed: string): string | null {
 }
 
 /** `printed`: what the app itself said, for the release's log. `why`: what the app's own log says, if that is more than the code. */
-type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why; listensOn?: number };
+/** `printed`: by the app. `asked`: the health command that failed it, with what that printed. */
+type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; asked?: Ran; why?: Why; listensOn?: number };
 /** One VM after a look at it: what it came to, with the time it has `left` to pass its health check, or why it will not serve. */
 type Look = { v: VmRow; left?: number } | { v: VmRow; failed: Failure };
 /**
@@ -842,10 +843,11 @@ async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'ht
   const left = leftMs();
   if (seen.is !== 'ended' && left > 0) return { v, left };
   const printed = await on.appLog(v.sandboxId!);
+  const asked = health.by === 'cmd' && seen.is === 'cmd_failed' ? { asked: { cmd: health.cmd, stdout: '', stderr: '', ...seen.printed, how: seen.detail } } : {};
   const hint = seen.is === 'ended' ? 'It has to keep running, in the foreground: a program that puts itself in the background counts as ended. What it printed is below the build log.'
-    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : "The app's own log is below the build log.";
+    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : seen.is === 'cmd_failed' ? "What the command printed is at the end of the build log, and the app's own log below it." : "The app's own log is below the build log.";
   return { v, failed: { code: 'health_failed', message: seen.is === 'unreachable' ? `the app could not be checked (${seen.detail})` : seen.detail,
-    hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
+    hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...asked, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
 }
 
 const NOT_WAITING: Failure = {
@@ -900,8 +902,11 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
   if (thrown.some((e) => e instanceof VmNotWanted)) throw new NotOurs();
   const failed = done.find((l) => 'failed' in l);
   if (failed && 'failed' in failed) {
-    const { printed, ...why } = failed.failed;
-    return end(c, 'failed', why, printed === undefined ? undefined : (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
+    const { printed, asked, ...why } = failed.failed;
+    return end(c, 'failed', why, async (tx) => {
+      if (asked) await appendLog(tx, c.d.id, releaseLogText(asked, releaseSecrets(c.d), 'health', HEALTH_LOG_MAX));
+      if (printed !== undefined) await saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d));
+    });
   }
   if (thrown.length) throw thrown.find((e) => e instanceof Refused) ?? thrown.find((e) => !(e instanceof NotYet)) ?? thrown[0];
   if (c.d.status === 'booting') {
@@ -1181,7 +1186,7 @@ const ERROR_MAX = 500;
  * End the release without it going live, and add the last of its log (`also`, or
  * `ran`: how its release command ended). It stays due until it holds nothing.
  */
-async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
+async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed' | 'asked'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
   // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
   const said = e && { message: headBytes(storable(e.message, c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
