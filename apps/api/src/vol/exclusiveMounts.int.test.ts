@@ -867,7 +867,7 @@ dbTest('a merge never lands under an exclusive mount: no retry, dispatch parks i
   expect(await retryFailedMergeJob(plainJob)).toBe('ok');
 });
 
-dbTest('flag-off behaviour: a pinned read-only attach of a volume some sandbox boots from is still allowed', async () => {
+dbTest('an attach of a volume some sandbox boots from is refused under the lock; a read-only one pinned to a version is allowed', async () => {
   const { assertAttachBeside } = await import('./rootVolume');
   const { db } = await import('../db/client');
   const v = await volume();
@@ -875,5 +875,6 @@ dbTest('flag-off behaviour: a pinned read-only attach of a volume some sandbox b
   sandboxesMade.push(sbx);
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
            VALUES (${newMountId()}, ${v.id}, ${orgId}, ${sbx}, ${hostA}, '/', 1, ${v.head}, ${v.head}, 'mounted')`;
-  expect(await code(db.transaction(async (tx: any) => assertAttachBeside(tx, { id: v.id, name: v.name, deleteWithSandbox: false })))).toBe('ok');
+  const attached = (opts?: { pinned: boolean }) => code(db.transaction(async (tx: any) => assertAttachBeside(tx, { id: v.id, name: v.name, deleteWithSandbox: false }, opts)));
+  expect([await attached(), await attached({ pinned: true })]).toEqual(['root_volume_in_use', 'ok']);
 });

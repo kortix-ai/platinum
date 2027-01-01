@@ -1,5 +1,5 @@
 [Unit]
-Description=AegentCloud template builds — CPU-capped cgroup parent for build subprocess trees
+Description=AegentCloud template builds — CPU- and memory-capped cgroup parent for build subprocess trees
 Documentation=https://github.com/kortix-ai/platinum/blob/main/research/noisy-neighbors-and-overcommit.md
 DefaultDependencies=no
 Before=slices.target
@@ -45,6 +45,14 @@ CPUQuota=2400%
 # a low slice IOWeight reinforces it at the cgroup level so builds lose the disk
 # to VMs under contention too.
 IOWeight=10
+
+# Memory of all builds together: the two a host runs at once, at their own limit
+# each (host-agent build_memory.go), are at most half of it. Under that limit of
+# their own one build's memory never ends another; this one is for what runs next to
+# a build's podman (extract, mkfs) and for a build the agent could not limit. Page
+# cache counts, but is dropped before anything is killed. No MemoryHigh: past it a
+# build only crawls.
+MemoryMax=50%
 
 # Task ceiling — podman + buildah + mkfs fan out a few hundred tasks per build;
 # bound generously.

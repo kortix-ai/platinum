@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/field';
 import {
-  DOMAINS_MAX, dnsRecords, domainLive, domainNeedsDns, domainState, errText, hostnameProblem, normalizeHostname, type App, type AppCustomDomain, type DnsInstructions,
+  DOMAINS_MAX, dnsRecords, domainLive, domainNeedsDns, domainState, errText, extraUrls, hostnameProblem, normalizeHostname, type App, type AppCustomDomain, type DnsInstructions,
 } from '@/lib/apps';
 import { Copy, hostOf, NewTab, StaleNote, useApps, useDraft, useLive } from './parts';
 
@@ -63,10 +63,11 @@ export function Domains({ app, domains }: { app: App; domains: DomainsState }) {
       <div className="ap-hrow"><h2 className="ap-h">Domains</h2></div>
       <ul className="ap-domains">
         {app.url && <li className="ap-domain"><span className="ap-domain-host">{hostOf(app.url)}</span><span className="ap-domain-kind">Platinum address</span><Copy value={app.url} what="Address" /></li>}
+        {extraUrls(app).map(([name, url]) => <li key={name} className="ap-domain"><span className="ap-domain-host">{hostOf(url)}</span><span className="ap-domain-kind">Port {app.ports?.[name]}</span><Copy value={url} what="Address" /></li>)}
         {data?.map((d) => <DomainRow key={d.id} d={d} domains={domains} fresh={d.id === newest} />)}
       </ul>
       {error && <StaleNote error={error} retry={reload} />}
-      {(data?.length ?? 0) < DOMAINS_MAX ? <AddDomain domains={domains} /> : <p className="ap-sub ap-domain-max">An app can have {DOMAINS_MAX} domains. Remove one to add another.</p>}
+      {app.access_mode === 'none' ? <p className="ap-sub ap-domain-max">This app has no address, so a domain leads nowhere.</p> : (data?.length ?? 0) < DOMAINS_MAX ? <AddDomain domains={domains} /> : <p className="ap-sub ap-domain-max">An app can have {DOMAINS_MAX} domains. Remove one to add another.</p>}
     </section>
   );
 }

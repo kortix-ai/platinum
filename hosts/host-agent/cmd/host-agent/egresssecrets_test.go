@@ -716,13 +716,6 @@ func TestScrubOverlappingValuesLeaveNoTail(t *testing.T) {
 	}
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // ── unit: arm-time policy compatibility ─────────────────────────────────────
 
 // TestSecretsPolicySupportsArming is the BLOCKING check from the design.

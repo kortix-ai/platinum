@@ -275,6 +275,24 @@ dbTest('a start re-points the work volume at head on the new boot, or waits for 
   expect(vm).toMatchObject({ exclusive: true, generation: 2, commit: { commitId: work.head } });
 });
 
+// It is archived at once, without a word to or from its host: a close that got lost stays lost.
+dbTest('an archived sandbox whose disks read held although its host holds nothing starts', async () => {
+  auth = keyAuth(null);
+  const { R } = await box();
+  await pg`UPDATE sandboxes SET state = 'archived', archived_at = now() WHERE id = ${R}`;
+  await pg`UPDATE volume_mounts SET state = 'mounted', updated_at = now() - interval '10 minutes' WHERE sandbox_id = ${R} AND (mount_path = '/' OR exclusive)`;
+  const answers = setInterval(() => void pg`UPDATE host_commands SET status = 'done', finished_at = now(), result = '{"known": false, "onDisk": []}'
+    WHERE host_id = ${HOST} AND op = 'volume.status' AND status = 'pending'`.catch(() => {}), 50);
+  try {
+    const r = await post(`/v1/sandboxes/${R}/start`);
+    expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+    expect((await liveMounts(R)).filter((m: any) => m.mount_path !== '/home/dev').map((m: any) => [m.mount_path, m.generation, m.state]))
+      .toEqual([['/', 2, 'pending'], ['/work', 2, 'pending']]);
+  } finally {
+    clearInterval(answers);
+  }
+}, 30_000);
+
 dbTest('a fork mounts a copy of the work volume the copy owns; the source keeps its own', async () => {
   auth = keyAuth(null);
   const { R, work, home } = await box();

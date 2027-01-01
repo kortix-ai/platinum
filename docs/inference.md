@@ -309,7 +309,7 @@ A request refused before it reaches a model gets `{"error": "<message>", "code":
 | 403 | `insufficient_scope` | The key lacks the `inference` scope. | Use a key with `inference`, or a full-access key. |
 | 403 | `inference_not_enabled` | The AI Gateway is turned off for your organization. | Contact support. |
 | 429 | | The model is busy. | Retry with backoff, starting at 1 second. |
-| 503 | | The model is unavailable for now. | Retry with backoff. |
+| 503 | | The model is unavailable for now. The message names a token limit when the request was too large for a backup provider. | Retry with backoff. If the message names a limit, a smaller request can also succeed. |
 
 ## Limits
 

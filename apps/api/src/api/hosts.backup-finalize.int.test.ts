@@ -256,7 +256,8 @@ dbTest('MUTANT: the sandbox.backup update lives INSIDE the finalize transaction'
   const src = readFileSync(join(import.meta.dir, 'hosts.ts'), 'utf8');
   const marker = src.indexOf('// Single tx: cmd finalize + sandbox state update.');
   expect(marker).toBeGreaterThan(0);
-  const txStart = src.indexOf('await db.transaction(async (tx) => {', marker);
+  // The finalize transaction (with flags.delete_pool_share it runs inside withDeleteSlot(..., () => db.transaction(...))).
+  const txStart = src.indexOf('db.transaction(async (tx) => {', marker);
   const txEnd = src.indexOf('if (duplicateRace) return', txStart);
   expect(txStart).toBeGreaterThan(0);
   expect(txEnd).toBeGreaterThan(txStart);

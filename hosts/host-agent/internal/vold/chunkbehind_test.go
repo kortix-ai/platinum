@@ -28,6 +28,7 @@ type behindHoldChunker struct {
 	// failWith fails every write with this error.
 	failWith atomic.Pointer[error]
 	calls    atomic.Int32
+	uploaded atomic.Int64 // by the last behind write
 }
 
 func (c *behindHoldChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
@@ -48,7 +49,11 @@ func (c *behindHoldChunker) WriteChunked(ctx context.Context, r ChunkedReq) (Chu
 	if c.failAll.Load() {
 		return ChunkedResult{}, errors.New("the object store is away")
 	}
-	return c.testChunker.WriteChunked(ctx, r)
+	res, err := c.testChunker.WriteChunked(ctx, r)
+	if r.ClaimBase {
+		c.uploaded.Store(res.UploadedBytes)
+	}
+	return res, err
 }
 
 func (c *behindHoldChunker) hold(id string) {
@@ -86,6 +91,9 @@ type behindRig struct {
 	idx *filesIndex
 }
 
+// behindRigCP, when set, wraps the control plane of the next rigs.
+var behindRigCP func(*fastCP) CPClient
+
 // newBehindRig is a format 2 mount with fast ack on, a regional cache and a
 // chunk writer.
 func newBehindRig(t *testing.T, size int64) *behindRig {
@@ -100,6 +108,9 @@ func newBehindRig(t *testing.T, size int64) *behindRig {
 	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, idx
 	m.st.Policy.Format = FormatChunked
 	m.st.Policy.L2, m.st.Policy.FastAck = true, true
+	if behindRigCP != nil {
+		m.d.cfg.CP = behindRigCP(cp)
+	}
 	goLoop(t, m.d, m.d.flushedLoop)
 	goLoop(t, m.d, m.d.fastAckLoop)
 	return &behindRig{m: m, cp: cp, ms: ms, l2: l2, ch: ch, idx: idx}

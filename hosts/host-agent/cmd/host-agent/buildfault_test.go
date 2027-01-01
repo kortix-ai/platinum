@@ -183,6 +183,9 @@ func TestTheDeleteGuardWorkingIsNotAnIncident(t *testing.T) {
 	if !isDeferredNotFailed("sandbox.delete", msg) {
 		t.Fatal("the #604 guard still pages when it succeeds")
 	}
+	if !isDeferredNotFailed("sandbox.delete", "sandbox.delete deferred: its VM has not ended: sandbox sbx_x: ...") {
+		t.Fatal("a delete that waits for its VM to end pages at every try")
+	}
 }
 
 func TestARealDeleteFailureStillPages(t *testing.T) {

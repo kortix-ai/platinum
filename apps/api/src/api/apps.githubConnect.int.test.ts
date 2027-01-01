@@ -12,7 +12,7 @@ const USER = 'usr_github_connect', INSTALLATION = 51_204_118;
 let org = '';
 const auth = { ...await import('../auth') };
 mock.module('../auth', () => ({ ...auth, authenticateRequest: async () => ({ userId: USER, orgId: org, role: 'org', apiKeyId: null }) }));
-const { handleGithubCallback, signState } = await import('./apps');
+const { appsRoute, handleGithubCallback, signState } = await import('./apps');
 const { K, __setConfigValueForTest: set } = await import('../config');
 const app = new Hono().get('/callback', handleGithubCallback);
 const finish = () => app.request('/callback?' + new URLSearchParams({ installation_id: String(INSTALLATION), code: 'c', setup_action: 'install', state: signState(org, USER) }));
@@ -147,4 +147,13 @@ dbTest('one that is connected stays, whoever finishes its install again', async 
   // Once it is removed, connecting it again takes an admin again.
   await pg`UPDATE git_connections SET deleted_at = now() WHERE org_id = ${org}`;
   expect([(await finish()).status, (await live()).length]).toEqual([403, 0]);
+});
+
+dbTest('all connected accounts are listed, newest first, also when there are more than 100', async () => {
+  const ids = Array.from({ length: 101 }, (_, i) => `gc_${org}_${String(i).padStart(3, '0')}`);
+  await pg`INSERT INTO git_connections (id, org_id, kind, created_at) SELECT id, ${org}, 'pat', '2026-12-01T10:00:00Z'::timestamptz + n * interval '1 minute' FROM unnest(${ids}::text[]) WITH ORDINALITY v(id, n)`;
+  const api = new Hono<{ Variables: { auth: any } }>();
+  api.use('*', async (c, next) => { c.set('auth', { orgId: org, role: 'org', apiKeyId: null }); await next(); });
+  const { connections } = (await (await api.route('/v1/apps', appsRoute).request('/v1/apps/connections')).json()) as any;
+  expect(connections.map((c: any) => c.id)).toEqual(ids.reverse());
 });
