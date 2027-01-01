@@ -764,7 +764,11 @@ export async function inMove(sandboxId: string, mount: string): Promise<boolean>
   return rows.length > 0;
 }
 
-/** Its owner detaches a mount that is back, in the transaction that does it: no later pass of the move puts it back again. */
+/** The paths at which moves have mounts of this sandbox on their journals, off for now or back already: a statement for the caller's transaction. */
+export const pathsInMove = (sandboxId: string) =>
+  sql`SELECT s->>'mountPath' AS path FROM volume_move_recovery, jsonb_array_elements(slots) s WHERE s->>'sandboxId' = ${sandboxId}`;
+
+/** Its owner detaches a mount that is back, or mounts another over one that waits, in the transaction that does it: no later pass of the move puts it back again. */
 export async function leaveMove(tx: any, m: { volumeId: string; sandboxId: string; mountPath: string }) {
   await tx.execute(sql`UPDATE volume_move_recovery SET slots = (SELECT COALESCE(jsonb_agg(s), '[]'::jsonb) FROM jsonb_array_elements(slots) s
       WHERE NOT jsonb_build_array(s) @> ${placeOf(m)}::jsonb)
