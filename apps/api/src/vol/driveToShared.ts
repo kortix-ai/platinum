@@ -61,6 +61,7 @@ import { sandboxes, volumeMounts, volumes } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { waitForCommand } from '../api/_helpers';
+import type { SandboxState } from '../sandboxState';
 import { execInvm } from '../invmAgent';
 import { commitById, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { factsSql } from './convertSyncMode';
@@ -641,17 +642,19 @@ async function liveRows(volumeId: string, ex: any = db): Promise<LiveRow[]> {
 
 /**
  * Taken before the volume's row by a transaction that changes its type: the
- * sandboxes it writes mount rows of, by id. Those are the ones where a mount
- * of the volume waits, and the ones it puts a mount back in (`slots`). An
- * attach there holds the sandbox when it asks for the volume (its mount row's
- * foreign key): with the volume taken first here, each waited for the other
- * until the database ended one.
+ * sandboxes with a mount of the volume, and those it puts one back in
+ * (`slots`), by id. Whatever brings a VM up writes the sandbox's state first
+ * and reads the mounts after: before this lock, and the state says so
+ * (deviceless), or once the new type is written. An attach holds the sandbox
+ * when it asks for the volume (its mount row's foreign key): with the volume
+ * taken first here, each waited for the other until the database ended one.
  */
-async function lockItsSandboxes(tx: any, volumeId: string, slots: Slot[] = []): Promise<void> {
-  await tx.execute(sql`SELECT 1 FROM sandboxes WHERE id IN (
-      SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND retry_at IS NOT NULL
+async function lockItsSandboxes(tx: any, volumeId: string, slots: Slot[] = []): Promise<Set<string>> {
+  const rows = await tx.execute(sql`SELECT id FROM sandboxes WHERE id IN (
+      SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL
       UNION SELECT s->>'sandboxId' FROM jsonb_array_elements(${JSON.stringify(slots)}::jsonb) s)
-    ORDER BY id FOR UPDATE`);
+    ORDER BY id FOR UPDATE`) as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
 }
 
 // A parked sandbox still owns its root or pinned version on the next boot.
@@ -666,14 +669,42 @@ function incompatibleSlot(rows: LiveRow[]): DriveCheck | null {
 
 /** Sandbox states in which a lost mount may still be revived to mounted (a host that stopped answering came back still serving the VM, hostApi.ts hostVolSave). */
 const REVIVABLE_SANDBOX_STATES = new Set(['running', 'starting', 'resuming', 'stopping']);
+/** Sandbox states a boot writes before it reads the mounts: it may have read them already. */
+const BOOTING_SANDBOX_STATES = new Set<string>(['provisioning', 'starting', 'unarchiving', 'restoring', 'resuming'] satisfies SandboxState[]);
 /**
- * A row with no device anywhere: a stopped sandbox's (parked), a held optional
- * one, or one lost under a sandbox that no longer runs (as convert.ts's writer
- * rule: such a row has no writer and is never revived).
+ * A row with no device anywhere, and none on its way: a held optional one, a
+ * stopped sandbox's (parked), or one lost under a sandbox that no longer runs
+ * (as convert.ts's writer rule: such a row has no writer and is never revived).
+ * A sandbox that is coming up may have been given the mount already. A share
+ * parked under a running one is in its guest, and its host has yet to report
+ * it (a report that is lost never comes), if the row names that host: the
+ * start that hands it over sees to that, and one that leaves it out names none
+ * (mounts.ts volMountsForCommand).
  */
-export const deviceless = (r: Pick<LiveRow, 'state' | 'retry_at' | 'sandbox_state'>) =>
-  r.state === 'parked' || r.state === 'failed' || (r.state === 'pending' && r.retry_at != null)
-  || (r.state === 'lost' && !REVIVABLE_SANDBOX_STATES.has(r.sandbox_state ?? ''));
+export const deviceless = (r: Pick<LiveRow, 'state' | 'retry_at' | 'share_effective' | 'host_id' | 'sandbox_state' | 'sandbox_host'>): boolean => {
+  const sandbox = r.sandbox_state ?? '';
+  const held = r.retry_at != null;
+  const booting = BOOTING_SANDBOX_STATES.has(sandbox);
+  const inGuest = sandbox === 'running' && r.share_effective === 'node' && r.host_id === r.sandbox_host;
+  switch (r.state) {
+    case 'pending': return held;
+    case 'parked': return held || !(booting || inGuest);
+    case 'failed': return held || !booting;
+    case 'lost': return !booting && !REVIVABLE_SANDBOX_STATES.has(sandbox);
+    default: return false;
+  }
+};
+/** The mounts that keep a volume's type as it is, as the refusal names them. */
+const named = (rows: LiveRow[]) => rows.map((r) => `${r.id}=${r.state} (sandbox ${r.sandbox_state ?? 'gone'})`).join(', ');
+/** In the transaction that changes the type, with the volume's row held: no mount has a device, and none can get one before the commit. */
+async function assertDeviceless(tx: any, volumeId: string, locked: Set<string>): Promise<void> {
+  const rows = await liveRows(volumeId, tx);
+  const conflict = incompatibleSlot(rows);
+  if (conflict) throw new Error(conflict.detail);
+  // One made after lockItsSandboxes looked: nothing keeps its sandbox from starting now.
+  const up = rows.filter((r) => !deviceless(r) || (r.sandbox_state !== null && !locked.has(r.sandbox_id)));
+  if (up.length) throw new Error(`a mount came up meanwhile: ${named(up)}`);
+}
 /** A row the fence can take off a running guest. */
 const switchable = (r: LiveRow) => r.state === 'mounted' && r.sandbox_state === 'running' && !!r.host_id && r.host_id === r.sandbox_host;
 
@@ -1194,7 +1225,7 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   const incompatible = incompatibleSlot(rows);
   if (incompatible) return leave('blocked', 'fence', incompatible.detail);
   const other = rows.filter((r) => !deviceless(r) && !switchable(r));
-  if (other.length) return leave('busy', 'fence', `mounts not settled: ${other.map((r) => `${r.id}=${r.state}`).join(', ')}`);
+  if (other.length) return leave('busy', 'fence', `mounts not settled: ${named(other)}`);
   const live = rows.filter(switchable);
   const unsealed: string[] = [];
   for (const r of live) {
@@ -1270,7 +1301,7 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
       }
     }
     attaches = await db.transaction(async (tx: any) => {
-      await lockItsSandboxes(tx, volumeId, detached);
+      const locked = await lockItsSandboxes(tx, volumeId, detached);
       const [v] = await tx.execute(sql`SELECT fs_type, sync_mode, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');
       if (v.fs_type !== 'block') throw new Error(`fs_type is ${v.fs_type}`);
@@ -1284,18 +1315,16 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
         WHERE scope = ${moveScope(volumeId)} AND holder = ${lease.holder} AND expires_at > now() FOR UPDATE`) as any[];
       if (!l) throw new Error('this run no longer holds the move lease');
       if (hooks.inFlip) await hooks.inFlip();
-      const now = await liveRows(volumeId, tx);
-      const conflict = incompatibleSlot(now);
-      if (conflict) throw new Error(conflict.detail);
-      const held = now.filter((r) => !deviceless(r));
-      if (held.length) throw new Error(`a mount came up meanwhile: ${held.map((r) => `${r.id}=${r.state}`).join(', ')}`);
+      await assertDeviceless(tx, volumeId, locked);
       // A shared volume does not grow on demand: it is made at the org's
       // volMaxGiB (service.ts createSharedfsVolume), and so is a drive that
       // becomes one, never smaller than it was.
       const gib = volLimits(vol.orgId).volMaxGiB;
       await tx.execute(sql`UPDATE volumes SET fs_type = 'sharedfs', size_gb = GREATEST(size_gb, ${gib}),
         max_bytes = GREATEST(COALESCE(max_bytes, size_gb::bigint * ${GIB}), ${gib}::bigint * ${GIB}), updated_at = now() WHERE id = ${volumeId}`);
-      await tx.update(volumeMounts).set({ ...SHAREDFS_SHARE_COLUMNS, updatedAt: new Date() })
+      // Parked under a running sandbox: a disk its start had no room for, so no host has the share it becomes (deviceless).
+      const noRoom = sql`${volumeMounts.state} = 'parked' AND EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = ${volumeMounts.sandboxId} AND s.state = 'running')`;
+      await tx.update(volumeMounts).set({ ...SHAREDFS_SHARE_COLUMNS, hostId: sql`CASE WHEN ${noRoom} THEN NULL ELSE ${volumeMounts.hostId} END`, updatedAt: new Date() })
         .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
       const fresh = (await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1))[0];
       const sent: Array<{ cmd: string; slot: Slot }> = [];
@@ -1725,7 +1754,7 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   const incompatible = incompatibleSlot(rows);
   if (incompatible) return stop('blocked', 'fence', incompatible.detail);
   const other = rows.filter((r) => !deviceless(r) && !switchable(r));
-  if (other.length) return stop('busy', 'fence', `mounts not settled: ${other.map((r) => `${r.id}=${r.state}`).join(', ')}`);
+  if (other.length) return stop('busy', 'fence', `mounts not settled: ${named(other)}`);
   const tFence = Date.now();
   const detached: Slot[] = [];
   const refusals: string[] = [];
@@ -1774,17 +1803,13 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
       const [l] = await tx.execute(sql`SELECT 1 AS held FROM leader_lease
         WHERE scope = ${moveScope(volumeId)} AND holder = ${lease.holder} AND expires_at > now() FOR UPDATE`) as any[];
       if (!l) throw new Error('this run no longer holds the move lease');
-      await lockItsSandboxes(tx, volumeId);
+      const locked = await lockItsSandboxes(tx, volumeId);
       const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');
       if (v.fs_type !== 'sharedfs') throw new Error(`fs_type is ${v.fs_type}`);
       if (v.head_commit_id !== headNow) throw new Error('the block head moved after the final pass');
       if (hooks.inFlip) await hooks.inFlip();
-      const nowRows = await liveRows(volumeId, tx);
-      const conflict = incompatibleSlot(nowRows);
-      if (conflict) throw new Error(conflict.detail);
-      const held = nowRows.filter((r) => !deviceless(r));
-      if (held.length) throw new Error(`a mount came up meanwhile: ${held.map((r) => `${r.id}=${r.state}`).join(', ')}`);
+      await assertDeviceless(tx, volumeId, locked);
       // A block volume's size is its head image's (createVolume, growHead).
       await tx.execute(sql`UPDATE volumes SET fs_type = 'block', sync_mode = 'drive',
         size_gb = CEIL(c.size_bytes::numeric / ${GIB})::int, max_bytes = c.size_bytes, updated_at = now()
