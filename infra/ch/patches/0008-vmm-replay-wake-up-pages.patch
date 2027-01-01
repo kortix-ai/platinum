@@ -64,8 +64,8 @@ index 57be498..fe0e2d5 100644
 +/// resume's first 300 ms, scattered over the whole RAM.
 +const HOT_FILENAME: &str = "memory-hot";
 +const HOT_MAGIC: &[u8; 8] = b"PTHOT001";
-+/// 256 MiB of 4 KiB pages; more than a wake-up touches.
-+const HOT_MAX_PAGES: usize = 65536;
++/// 1 GiB of 4 KiB pages. 256 MiB was too few: prod 2026-11-05, 224 of 277 lists full, then 15k-145k more (p50-p99) demand faults.
++const HOT_MAX_PAGES: usize = 262144;
 +
 +/// Guest-physical page addresses from a memory-hot file, in recorded order.
 +/// A missing file is an empty list; a malformed one is ignored with a warning.

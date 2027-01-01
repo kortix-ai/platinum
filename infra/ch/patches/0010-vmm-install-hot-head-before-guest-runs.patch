@@ -20,8 +20,8 @@ index fe0e2d5..0da0aed 100644
 --- a/vmm/src/memory_manager.rs
 +++ b/vmm/src/memory_manager.rs
 @@ -200,6 +200,25 @@ const HOT_MAGIC: &[u8; 8] = b"PTHOT001";
- /// 256 MiB of 4 KiB pages; more than a wake-up touches.
- const HOT_MAX_PAGES: usize = 65536;
+ /// 1 GiB of 4 KiB pages. 256 MiB was too few: prod 2026-11-05, 224 of 277 lists full, then 15k-145k more (p50-p99) demand faults.
+ const HOT_MAX_PAGES: usize = 262144;
  
 +/// The front of the list, this guest's own first touches when it last woke,
 +/// goes in before the restore returns: no vCPU exists yet, so nothing faults

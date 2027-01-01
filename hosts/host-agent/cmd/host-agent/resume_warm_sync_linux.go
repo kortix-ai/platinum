@@ -204,7 +204,7 @@ const hotWarmGap = 4 << 10
 const hotResidencySample = 4096
 
 // hotWarmMaxPages is CH's own cap on memory-hot (patch 0008 HOT_MAX_PAGES).
-const hotWarmMaxPages = 65536
+const hotWarmMaxPages = 262144
 
 // snapshotMemoryRanges returns the guest RAM ranges of a CH snapshot, in the
 // order memory-ranges stores them back to back (memory-manager's memory_ranges).
