@@ -22,7 +22,7 @@ func (g nsGuest) statC(paths ...string) map[string]volLocal {
 	if err != nil {
 		g.t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	lines := strings.Split(string(out), "\x00")
 	m := map[string]volLocal{}
 	for i, p := range paths {
 		m[p] = volParseLocal(lines[i])

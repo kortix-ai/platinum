@@ -2,7 +2,7 @@
 # podman as pt-builder, against pt-builder's own image store: the rootless half
 # of PT_BUILD_ROOTLESS=1 (hosts/host-agent/cmd/host-agent/build_rootless.go).
 #
-#   pt-builder-podman.sh [--cgroup <dir>] [--cache-scope <scope>] <podman args...>
+#   pt-builder-podman.sh [--cgroup <dir>] [--cache-scope <scope> | --store <name>] [--https-only] <podman args...>
 #
 # Run as root. The host agent runs `podman build` and the store's prune through
 # it, and template-from-docker.sh --rootless its create/export/inspect, so the
@@ -17,8 +17,14 @@
 #   --cgroup <leaf>  the agent's own leaf for one `podman build`
 #                    (pt.slice/pt-builds.slice/r-<n>), mandatory: pt_build_in
 #                    pairs a build only with listeners in its own leaf.
+#   --store <name>   the leaf of that name, the build's own, mandatory too: the
+#                    store is removed when the leaf is empty.
 #   otherwise        the shared pt.slice/pt-builds.slice/rootless, best effort
 #                    (the wrapper's export, the prune).
+#
+# --https-only is for a pull with a login (registry_login.go): a registry can send podman
+# on to an address without TLS, and the login or its token with it. Plain HTTP goes
+# through a proxy at port 0, which nothing can be.
 #
 # --cache-scope <scope> is the build's org (16 lowercase hex characters, the
 # CP's hash of the template's org; build_cache.go), mandatory for a build.
@@ -43,7 +49,7 @@
 # Refuses (exit 125, podman's own "could not run" code) instead of falling back
 # to root, and refuses rather than let the store land on the OS root disk when
 # the bind mount is missing. Test seams: PT_ROOTLESS_ETC, PT_SUBID_DIR,
-# PT_ROOTLESS_CGROUP_PARENT, PT_ROOTLESS_RUNDIR.
+# PT_ROOTLESS_CGROUP_PARENT, PT_ROOTLESS_RUNDIR, PT_ROOTLESS_STORES.
 set -eu
 user=pt-builder
 home=/var/lib/pt-builder
@@ -51,30 +57,56 @@ etc=${PT_ROOTLESS_ETC:-/etc/pt-builder}
 subid=${PT_SUBID_DIR:-/etc}
 parent=${PT_ROOTLESS_CGROUP_PARENT:-/sys/fs/cgroup/pt.slice/pt-builds.slice}
 rundir=${PT_ROOTLESS_RUNDIR:-/run/pt-builder}
+stores=${PT_ROOTLESS_STORES:-/run/pt-store}
 
 die() { echo "ERROR: rootless build: $*. Refusing to build as root (infra/scripts/ensure-build-rootless.sh)." >&2; exit 125; }
 # podman as pt-builder; execs, so call it last or in a subshell.
 as_builder() {
-  exec setpriv --reuid="$user" --regid="$user" --clear-groups --reset-env -- \
-    env XDG_RUNTIME_DIR="$rundir" TMPDIR="$tmp" \
+  [ -z "$own" ] || set -- --root "$own/storage" --runroot "$own/run" --tmpdir "$own/tmp" "$@"
+  set -- setpriv --reuid="$user" --regid="$user" --clear-groups --reset-env -- \
+    env XDG_RUNTIME_DIR="${own:-$rundir}${own:+/run}" TMPDIR="$tmp" ${https:+HTTP_PROXY=http://127.0.0.1:0} ${own:+HOME="$own" CONTAINERS_CONF_OVERRIDE="$etc/own-store.conf"} \
     CONTAINERS_CONF="$etc/containers.conf" CONTAINERS_STORAGE_CONF="$etc/storage.conf" \
     podman "$@"
+  # A new namespace of podman's, which its pause process keeps, has a copy of every
+  # mount there is then. A copy of another build's store would keep that store in use
+  # after its build, so podman starts where there is none, and none arrives. Other
+  # mounts of the host still do, as they do without this.
+  [ -d "$stores" ] || exec "$@"
+  exec unshare --mount --propagation slave -- sh -c '
+    stores=$1 own=$2; shift 2
+    mount --make-private "$(stat -c %m "$stores")" || exit 125
+    for m in "$stores"/*; do
+      [ "$m" = "$own" ] || ! mountpoint -q "$m" || umount -l "$m" || exit 125
+    done
+    exec "$@"' pt-own-mounts "$stores" "${own%/p}" "$@"
 }
 # 16 lowercase hex, spelled out: a [a-f] range follows the locale's collation in some shells.
 valid_scope() {
   [ "${#1}" -eq 16 ] || return 1
   case $1 in *[!0123456789abcdef]*) return 1 ;; esac
 }
+# r-<digits>-<digits>, the name of the build's cgroup leaf.
+valid_store() {
+  a=${1#r-} b=${1##*-}
+  a=${a%%-*}
+  [ "$1" = "r-$a-$b" ] || return 1
+  case $a in ""|*[!0123456789]*) return 1 ;; esac
+  case $b in ""|*[!0123456789]*) return 1 ;; esac
+}
 pause_alive() {
   p=$(cat "$rundir/libpod/tmp/pause.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null
 }
 shared=""
 [ -d "$parent" ] && shared="$parent/rootless"
-cgroup="" must=0 scope="" scoped=0
+cgroup="" must=0 scope="" scoped=0 own="" https=""
 while [ $# -gt 0 ]; do
   case $1 in
     --cgroup) [ $# -ge 2 ] || die "--cgroup needs a directory"; cgroup=$2 must=1; shift 2 ;;
     --cache-scope) [ $# -ge 2 ] || die "--cache-scope needs a value"; scope=$2 scoped=1; shift 2 ;;
+    --store) [ $# -ge 2 ] || die "--store needs a name"
+      valid_store "$2" || die "--store must be the name of a build's cgroup leaf"
+      own="$stores/$2/p" cgroup="$parent/$2" must=1; shift 2 ;;
+    --https-only) https=1; shift ;;
     *) break ;;
   esac
 done
@@ -84,9 +116,20 @@ if [ "$scoped" = 1 ]; then
   valid_scope "$scope" || die "--cache-scope must be 16 lowercase hex characters"
   tmp="$home/tmp/s-$scope"
 fi
+# A build's own store: images, containers, volumes, locks, caches, runtime files and
+# podman's own notes (HOME) in the filesystem the agent mounted for the build and
+# removes with it (build_store.go). podman takes a runroot of 50 characters at most.
+# Its pause process is its own too: it starts in the build's leaf, sees the mount, and
+# is killed with the leaf.
+if [ -n "$own" ]; then
+  [ "$scoped" = 0 ] || die "a build with its own --store has its own caches and takes no --cache-scope"
+  [ -r "$etc/own-store.conf" ] || die "no $etc/own-store.conf"
+  mountpoint -q "${own%/p}" || die "${own%/p} is not mounted"
+  tmp="$own/cache"
+fi
 case "${1:-} ${2:-}" in
   "build "*|"buildx "*|"image build")
-    if [ "$scoped" != 1 ]; then
+    if [ "$scoped" != 1 ] && [ -z "$own" ]; then
       # An agent older than this script (the gap in a host roll) sends no scope.
       # Refusing would fail the build as a host fault (podman 125); a one-off
       # scope keeps it off the shared $home/tmp, isolated, with no cache reuse.
@@ -121,7 +164,14 @@ if [ "$scoped" = 1 ]; then
     sh -c 'mkdir -p -m 0700 "$1" && chmod 0700 "$1" && touch "$1"' pt-cache-dir "$tmp" \
     || die "cannot create $tmp"
 fi
-if [ -n "$shared" ] && [ "$cgroup" != "$shared" ] && ! pause_alive; then
+if [ -n "$own" ]; then
+  # Its parent is root's.
+  [ -d "$own" ] || install -d -m 0700 -o "$user" -g "$user" "$own" || die "cannot create $own"
+  setpriv --reuid="$user" --regid="$user" --clear-groups --reset-env -- \
+    sh -c 'mkdir -p -m 0700 "$1/storage" "$1/tmp" "$1/cache" "$1/run"' pt-store-dir "$own" \
+    || die "cannot create $own"
+fi
+if [ -z "$own" ] && [ -n "$shared" ] && [ "$cgroup" != "$shared" ] && ! pause_alive; then
   # `echo 0` moves the writing process: the subshell, not this script.
   # Not part of the build: the pause process gets the default TMPDIR.
   ( tmp="$home/tmp"; mkdir -p "$shared" && echo 0 > "$shared/cgroup.procs" && as_builder unshare true ) >/dev/null 2>&1 || true

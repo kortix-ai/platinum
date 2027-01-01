@@ -241,9 +241,10 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 	case errors.Is(err, errVolSyncStalled):
 		// A wait before the apply (the commit's merge, the hold behind a
 		// commit in flight, a head read, the guest's agent) outlasted its
-		// budget: the control plane, a merge or the guest stalled. Nothing
-		// was applied, so the host tries again itself, backing off (and the
-		// minute reconcile backs that up).
+		// budget, or a look at the guest's files failed: the control plane, a
+		// merge or the guest stalled. What was applied by then is on record, so
+		// the host tries again itself, backing off (and the minute reconcile
+		// backs that up).
 		return "stalled", true
 	case errors.Is(err, errVolHeadBusy):
 		// The CP was stalled or shedding load past the head read's budget.
@@ -442,7 +443,8 @@ var errVolSyncYielded = &vold.CodedError{Code: "commit_failed", Msg: "sync: yiel
 // errVolSyncStalled is a sync whose commit, commit hold or head read ran
 // out of its budget before the sync applied anything: a control plane whose
 // database stalled holds the commit's merge, the commit in flight the hold
-// waits behind, and the head read. A deferral, never a failure.
+// waits behind, and the head read. Or the guest did not say what files it has
+// (statAll). A deferral, never a failure.
 var errVolSyncStalled = &vold.CodedError{Code: "unavailable", Msg: "sync: a wait before the apply outlasted its budget", Retryable: true}
 
 // volSyncCommitBudget bounds the sync's commit and its merge wait. The
@@ -2002,7 +2004,9 @@ func (l volLocal) guard() string {
 }
 
 // statAll stats every path in one exec: size, inode, type and the full
-// mtime. A guest without GNU or busybox stat falls back to stat_file.
+// mtime. It has an answer for each or an error (errVolSyncStalled): with less, a
+// step would write over a file that a program has just written, or take a link
+// for a file.
 func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]volLocal, error) {
 	out := make(map[string]volLocal, len(paths))
 	if len(paths) == 0 {
@@ -2018,27 +2022,24 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 			args = append(args, g.abs(p))
 		}
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 30_000}, nil, 35*time.Second)
-		lines := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
-		if err != nil || r.ExitCode != 0 || len(lines) != len(part) {
-			for _, p := range part { // fallback: one stat_file each
-				l, err := g.stat(ctx, p)
-				if err != nil {
-					return nil, err
-				}
-				out[p] = l
-			}
-			continue
+		stats := strings.Split(r.Stdout, "\x00")
+		if err == nil && len(stats) != len(part)+1 {
+			err = fmt.Errorf("exit %d, %d of %d answers: %s", r.ExitCode, len(stats)-1, len(part), strings.TrimSpace(r.Error+" "+r.Stderr))
 		}
-		for j, line := range lines {
-			out[part[j]] = volParseLocal(line)
+		if err != nil {
+			return nil, fmt.Errorf("%w: guest stat: %v", errVolSyncStalled, err)
+		}
+		for j, p := range part {
+			out[p] = volParseLocal(stats[j])
 		}
 	}
 	return out, nil
 }
 
 // volStatAllScript stats each argument: "size|ino|type|mtime|ctime", with
-// "|<target>" appended for a symlink, or MISSING. It only reads.
-const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`
+// "|<target>\n" appended for a symlink, or MISSING. Each answer ends with a NUL:
+// a target can hold any other byte. It only reads.
+const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || l=MISSING; printf %s "$l"; if [ "$l" != MISSING ] && [ -L "$p" ]; then printf '|'; readlink -- "$p"; fi; printf '\0'; done`
 
 // volParseLocal reads one line of statAll's batched stat. A line without
 // the ctime ("size|ino|type|mtime", the format a copy is recorded by) reads
@@ -2060,7 +2061,7 @@ func volParseLocal(line string) volLocal {
 		}
 	}
 	if f[2] == "symbolic link" && len(rest) > 0 {
-		l.isLink, l.target = true, strings.Join(rest, "|")
+		l.isLink, l.target = true, strings.TrimSuffix(strings.Join(rest, "|"), "\n")
 	}
 	if perr == nil {
 		l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()

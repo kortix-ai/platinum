@@ -41,7 +41,7 @@ func runSandboxUnarchive(sandboxID, jailDir string, extract func() error) (keptL
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		return false, fmt.Errorf("unarchive recovery: %w", err)
 	}
-	if snapshotSandboxRunning(sandboxID, jailDir) {
+	if !vmGone(sandboxID) {
 		return false, fmt.Errorf("unarchive refused: sandbox is running")
 	}
 	// A claim left behind by an earlier attempt means whatever is on disk is that
