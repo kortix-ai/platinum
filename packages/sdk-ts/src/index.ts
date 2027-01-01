@@ -1930,7 +1930,8 @@ export type {
   AppRequests, AppRequestsOptions, AppTelemetry, AppTrace, AppTraces, AppTracesOptions,
   AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
   GitConnection, GitConnectionList, GitRepository,
-  AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView, AppPreviews, AppPullRequest, AppProject,
+  AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView, AppPreviews, AppPullRequest,
+  AppProject, AppProjectSummary, AppInProject, AppProjectCreateOptions, AppProjectUpdateOptions, AppProjectDeployed,
   AppAlert, AppAlertEvent, AppAlertKind, AppAlertOptions, AppAlerts,
   AppLogTarget, AppLogTargetCreateOptions, AppLogTargetUpdateOptions, AppLogTargetTest,
 } from './apps.js';

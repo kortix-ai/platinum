@@ -38,8 +38,8 @@
   asks for one. It is kept while the image stays in its repository, and `token: null` removes it: on `apps.update` also without
   an `image`, which keeps the one the app has and deploys nothing. `apps.get` shows `username`
   and `has_token`, never the token.
-- `apps.projects`: `list`, `create`, `get`, `update` and `delete` for apps that belong together. `project_id` on `apps.create` and
-  `apps.update` puts an app in a project, and `null` takes it out. None of it deploys anything.
+- `apps.projects`: `list`, `create`, `get`, `update`, `delete` and `deploy` for apps that belong together and the variables that each of
+  them is given. `project_id` on `apps.create` and `apps.update` puts an app in a project, and `null` takes it out.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
