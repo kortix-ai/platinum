@@ -103,7 +103,10 @@ type fileData struct {
 	// metad's answer that some of them must not be published (lockbytes.go)
 	locked  []*lockedBytes
 	refused *refusal
-	gone    bool // unlinked (last link) locally: publishes are no-ops
+	// late: the last close could not save it, and nobody here has it open for
+	// writing since (lateclose.go)
+	late bool
+	gone bool // unlinked (last link) locally: publishes are no-ops
 	// sharedNew: created here in shared mode (not an O_EXCL lock file:
 	// createEntry) and not published since: metad holds the name with no
 	// content, so its first publish commits before it returns (publish),
@@ -481,6 +484,9 @@ func (fd *fileData) ensureCurrent() error {
 			return fd.ensureShas()
 		}
 		return nil
+	}
+	if ask, _ := fd.asks(); fd.late && !fd.appendOnly && !ask {
+		fd.giveUp("another mount has saved it since")
 	}
 	if fd.have && fd.isDirty() {
 		fd.c.vlogf("ino %d: remote ver %d while dirty on ver %d (local publish will win)", fd.ino, t.Ver, fd.ver)
@@ -1266,6 +1272,9 @@ func (fd *fileData) publish() syscall.Errno {
 	fd.mu.Lock()
 	ver := fd.ver
 	errno := fd.publishOne()
+	if fd.late {
+		errno = fd.triedLate(errno)
+	}
 	first := errno == 0 && fd.sharedNew && fd.ver != ver
 	if first {
 		fd.sharedNew = false
@@ -1530,6 +1539,9 @@ func (fd *fileData) publishLocked() syscall.Errno {
 	}
 	if errno := fd.resolveUnknown(); errno != 0 {
 		return errno
+	}
+	if fd.late && !fd.appendOnly {
+		return fd.publishLate()
 	}
 	if fd.isDirty() && fd.mergeOK() {
 		errno := fd.publishMerge()
@@ -1897,7 +1909,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		// as for a whole list below: only on the version it was built on,
 		// and on ESTALE our bytes go again onto the other writer's version
 		// (rebase)
-		mergeFull = !fd.appendOnly && !fd.replaces() && fd.have && fd.ver > 0
+		mergeFull = !fd.appendOnly && (fd.late || !fd.replaces()) && fd.have && fd.ver > 0
 	} else {
 		if err := fd.ensureShas(); err != nil {
 			c.logf("publish ino=%d: %v", fd.ino, err)
@@ -2016,7 +2028,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		// writer's version (rebase) and sends a patch, so neither
 		// writer's chunks are lost. A truncating rewrite (O_TRUNC, a
 		// setattr size) still replaces the file: last publish wins.
-		mergeFull = req.BaseRoot == "" && !fd.appendOnly && !fd.replaces() && fd.have && fd.ver > 0
+		mergeFull = req.BaseRoot == "" && !fd.appendOnly && (fd.late || !fd.replaces()) && fd.have && fd.ver > 0
 	}
 	var r *wire2.Resp
 	var errno syscall.Errno
@@ -2024,7 +2036,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var handled bool
 	var lerr syscall.Errno
 	base := fd.ver
-	if fd.replaces() && req.BaseRoot == "" { // a patch lies on its base also then
+	if fd.replaces() && req.BaseRoot == "" && !fd.late { // a patch lies on its base also then
 		base = 0
 	}
 	in, handled, lerr = c.leasedPublish(req, base, upload, needs, fd.journalOK) // not handled when multi-linked

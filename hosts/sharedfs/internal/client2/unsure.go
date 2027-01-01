@@ -19,6 +19,9 @@ package client2
 //     as if it had never gone out;
 //   - no answer again: it stays in doubt, and the caller is told so.
 //
+// When the file has been closed since, it is asked for, and not done now
+// (lateclose.go).
+//
 // Programs go on writing meanwhile, a truncate waits. Under a lease the journal
 // does the same for the whole queue (lease.go), and an append has a request of
 // its own (resolveUnknown).
@@ -90,7 +93,11 @@ func (fd *fileData) resolveSave() syscall.Errno {
 		return e
 	}
 	s.req.HeldVer, s.req.HeldGen = fd.heldBy() // as it is now: the lock may be gone since the last try
-	r, errno := c.call(s.req)
+	req := s.req
+	if fd.late {
+		req = onlyIfDone(req)
+	}
+	r, errno := c.call(req)
 	done()
 	switch {
 	case forgot(r):

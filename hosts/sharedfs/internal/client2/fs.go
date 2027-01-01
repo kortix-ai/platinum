@@ -341,6 +341,18 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 			return errno
 		}
 		h, _ := f.(*handle)
+		fd.mu.Lock()
+		errno := syscall.Errno(0)
+		if fd.writers == 0 && !fd.late { // one more that may not be saved
+			errno = n.c.late.full()
+		}
+		if errno == 0 {
+			errno = fd.writeAgain()
+		}
+		fd.mu.Unlock()
+		if errno != 0 {
+			return errno
+		}
 		if err := fd.truncateBy(h, int64(sz)); err != nil {
 			return ioErrno(err)
 		}
@@ -349,6 +361,9 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 		fd.mu.Unlock()
 		if w == 0 {
 			if errno := fd.publish(); errno != 0 {
+				fd.mu.Lock()
+				fd.leftUnsaved(errno)
+				fd.mu.Unlock()
 				return errno
 			}
 		}
@@ -569,7 +584,10 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	// before it: a page written through a map must have a base (pagebase.go)
 	rebase := h.write && fd.writers == 0 && fd.size <= pageBaseMax
 	if h.write {
-		fd.writers++
+		if errno := fd.addWriter(); errno != 0 {
+			fd.mu.Unlock()
+			return nil, 0, errno
+		}
 	}
 	ver, dirty := fd.ver, fd.isDirty()
 	fd.mu.Unlock()
@@ -596,6 +614,9 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		return nil, nil, 0, errno
 	}
 	c := n.c
+	if errno := c.late.full(); errno != 0 && flags&syscall.O_ACCMODE != syscall.O_RDONLY {
+		return nil, nil, 0, errno // before there is an empty file
+	}
 	uid, gid := caller(ctx)
 	excl := flags&syscall.O_EXCL != 0
 	in, existed, errno := c.createEntry(wire2.OCreate, n.ino, name, mode, uid, gid, excl, "", 0)
@@ -618,7 +639,10 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	fd.ensureCurrent()
 	fd.addOpen()
 	if write {
-		fd.writers++
+		if errno := fd.addWriter(); errno != 0 {
+			fd.mu.Unlock()
+			return nil, nil, 0, errno
+		}
 	}
 	ver := fd.ver
 	fd.mu.Unlock()
@@ -1026,8 +1050,9 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 		h.n.c.forgetHandleLocks(h)
 	}
 	fd := h.fd
+	var errno syscall.Errno
 	if h.write {
-		if errno := fd.publish(); errno != 0 {
+		if errno = fd.publish(); errno != 0 {
 			h.n.c.logf("release ino=%d: publish failed: %d (data kept dirty)", fd.ino, errno)
 		}
 	}
@@ -1035,6 +1060,7 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	fd.dropOpen()
 	if h.write {
 		fd.writers--
+		fd.leftUnsaved(errno)
 	}
 	if fd.writers == 0 {
 		fd.pages = nil // no shared writable map is left (pagebase.go)

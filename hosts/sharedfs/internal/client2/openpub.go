@@ -15,9 +15,9 @@ import "time"
 // file while it uploads, and a large streaming write (a tarball, a dd) would
 // stall on it; those are published at close as before.
 //
-// An append or a save without an answer is asked for again here too, also when
-// its file is closed by then: metad remembers for a limited time only what it did
-// (metad TrimOps).
+// An append or a save without an answer is asked for again here too, soon: metad
+// remembers for a limited time only what it did (metad TrimOps). A file that its
+// last close could not save is not for here, but for lateclose.go.
 
 const (
 	openPubAfter     = 2 * time.Second
@@ -46,7 +46,7 @@ func (c *Client) openPublisher() {
 			fd.mu.Lock()
 			ask, out := fd.asks()
 			few := len(fd.dirty) <= openPubMaxChunks
-			due := (fd.writers > 0 && few || ask) && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && !out
+			due := (fd.writers > 0 && few || ask) && !fd.late && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && !out
 			fd.mu.Unlock()
 			if !due {
 				continue

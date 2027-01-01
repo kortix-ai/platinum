@@ -263,6 +263,8 @@ What every mount of a Drive can count on:
 | Locks | `flock`, POSIX `fcntl` and OFD locks hold across every mount. The locks of a sandbox that stops answering expire with its lease. |
 | Writer limit | A Drive takes 10,000 live read/write mounts by default. Read-only mounts and stopped sandboxes do not count. |
 
+A `close` or `fsync` that returns an error has not saved the file: only programs in that sandbox see the change. The mount keeps trying to save it, and stops when the file is deleted, the sandbox may no longer write, or another sandbox has saved the file since. Appended bytes are saved after what the other sandbox wrote. A mount holds at most 1 GiB or 4,096 closed files that are not saved. Until one is saved or deleted, opening a file for writing fails with the same error.
+
 ## Commit and pull a Disk
 
 Each mount of a Disk is a private copy. A commit publishes the mount's changes, and a pull brings in other mounts' commits.

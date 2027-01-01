@@ -280,6 +280,7 @@ func (c *Client) Stats() map[string]any {
 		rd[rdNames[i]] = c.stats.rd[i].Load()
 	}
 	fw50, fw99, _ := c.stats.frameWait.pct()
+	lateFilesNow, lateBytesNow := c.late.held()
 	return map[string]any{
 		"quota": c.quotaStats(),
 		"reads": rd, "read_barriers": c.stats.readBarriers.Load(), "read_loads": c.stats.readLoads.Load(), "frame_wait_us_p50": fw50, "frame_wait_us_p99": fw99,
@@ -299,6 +300,7 @@ func (c *Client) Stats() map[string]any {
 		"mtime_folded":   c.stats.mtimeFolded.Load(),
 		"leases":         c.stats.leases.Load(), "releases": c.stats.releases.Load(), "recalls": c.stats.recalls.Load(), "trash_rotations": c.stats.trashRotations.Load(),
 		"local_ops": c.stats.localOps.Load(), "batches": c.stats.batches.Load(), "batch_fails": c.stats.batchFails.Load(),
+		"late_files": lateFilesNow, "late_bytes": lateBytesNow, "late_saved": c.stats.lateSaved.Load(), "late_given_up": c.stats.lateGivenUp.Load(),
 		"lost_ops_reported": c.stats.lostOps.Load(), "cancelled_ops": c.stats.cancelled.Load(),
 		"backpressure_waits": c.stats.backpressure.Load(), "batch_splits": c.stats.batchSplits.Load(), "shared_outside": c.stats.sharedOutside.Load(), "dropped_stale": c.stats.droppedStale.Load(),
 		"cachedir_opens": c.stats.cacheDirOpens.Load(), "listcache_hits": c.stats.listCacheHits.Load(), "listcache_miss": c.stats.listCacheMiss.Load(), "catchups": c.stats.catchups.Load(), "catchup_fails": c.stats.catchupFails.Load(), "catchup_events": c.stats.catchupEvents.Load(), "forgets": c.stats.forgets.Load(), "kern_drops": c.stats.kernDrops.Load(), "catchup_bytes": c.stats.catchupBytes.Load(), "evict": ev, "cfr_clones": c.stats.cfrClones.Load(), "coalesced_ops": c.stats.coalesced.Load(), "batch_us_p50": b50, "batch_us_p99": b99,

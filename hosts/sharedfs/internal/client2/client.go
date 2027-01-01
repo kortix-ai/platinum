@@ -211,6 +211,7 @@ type Client struct {
 	// openFiles: the files open on this mount (opens > 0), for the lock
 	// scope (locks.go)
 	openFiles map[*fileData]struct{}
+	late      lateSet // lateclose.go
 	knodes    map[uint64]*node
 
 	amu       sync.Mutex
@@ -381,6 +382,8 @@ type stats struct {
 	batches        atomic.Int64
 	batchFails     atomic.Int64
 	lostOps        atomic.Int64
+	lateSaved      atomic.Int64 // files saved after their last close could not (lateclose.go)
+	lateGivenUp    atomic.Int64 // those whose unsaved bytes were given up
 	batchLat       samples
 	recallLat      samples // FRecall received -> released (holder side)
 	batchSplits    atomic.Int64
@@ -535,6 +538,7 @@ func (c *Client) Start() error {
 	go c.k.health(c.stop)
 	go c.k.credLoop(c.stop)
 	go c.openPublisher()
+	go c.lateSaver()
 	go c.quotaLoop()
 	c.startChanges()
 	// before anything else touches the volume: a new-epoch op inside a

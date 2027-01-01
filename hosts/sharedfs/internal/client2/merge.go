@@ -296,6 +296,9 @@ func (fd *fileData) fillAll() error {
 // ones. errMergeOff: metad refused merge publishes, nothing done (the caller
 // publishes the classic way). fd.mu held.
 func (fd *fileData) publishMerge() syscall.Errno {
+	if fd.c.pubFault() {
+		return syscall.EIO // as in publishOnce
+	}
 	start := fd.wseq
 	for {
 		var idx []int
@@ -544,7 +547,11 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	if errno == 0 {
 		done, e := c.shared(c.parentOf(fd.ino), fd.ino)
 		if errno = e; e == 0 {
-			r, errno = c.call(fl.req)
+			req := fl.req
+			if fd.late && fl.tries > 0 {
+				req = onlyIfDone(req)
+			}
+			r, errno = c.call(req)
 			done()
 			sent = true
 		}
@@ -594,6 +601,9 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 		}
 		if errno == syscall.ENOENT && r != nil {
 			return fd.dropGone(r)
+		}
+		if errno == syscall.ESTALE && fl.tries > 0 { // asked for only: it was never done
+			return 0
 		}
 		c.logf("publish ino=%d size=%d (merge): errno %d %s", fd.ino, fd.size, errno, detail(r))
 		return errno

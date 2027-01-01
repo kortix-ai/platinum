@@ -86,6 +86,9 @@ type File struct {
 
 // Create mirrors node.Create (O_CREAT, optional O_EXCL / O_TRUNC), opened for write.
 func (c *Client) Create(parent uint64, name string, mode uint32, excl, trunc bool) (*File, bool, syscall.Errno) {
+	if errno := c.late.full(); errno != 0 {
+		return nil, false, errno
+	}
 	in, existed, errno := c.createEntry(wire2.OCreate, parent, name, mode, 0, 0, excl, "", 0)
 	if errno != 0 {
 		return nil, false, errno
@@ -97,8 +100,11 @@ func (c *Client) Create(parent uint64, name string, mode uint32, excl, trunc boo
 	}
 	fd.ensureCurrent()
 	fd.addOpen()
-	fd.writers++
+	errno = fd.addWriter()
 	fd.mu.Unlock()
+	if errno != 0 {
+		return nil, existed, errno
+	}
 	if existed && trunc {
 		fd.truncate(0)
 	}
@@ -167,7 +173,10 @@ func (c *Client) openFDWith(fd *fileData, in *wire2.Inode, write bool) (*File, s
 	fd.ensureCurrent()
 	fd.addOpen()
 	if write {
-		fd.writers++
+		if errno := fd.addWriter(); errno != 0 {
+			fd.mu.Unlock()
+			return nil, errno
+		}
 	}
 	fd.mu.Unlock()
 	return &File{c: c, fd: fd, Ino: in.Ino, write: write}, 0
@@ -192,7 +201,10 @@ func (c *Client) openFD(fd *fileData, ino uint64, write bool) (*File, syscall.Er
 	fd.ensureCurrent()
 	fd.addOpen()
 	if write {
-		fd.writers++
+		if errno := fd.addWriter(); errno != 0 {
+			fd.mu.Unlock()
+			return nil, errno
+		}
 	}
 	fd.mu.Unlock()
 	return &File{c: c, fd: fd, Ino: ino, write: write}, 0
@@ -273,6 +285,7 @@ func (f *File) Close() syscall.Errno {
 	f.fd.dropOpen()
 	if f.write {
 		f.fd.writers--
+		f.fd.leftUnsaved(errno)
 	}
 	f.fd.mu.Unlock()
 	return errno
