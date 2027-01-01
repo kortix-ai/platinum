@@ -89,7 +89,7 @@ export const withoutSecrets = (texts: string[], secrets: string[] | null): strin
 async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceList> {
   const now = Date.now(), kept = keptSince('traces', now);
   const { since, until } = p.cursor ? { since: Math.max(p.cursor.s, kept), until: Math.min(p.cursor.u, now) } : rangeOf(p, now);
-  const secrets = appSecrets(app, await liveRelease(app)), sort = p.cursor?.o ?? p.sort;
+  const live = await liveRelease(app), secrets = appSecrets(app, live), sort = p.cursor?.o ?? p.sort;
   const of = { app: app.id, since: new Date(since), until: new Date(until), ...receivedIn(since, until, kept), ...keptIn(kept, now) };
   const [took, us, trace, span] = p.cursor?.p ?? [Number.MAX_SAFE_INTEGER, until * 1000 + 1, '', ''];
   let rows: Row[] = [], beside: Beside[] = [];
@@ -126,8 +126,7 @@ async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceLis
     sampled: beside.filter((b) => b.what === 'sampled').map((b) => ({ since: isoOf(Math.max(b.first_s * 1000, since)), until: isoOf(Math.min(b.last_s * 1000 + MIN, until)), one_of: b.n })).sort((a, b) => (a.since < b.since ? -1 : 1)),
     // One that is not shown as it is stored cannot be asked for.
     routes: secrets ? routes.filter((r, i) => said[2 * page.length + i] === r) : [],
-    // Nothing gives an app's VMs an address for traces yet.
-    sends: false,
+    sends: !!live?.config?.traces_to,
   };
 }
 

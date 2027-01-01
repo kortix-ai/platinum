@@ -47,7 +47,7 @@ import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
 import type { AppRow, DeploymentRow } from './state';
 import { portVars } from './ports';
-import { traceVars } from './traceVars';
+import { traceEnv } from './traceVars';
 import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 import { sandboxVolumes, volumeScopeNeeded } from './volumes';
@@ -193,7 +193,7 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
 
 /** The body of a VM that serves, told where its traces go. A release command's VM is not: it has no row, so no key. */
 const withTraceVars = (body: Record<string, unknown>, cfg: ReleaseConfig, vmId: string): Record<string, unknown> =>
-  (cfg.traces_to ? { ...body, envVars: { ...traceVars(cfg.traces_to, vmId), ...body.envVars as Record<string, string> } } : body);
+  (cfg.traces_to ? { ...body, envVars: { ...body.envVars as Record<string, string>, ...traceEnv(cfg.traces_to, vmId) } } : body);
 
 /** The release this VM is of: its command's or its first, which it names itself, or any that a row of app_vms gives it. */
 const vmOfRelease = (sandboxId: string): SQL =>

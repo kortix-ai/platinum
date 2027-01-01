@@ -1256,6 +1256,30 @@ _pt_export_env_file /etc/pt-image-env
 # Seen 2026-11-16 by the Harbor integration build on Terminal-Bench images.
 [ -z "$_pt_env_seeded" ] || _pt_export_env_file /etc/environment
 
+# >>> pt-app-otel
+# PT_APP_OTEL: what the platform would have an app's OpenTelemetry SDK send its
+# traces with, KEY=VALUE words (apps/api/src/apps/traceVars.ts). Only for an app
+# that says nothing of its own about it, in its variables or in the image's ENV:
+# beside a setting of theirs, ours would take their traces away from where they
+# go now. All of it or nothing. `export -p` also shows values, so a value with
+# such a name in it counts too: then nothing is set.
+if [ -n "${PT_APP_OTEL:-}" ]; then
+  _pt_otel=$PT_APP_OTEL; unset PT_APP_OTEL
+  case " $(export -p)" in
+    *[!A-Za-z0-9_]OTEL_EXPORTER_*|*[!A-Za-z0-9_]OTEL_TRACES_EXPORTER=*|*[!A-Za-z0-9_]OTEL_SDK_DISABLED=*) ;;
+    *[!A-Za-z0-9_]OTEL_CONFIG_FILE=*|*[!A-Za-z0-9_]OTEL_EXPERIMENTAL_CONFIG_FILE=*) ;;
+    *)
+      for _kv in $_pt_otel; do
+        case "${_kv%%=*}" in
+          OTEL_*[!A-Z_]*) ;;
+          OTEL_*) case "$_kv" in *=*) export "$_kv" ;; esac ;;
+        esac
+      done ;;
+  esac
+  unset _pt_otel _kv
+fi
+# <<< pt-app-otel
+
 # >>> pt-home
 # HOME: the kernel starts init with HOME=/, and an image rarely declares it;
 # Docker derives it from /etc/passwd at run time. Do the same for root, the
