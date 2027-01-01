@@ -239,10 +239,14 @@ func (c *Client) applyEvent(e *wire2.Event) {
 			break
 		}
 		p1, p2 := c.knode(e.Parent), c.knode(e.Parent2)
-		if (late1 || late2) && (p1 == nil || !p1.names(e.Name, e.Ino)) {
-			p1, p2 = nil, nil // (the names may stand for newer files by now)
-		}
 		switch {
+		case late1 || late2: // each name by itself: it may stand for a newer file by now
+			if p1 != nil && p1.names(e.Name, e.Ino) {
+				p1.RmChild(e.Name)
+			}
+			if p2 != nil && !late2 {
+				p2.RmChild(e.Name2)
+			}
 		case p1 != nil && p2 != nil && e.Flags&2 != 0:
 			p1.ExchangeChild(e.Name, &p2.Inode, e.Name2)
 		case p1 != nil && p2 != nil:
