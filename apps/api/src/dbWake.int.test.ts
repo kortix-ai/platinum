@@ -7,6 +7,7 @@
 
 import { expect, afterAll, afterEach } from 'bun:test';
 import postgres from 'postgres';
+import { drizzle } from 'drizzle-orm/postgres-js';
 import { dbTest, DB_READY } from './test/integration';
 import { url } from './db/client';
 import {
@@ -14,6 +15,7 @@ import {
   dbWakeSnapshot, listenUrl, onDbWake, publishDbWake, resetDbWakeForTests, selfForTests, startDbWake,
 } from './dbWake';
 import { armWork, setCrossProcessWakeHook, wakeHost } from './commandWake';
+import { reapZombieBackends } from './db/zombieBackends';
 import {
   SANDBOX_STATE_BACKSTOP_MS, notifyCommand, notifySandbox, resetSandboxEventsForTests, waitForCommandEvent, waitForSandboxState,
 } from './sandboxEvents';
@@ -26,6 +28,28 @@ const until = async (ok: () => boolean, ms = 3_000) => { const t0 = Date.now(); 
 
 afterEach(async () => { setCrossProcessWakeHook(null); resetSandboxEventsForTests(); await resetDbWakeForTests(null); });
 afterAll(async () => { await raw?.end({ timeout: 2 }); });
+
+dbTest('the zombie reaper leaves the long-lived LISTEN session alone and it keeps receiving', async () => {
+  await resetDbWakeForTests(url);
+  startDbWake();
+  expect(await until(() => dbWakeHealthy(), 4_000)).toBe(true);
+  const [listener] = await raw!<{ pid: number }[]>`
+    SELECT pid FROM pg_stat_activity
+     WHERE backend_type = 'client backend' AND application_name LIKE 'platinum%listen%'
+  `;
+  expect(listener).toBeDefined();
+  // Past the 1 s idle threshold used here. The listener sits idle between
+  // NOTIFYs for the life of the process, so the reaper's own default threshold
+  // (300 s) would eventually treat it as a wedged pool connection.
+  await Bun.sleep(1_200);
+  const reaped = await reapZombieBackends(drizzle(raw!), { idleS: 1, reapIdleInTx: false });
+  expect(reaped.map((r) => r.pid)).not.toContain(listener!.pid);
+  const got: unknown[] = [];
+  const off = onDbWake('pt_test_reaper', (d) => got.push(d));
+  expect(await until(() => { if (!got.length) fire('another-process', 'pt_test_reaper', { alive: true }); return got.length > 0; })).toBe(true);
+  expect(got).toEqual([{ alive: true }]);
+  off();
+});
 
 dbTest('where the listener connects: PT_DB_LISTEN_URL, else Postgres itself, never a transaction pooler', () => {
   expect(listenUrl({}, 'postgres://u@db:5432/x')).toBe('postgres://u@db:5432/x');
@@ -182,4 +206,44 @@ dbTest('a burst whose events arrive a few ms apart: one NOTIFY in flight at a ti
   expect(maxInFlight).toBe(1);
   expect(batches.length).toBeLessThan(80); // one per event would be 200
   expect(dbWakeSnapshot().sandboxEvents.notifies).toBe(batches.length);
+});
+
+// hosts.complete_cross_process: a boot hint noted here for an org with the setting goes to the other processes, in
+// batches; one heard from another process is noted here; its command's event from another process drops it.
+dbTest('boot hints: only an opted-in org\'s go out, batched; another process\'s are noted, and dropped when their command completes', async () => {
+  const { BOOT_HINT_CHANNEL, bootHintStats, installBootHintDbWake } = await import('./dbWake');
+  const { noteBoot, noteBootCommand, __peekBoot, __resetBootOrgHints } = await import('./bootOrgHint');
+  __resetBootOrgHints();
+  await resetDbWakeForTests(url);
+  installBootHintDbWake((org) => org === 'org_xproc_on');
+  startDbWake();
+  expect(await until(() => dbWakeHealthy(), 4_000)).toBe(true);
+  const ear = postgres(url, { max: 1 });
+  const heard: Array<{ from: string; d: any[] }> = [];
+  try {
+    await ear.listen(BOOT_HINT_CHANNEL, (raw) => heard.push(JSON.parse(raw)));
+    // 30 boots of the opted-in org and 5 of another, noted at once.
+    for (let i = 0; i < 30; i++) { noteBoot(`sbx_xproc_on_${i}`, 'org_xproc_on'); noteBootCommand(`sbx_xproc_on_${i}`, 'sandbox.create', `cmd_xproc_on_${i}`); }
+    for (let i = 0; i < 5; i++) { noteBoot(`sbx_xproc_off_${i}`, 'org_xproc_off'); noteBootCommand(`sbx_xproc_off_${i}`, 'sandbox.create', `cmd_xproc_off_${i}`); }
+    expect(await until(() => heard.flatMap((m) => m.d).length >= 30)).toBe(true);
+    await Bun.sleep(100);
+    const sent = heard.filter((m) => m.from === selfForTests).flatMap((m) => m.d);
+    expect(sent.map((h) => h.sandboxId).sort()).toEqual(Array.from({ length: 30 }, (_, i) => `sbx_xproc_on_${i}`).sort());
+    expect(sent[0]).toEqual({ sandboxId: expect.any(String), orgId: 'org_xproc_on', commandId: expect.stringMatching(/^cmd_xproc_on_/), op: 'sandbox.create' });
+    expect(heard.length).toBeLessThan(30);                     // batched: fewer NOTIFYs than hints
+    expect(bootHintStats.sent).toBe(30);
+    // Another process's hint is noted here; its own echo is not (sent from this process).
+    expect(__peekBoot('sbx_xproc_peer_1')).toBeUndefined();
+    fire('another-process', BOOT_HINT_CHANNEL, [{ sandboxId: 'sbx_xproc_peer_1', orgId: 'org_xproc_on', commandId: 'cmd_xproc_peer_1', op: 'sandbox.create' }, { junk: true }]);
+    expect(await until(() => __peekBoot('sbx_xproc_peer_1') !== undefined)).toBe(true);
+    expect(__peekBoot('sbx_xproc_peer_1')).toMatchObject({ orgId: 'org_xproc_on', commandId: 'cmd_xproc_peer_1', peer: true });
+    expect(bootHintStats.noted).toBe(1);
+    // Its command completed at another process: the entry goes.
+    fire('another-process', SANDBOX_EVENT_CHANNEL, ['cmd:cmd_xproc_peer_1', 'sbx:sbx_xproc_peer_1']);
+    expect(await until(() => __peekBoot('sbx_xproc_peer_1') === undefined)).toBe(true);
+    expect(bootHintStats.forgotten).toBe(1);
+  } finally {
+    await ear.end({ timeout: 2 });
+    __resetBootOrgHints();
+  }
 });

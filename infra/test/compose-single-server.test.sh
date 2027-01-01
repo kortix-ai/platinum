@@ -36,7 +36,7 @@ sed -i.bak '/^COMPOSE_FILE=/d' "$ENVF"; OUT=$(setup --build --source-version git
 if docker compose version >/dev/null 2>&1; then
   sed -i.bak '/^COMPOSE_FILE=/d' "$ENVF"; echo "COMPOSE_FILE=$SS" >> "$ENVF"
   # Warnings (unset optional variables) go to stderr, apart from the JSON.
-  CFG=$(cd "$D" && docker compose --env-file "$ENVF" --profile s3 config --format json 2>"$T/config.err")
+  CFG=$(cd "$D" && docker compose --env-file "$ENVF" --profile s3 --profile drives config --format json 2>"$T/config.err")
   if ! printf '%s' "$CFG" | jq -e . >/dev/null 2>&1; then
     fail "docker compose config: $(head -c 400 "$T/config.err")"
   else
@@ -45,14 +45,26 @@ if docker compose version >/dev/null 2>&1; then
     [ "$(q '.services.server.networks.default.ipv4_address')" = 172.31.250.10 ] && [ "$(q '.services.server.environment.PT_CP_ADVERTISE_IP')" = 172.31.250.10 ] \
       && pass "the server has a fixed address, and hosts allow the control channel from it" || fail "server address $(q '.services.server.networks.default.ipv4_address')"
     [ "$(q '.services.server.environment.PT_EDGE_PORT')" = 8080 ] && pass "the edge port is 8080: Caddy keeps :80" || fail "PT_EDGE_PORT=$(q '.services.server.environment.PT_EDGE_PORT')"
+    [ "$(q '.services.server.environment.PT_TCP_PORT_RANGE')" = 20000-20049 ] \
+      && [ "$(q '[.services.server.ports[] | (.published | tonumber)] | "\(min)-\(max) \(length)"')" = "20000-20049 50" ] \
+      && pass "the server publishes exactly the ports it gives to raw TCP exposures" || fail "tcp ports $(q '.services.server.environment.PT_TCP_PORT_RANGE')"
     [ "$(q '.services.server.environment.PT_EDGE_DATABASE_URL')" = "postgres://platinum:$PW@127.0.0.1:5432/platinum" ] \
       && pass "the host's edge reads Postgres on loopback" || fail "edge database URL is not on loopback"
     [ "$(q '[.services.postgres.ports[] | .host_ip] | join(",")')" = 127.0.0.1 ] && [ "$(q '.services.s3.ports // [] | length')" = 0 ] \
       && pass "Postgres is published on loopback only, the store not at all" || fail "postgres $(q '.services.postgres.ports') s3 $(q '.services.s3.ports')"
     [ "$(q '.services.s3.networks.default.ipv4_address')" = 172.31.250.9 ] && [ "$(q '.services.server.environment.PT_S3_ENDPOINT')" = http://172.31.250.9:9000 ] \
       && pass "the server and the host agent reach the store at its fixed address" || fail "s3 $(q '.services.s3.networks.default.ipv4_address') $(q '.services.server.environment.PT_S3_ENDPOINT')"
+    [ "$(q '.services.metad.networks.default.ipv4_address')" = 172.31.250.8 ] && [ "$(q '.services.metad.ports // [] | length')" = 0 ] \
+      && [ "$(q '.services.server.environment.PT_SHAREDFS_METAD')" = 172.31.250.8:7600 ] && [ "$(q '.services.server.environment.PT_SHAREDFS_FILES_URL')" = http://metad:7602 ] \
+      && pass "the host agent reaches the Drive service at its fixed address; it is not published" || fail "metad $(q '.services.metad.ports') $(q '.services.server.environment.PT_SHAREDFS_METAD')"
     [ "$(q '.networks.default.ipam.config[0].subnet')" = 172.31.250.0/24 ] && pass "on the fixed subnet" || fail "subnet $(q '.networks.default.ipam.config[0].subnet')"
   fi
+  # With --build no published image exists at the tag `local`: a service that is not built cannot start.
+  CFG=$(cd "$D" && cp "$HERE/compose/docker-compose.build.yml" . && setup --build --source-version git:0123456789ab >/dev/null \
+    && docker compose --env-file "$ENVF" --profile '*' config --format json 2>"$T/config.err")
+  PULLED=$(printf '%s' "$CFG" | jq -r '[.services | to_entries[] | select((.value.image | test("platinum-(api|web)")) and (.value.build | not)) | .key] | join(" ")' 2>/dev/null) \
+    && printf '%s' "$CFG" | jq -e '.services.metad' >/dev/null 2>&1 && [ -z "$PULLED" ] \
+    && pass "with --build every Platinum service runs a built image" || fail "with --build these are still pulled: ${PULLED:-$(head -c 400 "$T/config.err")}"
 else
   echo "  (no docker compose here: the merged-stack checks are skipped)"
 fi

@@ -43,7 +43,7 @@ beforeEach(() => {
 async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const proc = Bun.spawn([process.execPath, MAIN, ...args], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1', PLATINUM_OUTPUT: '' },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1', NODE_ENV: '', PLATINUM_OUTPUT: '' },
   });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, out, err };
@@ -94,14 +94,45 @@ test('current shows id, name, slug and role, in every output', async () => {
   expect(seen).toEqual(['GET /v1/auth/me', 'GET /v1/auth/me', 'GET /v1/auth/me']);
 });
 
-test('rename sends the name alone and says what it renamed', async () => {
-  answers['PATCH /v1/auth/orgs/current'] = () => Response.json({ id: 'org_A', name: 'New\u001b Name', slug: 'acme-abc123', my_role: 'owner' });
+test('a line that is not read whole sends nothing', async () => {
+  for (const line of [
+    ['current', '--profiel', 'test'], ['current', 'oops'], ['current', '-debug'], ['current', '--profile'], ['current', '-o', 'jsn'],
+    ['list', '--limit', '5'], ['ls', 'oops'], ['list', '-o', 'json', '-o', 'yaml'], ['--profile', 'test', 'current'], ['currant'],
+  ]) {
+    const r = await pt('org', ...line);
+    expect({ line, code: r.code, out: r.out }).toEqual({ line, code: 1, out: '' });
+  }
+  expect(seen).toEqual([]);
+});
+
+test('a flag every command has may stand in front, and --help sends nothing', async () => {
+  const r = await pt('-o', 'json', 'org', 'current');
+  expect(JSON.parse(r.out).id).toBe('org_A');
+  seen = [];
+  expect((await pt('org', 'list', '--help')).code).toBe(0);
+  expect(seen).toEqual([]);
+});
+
+test('rename sends the name alone, and says which organization was renamed: old name, new name and id', async () => {
+  const renamed = { id: 'org_A', name: 'New\u001b Name', previous_name: 'Acme\u0007', slug: 'acme-abc123', my_role: 'owner' };
+  answers['PATCH /v1/auth/orgs/current'] = () => Response.json(renamed);
   const r = await pt('org', 'rename', 'New Name');
   expect(r.code).toBe(0);
-  expect(r.err).toContain('renamed org_A to New? Name');
+  expect(r.err).toContain('renamed "Acme?" to "New? Name" (org_A)');
+  expect(seen).toEqual(['PATCH /v1/auth/orgs/current']);
   expect(bodies).toEqual([{ name: 'New Name' }]);
-  const json = await pt('org', 'rename', 'New Name', '-o', 'json');
-  expect(JSON.parse(json.out)).toMatchObject({ id: 'org_A', slug: 'acme-abc123', my_role: 'owner' });
+  expect(JSON.parse((await pt('org', 'rename', 'New Name', '-o', 'json')).out)).toEqual(renamed);
+});
+
+test('a name that starts with a dash goes after --, and the help says so', async () => {
+  answers['PATCH /v1/auth/orgs/current'] = () => Response.json({ id: 'org_A', name: '-Acme', previous_name: 'Acme', slug: 'acme-abc123', my_role: 'owner' });
+  for (const line of [['--', '-Acme'], ['-o', 'json', '--', '-Acme'], ['--', '--acme=x y']]) expect((await pt('org', 'rename', ...line)).code).toBe(0);
+  expect(bodies).toEqual([{ name: '-Acme' }, { name: '-Acme' }, { name: '--acme=x y' }]);
+  seen = [];
+  expect((await pt('org', 'rename', '-Acme')).code).toBe(1);
+  // citty prints no usage when NODE_ENV is test.
+  for (const line of [['org', '--help'], ['org', 'rename', '--help']]) expect((await pt(...line)).out).toContain('pt org rename -- "-Name"');
+  expect(seen).toEqual([]);
 });
 
 test('a rename line that is not read whole sends nothing', async () => {
@@ -114,11 +145,6 @@ test('a rename line that is not read whole sends nothing', async () => {
     expect({ line, code: r.code }).toEqual({ line, code: 1 });
   }
   expect(seen).toEqual([]);
-});
-
-test('a flag every command has may stand in front', async () => {
-  const r = await pt('-o', 'json', 'org', 'current');
-  expect(JSON.parse(r.out).id).toBe('org_A');
 });
 
 test('rename shows the API refusal and its code', async () => {

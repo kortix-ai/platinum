@@ -2,11 +2,11 @@
 // command receives. Also the home of CliError — a user-facing error carrying an
 // actionable hint (main.ts prints message + hint and exits non-zero).
 import { resolveSettings } from './config';
-import { getToken } from './auth';
+import { envToken, getToken, storedToken } from './auth';
 import { makeClient, type Client } from './client';
 
 export class CliError extends Error {
-  constructor(message: string, public hint?: string) { super(message); this.name = 'CliError'; }
+  constructor(message: string, public hint?: string, public exitCode = 1) { super(message); this.name = 'CliError'; }
 }
 
 export interface GlobalArgs {
@@ -18,16 +18,29 @@ export interface GlobalArgs {
   debug?: boolean;
 }
 
+/** citty reads a flag given more than once as a list, which no reader of a global flag expects: a list of profiles names
+ *  no profile, and its settings were dropped. The same value again (a wrapper and its caller both pass it) is that value,
+ *  put back into `a` for the commands that read the flag there; different values are refused. As in flags.ts,
+ *  only an on/off flag has a --no- form (`false`), and after --no-x, --x is a change of mind: the last one counts. */
+function once(a: Record<string, unknown>, name: string, onOff = false): unknown {
+  const v = a[name], camel = name.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+  const given = [v, ...(camel !== name && a[camel] !== undefined ? [a[camel]] : [])].flat();   // --apiUrl is read as --api-url
+  if (!onOff && given.includes(false)) throw new CliError(`unknown flag --no-${name}`, 'see --help');
+  while (given[0] === false && given.length > 1) given.shift();
+  if (given.some((x) => x !== given[0])) throw new CliError(`--${name} was given more than once, with different values`, `give --${name} once`);
+  return Array.isArray(v) ? (a[name] = given[0]) : v;
+}
+
 // Extract the global flags out of a citty-parsed args object.
 export function pickGlobalFrom(a: Record<string, unknown>): GlobalArgs {
   return {
-    profile: a.profile as string | undefined,
-    'api-url': a['api-url'] as string | undefined,
-    output: a.output as string | undefined,
-    quiet: a.quiet as boolean | undefined,
+    profile: once(a, 'profile') as string | undefined,
+    'api-url': once(a, 'api-url') as string | undefined,
+    output: once(a, 'output') as string | undefined,
+    quiet: once(a, 'quiet', true) as boolean | undefined,
     // citty reads --no-input as input: false and never sets 'no-input' (see util.ts noFlag).
     'no-input': (a['no-input'] === true || a.input === false) || undefined,
-    debug: a.debug as boolean | undefined,
+    debug: once(a, 'debug', true) as boolean | undefined,
   };
 }
 
@@ -44,10 +57,21 @@ export interface Ctx {
   debug: boolean;
 }
 
+/** Refuse to act when --profile names a profile with a key of its own and the environment holds another one: the
+ *  environment's would be used, in what can be another organization. Only for the flag: PLATINUM_PROFILE is a default. */
+export function refuseOtherKey(profileFlag: string | undefined): void {
+  const env = envToken(), stored = profileFlag ? storedToken(profileFlag) : undefined;
+  if (!env || !stored || stored === env.token.trim()) return;
+  throw new CliError(`--profile ${profileFlag} has its own stored key, and ${env.name} holds a different one`,
+    `unset ${env.name} to use the profile's key, or drop --profile to use the key in ${env.name}`);
+}
+
 // requireAuth=false for commands that don't need a key (configure, completion).
 export function resolveCtx(g: GlobalArgs, requireAuth = true): Ctx {
   const s = resolveSettings({ profile: g.profile, apiUrl: g['api-url'], output: g.output });
-  const token = getToken(s.profile);
+  if (requireAuth) refuseOtherKey(g.profile);
+  let token: string | undefined;
+  try { token = getToken(s.profile); } catch (e) { if (requireAuth) throw e; }   // no key needed: unreadable ones are no obstacle
   if (requireAuth && !token) {
     throw new CliError(
       `not authenticated${s.profile !== 'default' ? ` for profile "${s.profile}"` : ''}`,

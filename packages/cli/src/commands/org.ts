@@ -1,9 +1,7 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
-import { CliError } from '../context';
-import type { Typed } from '../flags';
-import { readStrict } from '../strict';
 import { render, paint, termSafe, type Column } from '../output';
+import { listing, readStrict, type Typed } from '../flags';
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List the organizations you belong to. * marks the one this key acts in.' },
@@ -41,11 +39,11 @@ const current = defineCommand({
 
 const rename = defineCommand({
   meta: { name: 'rename', description: 'Rename the organization this key acts in. Owners and admins only.' },
-  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'The new name, 2 to 80 characters' } },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'The new name, 2 to 80 characters. One that starts with a dash goes after --: pt org rename -- "-Name"' } },
   run: handler(async (ctx, args) => {
     const org = await ctx.client.patch('/v1/auth/orgs/current', { name: args.name });
     if (ctx.output !== 'table') return render(org, ctx.output);
-    note(ctx, paint.green('✓') + ` renamed ${termSafe(org.id)} to ${termSafe(org.name)}`);
+    note(ctx, paint.green('✓') + ` renamed "${termSafe(org.previous_name)}" to "${termSafe(org.name)}" (${termSafe(org.id)})`);
   }),
 });
 
@@ -54,11 +52,7 @@ const orgCommand = defineCommand({
   subCommands: { list, ls: list, current, rename },
 });
 
-/** `org` in the list of `pt`'s commands, and no more: its lines are read by readOrg, and citty must never run one. */
-export const orgListing = defineCommand({
-  meta: orgCommand.meta,
-  run() { throw new CliError('this pt org line could not be read', 'write it as pt org COMMAND …; see pt org --help'); },
-});
-
-/** The `pt org` command a line names, ready to run; null when the line is for another command (../strict.ts). */
-export const readOrg = (words: string[], others: string[]): Typed | null => readStrict('org', orgCommand, words, others);
+/** `org` in the list of `pt`'s commands (../flags.ts). */
+export const orgListing = listing('org', orgCommand);
+/** The `pt org` command a line names, ready to run; null when the line is for another command. */
+export const readOrg = (words: string[], others: string[]): Typed | null => readStrict(words, 'org', orgCommand, others);

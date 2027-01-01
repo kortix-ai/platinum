@@ -1,12 +1,14 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { basename, join, posix } from 'node:path';
-import { Sandbox } from '@platinum-dev/sdk';
+import { ProcessHandle, Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
-import { render, paint, termSafe, type Column } from '../output';
-import { openUrl } from '../browser';
+import { render, paint, termLines, termSafe, type Column } from '../output';
+import { openUrl, shownLink } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
+import { readStrict, type Typed } from '../flags';
 import { resolveSandboxId } from '../resolve';
 import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
@@ -16,7 +18,7 @@ import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume'
 const noWait = (args: Record<string, unknown>): boolean =>
   args['no-wait'] === true || args.wait === false;
 
-const AGE = (iso?: string) => {
+const AGE = (iso?: string | number) => {
   if (!iso) return '-';
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
   if (s < 60) return `${Math.floor(s)}s`;
@@ -35,11 +37,18 @@ async function readyTemplates(ctx: Ctx): Promise<any[]> {
   return rows.filter((t: any) => t.state === 'ready');
 }
 
+/** A template with the NVIDIA driver, by its name: GPU_TEMPLATE_NAME in apps/api/src/gpuTemplate.ts. */
+export const GPU_TEMPLATE_NAME = /^(cuda|cuda-pytorch|(own-)?cuda-pytorch-[0-9][0-9.]*-[0-9a-f]{8})$/i;
+
 // The template a create names when -t is absent: pt-base or another ready one,
 // else none (undefined), and the API builds its default image on that create.
-async function defaultTemplate(ctx: Ctx, given: string | undefined): Promise<string | undefined> {
+// With GPUs it names none: the API boots its template with the NVIDIA driver.
+async function defaultTemplate(ctx: Ctx, given: string | undefined, gpus = 0): Promise<string | undefined> {
   if (given) return given;
-  const ready = await readyTemplates(ctx);
+  if (gpus > 0) return undefined;
+  // Browsers on, the list also holds the images the browser service builds for itself.
+  // A GPU template is 20 GB of driver and CUDA for nothing without a GPU.
+  const ready = (await readyTemplates(ctx)).filter((t) => !/^(headful-)?browser-[0-9a-f]{8}-[0-9a-f]{8}$/.test(String(t.name)) && !GPU_TEMPLATE_NAME.test(String(t.name)));
   if (!ready.length) {
     note(ctx, paint.dim('no ready template yet: this first create builds the default one (a few minutes)'));
     return undefined;
@@ -238,6 +247,7 @@ const create = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     template: { type: 'string', alias: 't', description: 'Template name or id (default: a ready template in your org)' },
+    image: { type: 'string', description: 'Start from this image instead of a template (pinned: node:22, ghcr.io/o/app:1.2). The first create builds it, later ones reuse the build' },
     name: { type: 'string', description: 'Human name' },
     cpu: { type: 'string', description: 'vCPUs' },
     ram: { type: 'string', description: 'RAM in MB' },
@@ -251,6 +261,8 @@ const create = defineCommand({
     pool: { type: 'string', description: "Host pool to place on (e.g. fast); default: the general fleet" },
     'pool-fallback': { type: 'string', description: "With --pool: 'any' (default) falls back to the general fleet when the pool is full, 'none' fails instead" },
     ttl: { type: 'string', description: 'Hard lifetime: deleted (not stopped) after this long. Seconds or 30m, 1h, 1d (max 24h)' },
+    'auto-stop': { type: 'string', description: 'Stop after this long with no activity: minutes or 30m, 2h, 1d; 0 never stops' },
+    expose: { type: 'string', description: 'Expose these ports once it runs, each behind a private link: 8080 or 8080,3000. Prints the links' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id; name=ENV_VAR for a placeholder-mode secret). Repeatable; comma-separated also works' },
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
@@ -264,9 +276,15 @@ const create = defineCommand({
     // (prefer pt-base if present, else the first) rather than assuming pt-base
     // exists — it's org-scoped and often doesn't. With none at all, name none:
     // the API builds its default image into a template on that first create.
-    const template = await defaultTemplate(ctx, args.template as string | undefined);
+    if (args.image && args.template) throw new CliError('--image and --template both name what to start from', 'pass one of them');
+    const template = args.image ? undefined : await defaultTemplate(ctx, args.template as string | undefined, Number(args.gpus ?? 0));
     const body: Record<string, unknown> = {};
     if (template) body.template = template;
+    if (args.image) body.image = { base_image: String(args.image) };
+    if (args['auto-stop'] !== undefined) body.auto_stop_minutes = parseMinutes(args['auto-stop'], '--auto-stop');
+    const ports = args.expose === undefined ? [] : parsePorts(args.expose);
+    if (ports.length && noWait(args)) throw new CliError('--expose opens its ports once the sandbox runs, so it waits', 'drop --no-wait, or expose later with `pt sandbox expose`');
+    if (ports.length) body.expose = ports.map((port) => ({ port }));
     if (args.name) body.name = args.name;
     if (args.cpu) body.cpu = Number(args.cpu);
     if (args.ram) body.ram_mb = Number(args.ram);
@@ -300,10 +318,10 @@ const create = defineCommand({
     if (volumes) body.volumes = volumes;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.network = { residential_proxy: residential };
-    const sp = spinner('creating sandbox');
+    const sp = spinner(args.image ? 'creating sandbox (a new image builds first, 1 to 3 minutes)' : 'creating sandbox');
     let sb: any;
     try {
-      sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
+      sb = await createRetryingBuild(ctx, body, createWaitQuery(args));
     } catch (e: any) {
       sp.stop();
       // If the template the caller named was the problem, show what exists in
@@ -319,6 +337,9 @@ const create = defineCommand({
     if (!noWait(args) && sb.state !== 'running') {
       sb = await waitFor(ctx, sb.id, 'running', Number(args.timeout || 120) * 1000);
     }
+    // Ports the create could not open (it answered before running) are opened now.
+    const links: any[] = Array.isArray(sb.exposed) && sb.exposed.length === ports.length ? sb.exposed
+      : await Promise.all(ports.map((port) => ctx.client.post(`/v1/sandboxes/${sb.id}/expose`, { port })));
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
     if (ctx.output === 'table' && ctx.quiet) return void process.stdout.write(sb.id + '\n');
     // The create answer leaves out size and template (only GET carries them),
@@ -327,10 +348,58 @@ const create = defineCommand({
       sb = await ctx.client.get(`/v1/sandboxes/${sb.id}`).catch(() => sb);
     }
     render(publicSandbox(sb), ctx.output);
+    for (const l of links) note(ctx, `port ${l.port}: ${l.url}`);
   }),
 });
 
+/** `--auto-stop`: minutes, or a number with an m/h/d unit; 0 = never. */
+export function parseMinutes(raw: unknown, flag: string): number {
+  const m = /^\s*(\d+)\s*([mhd]?)\s*$/i.exec(String(raw ?? ''));
+  if (!m) throw new CliError(`${flag} must be minutes or a duration like 30m, 2h, 1d`);
+  const minutes = Number(m[1]) * ({ '': 1, m: 1, h: 60, d: 1440 } as Record<string, number>)[m[2].toLowerCase()];
+  if (minutes > 43_200) throw new CliError(`${flag} is at most 30d (43200 minutes)`);
+  return minutes;
+}
+
+/** `--expose 8080,3000`: ports 1-65535, each once. */
+export function parsePorts(raw: unknown): number[] {
+  const ports = String(raw ?? '').split(',').map((p) => p.trim()).filter(Boolean).map(Number);
+  if (!ports.length || ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) throw new CliError('--expose takes ports from 1 to 65535: 8080 or 8080,3000');
+  if (ports.length > 8) throw new CliError('--expose takes at most 8 ports');
+  return [...new Set(ports)];
+}
+
+/** POST /v1/sandboxes, waiting out an image build: the API answers a retryable 503 image_build_pending while a new
+ *  image builds, and a retry joins that build. One Idempotency-Key for every try, so a lost answer never makes two. */
+export async function createRetryingBuild(ctx: Ctx, body: Record<string, unknown>, query?: Record<string, unknown>,
+  pause: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<any> {
+  if (!body.image) return ctx.client.post('/v1/sandboxes', body, query);
+  const headers = { 'idempotency-key': `cli-${randomUUID()}` };
+  const until = Date.now() + 15 * 60_000;
+  // A build in progress is waited out; a lost answer (502, 504, no connection) is tried again a few times only:
+  // the same refusal every time is not a build.
+  let lost = 0;
+  for (;;) {
+    try { return await ctx.client.request('POST', '/v1/sandboxes', { body, query, headers }); }
+    catch (e) {
+      const building = e instanceof ApiError && e.code === 'image_build_pending';
+      const later = building || (e instanceof ApiError && (e.status === 502 || e.status === 504 || e.status === 0) && ++lost <= 4);
+      if (!later || Date.now() > until) throw e;
+      await pause(Math.max(1, Number(((e as ApiError).body as any)?.retry_after) || 5) * 1000);
+    }
+  }
+}
+
 const shellQuote = (w: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`);
+
+/** The --profile and --api-url of this line, for a command it suggests: without them that command would ask another account.
+ *  One that cannot be printed as typed, or that holds a key or a password, is only named. */
+function sameAccount(args: { profile?: string; 'api-url'?: string }): string {
+  return (['profile', 'api-url'] as const).filter((f) => args[f]).map((f) => {
+    const v = String(args[f]);
+    return ` --${f} ${/pt_[a-z]+_/.test(v) || shownLink(v) !== v ? '<the same>' : shellQuote(v)}`;
+  }).join('');
+}
 
 /** One quoted operand is a shell command line, run as written. Several are a
  *  program and its arguments: each is quoted, so `exec ID echo hi there` and
@@ -419,7 +488,7 @@ const exec = defineCommand({
       process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round(ms / 1000)}s` + (r.timeout_ms_clamped ? ' (the most one exec call allows)' : '') + '\n');
       process.stderr.write('  ' + paint.dim('→ raise --timeout, or run long jobs as a background process (SDK `sandbox.process.start`)') + '\n');
     } else if (r.error && r.exit_code === 1 && !r.stderr) {
-      process.stderr.write(paint.red('✗ ') + r.error + '\n');
+      process.stderr.write(paint.red('✗ ') + termLines(r.error) + '\n');
     }
     process.exit(r.exit_code);
   }, { resourceIds: false }),
@@ -499,14 +568,25 @@ const expose = defineCommand({
     tcp: { type: 'boolean', description: 'Raw TCP (game server, database, SSH): always public, printed as host:port' },
     'proxy-protocol': { type: 'boolean', description: 'With --tcp: send the guest a PROXY v1 line with the client address' },
     direct: { type: 'boolean', description: 'With --tcp: also open the port on the sandbox\'s host (one hop, no control plane in the path); prints that address' },
+    ttl: { type: 'string', description: 'How long a private link works: 90s, 30m, 12h, 30d, 1y (default 1d, at most 1y)' },
   },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}), ...(args['proxy-protocol'] ? { proxy_protocol: true } : {}), ...(args.direct ? { direct: true } : {}) });
+    const ttl = args.ttl === undefined ? undefined : parseLinkTtl(args.ttl);
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}), ...(args['proxy-protocol'] ? { proxy_protocol: true } : {}), ...(args.direct ? { direct: true } : {}), ...(ttl ? { ttl_seconds: ttl } : {}) });
     if (ctx.output !== 'table') return render(r, ctx.output);
     process.stdout.write((r.protocol === 'tcp' ? `${r.host}:${r.public_port}` : r.url || '') + '\n');
     if (r.direct_host) process.stdout.write(`${r.direct_host}:${r.public_port}  (direct, follows the host)\n`);
   }),
 });
+
+/** `pt sandbox expose --ttl`: seconds, or a number with s/m/h/d/y; the API takes up to a year. */
+export function parseLinkTtl(raw: unknown): number {
+  const m = /^\s*(\d+)\s*([smhdy]?)\s*$/i.exec(String(raw ?? ''));
+  if (!m) throw new CliError('--ttl must be seconds or a duration like 30m, 12h, 30d, 1y');
+  const secs = Number(m[1]) * ({ '': 1, s: 1, m: 60, h: 3600, d: 86_400, y: 31_536_000 } as Record<string, number>)[m[2].toLowerCase()];
+  if (secs < 1 || secs > 31_536_000) throw new CliError('--ttl is between 1s and 1y');
+  return secs;
+}
 
 // Find a public URL on a sandbox row, whatever the API happens to name the field.
 function previewUrlOf(sb: any, port?: number): string | undefined {
@@ -528,8 +608,8 @@ const open = defineCommand({
       url = previewUrlOf(await ctx.client.get(`/v1/sandboxes/${args.id}`));
     }
     if (!url) throw new CliError('no exposed URL on this sandbox', 'pass a port: `pt sandbox open <id> <port>`');
-    note(ctx, paint.dim('opening ') + url);
-    openUrl(url);
+    note(ctx, paint.dim('opening ') + shownLink(url));
+    openUrl(url, { quiet: ctx.quiet, hint: `\`pt sandbox expose ${shellQuote(String(args.id))} ${args.port ?? '<port>'}${sameAccount(args)}\` prints one that works` });
   }),
 });
 
@@ -917,6 +997,202 @@ const events = defineCommand({
   }),
 });
 
+/** How a managed process stands. `exit_code` is 0 while it runs, so `running` is read first; only a kill has `signal`. */
+function processStatus(p: { running?: boolean; timed_out?: boolean; signal?: number; exit_code?: number; stdout_offset?: number; stderr_offset?: number }): string {
+  if (p.running) return 'running';
+  if (p.timed_out) return 'timed out';
+  return p.signal ? `killed (signal ${p.signal})` : `exited ${p.exit_code ?? '?'}`;
+}
+
+const ps = defineCommand({
+  meta: { name: 'ps', description: 'List the background processes of a running sandbox (started with the SDK or POST /v1/sandboxes/:id/processes), and those that exited lately (normally kept 10 minutes).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id or name' } },
+  run: handler(async (ctx, args) => {
+    const id = await resolveSandboxId(ctx, args.id);
+    const { procs } = await ctx.client.get(`/v1/sandboxes/${id}/processes`);
+    render(procs, ctx.output, [
+      { key: 'handle' },
+      { key: 'pid' },
+      { key: 'status', get: processStatus, color: (p) => (p.running ? paint.green : undefined) },
+      { key: 'age', get: (p) => AGE(p.started_at * 1000) },
+      // Last, and cut: one long command would wrap every row. -o json has all of it.
+      { key: 'command', get: (p) => { const cmd = p.cmd.join(' '); return cmd.length > 80 ? cmd.slice(0, 79) + '…' : cmd; } },
+    ]);
+  }, { resourceIds: false }),
+});
+
+/** The last `n` lines of some output, byte for byte: latin1 maps every byte to one character and back. */
+export function lastLines(bytes: Uint8Array, n: number | undefined): Buffer {
+  if (n === undefined) return Buffer.from(bytes);
+  return Buffer.from(Buffer.from(bytes).toString('latin1').split(/(?<=\n)/).slice(-n).join(''), 'latin1');
+}
+
+/** The most lines the API reads from the end of a log file. */
+const LOG_FILE_MAX = 2000;
+
+const logs = defineCommand({
+  meta: { name: 'logs', description: 'Show what the command a running sandbox starts at boot (its template\'s entrypoint) printed, or a background process (--process, handles from `pt sandbox ps`).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Sandbox id or name' },
+    process: { type: 'string', description: 'Handle (p_…) of a background process: show its output' },
+    source: { type: 'string', description: 'Which log file, when the sandbox has several (default: the first; a wrong name lists them)' },
+    tail: { type: 'string', description: 'Only the last N lines, of each stream with --process. Default: 200 of a log file (max 2000), all that is kept of a process' },
+    follow: { type: 'boolean', alias: 'f', description: 'With --process: keep printing until the process exits. Ctrl-C stops the reading, not the process. When the reader of a pipe leaves, it ends at the next output. The sandbox counts as in use meanwhile' },
+  },
+  run: handler(async (ctx, args) => {
+    const tail = args.tail === undefined ? undefined : /^\d+$/.test(args.tail) ? Number(args.tail) : 0;
+    if (tail !== undefined && (!Number.isSafeInteger(tail) || tail < 1)) throw new CliError('--tail must be a whole number of lines, 1 or more');
+    if (tail !== undefined && tail > LOG_FILE_MAX && args.process === undefined) throw new CliError(`--tail is at most ${LOG_FILE_MAX} lines of a log file`);
+    if (args.process !== undefined && args.source !== undefined) throw new CliError('--source is for a log file and --process for a process: pass one of them');
+    if (args.follow && args.process === undefined) throw new CliError('--follow needs --process: a log file cannot be followed', 'handles: `pt sandbox ps ID`');
+    if (args.follow && ctx.output === 'yaml') throw new CliError('--follow prints text, or one JSON object per line with -o json');
+    const handle = args.process === undefined ? undefined : resourceIdSegment(args.process, 'process handle');
+    const id = await resolveSandboxId(ctx, args.id);
+    if (handle !== undefined) return args.follow ? followProcess(ctx, id, handle, tail) : processLogs(ctx, id, handle, tail);
+
+    const r = await ctx.client.get(`/v1/sandboxes/${id}/logs`, { source: args.source, tail });
+    if (ctx.output !== 'table') render(r, ctx.output);
+    // `app` is the entrypoint's output, the one log file of an ordinary sandbox. Not every template has one, and many print nothing.
+    const instead = `for a background process: \`pt sandbox ps ${id}\`, then \`pt sandbox logs ${id} --process HANDLE\``;
+    if (!r.exists) {
+      throw new CliError(`the ${termSafe(r.source)} log file is missing in this sandbox (${termSafe(r.path)})`,
+        r.source === 'app' ? instead : `log files of this sandbox: ${termSafe(r.sources.join(', '))}`);
+    }
+    if (ctx.output !== 'table') return;
+    if (r.lines.length) process.stdout.write(r.lines.join('\n') + '\n');
+    else note(ctx, paint.dim(`the ${termSafe(r.source)} log is empty${r.source === 'app' ? `\n  → ${instead}` : ''}`));
+    if (r.truncated && tail === undefined) note(ctx, paint.dim(`the last ${r.lines.length} lines; --tail N for more (max ${LOG_FILE_MAX})`));
+  }, { resourceIds: false }),
+});
+
+/** The most one read returns of each stream. The guest keeps 256 KiB, unless its template sets PT_PROC_BUF_BYTES. */
+const PROCESS_READ_MAX = 4 * 1024 * 1024;
+
+/** What is held of one stream, out of `read` bytes in a row; the `dropped` ones before those are gone. */
+type Kept = { data: Buffer; read: number; dropped: number };
+const isFull = (r: { stdout: Uint8Array; stderr: Uint8Array }) => Math.max(r.stdout.length, r.stderr.length) >= PROCESS_READ_MAX;
+
+/** All that the sandbox still has of a process's output, or its last `tail` lines, and the last answer read. */
+async function readKept(p: ProcessHandle, tail: number | undefined) {
+  const stdout: Kept = { data: Buffer.alloc(0), read: 0, dropped: 0 }, stderr: Kept = { ...stdout };
+  const add = (k: Kept, bytes: Uint8Array, dropped: number) => {
+    if (dropped) Object.assign(k, { data: Buffer.alloc(0), read: 0, dropped: k.dropped + k.read + dropped });
+    k.data = lastLines(Buffer.concat([k.data, bytes]), tail);
+    k.read += bytes.length;
+  };
+  let last = await p.logs({ limit: PROCESS_READ_MAX });
+  add(stdout, last.stdout, last.stdout_dropped); add(stderr, last.stderr, last.stderr_dropped);
+  if (isFull(last)) {
+    const end = await p.info();   // what was written until now: a process that writes on does not keep this going
+    while (last.stdout_offset < end.stdout_len || last.stderr_offset < end.stderr_len) {
+      last = await p.logs({ limit: PROCESS_READ_MAX, stdoutOffset: last.stdout_offset, stderrOffset: last.stderr_offset });
+      add(stdout, last.stdout, last.stdout_dropped); add(stderr, last.stderr, last.stderr_dropped);
+    }
+  }
+  return { last, stdout, stderr };
+}
+
+/** Writes both outputs, each until its reader took it all or left. A reader that left is no failure, and does not cut the other output short.
+ *  A failed write is told to its callback and to the 'error' listeners, by Bun 1.3 to the callback alone. */
+async function writeBoth(...outputs: [NodeJS.WriteStream, Uint8Array][]): Promise<void> {
+  await Promise.all(outputs.map(([to, data]) => new Promise<void>((done, failed) => {
+    to.removeAllListeners('error');   // main.ts exits there when stdout is closed
+    const ended = (e?: NodeJS.ErrnoException | null) => (!e || e.code === 'EPIPE' ? done() : failed(e));
+    to.on('error', ended);
+    to.write(data, ended);
+  })));
+}
+
+async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
+  const { last, stdout, stderr } = await viaSdk(() => readKept(new ProcessHandle(sdk(ctx), id, handle), tail));
+  if (ctx.output !== 'table') {
+    const { stdout_text: _, stderr_text: __, ...r } = last;
+    return render({ ...r, stdout: stdout.data.toString(), stderr: stderr.data.toString(), stdout_dropped: stdout.dropped, stderr_dropped: stderr.dropped }, ctx.output);
+  }
+  let before = '';
+  for (const [name, k] of [['stdout', stdout], ['stderr', stderr]] as const) {
+    if (k.dropped && k.data.length === k.read) before += paint.yellow(`[… the first ${k.dropped} bytes of ${name} are no longer kept …]`) + '\n';
+  }
+  if (!stdout.data.length && !stderr.data.length) before += paint.dim(`no output${last.running ? ' yet' : ''}`) + '\n';
+  await writeBoth([process.stdout, stdout.data], [process.stderr, Buffer.concat([Buffer.from(ctx.quiet ? '' : before), stderr.data])]);
+}
+
+/** Resolves when the reader has taken it, so that a slow one slows the stream instead of filling memory here. A write that fails ends the command:
+ *  in the 'error' listeners, or here on Bun 1.3, which tells the callback alone. */
+const send = (to: NodeJS.WriteStream, data: string | Uint8Array) => new Promise<void>((done, failed) => {
+  to.write(data, (e?: NodeJS.ErrnoException | null) => (!e ? done() : e.code === 'EPIPE' ? process.exit(0) : failed(e)));
+});
+
+async function followProcess(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
+  const p = new ProcessHandle(sdk(ctx), id, handle);
+  const json = ctx.output !== 'table';
+  // As main.ts does for stdout: a reader that left is no failure.
+  process.stderr.on('error', (e: NodeJS.ErrnoException) => { if (e?.code === 'EPIPE') process.exit(0); throw e; });
+  const line = (o: object) => send(process.stdout, JSON.stringify(o) + '\n');
+  const say = async (msg: string) => { if (!ctx.quiet) await send(process.stderr, msg + '\n'); };
+  // The last byte printed was not a newline: on either output, which are one on a terminal, and on stderr by itself.
+  let midLine = false, midStderr = false;
+
+  // One decoder for each stream from the first byte to the last: a character can be split between two reads.
+  const text = { stdout: new TextDecoder('utf-8', { ignoreBOM: true }), stderr: new TextDecoder('utf-8', { ignoreBOM: true }) };
+  const at = { stdout: 0, stderr: 0 };
+  type Name = keyof typeof text;
+  const show = async (type: Name, data: Uint8Array, offset: number) => {
+    at[type] = offset;
+    if (!json) {
+      if (!data.length) return;
+      midLine = data.at(-1) !== 10;
+      if (type === 'stderr') midStderr = midLine;
+      return send(process[type], data);
+    }
+    const s = text[type].decode(data, { stream: true });
+    if (s) await line({ type, data: s, offset });
+  };
+  /** The bytes after this do not continue the ones before: what is left of a cut character is printed as it is. */
+  const flush = async (type: Name) => {
+    const s = json ? text[type].decode() : '';
+    if (s) await line({ type, data: s, offset: at[type] });
+  };
+  const gap = async (stream: Name, dropped: number, offset: number) => {
+    await flush(stream);
+    await (json ? line({ type: 'gap', stream, dropped, offset }) : say(paint.yellow(`\n[… ${dropped} bytes of ${stream} are no longer kept …]`)));
+    midLine = midStderr = false;
+  };
+  const end = async (ev: { type: 'exit' } & Parameters<typeof processStatus>[0]) => {
+    await flush('stdout'); await flush('stderr');
+    await (json ? line(ev) : say((midLine || midStderr ? '\n' : '') + paint.dim(`process ${processStatus(ev)}`)));
+  };
+
+  await viaSdk(async () => {
+    // --tail: read what there is, print its end, and go on from the byte after it. Without it the stream starts with all that is kept.
+    let from = {};
+    if (tail !== undefined) {
+      const { last: r, stdout, stderr } = await readKept(p, tail);
+      for (const [type, k, offset] of [['stdout', stdout, r.stdout_offset], ['stderr', stderr, r.stderr_offset]] as const) {
+        // Shorter than what was read: these are the lines asked for, whole.
+        if (k.dropped && k.data.length === k.read) await gap(type, k.dropped, 0);
+        await show(type, k.data, offset);
+      }
+      // It exited, nothing more can come, and the last read had room for all of it: there is nothing to stream.
+      if (!r.running && r.drained && !isFull(r)) {
+        const { exit_code, signal, timed_out, stdout_offset, stderr_offset } = r;
+        return end({ type: 'exit', exit_code, signal, timed_out, stdout_offset, stderr_offset });
+      }
+      from = { stdoutOffset: r.stdout_offset, stderrOffset: r.stderr_offset };
+    }
+    for await (const ev of p.stream(from)) {
+      if (ev.type === 'stdout' || ev.type === 'stderr') await show(ev.type, ev.data, ev.offset);
+      else if (ev.type === 'gap') await gap(ev.stream, ev.dropped, ev.offset);
+      else if (ev.type === 'exit') await end(ev);
+      // 'reconnect': it goes on at the next byte.
+    }
+  });
+}
+
+/** Read strictly (flags.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all, and `logs ID --proces H` printed another log. */
+const strict = { ps, logs };
+
 // The state each lifecycle verb settles in. The API waits for it server-side
 // (`wait_for_state`, as create does for running); archive has no wait.
 const LIFECYCLE_TARGET: Record<string, string> = { stop: 'stopped', pause: 'stopped', start: 'running', resume: 'running' };
@@ -1128,7 +1404,7 @@ const secretsCmd = defineCommand({
     // rather than leaving three `unavailable` rows to be interpreted.
     if (r.policy_blocked?.length) {
       process.stderr.write(paint.yellow('! ') + "this sandbox's egress policy cannot carry a credential\n");
-      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + m + '\n');
+      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + termLines(m) + '\n');
     }
   }),
 });
@@ -1208,7 +1484,7 @@ export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: (
       // exit directly: raw-mode stdin keeps the loop alive otherwise
       if (!beforeExit) process.exit(code);
       beforeExit().then(() => process.exit(code), (e) => {
-        process.stderr.write(paint.red('✗ ') + (e?.message ?? String(e)) + '\n');
+        process.stderr.write(paint.red('✗ ') + termLines(e?.message ?? e) + '\n');
         process.exit(1);
       });
     };
@@ -1275,7 +1551,7 @@ export const shellCommand = defineCommand({
       for (const [path, m] of Object.entries(volumes ?? {})) {
         if ((m as any).read_only) continue;
         const r = await viaSdk(async () => (await mountHandle(new Sandbox(sdk(ctx).forOrigin(sb.api_url), id), path)).commit())
-          .catch((e) => { process.stderr.write(paint.yellow('! ') + `commit ${path}: ${e?.message ?? e}\n`); return null; });
+          .catch((e) => { process.stderr.write(paint.yellow('! ') + `commit ${path}: ${termLines(e?.message ?? e)}\n`); return null; });
         if (r) reportCommit(ctx, `committed ${path}`, r);
       }
       if (args.keep) return void note(ctx, paint.dim(`kept ${id} (pt sandbox rm ${id} when done)`));
@@ -1292,10 +1568,17 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, events, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, ...strict, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),
     rm, delete: rm,
   },
 });
+
+/** The strict `pt sandbox` command a line names, ready to run; null when citty is to read the line. */
+export function readSandbox(words: string[], others: string[]): Typed | null {
+  if (!words.some((w) => Object.hasOwn(strict, w))) return null;
+  const t = readStrict(words, 'sandbox', { meta: sandboxCommand.meta, subCommands: strict }, others);
+  return t && t.path.length > 2 ? t : null;
+}

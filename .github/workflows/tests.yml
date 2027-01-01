@@ -289,7 +289,7 @@ jobs:
     # Three shards: one runner took 711 s for the ~885 files (2026-12-06, #4126), the longest job of
     # every API pull request's CI by ~5 min. scripts/test-files.sh deals the files longest first over
     # the shards' slots (scripts/test-durations.txt), so every file runs in exactly one shard, as
-    # api-int's two shards do. The managed-policy and network e2e steps run in shard 1 only.
+    # in api-int. The managed-policy and network e2e steps run in shard 1 only.
     timeout-minutes: 12
     strategy:
       fail-fast: false
@@ -312,7 +312,7 @@ jobs:
         # script's exit code through tee.
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           # Guard: a glob/rename slip that matches ZERO files must red this
           # BLOCKING lane, not pass vacuously.
           n=$(find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | wc -l)
@@ -331,7 +331,7 @@ jobs:
         # test/embed.test.ts fails when that copy is behind this source.
         run: |
           set -o pipefail
-          bun install --frozen-lockfile
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" --frozen-lockfile
           bun test 2>&1 | tee "$RUNNER_TEMP/pi-worker.log"
       - name: restricted CDP managed-policy e2e (real Chromium, a private mount namespace)
         if: matrix.shard == 1
@@ -403,11 +403,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-  # Two shards, each with its own Postgres and MinIO. One service database takes
+  # Three shards, each with its own Postgres and MinIO. One service database takes
   # at most 4 files at a time (slot leases), so more runners is the only way to
-  # more parallelism: one runner ran 2095 file-seconds in 641 s. test-files.sh
-  # deals the files longest first over both shards' slots
-  # (scripts/test-durations.txt); every file runs in exactly one shard.
+  # more parallelism: two ran 5,200 to 6,200 file-seconds in up to 15 min, the
+  # limit (2026-12-30). test-files.sh deals the files longest first over the
+  # shards' slots (scripts/test-durations.txt); every file runs in exactly one shard.
   api-int:
     needs: changes
     if: needs.changes.outputs.api == 'true'
@@ -416,7 +416,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
@@ -446,16 +446,18 @@ jobs:
       PT_INT_S3_BUCKET: pt-int
       PT_INT_S3_ACCESS_KEY: platinum
       PT_INT_S3_SECRET_KEY: platinum-int-secret
+      # a real telemetry store for the suites that prove one org never reads another's rows
+      PT_INT_TELEMETRY_URL: http://default:platinum-int-telemetry@localhost:18123
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: install
         working-directory: apps/api
-        run: bun install
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
       - name: install packages/pi-worker (the local provisioner runs its worker from source)
         working-directory: packages/pi-worker
-        run: bun install --frozen-lockfile
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" --frozen-lockfile
       - name: migrate the test DB
         working-directory: apps/api
         # Integration tests run against the REAL schema (INSERT INTO
@@ -491,6 +493,16 @@ jobs:
           for _ in $(seq 60); do s3 -X PUT "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null && break; sleep 1; done
           s3 -I "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null || { docker logs minio 2>&1 | tail -20; exit 1; }
           echo "s3: bucket $PT_INT_S3_BUCKET ready"
+      - name: Start ClickHouse (a real telemetry store, src/telemetry/testStore.ts)
+        run: |
+          # Host networking, as MinIO above; a user who may make users, as the owner login of a real store is.
+          # The digest is the linux/amd64 image's: by the index's, docker fetches the attestation too, which the mirror misses at times.
+          docker run -d --name telemetry --label platinum.ci.service=1 --network host --memory 3g \
+            -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD=platinum-int-telemetry -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+            mirror.gcr.io/clickhouse/clickhouse-server:26.3@sha256:e174e418f7f4cfe3d95e3fbd19d86da00bb985c525172300d0de7ae07ae55aa7 \
+            -- --http_port=18123 --tcp_port=19010 >/dev/null
+          for _ in $(seq 120); do curl -sf http://localhost:18123/ping >/dev/null && break; sleep 0.5; done
+          curl -sf "$PT_INT_TELEMETRY_URL/?query=SELECT%201" >/dev/null || { docker logs telemetry 2>&1 | tail -20; exit 1; }
       - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
         run: |
@@ -508,7 +520,7 @@ jobs:
           # runs alone after the others.
           [ "$GITHUB_EVENT_NAME" != pull_request ] || export TEST_COVERAGE_DIR="$RUNNER_TEMP/cov"
           find src scripts -name '*.int.test.ts' | sort | \
-            TEST_SHARD="${{ matrix.shard }}/2" \
+            TEST_SHARD="${{ matrix.shard }}/3" \
             TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
@@ -548,7 +560,7 @@ jobs:
         working-directory: apps/edge
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
       - name: upload test log
         if: failure()
@@ -575,7 +587,7 @@ jobs:
         working-directory: apps/runner-cache
         run: |
           set -o pipefail
-          bun install --frozen-lockfile
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" --frozen-lockfile
           bunx tsc --noEmit
           bun run test 2>&1 | tee "$RUNNER_TEMP/runner-cache-tests.log"
       - name: upload test log
@@ -623,7 +635,7 @@ jobs:
         working-directory: packages/sdk-ts
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun test 2>&1 | tee "$RUNNER_TEMP/sdk-tests.log"
       - name: sdk-py unit tests
         working-directory: packages/sdk-py
@@ -664,12 +676,12 @@ jobs:
       # dist) — build it first, then run the tools + anti-drift fragment suite.
       - name: build sdk-ts
         working-directory: packages/sdk-ts
-        run: bun install && bun run build
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" && bun run build
       - name: mcp unit tests
         working-directory: packages/mcp
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun test 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
       - name: upload test log
         if: failure()
@@ -683,7 +695,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.sdk == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    # Two shards: the suite starts the CLI thousands of times and is CPU-bound, 250-380 s on one runner, and one
+    # slow runner took it past the 10 min bound (2026-12-23). As in api-unit, every file runs in exactly one shard.
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -696,21 +714,23 @@ jobs:
       # looks like a failure of whichever command the test happened to run.
       - name: build sdk-ts
         working-directory: packages/sdk-ts
-        run: bun install && bun run build
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" && bun run build
       - name: install mcp
         working-directory: packages/mcp
-        run: bun install
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
       - name: cli unit tests
         working-directory: packages/cli
         run: |
           set -o pipefail
-          bun install
-          bun test 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
+          # One bun process per file: a file cannot upset the ones after it. No timings are kept for these files.
+          find . -name '*.test.ts' -not -path '*/node_modules/*' | sort | TEST_DURATIONS='' TEST_SHARD="${{ matrix.shard }}/2" \
+            bash ../../apps/api/scripts/test-files.sh "$RUNNER_TEMP/cli" 2 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: cli-test-logs
+          name: cli-test-logs-${{ matrix.shard }}
           path: ${{ runner.temp }}/cli-tests.log
           retention-days: 14
 
@@ -729,7 +749,7 @@ jobs:
         working-directory: packages/mastra
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run typecheck 2>&1 | tee "$RUNNER_TEMP/mastra-tests.log"
           bun test 2>&1 | tee -a "$RUNNER_TEMP/mastra-tests.log"
       - name: upload test log
@@ -755,7 +775,7 @@ jobs:
         working-directory: packages/ci-gitlab
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run typecheck 2>&1 | tee "$RUNNER_TEMP/ci-gitlab-tests.log"
           bun test 2>&1 | tee -a "$RUNNER_TEMP/ci-gitlab-tests.log"
       - name: upload test log
@@ -781,7 +801,7 @@ jobs:
         working-directory: packages/ci-buildkite
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run typecheck 2>&1 | tee "$RUNNER_TEMP/ci-buildkite-tests.log"
           bun test 2>&1 | tee -a "$RUNNER_TEMP/ci-buildkite-tests.log"
       - name: upload test log
@@ -812,7 +832,7 @@ jobs:
         working-directory: apps/web
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun test test 2>&1 | tee "$RUNNER_TEMP/web-tests.log"
       - name: upload test log
         if: failure()
@@ -1310,7 +1330,7 @@ jobs:
       - if: steps.verdict.outputs.prove_go == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: 'tests-proof-go-${{ needs.changes.outputs.go_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
-      # The PR's apps/api coverage comment, from the lcov that api-unit and both
+      # The PR's apps/api coverage comment, from the lcov that the api-unit and
       # api-int shards wrote as they ran (quality.yml's api-coverage re-ran every
       # file for it; it now runs only nightly and on dispatch). Here rather than
       # in a job of its own: no extra runner or queue on the way to the verdict.
@@ -1341,9 +1361,12 @@ jobs:
             --summary "$RUNNER_TEMP/cov/summary.md" \
             --all-sources src \
             --parts \
-            "$RUNNER_TEMP/parts/api-unit.info" \
+            "$RUNNER_TEMP/parts/api-unit-1.info" \
+            "$RUNNER_TEMP/parts/api-unit-2.info" \
+            "$RUNNER_TEMP/parts/api-unit-3.info" \
             "$RUNNER_TEMP/parts/api-int-1.info" \
-            "$RUNNER_TEMP/parts/api-int-2.info" ||
+            "$RUNNER_TEMP/parts/api-int-2.info" \
+            "$RUNNER_TEMP/parts/api-int-3.info" ||
             { echo "::error::apps/api coverage merge failed (a missing part, or below MIN_COVERAGE; see above)"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }
           cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: upload merged lcov

@@ -410,8 +410,14 @@ export const DESTROY_SITES = {
     why: 'writes org_tombstones.deleted_at; touches no sandbox row.',
   },
   'app-delete': {
-    file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
-    why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
+    file: 'apps/remove.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE of an app; the backing sandbox is released, not tombstoned, here. A preview of a pull request also goes '
+       + 'by itself (apps/previews.ts dropPreview): only the one its pull request names, and only while noPreview() says '
+       + 'why, both asked in the transaction that deletes it. One audit row each.',
+  },
+  'git-connection-delete': {
+    file: 'api/apps.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE of a git connection; touches no sandbox row.',
   },
   'apps-test-rig': {
     file: 'apps/testRig.ts', sites: 1, safety: 'never-customer-data',

@@ -1292,6 +1292,8 @@ export interface BrowserHandoffOptions {
   timeoutSeconds?: number;
   /** What connections made with the browser's CDP URL (the agent's) lose meanwhile (default `input`). */
   block?: 'input' | 'all';
+  /** The person's live link (default `control`). `drive`: they can also go to an address, and open and close tabs. */
+  mode?: 'control' | 'drive';
 }
 
 /** A CDP URL is a credential: it carries a token and expires. */
@@ -1868,6 +1870,7 @@ import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, wit
 import { CREATE_REGION_READ_MS, RegionalRoutes, callerTag, createRegion, createRegionKind, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 import { AppsClient } from './apps.js';
+import { AgentSessions, HostedAgents } from './hosted-agents.js';
 import { httpTransport, type HttpTransport } from './transport.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
@@ -1923,12 +1926,24 @@ export type {
   AppState, AppHealth, AppAccessMode, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView,
   AppDeploymentRef, AppDeployment, AppInfo, AppDetail, AppMutation, AppCreateOptions, AppUpdateOptions, AppDeployOptions,
   AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppExecOptions, AppExecResult, AppLogs, AppDeploymentLogPage,
+  AppLogFilters, AppLogLevel, AppLogLine, AppLogsPage, AppLogsSearchOptions, AppLogsSummary, AppLogsSummaryOptions, AppLogsTail, AppLogsTailOptions,
+  AppRequests, AppRequestsOptions, AppTelemetry, AppTrace, AppTraces, AppTracesOptions,
   AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
   GitConnection, GitConnectionList, GitRepository,
-  AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView,
+  AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView, AppPreviews, AppPullRequest,
+  AppAlert, AppAlertEvent, AppAlertKind, AppAlertOptions, AppAlerts,
+  AppLogTarget, AppLogTargetCreateOptions, AppLogTargetUpdateOptions, AppLogTargetTest,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export { SandboxAgents, AgentRun } from './agent-runs.js';
+export { HostedAgents, AgentSessions, AgentSession } from './hosted-agents.js';
+export type {
+  HostedAgent, HostedAgentBuiltinTool, HostedAgentCustomTool, HostedAgentDefinition, HostedAgentMcpServer, HostedAgentModel, HostedAgentPermission,
+  HostedAgentToolset, HostedAgentUpdate, HostedAgentVersion,
+  AgentSessionBlock, AgentSessionCall, AgentSessionContent, AgentSessionCreateOptions, AgentSessionDelta, AgentSessionEvent, AgentSessionFile,
+  AgentSessionForkOptions, AgentSessionInfo, AgentSessionInput, AgentSessionMount, AgentSessionOverrides, AgentSessionPage, AgentSessionRunOptions,
+  AgentSessionRunResult, AgentSessionStopReason, AgentSessionUpdate, AgentSessionUsage,
+} from './hosted-agents.js';
 export type {
   AgentName, AgentRunEvent, AgentRunEventsOptions, AgentRunInfo, AgentRunStartOptions, AgentRunStatus, AgentRunUsage,
 } from './agent-runs.js';
@@ -2494,6 +2509,11 @@ export class Platinum {
    *  `waitForLive` answers once that release has ended. See `AppsClient`. */
   readonly apps: AppsClient = new AppsClient(this);
 
+  /** BETA, per organization. Hosted agents: a model, a prompt, tools and connectors, defined once. */
+  readonly agents: HostedAgents = new HostedAgents(this);
+  /** BETA, per organization. Conversations with a hosted agent, each with files of its own. See `AgentSession.run`. */
+  readonly sessions: AgentSessions = new AgentSessions(this);
+
   /** Runners: sandboxes sized, imaged and placed for CI work by the API
    *  (`POST /v1/sandboxes { runner }`). Run commands on one with the sandbox
    *  handle (`runner.sandbox.process.start`, `.exec`, `.sh`), then `finish` it:
@@ -2669,13 +2689,14 @@ export class Platinum {
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url/${resourceIdSegment(linkId, 'live link id')}`),
     /** A person takes the browser for a while (2FA, a CAPTCHA), then hands it back. */
     handoff: {
-      /** POST /v1/browsers/:id/handoff — a control link for the person; the agent's CDP
+      /** POST /v1/browsers/:id/handoff — a live link for the person; the agent's CDP
        *  connections are held (`block`) until it ends. One at a time (409 handoff_active). */
       start: async (id: string, opts?: BrowserHandoffOptions): Promise<BrowserLiveUrl & { handoff: BrowserHandoff }> => {
         const body: Record<string, unknown> = {};
         if (opts?.instructions !== undefined) body.instructions = opts.instructions;
         if (opts?.timeoutSeconds !== undefined) body.timeout_seconds = opts.timeoutSeconds;
         if (opts?.block !== undefined) body.block = opts.block;
+        if (opts?.mode !== undefined) body.mode = opts.mode;
         return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/handoff`, body);
       },
       /** The browser's `handoff` (GET /v1/browsers/:id): the active one, or the last to end; null when none. */

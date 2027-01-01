@@ -582,3 +582,214 @@ def stateful_stop_keeps_memory(ctx):
                 drop_template(ctx, tid)
         finally:
             undo()
+
+
+# templates.page_cache_warm (apps/api seedBaker.ts warmPageCache): a listed template's builder runs its command before
+# the capture, and the host keeps the guest page cache (keepPageCache) instead of dropping it, so a clone's first read
+# of what the command read comes from the memory image, not its own disk. Two 32 MiB random files: the command reads
+# warm.bin only, so in a restored clone warm.bin reads with (almost) no major faults and cold.bin, never read in the
+# builder, from its disk. Prod us-east 2026-12-24 (node22-us, cache dropped): a fresh clone's first
+# `node -v` took 188 major faults, 74-195 ms; the second, none and 5 ms.
+# The probe counts KB read from the guest's block devices (/proc/vmstat pgpgin), not major faults: `cat` reads with
+# read(2), whose page-cache misses are never major faults, so the first gate run (fd206ed8e, 2026-12-24) saw cold.bin
+# read with 0 faults on every restore and could not tell warm from cold.
+PCW_FILE_MB = 32
+PCW_WARM_CMD = "cat /opt/giga/warm.bin >/dev/null"
+PCW_KEY = "templates.page_cache_warm"
+PCW_COLD_MIN_KB = 16 * 1024   # half of the 32 MiB file: it came from disk
+PCW_WARM_MAX_KB = 1024        # at most 1 MiB from disk (metadata): it came from the page cache
+# awk and cat are run once first so their own pages are not counted; then KB read from disk around each read.
+PCW_PROBE = ("awk 1 /dev/null; cat /dev/null; f() { awk '/^pgpgin /{print $2}' /proc/vmstat; }; "
+             "a=$(f); cat /opt/giga/warm.bin >/dev/null; b=$(f); cat /opt/giga/cold.bin >/dev/null; c=$(f); "
+             "echo PCW $((b - a)) $((c - b))")
+PCW_LINE = re.compile(r"PCW (\d+) (\d+)")
+
+
+def _pcw_set(ctx, admin, value):
+    """PUT templates.page_cache_warm; returns the value it replaced."""
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{PCW_KEY}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{PCW_KEY} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+def _pcw_faults(ctx, sid):
+    """(warm.bin KB read from disk, cold.bin KB read from disk) of the first reads in a fresh sandbox."""
+    out, _, _ = ctx.exec(sid, PCW_PROBE, timeout_ms=30000, check_rc=False)
+    m = PCW_LINE.search(out)
+    if not m:
+        raise Fail(f"{sid}: the fault probe printed {out[:160]!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+@check("template.stateful_page_cache_warm", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def stateful_page_cache_warm(ctx):
+    """A stateful template listed in templates.page_cache_warm by its id, with a command that reads one of two
+    32 MiB files: a sandbox restored from its capture reads that file with at most PCW_WARM_MAX_KB from disk
+    (from the memory image's page cache), and the other, never read in the builder, with at least
+    PCW_COLD_MIN_KB from disk (the probe is live). The setting is put back after. Needs the operator
+    credential. Reports page_cache_warm_disk_kb and page_cache_cold_disk_kb."""
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs the operator credential (meta.admin_key_file) to set templates.page_cache_warm")
+    if ctx.created >= ctx.t.budget_sandboxes:
+        raise Skip("sandbox budget")
+    name = f"giga-pcw-{ctx.run_id.lower()}"[:64]
+    steps = [{"op": "run", "cmd": f"mkdir -p /opt/giga && head -c {PCW_FILE_MB}M /dev/urandom > /opt/giga/warm.bin && "
+                                  f"head -c {PCW_FILE_MB}M /dev/urandom > /opt/giga/cold.bin"}]
+    code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
+        "name": name, "base_image": BASE_IMAGE, "steps": steps, "size_mb": 1024, "default_ram_mb": 512, "capture": "stateful",
+    }, timeout=120)
+    tid = (b or {}).get("id") if isinstance(b, dict) else None
+    if code not in (200, 202) or not tid:
+        raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
+    undo = lambda: None
+    try:
+        # Listed before the build ends, so the first capture is warm; one made before every control plane read it
+        # is re-baked by the seed baker (needsPageCacheRebake), which the loop below waits out.
+        old = _pcw_set(ctx, admin, {tid: PCW_WARM_CMD})
+        if isinstance(old, dict) and old:
+            _pcw_set(ctx, admin, {**old, tid: PCW_WARM_CMD})
+
+        def put_back():
+            _pcw_set(ctx, admin, old if isinstance(old, dict) else {})
+        undo = put_back
+        request_pause(ctx, CONFIG_SETTLE_S)
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        t0 = clock()
+        seen = []
+        while True:
+            sid, sb = create_bare(ctx, name)
+            try:
+                if sb.get("via") == "restore":
+                    warm, cold = _pcw_faults(ctx, sid)
+                    seen.append((warm, cold))
+                    if cold < PCW_COLD_MIN_KB:
+                        raise Fail(f"{sid}: cold.bin read {cold} KB from disk (< {PCW_COLD_MIN_KB}): the probe "
+                                   "does not see disk reads, so it cannot tell a warm capture from a cold one")
+                    if warm <= PCW_WARM_MAX_KB:
+                        break
+            finally:
+                ctx.delete(sid)
+            if clock() - t0 > BAKE_WAIT_S:
+                raise Fail(f"no restore read warm.bin from its page cache in {BAKE_WAIT_S} s after the template was "
+                           f"ready: (warm, cold) KB read from disk per restored create {seen}")
+            time.sleep(20)
+        ctx.metric("page_cache_warm_disk_kb", warm)
+        ctx.metric("page_cache_cold_disk_kb", cold)
+        ctx.metric("page_cache_restores_seen", len(seen))
+    finally:
+        try:
+            drop_template(ctx, tid)
+        finally:
+            undo()
+
+
+# A daemon started on its first client, not at boot (infra/templates/docker-on-demand/pt-on-demand): the template's
+# entrypoint runs the daemon under pt-on-demand and its capture waits for the socket, so the capture holds only the
+# waiting activator and every fork starts the daemon itself when a client first connects. The stand-in daemon does what
+# dockerd -H fd:// does (sd_listen_fds: LISTEN_PID is its own PID, the socket is fd 3), so the check needs no Docker
+# and no egress: perl-base is in every Debian image (BASE_IMAGE).
+OD_SOCK = "/run/giga-od.sock"
+OD_STARTED = "/run/giga-od.started"
+OD_ACTIVATOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "infra", "templates",
+                            "docker-on-demand", "pt-on-demand")
+OD_DAEMON = r"""#!/usr/bin/perl
+use strict; use warnings; use Socket;
+die "LISTEN_PID=" . ($ENV{LISTEN_PID} // '') . " is not $$\n" unless ($ENV{LISTEN_PID} // '') eq "$$";
+die "LISTEN_FDS=" . ($ENV{LISTEN_FDS} // '') . "\n" unless ($ENV{LISTEN_FDS} // '') eq '1';
+open(my $m, '>', '%s') or die; print $m "$$\n"; close $m;
+open(my $l, '+<&=', 3) or die "fd 3: $!\n";
+my $n = 0;
+while (accept(my $c, $l)) { $n++; select((select($c), $| = 1)[0]); print $c "pid=$$ fds=$ENV{LISTEN_FDS} n=$n\n"; close $c }
+""" % OD_STARTED
+OD_ENTRYPOINT = f"exec /usr/local/bin/pt-on-demand --socket {OD_SOCK} -- /usr/local/bin/giga-od-daemon"
+# One exec in the fork: the socket, who waits on it, whether the daemon ever ran, then two clients timed.
+OD_PROBE = (f"[ -S {OD_SOCK} ] && echo sock=yes || echo sock=no; "
+            f"echo before=$(cat {OD_STARTED} 2>/dev/null || echo none); "
+            "for p in /proc/[0-9]*; do a=$(tr '\\0' '\\n' < $p/cmdline 2>/dev/null | sed -n 2p); "
+            "[ \"$a\" = /usr/local/bin/pt-on-demand ] && echo waiter=${p#/proc/}; done; "
+            "C='socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die; connect($s, pack_sockaddr_un($ARGV[0])) or die \"connect: $!\\n\"; "
+            "my $r = <$s>; chomp $r; print $r'; "
+            f"t0=$(date +%s%N); a1=$(perl -MSocket -e \"$C\" {OD_SOCK}); t1=$(date +%s%N); "
+            f"a2=$(perl -MSocket -e \"$C\" {OD_SOCK}); "
+            "echo \"first=[$a1] first_ms=$(( (t1 - t0) / 1000000 ))\"; echo \"second=[$a2]\"; "
+            f"echo after=$(cat {OD_STARTED} 2>/dev/null || echo none)")
+OD_FIRST = re.compile(r"first=\[pid=(\d+) fds=1 n=1\] first_ms=(\d+)")
+
+
+def _od_spec(name):
+    """The from-spec body: BASE_IMAGE with pt-on-demand (this repo's file) and the stand-in daemon, captured stateful
+    once the socket exists."""
+    import base64
+    with open(OD_ACTIVATOR, "rb") as f:
+        act = base64.b64encode(f.read()).decode()
+    return {
+        "name": name, "base_image": BASE_IMAGE, "size_mb": 1024, "default_ram_mb": 512, "capture": "stateful",
+        "steps": [
+            {"op": "copy", "content_b64": act, "dst": "/usr/local/bin/pt-on-demand", "mode": "0755"},
+            {"op": "copy", "content_b64": base64.b64encode(OD_DAEMON.encode()).decode(),
+             "dst": "/usr/local/bin/giga-od-daemon", "mode": "0755"},
+        ],
+        "entrypoint": OD_ENTRYPOINT,
+        "capture_condition": {"cmd": f"test -S {OD_SOCK}", "timeoutSec": 300},
+    }
+
+
+def _od_read(out):
+    """The probe's key=value lines as a dict (waiter may repeat: the last wins)."""
+    kv = {}
+    for ln in out.splitlines():
+        k, _, v = ln.partition("=")
+        if k in ("sock", "before", "waiter", "second", "after"):
+            kv[k] = v.strip()
+    return kv
+
+
+@check("template.stateful_daemon_on_demand", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def stateful_daemon_on_demand(ctx):
+    """A stateful template whose entrypoint runs its daemon under pt-on-demand (the lean node22 recipe's way of
+    starting dockerd, infra/templates/docker-on-demand) and whose capture waits for the socket: a sandbox restored
+    from the capture has the socket and the waiting activator but no daemon (the memory image never held one); its
+    first client is answered by the daemon, started then, in place, under the activator's PID with LISTEN_FDS=1 and
+    LISTEN_PID its own; a second client gets the same daemon. Times daemon_on_demand_first_answer_ms (a client's
+    connect to the freshly started daemon's first answer, inside the fork). Needs only what every lane has: a
+    from-spec stateful build of BASE_IMAGE (perl-base) and a warm create; no Docker, egress, host access or operator
+    key, so it has no Skip of its own."""
+    name = f"giga-od-{ctx.run_id.lower()}"[:64]
+    code, b, _ = ctx.req("POST", "/v1/templates/from-spec", _od_spec(name), timeout=120)
+    tid = (b or {}).get("id") if isinstance(b, dict) else None
+    if code not in (200, 202) or not tid:
+        raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
+    try:
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        sid = _warm_create(ctx, name)
+        out, _, _ = ctx.exec(sid, OD_PROBE, timeout_ms=60000, check_rc=False)
+        kv = _od_read(out)
+        if kv.get("sock") != "yes":
+            raise Fail(f"{sid}: no socket at {OD_SOCK} in the fork: {out[:300]!r}")
+        if kv.get("before") != "none":
+            raise Fail(f"{sid}: the daemon ran before any client (pid {kv.get('before')}): the capture held a started "
+                       f"daemon, which is what the on-demand recipe exists to keep out of the image")
+        waiter = kv.get("waiter")
+        if not waiter:
+            raise Fail(f"{sid}: no pt-on-demand process waits on {OD_SOCK} in the fork: {out[:300]!r}")
+        m = OD_FIRST.search(out)
+        if not m:
+            raise Fail(f"{sid}: the first client was not answered by the daemon with LISTEN_FDS=1: {out[:400]!r}")
+        if m.group(1) != waiter:
+            raise Fail(f"{sid}: the daemon answered as pid {m.group(1)}, not the activator's {waiter}: it was not "
+                       "exec'd in place (LISTEN_PID would not match)")
+        if kv.get("second") != f"[pid={waiter} fds=1 n=2]":
+            raise Fail(f"{sid}: the second client was not served by the same daemon: {kv.get('second')!r}")
+        if kv.get("after") != waiter:
+            raise Fail(f"{sid}: the daemon's start marker reads {kv.get('after')!r}, not {waiter}")
+        ctx.metric("daemon_on_demand_first_answer_ms", int(m.group(2)))
+        ctx.delete(sid)
+    finally:
+        drop_template(ctx, tid)

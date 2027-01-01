@@ -66,13 +66,15 @@ beforeEach(() => {
 describe('acquire mode', () => {
   test('one VM per scheduled job, with the runner shorthand, and finish(success) per outcome', async () => {
     bk.builds = [job('job-a', 1, 'api'), job('job-b', 2, 'web'), job('job-gpu', 3, 'api', 'gpu')];
-    pt.exitCodes = [0, 1];
+    pt.exitCodeOf = { 'job-b': 1 };
     const c = cfg(['--size', '8vcpu', '--cache', '{pipeline}-deps:/cache/deps:10', '--ttl', '2h', '--ssh-key', 'ssh-ed25519 AAAA test'], acquireEnv);
     const s = scaler(c);
     expect(await s.tick()).toBe(2);
     await s.settle();
 
-    const creates = pt.creates();
+    // Both jobs run at once, so nothing here goes by which came first.
+    const jobOf = (body: any): string => body.metadata.buildkite_job_id;
+    const creates = pt.creates().sort((a, b) => jobOf(a).localeCompare(jobOf(b)));
     expect(creates.length).toBe(2);
     expect(creates[0]).toEqual({
       runner: { size: '8vcpu', image: 'ubuntu-2404', ttl_seconds: 7200, caches: [{ tag: 'api-deps', path: '/cache/deps', size_gb: 10 }] },
@@ -84,14 +86,15 @@ describe('acquire mode', () => {
     expect(createCall.query).toContain('wait_for_state=running');
 
     // The agent process: bash script, job id + token in env, deadline inside the TTL.
-    const sb1 = pt.sandboxes.get('sbx_1')!;
-    const proc = [...sb1.procs.values()][0]!;
+    const sbA = [...pt.sandboxes.values()].find((sb) => jobOf(sb.body) === 'job-a')!;
+    const proc = [...sbA.procs.values()][0]!;
     expect(proc.cmd.slice(0, 2)).toEqual(['bash', '-c']);
     expect(proc.env.BK_JOB_ID).toBe('job-a');
     expect(proc.env.BUILDKITE_AGENT_TOKEN).toBe('agent-tok');
     expect(proc.timeout_ms).toBe(processTimeoutMs(7200));
 
-    expect(pt.calledFinish()).toEqual([{ id: 'sbx_1', success: true }, { id: 'sbx_2', success: false }]);
+    const finishes = pt.calledFinish().map((f) => [jobOf(pt.sandboxes.get(f.id)!.body), f.success]).sort();
+    expect(finishes).toEqual([['job-a', true], ['job-b', false]]);
     expect(s.stats).toMatchObject({ launched: 2, passed: 1, failed: 1 });
     expect(s.inflightCount).toBe(0);
   });

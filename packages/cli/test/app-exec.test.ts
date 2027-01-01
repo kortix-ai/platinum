@@ -108,7 +108,7 @@ test('a flag it cannot use, or one typed before exec, is refused and nothing run
     [['exec', 'app_1', '--timeout', '0', '--', 'x'], '--timeout must be'], [['exec', 'app_1', '--timeout=-1', '--', 'x'], '--timeout must be'], [['exec', 'app_1', '--timeout', 'abc', '--', 'x'], '--timeout must be'],
     [['exec', 'app_1', '--env', ',', '--', 'x'], '--env names nothing'], [['exec', 'app_1', '--env', 'A', '--', 'x'], 'is not KEY=value'],
     [['exec', 'app_1', '--cwd', '/a', '--cwd', '/b', '--', 'x'], '--cwd was given more than once'], [['exec', 'app_1', 'ls', '-la'], 'unknown flag -l'],
-    [['exec', 'app_1'], 'COMMAND is missing'], [['exec', 'app_1', '--'], 'COMMAND is missing'], [['exec', 'app_1', '--', ''], 'COMMAND is missing'],
+    [['exec', 'app_1'], 'COMMAND is missing'], [['exec', 'app_1', '--'], 'COMMAND is missing'], [['exec', 'app_1', '--', ''], 'COMMAND is empty'], [['exec', '', '--', 'pwd'], 'ID is empty'],
   ], async ([args, says]) => {
     const r = await pt('app', ...args);
     expect([args, r.code, r.err.includes(says) ? says : r.err, calls]).toEqual([args, 1, says, []]);

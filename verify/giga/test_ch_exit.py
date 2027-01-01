@@ -14,7 +14,7 @@ from dynamic_cases import Guard, Incomplete
 
 
 class CHExitCheck(unittest.TestCase):
-    def ctx(self, evidence="pid=123 exit status 0", severity="error"):
+    def ctx(self, evidence="pid=123 exit status 0", severity="warn"):
         ctx = Mock()
         ctx.t = SimpleNamespace(api="http://lane.invalid", meta={"lane": True}, allow=("destructive",))
         ctx.cleanup_phase.side_effect = lambda **kw: nullcontext()
@@ -83,9 +83,9 @@ class CHExitCheck(unittest.TestCase):
                     self.run_check(ctx)
                 self.assertEqual(ctx.req.call_args.args[2], {"value": False})
 
-    def test_a_muted_page_fails(self):
+    def test_a_paged_clean_exit_fails(self):
         with self.assertRaises(Fail):
-            self.run_check(self.ctx(severity="warn"))
+            self.run_check(self.ctx(severity="error"))
 
     def test_never_mutates_prod_or_a_shared_dev_target(self):
         for api, meta in (("https://api.platinum.dev", {"lane": True}), ("https://api-dev.platinum.dev", {})):

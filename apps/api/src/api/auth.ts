@@ -22,7 +22,7 @@ import { db } from '../db/client';
 // api/auth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
 import { moveInvitation } from '../inviteState';
-import { apiKeys } from '../db/schema';
+import { apiKeys, orgSuspensions, orgTombstones } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
 import { eq, and, desc, isNull, sql, getTableColumns } from 'drizzle-orm';
@@ -35,13 +35,16 @@ import { resolveVolumeScopes } from '../volumeScope';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
-import { getOrgSuspension, suspendedResponse } from '../orgSuspension';
+import { getOrgSuspension, invalidateOrgSuspension, suspendedResponse } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
 import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { orgGpusHeld } from '../orgPool';
 import { COUNTS_IN_TEMPLATE_LIMIT } from '../contractRebuild';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
+import { telemetryOn } from '../telemetry/store';
+import { previewsOffered } from '../apps/previewSwitch';
 // Count an org's owners behind a row lock on every owner row, inside the
 // caller's transaction. Shared with better-auth's own organization routes
 // (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
@@ -141,50 +144,6 @@ export const INVITE_ID_SHAPE = /^inv_[A-Za-z0-9]{1,124}$/;
 
 /** A better-auth role string ('admin', or a comma list) names `role`. */
 const hasRole = (roles: unknown, role: string) => String(roles ?? '').split(',').map((r) => r.trim()).includes(role);
-
-/** The response refusing this caller any new API key, or null. Every route that mints one asks here. */
-async function mintRefusal(c: any): Promise<Response | null> {
-  { const no = refuseOAuth(c, 'minting an API key'); if (no) return no; }
-  const auth: AuthCtx = c.get('auth');
-  // An impersonation is a bounded look at a user's account, never a way to
-  // leave a lasting credential behind as them (review 2026-11-16).
-  if (auth.impersonatedBy) {
-    return c.json({ error: 'an impersonation session cannot mint API keys', code: 'impersonated_session' }, 403);
-  }
-  // A short-lived key from a CI token must not mint a key that outlives it.
-  if (await isOidcMintedKey(auth.apiKeyId)) {
-    return c.json({ error: 'a key minted by an OIDC exchange cannot mint API keys', code: 'oidc_key_forbidden' }, 403);
-  }
-  return null;
-}
-
-/** Optional expiry of a key — ISO 8601 date/datetime, or null for "never". */
-const KEY_EXPIRES_AT = z.string().datetime({ offset: true }).nullable().optional();
-
-/** `expires_at` as a Date (null: never), or the 400. Must be in the future (a past date would mint a dead key). */
-function parseKeyExpiry(raw: string | null | undefined): Date | null | { error: string; code: string } {
-  if (!raw) return null;
-  const at = new Date(raw);
-  if (isNaN(at.getTime())) return { error: 'expires_at is not a valid date', code: 'bad_request' };
-  if (at.getTime() <= Date.now()) return { error: 'expires_at must be in the future', code: 'bad_request' };
-  return at;
-}
-
-type NewApiKey = { orgId: string; userId: string | null; name: string; scopes: string[]; expiresAt: Date | null };
-
-/** Make a key inside the caller's transaction, and the body that hands it over. Only its hash is
- *  stored, so the token in this body is the one copy: it is returned exactly once. */
-async function insertApiKey(tx: any, k: NewApiKey) {
-  // Token shape: pt_live_<8-char-prefix>_<32-char-secret>
-  const id = `key_${ulid()}`;
-  const prefix = `pt_live_${b32(8).toLowerCase()}`;
-  const token = `${prefix}_${b32(32).toLowerCase()}`;
-  await tx.insert(apiKeys).values({
-    id, orgId: k.orgId, userId: k.userId,
-    prefix, hash: await sha256Hex(token), scopes: k.scopes, name: k.name, expiresAt: k.expiresAt,
-  });
-  return { id, name: k.name, prefix, token, scopes: k.scopes, expiresAt: k.expiresAt?.toISOString() ?? null };
-}
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -334,6 +293,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Agents page. The same predicate /v1/secrets/profiles answers 404 behind. Absent while off:
       // the answer must not name a feature the org does not have.
       ...(agentProfilesEnabled(auth.orgId) ? { agentProfilesEnabled: true } : {}),
+      // Logs and metrics of apps are kept here (telemetry/store.ts): the dashboard then reads those, else a VM's own.
+      // The same predicate the routes answer 404 telemetry_off behind. Absent while off.
+      ...(appsEnabled(auth.orgId) && telemetryOn() ? { appsTelemetry: true } : {}),
+      // An app can have previews of its pull requests here: the dashboard then shows them. Absent while none can.
+      ...(appsEnabled(auth.orgId) && previewsOffered() ? { appPreviews: true } : {}),
       // Residential proxy (network.residential_proxy): a provider credential is
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.
@@ -514,28 +478,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     { const no = refuseOAuth(c as any, 'creating an organization'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    const body = z.object({
-      name: z.string().min(2).max(80),
-      // Only when asked for: one full-access key of the new org, for the caller.
-      // POST /api-keys mints in the caller's own org, so a caller with no
-      // browser could make an org and then not act in it.
-      api_key: z.object({ name: z.string().min(1).max(120), expires_at: KEY_EXPIRES_AT }).optional(),
-    }).parse(await c.req.json());
-    const wantsKey = body.api_key;
-    let keyExpiry: Date | null = null;
-    if (wantsKey) {
-      const no = await mintRefusal(c) ?? refuseScopedKey(c as any, 'getting a key for a new organization');
-      if (no) return no;
-      // This path is open to a suspended or deleted org (writeGatePolicy.ts), so
-      // its people can move on. Minting a key is not, so it is refused here.
-      if (await getOrgSuspension(auth.orgId)) return suspendedResponse(c, auth.orgId);
-      if (await isOrgTombstoned(auth.orgId)) {
-        return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
-      }
-      const at = parseKeyExpiry(wantsKey.expires_at);
-      if (at && 'error' in at) return c.json(at, 400);
-      keyExpiry = at;
-    }
+    const body = z.object({ name: z.string().min(2).max(80) }).parse(await c.req.json());
     const id = `org_${ulid()}`;
     const slug = body.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 32) + '-' + ulid().slice(-6).toLowerCase();
     // Per-user ceiling on LIVE owned orgs. Platform admins are exempt, matching
@@ -549,43 +492,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // invariant is per-user; it does not contend with the per-ORG spend-cap lock.
     const cap = cfgNumber(K.MAX_ORGS_PER_USER);
     const exempt = auth.role === 'admin';
-    const made = await dbGlobal.transaction(async (tx) => {
+    const overCap = await dbGlobal.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'org-create:' + auth.userId}))`);
       if (!exempt) {
         const owned = await ownedOrgCount(auth.userId!, tx as any);
-        if (owned >= cap) return { overCap: { owned, cap } };
-      }
-      // The new key never outlives the key that asked for it. That key is read
-      // here, not from the cached auth row, and locked against a revoke: one
-      // that committed first is seen, and one that comes later waits.
-      if (wantsKey && auth.apiKeyId) {
-        const [own] = await tx.select({ expiresAt: apiKeys.expiresAt, revokedAt: apiKeys.revokedAt })
-          .from(apiKeys).where(eq(apiKeys.id, auth.apiKeyId)).for('share');
-        if (!own || own.revokedAt || (own.expiresAt && own.expiresAt.getTime() <= Date.now())) return { refused: 'caller_gone' as const };
-        if (own.expiresAt) {
-          if (wantsKey.expires_at === undefined) keyExpiry = own.expiresAt;
-          else if (!keyExpiry || keyExpiry.getTime() > own.expiresAt.getTime()) return { refused: own.expiresAt };
-        }
+        if (owned >= cap) return { owned, cap };
       }
       await tx.insert(bauthOrganization).values({ id, name: body.name, slug });
       await tx.insert(bauthMember).values({
         id: `mem_${ulid()}`, organizationId: id, userId: auth.userId!, role: 'owner',
       });
-      // '*' is what the caller holds too (refuseScopedKey above).
-      return {
-        key: wantsKey
-          ? await insertApiKey(tx, { orgId: id, userId: auth.userId!, name: wantsKey.name, scopes: ['*'], expiresAt: keyExpiry })
-          : undefined,
-      };
+      return null;
     });
-    if (made.refused === 'caller_gone') return c.json({ error: 'this API key is revoked or expired', code: 'unauthorized' }, 401);
-    if (made.refused) {
-      return c.json({
-        error: `the new key cannot outlive the key making this call, which expires at ${made.refused.toISOString()}`,
-        code: 'expiry_exceeds_caller', max_expires_at: made.refused.toISOString(),
-      }, 403);
-    }
-    const overCap = made.overCap;
     if (overCap) {
       return c.json({
         error: `You can have up to ${overCap.cap} organizations. Delete one to create another.`,
@@ -604,22 +522,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // double-logging the POST.
     (c as any).set('audited', true);
     const a = ctxActor(c);
-    const by = {
-      orgId: id, apiKeyId: a.apiKeyId, actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok' as const,
-      source: a.source, ip: a.ip,
-    };
     await auditRaw({
-      ...by, action: 'org.create', resourceType: 'org', resourceId: id,
+      orgId: id, apiKeyId: a.apiKeyId, action: 'org.create',
+      resourceType: 'org', resourceId: id,
+      actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok',
+      source: a.source, ip: a.ip,
       metadata: { name: body.name, ...(a.impersonatedBy ? { impersonated_by: a.impersonatedBy } : {}) },
     }, { sync: true });
-    const org = { id, name: body.name, slug, my_role: 'owner' };
-    if (!made.key) return c.json(org);
-    // The row every other mint writes: committed before the key is handed over.
-    await auditRaw({
-      ...by, action: 'apikey.created', resourceType: 'apikey', resourceId: made.key.id,
-      metadata: { name: made.key.name, scopes: made.key.scopes, expiresAt: made.key.expiresAt },
-    }, { sync: true });
-    return c.json({ ...org, api_key: made.key });
+    return c.json({ id, name: body.name, slug, my_role: 'owner' });
   })
 
   // Rename the caller's own org. The dashboard renames through better-auth's
@@ -631,35 +541,52 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Not PATCH /orgs: TOMBSTONE_WRITE_ALLOW (writeGatePolicy.ts) opens that exact
   // path to deleted and suspended orgs, whatever the method.
   //
-  // Nothing to evict: no cache holds an org's name (authCache.ts keeps keys,
-  // members, sessions and bans), so the next read has the new one.
+  // Nothing to evict: the auth caches hold no org name. Admin reports do (the
+  // top-orgs one, topOrgsQuery.ts), and show the new name when they expire.
   .patch('/orgs/current', async (c) => {
     { const no = refuseOAuth(c as any, 'renaming an organization') ?? refuseScopedKey(c as any, 'renaming an organization'); if (no) return no; }
     const auth = c.get('auth');
-    if (!hasRole(auth.orgRole, 'owner') && !hasRole(auth.orgRole, 'admin')) {
-      return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
-    }
+    const may = (role: unknown) => hasRole(role, 'owner') || hasRole(role, 'admin');
+    const userId = auth.userId;
+    if (!userId || !may(auth.orgRole)) return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const body = z.object({ name: z.string().trim().min(2).max(80) }).parse(await c.req.json());
-    // The /v1 write gate refuses both for everyone but a platform admin, and
-    // better-auth's route refuses them for an admin too.
-    if (await getOrgSuspension(auth.orgId)) return suspendedResponse(c, auth.orgId);
-    if (await isOrgTombstoned(auth.orgId)) {
-      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
-    }
-    // Read and written under one row lock, so the audit row's old name is the
-    // one this rename replaced.
-    const was = await dbGlobal.transaction(async (tx) => {
+    // Everything that allows the rename is read again here, from the rows and
+    // under locks held to the commit: the /v1 gates and auth.orgRole answer from
+    // caches, and the gates let a platform admin through. A failed read throws,
+    // and nothing is renamed.
+    //
+    // The org row comes first. A first suspension or a delete inserts a row whose
+    // foreign key takes a KEY SHARE lock on it, so each waits for this rename or
+    // is seen by it. A suspension that is edited locks only its own row, hence
+    // the lock on that. Member changes lock member rows and never the org's after
+    // them, and none of these paths takes two of these locks the other way round.
+    const done = await dbGlobal.transaction(async (tx) => {
       const [org] = await tx.select({ name: bauthOrganization.name, slug: bauthOrganization.slug })
         .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).for('update');
-      if (org) await tx.update(bauthOrganization).set({ name: body.name }).where(eq(bauthOrganization.id, auth.orgId));
-      return org;
+      if (!org) return { no: 'gone' as const };
+      const [deleted] = await tx.select({ id: orgTombstones.orgId }).from(orgTombstones).where(eq(orgTombstones.orgId, auth.orgId));
+      if (deleted) return { no: 'deleted' as const };
+      const [suspension] = await tx.select({ live: sql<boolean>`${orgSuspensions.expiresAt} > clock_timestamp()` }).from(orgSuspensions)
+        .where(eq(orgSuspensions.orgId, auth.orgId)).for('share');
+      if (suspension?.live) return { no: 'suspended' as const };
+      const [member] = await tx.select({ role: bauthMember.role }).from(bauthMember)
+        .where(and(eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, userId))).limit(1).for('share');
+      if (!may(member?.role)) return { no: 'role' as const };
+      await tx.update(bauthOrganization).set({ name: body.name }).where(eq(bauthOrganization.id, auth.orgId));
+      return { org, role: member!.role };
     });
-    if (!was) return c.json({ error: 'organization not found', code: 'org_not_found' }, 404);
+    if (done.no === 'gone') return c.json({ error: 'organization not found', code: 'org_not_found' }, 404);
+    if (done.no === 'deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    if (done.no === 'role') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
+    if (done.no === 'suspended') {
+      invalidateOrgSuspension(auth.orgId);   // the response reads the reason through the cache
+      return suspendedResponse(c, auth.orgId);
+    }
     await audit(c, 'org.renamed', {
       resourceType: 'org', resourceId: auth.orgId, sync: true,
-      metadata: { from: was.name, to: body.name },
+      metadata: { from: done.org.name, to: body.name },
     });
-    return c.json({ id: auth.orgId, name: body.name, slug: was.slug, my_role: auth.orgRole });
+    return c.json({ id: auth.orgId, name: body.name, previous_name: done.org.name, slug: done.org.slug, my_role: done.role });
   })
 
   // Switch the session's active organization. Direct DB UPDATE on
@@ -727,7 +654,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
     // sandboxes.ts cap/inflight gates and contractRebuild.ts, the templates of the limit).
-    const [sandboxesUsed, inflightUsed, templatesUsed] = await Promise.all([
+    const [sandboxesUsed, inflightUsed, templatesUsed, gpusUsed] = await Promise.all([
       count(sql`
         SELECT count(*)::int AS used FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
@@ -738,6 +665,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND state IN ('provisioning','starting')`),
       count(sql`
         SELECT count(*)::int AS used FROM templates WHERE org_id = ${auth.orgId} AND ${COUNTS_IN_TEMPLATE_LIMIT}`),
+      orgGpusHeld(db, auth.orgId),
     ]);
 
     // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap
@@ -770,6 +698,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },
         diskGb: { used: used.diskGb, cap: pool.maxTotalDiskGb > 0 ? pool.maxTotalDiskGb : null },
+        gpus:   { used: gpusUsed,    cap: pool.maxTotalGpus },
       },
     });
   })
@@ -1136,12 +1065,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     { const no = refuseOAuth(c as any, 'revoking an invite'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
-    const deleted = await dbGlobal.delete(bauthInvitation).where(and(
+    const mine = and(
       eq(bauthInvitation.id, c.req.param('id')),
       eq(bauthInvitation.organizationId, auth.orgId),
-    )).returning({ id: bauthInvitation.id });
-    // Another org's invite id reads as absent, as on PATCH below.
-    if (!deleted.length) return c.json({ error: 'invite not found', code: 'invite_not_found' }, 404);
+    );
+    // Only a pending invite, in the statement that removes it: an accept that lands first keeps its record, and one
+    // that lands second finds no invite. An expired one is still pending, and the dashboard offers to revoke it.
+    // Not moveInvitation: a revoked invite leaves the org's list, and 'cancelled' would stay in it.
+    const deleted = await dbGlobal.delete(bauthInvitation).where(and(mine, eq(bauthInvitation.status, 'pending')))
+      .returning({ id: bauthInvitation.id });
+    if (!deleted.length) {
+      const [now] = await dbGlobal.select({ status: bauthInvitation.status }).from(bauthInvitation).where(mine).limit(1);
+      // Another org's invite id reads as absent, as on PATCH below.
+      if (!now) return c.json({ error: 'invite not found', code: 'invite_not_found' }, 404);
+      return c.json({ error: `invite already ${now.status}`, code: 'invite_not_pending' }, 409);
+    }
     await audit(c, 'org.invite_revoked', { resourceType: 'invite', resourceId: c.req.param('id'), sync: true });
     return c.json({ ok: true });
   })
@@ -1455,15 +1393,30 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/api-keys', async (c) => {
-    { const no = await mintRefusal(c); if (no) return no; }
+    { const no = refuseOAuth(c as any, 'minting an API key'); if (no) return no; }
     const auth = c.get('auth');
+    // An impersonation is a bounded look at a user's account, never a way to
+    // leave a lasting credential behind as them (review 2026-11-16).
+    if (auth.impersonatedBy) {
+      return c.json({ error: 'an impersonation session cannot mint API keys', code: 'impersonated_session' }, 403);
+    }
+    // A short-lived key from a CI token must not mint a key that outlives it.
+    if (await isOidcMintedKey(auth.apiKeyId)) {
+      return c.json({ error: 'a key minted by an OIDC exchange cannot mint API keys', code: 'oidc_key_forbidden' }, 403);
+    }
     const body = z.object({
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),
-      expires_at: KEY_EXPIRES_AT,
+      // Optional expiry — ISO 8601 date/datetime, or null for "never". Must be
+      // in the future (a past date would mint a dead key).
+      expires_at: z.string().datetime({ offset: true }).nullable().optional(),
     }).parse(await c.req.json());
-    const expiresAt = parseKeyExpiry(body.expires_at);
-    if (expiresAt && 'error' in expiresAt) return c.json(expiresAt, 400);
+    let expiresAt: Date | null = null;
+    if (body.expires_at) {
+      expiresAt = new Date(body.expires_at);
+      if (isNaN(expiresAt.getTime())) return c.json({ error: 'expires_at is not a valid date', code: 'bad_request' }, 400);
+      if (expiresAt.getTime() <= Date.now()) return c.json({ error: 'expires_at must be in the future', code: 'bad_request' }, 400);
+    }
     // Validate + canonicalize the resource scopes FIRST, THEN gate on the
     // canonical result. The order is load-bearing: normalizeScopes() lowercases
     // and trims, so gating on the RAW body (e.g. "HOST:*", " host:*", "Host")
@@ -1500,11 +1453,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (wantsPrivileged && !isBareSuperAdmin) {
       return c.json({ error: 'privileged scopes (host:*) cannot be minted via this endpoint', code: 'scope_forbidden' }, 403);
     }
+    // Token shape: pt_live_<8-char-prefix>_<32-char-secret>
+    const id = `key_${ulid()}`;
+    const pub = b32(8).toLowerCase();
+    const sec = b32(32).toLowerCase();
+    const token = `pt_live_${pub}_${sec}`;
+    const prefix = `pt_live_${pub}`;
+    const hash = await sha256Hex(token);
     // Per-org ceiling on LIVE keys (not revoked, not expired), counted and
     // inserted in ONE transaction under a per-org advisory lock, as POST /orgs
     // does, so two concurrent mints cannot both see room under the cap.
     const keyCap = apiKeysPerOrgMax();
-    const minted = await dbGlobal.transaction(async (tx) => {
+    const overKeyCap = await dbGlobal.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'apikey-create:' + auth.orgId}))`);
       const live = await tx.execute(sql`
         SELECT count(*)::int AS n FROM api_keys
@@ -1517,25 +1477,29 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND oidc_trust_id IS NULL`);
       const used = Number((live as any[])[0]?.n ?? 0);
       if (used >= keyCap) return { used };
-      return { key: await insertApiKey(tx, { orgId: auth.orgId, userId: auth.userId ?? null, name: body.name, scopes, expiresAt }) };
+      await tx.insert(apiKeys).values({
+        id, orgId: auth.orgId, userId: auth.userId ?? null,
+        prefix, hash, scopes, name: body.name, expiresAt,
+      });
+      return null;
     });
-    if (!minted.key) {
+    if (overKeyCap) {
       return c.json({
-        error: `This organization has ${minted.used} live API keys, the most it may hold (${keyCap}). Revoke one to mint another.`,
+        error: `This organization has ${overKeyCap.used} live API keys, the most it may hold (${keyCap}). Revoke one to mint another.`,
         code: 'api_key_limit',
         limit: keyCap,
-        used: minted.used,
+        used: overKeyCap.used,
       }, 409);
     }
     // Audit credential MINT — who created which key with which scopes. The most
     // sensitive self-service action (a key is a bearer credential); committed
     // before the response (sync) so issuance can never outrun its trail.
     await audit(c, 'apikey.created', {
-      resourceType: 'apikey', resourceId: minted.key.id, sync: true,
+      resourceType: 'apikey', resourceId: id, sync: true,
       metadata: { name: body.name, scopes, expiresAt: expiresAt?.toISOString() ?? null },
     });
     // Returned exactly once — caller must save it.
-    return c.json(minted.key);
+    return c.json({ id, name: body.name, prefix, token, scopes, expiresAt: expiresAt?.toISOString() ?? null });
   })
 
   .delete('/api-keys/:id', async (c) => {

@@ -11,7 +11,7 @@ The console is the web dashboard for sandboxes, templates, volumes, API keys and
 Point a DNS name such as `app.example.com` at the control plane. Then pass it to `setup.sh`:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 ./setup.sh --console-domain app.example.com
 docker compose up -d
 ```
@@ -19,6 +19,8 @@ docker compose up -d
 `setup.sh` adds the `console` profile to `.env`. When the console and API names share a parent, it also sets `PT_COOKIE_DOMAIN` to that parent, such as `.example.com`. The console's terminal connects to the API directly, so it needs the shared cookie.
 
 Sign-in, invite and reset links then point at `https://app.example.com`.
+
+On a private network without TLS, pass `http://` with the name. The name must not be under `PT_SBX_DOMAIN`: sign-in is refused from every name under the preview domain. With previews on `10.0.0.5.nip.io`, `http://app.10-0-0-5.nip.io` works.
 
 ## Sign in
 
@@ -34,8 +36,8 @@ An address in `PT_ADMIN_EMAILS` can always sign up. It becomes a platform admin 
 With no email provider and no Google sign-in, no verification link arrives. Confirm the address from the control plane with the account's password:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
-ADMIN_TOKEN=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
+# on the control plane, in /opt/platinum-control-plane/infra/compose
+ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 read -rsp 'Console password: ' PW; echo
 jq -n --arg email you@example.com --arg password "$PW" '{$email, $password}' |
   curl -fsS -X POST https://api.example.com/internal/admin/admin-emails/confirm \

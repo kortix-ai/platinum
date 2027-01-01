@@ -62,6 +62,11 @@ def select(reg, a, target, required_ids=None):
         allowed = a.cost.split(",") if a.cost else list(target.allow)
         if c.cost not in allowed:
             continue
+        # A check that needs its target set up for it (Check.requires_meta) is not selected until the target's meta
+        # names every key: not a Skip, which a release gate counts against the release.
+        meta = getattr(target, "meta", None) or {}
+        if any(not meta.get(k) for k in getattr(c, "requires_meta", ())):
+            continue
         out.append(c)
     return out
 
@@ -152,7 +157,7 @@ def cmd_catalog(a):
                 selected = select(reg, a, target, result["check_ids"])
                 allowed = {c.id for c in selected}
                 result = {**result, "selected_check_ids": [c.id for c in selected],
-                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters"}
+                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters or target meta"}
                                               for cid in result["check_ids"] if cid not in allowed],
                           "execution_scope": "Giga checks only; suite refs require tests/test.ts resolution",
                           "target_safety": "not evaluated; run retains target, fixture and budget gates",
@@ -184,7 +189,7 @@ def cmd_run(a):
     requested = set(selection["check_ids"]) if selection else {x.strip() for x in (a.check or "").split(",") if x.strip()}
     omitted = requested - {c.id for c in checks}
     if omitted or not checks:
-        print("No valid run: " + ("requested checks unknown or excluded by filters/cost: "
+        print("No valid run: " + ("requested checks unknown or excluded by filters/cost/target meta: "
                                   + ", ".join(sorted(omitted)) if omitted else "no checks selected"),
               file=sys.stderr)
         if selection:
@@ -251,6 +256,7 @@ def cmd_run(a):
 # its own browser or its own randomly named saved login, sets no flag or org override, and times nothing it asserts.
 # files_large_upload joined the same way: its own browser and uploads only, no flag, and its upload time is not asserted.
 # 2026-12-14: watch_holds_late_proxy joined: it starves and stops only its own guest's proxy, and asserts no time.
+# 2026-12-24: handoff_drive joined, read the same way: its own browser and its own handoff only, no flag, no asserted time.
 # The other serial browser checks stay out of the pool: each sets an org override or global config (action_speed, captcha_*,
 # exit_race*, instant_release, proxy_saver, proxy_targeting, warm_pool*, live_display, pause_keeps_tabs), reads the
 # org's totals (cost_*), asserts a time a neighbour skews (restart_on_request, memory_pressure), or needs two of its
@@ -269,7 +275,7 @@ SERIAL_POOL_SAFE = frozenset({
     "browsers.survive", "browsers.profiles", "browsers.tenancy", "browsers.profile_tenancy", "browsers.web_bot_auth",
     "browsers.web_bot_auth_own_key", "browsers.signing_keys", "browsers.camouflage_wave4", "browsers.camouflage_page",
     "browsers.restored_start", "browsers.root_no_barrier", "browsers.answer_at_restore", "browsers.credentials_contract",
-    "browsers.credentials_login", "browsers.files_large_upload", "browsers.watch_holds_late_proxy",
+    "browsers.credentials_login", "browsers.files_large_upload", "browsers.watch_holds_late_proxy", "browsers.handoff_drive",
 })
 
 # Serial browser checks that run at the same time as each other and beside no other browser check, 2026-12-14. Each
@@ -353,6 +359,7 @@ SERIAL_CHAINS = {
         "browsers.live_clipboard_paste", "browsers.platform_auto", "browsers.captcha_datadome_slide",
         "browsers.captcha_recaptcha_token_waits_for_field", "browsers.captcha_solve_survives_reload",
         "browsers.recover_ladder", "browsers.recover_cloudflare", "browsers.recover_perimeterx",
+        "browsers.captcha_hedged_solve",
     }),
     "platform": frozenset({
         "volume.drive_to_shared.live", "snapshot.memory_clone_processes_survive", "snapshot.memory_fork_running_source",
@@ -360,7 +367,10 @@ SERIAL_CHAINS = {
         "volume.shared.persists_stop_start", "volume.shared.private_cap_ignores_shared",
         "volume.shared.xattrs_listing_and_cross_host_rm", "volume.shared.sqlite_two_hosts",
         "template.stateful_stop_keeps_memory", "template.stateful_compact_rootfs", "template.stateful_compact_only_rootfs",
+        "sandbox.restore_attach_fast", "sandbox.l2_bind_group_commit", "sandbox.meter_bind_group_commit",
+        "template.stateful_page_cache_warm",
         "sandbox.inline_stateful", "guest.srso_org_override", "agents.session_roundtrip",
+        "agents.session_fork", "agents.secret_on_own_host",
     }),
 }
 SERIAL_CHAIN_OF = {cid: name for name, ids in SERIAL_CHAINS.items() for cid in ids}
@@ -410,6 +420,27 @@ def one_at_a_time(checks, target, run_id):
         yield core.run_check(c, target, run_id)
 
 
+def needs_apps(c):
+    """Whether this check has Apps switched on for it (checks_apps.apps_on)."""
+    return c.id.startswith("apps.") and hasattr(sys.modules.get(c.fn.__module__), "apps_on")
+
+
+def with_apps_on(checks, target, run_id):
+    """The checks that need Apps, one at a time, with Apps switched on once for all of them, 2026-12-27: turning it on
+    takes 45 s, and the 59 checks of a gate did it each for itself (44 of their 66 min). The first that needs it does
+    it, as it does when it runs alone, and fails if it cannot; where all of them Skip before that, nothing waits. If Apps
+    cannot be put back the last check fails."""
+    if not checks:
+        return
+    try:
+        with importlib.import_module("checks_apps").kept_on():
+            yield from one_at_a_time(checks[:-1], target, run_id)
+            last = core.run_check(checks[-1], target, run_id)
+    except core.Fail as e:
+        last = {**last, "status": "fail", "detail": " | ".join(filter(None, (last["detail"], str(e))))}
+    yield last
+
+
 def at_once(checks, width, target, run_id):
     with cf.ThreadPoolExecutor(max(1, width)) as ex:
         yield from ex.map(lambda c: core.run_check(c, target, run_id), checks)
@@ -446,7 +477,7 @@ def correctness(corr, serial, target, run_id, parallel, width, walls=None):
     """Every correctness check once. Width 1: the parallel checks, then each serial one alone. Wider: the browser side
     (the pool, the browsers chain, then the launch checks together) beside the other side (the parallel checks, then the
     platform chain), because no parallel check reaches a browser (test_serial_pool) and what the browser side switches
-    is read for browsers only; then the rest, alone."""
+    is read for browsers only; then the rest, alone, those that need Apps at the end."""
     pooled, launch, chained, alone = serial_plan(serial, width)
     chain = lambda name: [c for c in chained if SERIAL_CHAIN_OF[c.id] == name]
 
@@ -472,7 +503,9 @@ def correctness(corr, serial, target, run_id, parallel, width, walls=None):
         if pooled:
             yield from serial_pool(pooled, target, run_id, width, walls)
         yield from one_at_a_time(chain("browsers") + launch, target, run_id)
-    yield from one_at_a_time(alone, target, run_id)
+    # Apps last: nothing else runs while it is on.
+    yield from one_at_a_time([c for c in alone if not needs_apps(c)], target, run_id)
+    yield from with_apps_on([c for c in alone if needs_apps(c)], target, run_id)
 
 
 def longest_first(checks, path):
@@ -889,7 +922,7 @@ def _run_age_min(run):
 
 
 def cmd_sweep(a):
-    """Delete sandboxes giga runs left behind, in EVERY org giga holds a key for on the target:
+    """Delete sandboxes giga runs left behind, each with its snapshots, in EVERY org giga holds a key for on the target:
     its own key, meta.org_key_files and meta.other_key_file (a Load Lab run spreads its boxes over
     all of them), plus any --key-file. Only boxes that belong to a giga run are touched: tagged
     metadata.giga_run, named after a run id (every Load Lab box is <ll id>-<hex>), or forked from
@@ -921,7 +954,20 @@ def cmd_sweep(a):
                 if r.get("id") not in seen:
                     seen.add(r.get("id"))
                     found.append((label, c, r.get("id"), a.run or run, r.get("state")))
+    snaps_found = snaps_deleted = 0
     for label, c, sid, run, st in found:
+        # Its snapshots first: in an org with durable snapshots they outlive the box, still count
+        # against the org's snapshot cap, and no list shows them once the box is deleted. A box
+        # whose snapshots could not be listed is kept for the next sweep (and counted as left).
+        snaps, code = _box_snapshots(c, sid)
+        if snaps is None:
+            print(f"kept {sid} (run {run}, {st}, org {label}): its snapshot list -> HTTP {code}")
+            continue
+        for snap in snaps:
+            code, _, _ = c.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}", timeout=60)
+            snaps_found += 1
+            snaps_deleted += code in lk.GONE
+            print(f"swept snapshot {snap} of {sid} (run {run}, org {label}) -> HTTP {code}")
         code, _, _ = c.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
         deleted += code in lk.GONE
         print(f"swept {sid} (run {run}, {st}, org {label}) -> HTTP {code}")
@@ -930,8 +976,21 @@ def cmd_sweep(a):
         gone = gutil.sweep_stale_volumes(core.Ctx(target, "sweep"), older_min=max(a.older_min, gutil.STALE_VOLUME_MIN), once=False)
         print(f"{target.name}: {len(gone)} stale giga volumes swept" + (f" ({', '.join(gone)})" if gone else ""))
     print(f"{target.name}: {len(found)} giga sandboxes left behind in {len(orgs)} org(s), {deleted} deleted"
+          + (f"; {snaps_found} of their snapshots, {snaps_deleted} deleted" if snaps_found else "")
           + (f", {bad_lists} org list(s) failed" if bad_lists else ""))
-    return 1 if len(found) != deleted or bad_lists else 0
+    return 1 if len(found) != deleted or snaps_found != snaps_deleted or bad_lists else 0
+
+
+def _box_snapshots(c, sid):
+    """(snapshot ids, HTTP code) of GET /v1/sandboxes/:id/snapshots for one box the sweep is about
+    to delete. A sealed browser's box refuses every snapshot route (403 profile_sealed), so it never
+    had one taken: none. Any other failure, ids None: the box must not be deleted yet."""
+    code, rows, _ = c.req("GET", f"/v1/sandboxes/{sid}/snapshots", timeout=60)
+    if code == 403 and isinstance(rows, dict) and rows.get("code") == "profile_sealed":
+        return [], code
+    if code != 200 or not isinstance(rows, list):
+        return None, code
+    return [str(r["id"]) for r in rows if isinstance(r, dict) and str(r.get("id") or "").startswith("snap_")], code
 
 
 def main():

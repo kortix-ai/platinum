@@ -47,5 +47,38 @@ class StagedCandidate(unittest.TestCase):
                     self.fail("missing sources must not yield an API directory")
 
 
+class StagedTreeCompleteness(unittest.TestCase):
+    """The release gate's staged trees (2026-12-24) carry node_modules but not drizzle/."""
+
+    def staged(self, root, needs):
+        api = root / "apps/api"
+        for need in needs:
+            path = api / need
+            if need.endswith(".json"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("{}")
+            else:
+                path.mkdir(parents=True, exist_ok=True)
+        return api
+
+    def test_a_complete_staged_tree_is_used_as_it_is(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = self.staged(Path(directory) / "e91b614f52d6", check.STAGED_NEEDS)
+            with patch.object(check, "REPO", api.parents[1]):
+                with check.candidate_api("bun") as candidate:
+                    self.assertEqual(candidate, api)
+
+    def test_a_staged_tree_without_drizzle_is_not_used(self):
+        # node_modules alone used to pick the staged tree, then FileNotFoundError on _journal.json.
+        for missing in check.STAGED_NEEDS:
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                api = self.staged(Path(directory) / "e91b614f52d6", [n for n in check.STAGED_NEEDS if n != missing])
+                self.assertFalse(check.staged_tree_complete(api))
+                with patch.object(check, "REPO", api.parents[1]), patch.object(check, "MIRROR", str(Path(directory) / "none.git")):
+                    with self.assertRaisesRegex(Fail, "candidate API sources/dependencies unavailable"):
+                        with check.candidate_api("bun"):
+                            self.fail("an incomplete staged tree must fall back to the archive")
+
+
 if __name__ == "__main__":
     unittest.main()

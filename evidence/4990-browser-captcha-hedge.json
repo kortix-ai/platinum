@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-captcha-hedge",
+  "pr": 4990,
+  "commit": "ad6d4251163475f14a186381fb7810ed6bce1239",
+  "claim": "An org granted captchaHedge gets each reCAPTCHA v2 solved by the first of two solver tasks: 1.14 s sooner on average (n=30 paired), billed as one solve.",
+  "metrics": [
+    {
+      "name": "reCAPTCHA v2 solve latency on Google's demo in the protected-sites benchmark's nightly runs, median",
+      "unit": "ms",
+      "before": 11715,
+      "n": 14,
+      "where": "prod",
+      "window": "2026-12-19 to 2026-12-25 00:00-00:10Z",
+      "source": "read-only on the us-east regional DB: SELECT latency_ms FROM browser_captcha_solves WHERE type = 'recaptcha_v2' AND status = 'solved' AND org_id = the benchmark org's id AND created_at::time < '00:10' AND created_at >= '2026-12-19' (14 rows; max 32669 ms)"
+    },
+    {
+      "name": "Solver latency for one reCAPTCHA v2 on Google's demo, mean: one task vs the first of two started together",
+      "unit": "ms",
+      "before": 5527,
+      "after": 4386,
+      "n": 30,
+      "where": "local",
+      "source": "scratch hedge.py 30 3 from a PTXP box with the production solver account: 30 trials, each three ReCaptchaV2TaskProxyLess tasks for https://www.google.com/recaptcha/api2/demo started at once, each asked every 0.5 s until ready; 'before' = the first task's latency, 'after' = the earlier of the first two (min of three for the k=3 row), paired per trial; 2026-12-25 20:59-21:05Z; paired saving 1141 ms, SE 437 ms"
+    },
+    {
+      "name": "Solver latency for one reCAPTCHA v2 on Google's demo, p90: one task vs the first of two started together",
+      "unit": "ms",
+      "before": 11343,
+      "after": 9630,
+      "n": 30,
+      "where": "local",
+      "source": "scratch hedge.py 30 3 from a PTXP box with the production solver account: 30 trials, each three ReCaptchaV2TaskProxyLess tasks for https://www.google.com/recaptcha/api2/demo started at once, each asked every 0.5 s until ready; 'before' = the first task's latency, 'after' = the earlier of the first two (min of three for the k=3 row), paired per trial; 2026-12-25 20:59-21:05Z"
+    },
+    {
+      "name": "Solver latency for one reCAPTCHA v2 on Google's demo, mean: one task vs the first of three started together",
+      "unit": "ms",
+      "before": 5527,
+      "after": 3341,
+      "n": 30,
+      "where": "local",
+      "source": "scratch hedge.py 30 3 from a PTXP box with the production solver account: 30 trials, each three ReCaptchaV2TaskProxyLess tasks for https://www.google.com/recaptcha/api2/demo started at once, each asked every 0.5 s until ready; 'before' = the first task's latency, 'after' = the earlier of the first two (min of three for the k=3 row), paired per trial; 2026-12-25 20:59-21:05Z; paired saving 2188 ms, SE 568 ms"
+    },
+    {
+      "name": "The protected-sites benchmark's nightly score (its own scoring), one task vs the first of two",
+      "unit": "points",
+      "before": 94.171,
+      "after": 94.344,
+      "n": 20000,
+      "where": "prod",
+      "source": "scratch hedge_boot.py base1 night: 20,000 bootstrapped nights of 2 visits per site from 70 measured visits (Prod us-east, our benchmark test org, 2026-12-25 20:58-21:17Z, the benchmark's own visit loop and scoring); each reCAPTCHA visit = its measured overhead (visit minus its own solve latency, p50 2547 ms, n=10) + a trial's latency x 2.86 (nightly median 11715 / trials' median 4097), the same draws for both arms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_browsers_captcha_hedge.py::browsers.captcha_hedge_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_captcha_hedge: 5 pass (the registered check against a fake control plane keeping the switch's contract); live: the lane's pre-prod gate after merge",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a fake control plane where captchaHedge is not patchable (main's org-override fields) the check fails with the PATCH's 400 field is not patchable (test_fails_on_main_where_the_field_is_not_patchable)"
+    },
+    {
+      "id": "apps/api/src/browsers/captcha.int.test.ts (a hedged solve (browsers.captcha_hedge): several tasks, the first answer taken, one solve billed)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:32890/pt bun test src/browsers/captcha.int.test.ts (bun 1.4.2): 47 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/browsers/captcha.ts from main (config and tests kept) 6 of the 7 new cases fail: two tasks for one reCAPTCHA (one createTask, the first task's processing answer: pending, not TOKEN-SECOND), three tasks with one failed, every task failed (1 create, not 2), the solver taking only one of the tasks, the sweep of a two-task row, and one failed task beside one working; 41 pass, 6 fail"
+    },
+    {
+      "id": "apps/api/src/config.validate.test.ts, config.policy.test.ts, configWriters.lint.test.ts, browsers/captchaSolver.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/config.validate.test.ts src/config.policy.test.ts src/configWriters.lint.test.ts src/browsers/captchaSolver.test.ts: 66 pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_serial_pool.py and every verify/giga unittest module",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p 'test_*.py': Ran 2095 tests, OK",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ad6d4251163475f14a186381fb7810ed6bce1239",
+      "result": "pass",
+      "detail": "47 integration tests of CAPTCHA solving against Postgres 16 with the solver faked at fetch, run by hand at this commit, not by the CI service",
+      "source": "cd apps/api && bun test src/browsers/captcha.int.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.captcha_hedged_solve (a reCAPTCHA v2 page solved and billed once with the grant on) on the lane",
+      "why": "not run before opening: it needs the release lane's stub solver and an operator credential; the pre-prod gate runs the release's own verify/giga"
+    },
+    {
+      "what": "the pre-prod gate and a live-dev eval of this commit",
+      "why": "a control-plane change reaches Dev only when merged; the gate is run by the release owner"
+    },
+    {
+      "what": "the benchmark's score with the grant on in production",
+      "why": "turning captchaHedge on for an org in production is the owner's call; the score row above is a bootstrap of measured visits and measured solver latencies"
+    }
+  ],
+  "rollback": "Unset the org's captchaHedge override (or leave browsers.captcha_hedge false, the default); a solve then starts one task, as before. Or revert the commit, with the grant unset at least 6 minutes before: rows holding two task ids are failed free by main's sweep within 6 minutes.",
+  "links": [
+    "apps/api/src/browsers/captcha.ts",
+    "verify/giga/checks_browsers_captcha_hedge.py"
+  ]
+}

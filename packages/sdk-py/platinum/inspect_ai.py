@@ -138,10 +138,12 @@ _NAME_MAX = 63
 # returns, and a server the command starts in the background (Inspect's tools
 # server) must outlive it. The script then enforces the timeout itself, as
 # Docker's `timeout` does: TERM to the command's process group, KILL 2 s later.
-# The watcher holds none of the call's output pipes, and stopping it stops its
-# sleep. The command runs in a child the shell waits for in the foreground (an
-# asynchronous child would start with SIGINT ignored), so a signal death reads
-# 128+N; the shell's own report of it goes to its stderr, /dev/null by then.
+# The watcher holds none of the call's output pipes (fd 9 is the call's stderr),
+# and stopping it stops its sleep: $! names the sleep from the moment it starts,
+# where a variable set on the next line would not yet. The command runs in a
+# child the shell waits for in the foreground (an asynchronous child would start
+# with SIGINT ignored), so a signal death reads 128+N; the shell's own report of
+# it goes to its stderr, /dev/null by then.
 _EXEC_SCRIPT = """\
 if [ -n "$2" ]; then exec <"$2" || exit 125; /bin/rm -f -- "$2"; else exec </dev/null; fi
 if [ -n "$3" ]; then exec >"$3" || exit 125; fi
@@ -172,8 +174,8 @@ esac
 exec 9>&2 2>/dev/null
 watcher=
 if [ -n "$setsid" ] && [ -n "$limit" ]; then
-  ( trap 'kill "$t"; exit 0' TERM; /bin/sleep "$limit" & t=$!; wait "$t" || exit 0
-    read -r p <"$pidf" && kill -s TERM -- "-$p"; /bin/sleep 2; kill -s KILL -- "-$p" ) </dev/null >/dev/null 2>&1 &
+  ( trap 'kill "$!"; exit 0' TERM; /bin/sleep "$limit" & wait "$!" || exit 0
+    read -r p <"$pidf" && kill -s TERM -- "-$p"; /bin/sleep 2; kill -s KILL -- "-$p" ) </dev/null >/dev/null 2>&1 9>&- &
   watcher=$!
 fi
 ( exec /bin/sh -c 'echo $$ >"$1"; shift; exec "$@"' inspect-exec "${pidf:-/dev/null}" $setsid "$@" 2>&9 9>&- )

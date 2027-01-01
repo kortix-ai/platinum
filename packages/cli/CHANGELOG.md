@@ -3,9 +3,67 @@
 ## Unreleased
 
 ### Added
+- `pt deploy OWNER/NAME [--ref] [--dir] [--key NAME] [--yes]` runs a GitHub repository that has a `platinum.json`, as the
+  Deploy to Platinum button does: it shows what runs and what it costs, asks for each key at a hidden prompt (or reads the
+  environment variable of each `--key NAME`, never one the manifest picks), stores it as a secret only its hosts receive,
+  starts the sandbox and prints its private link.
+- `pt sandbox create --image REF` starts from an image instead of a template (the first create builds it), `--expose 8080`
+  opens ports behind private links and prints them, and `--auto-stop 10m` stops it after that long idle.
+- `pt app traces ID [--since 1h] [--slow 1s] [--errors] [--route R] [--cursor C]` lists the requests an app sent traces of, and
+  `pt app trace ID TRACE` shows one step by step.
+- `pt app domain redirect ID DOMAIN www.example.com` sends visitors of one of an app's domains to another; `--off` ends it.
+- `pt app alert ls ID` lists an app's alerts, `pt app alert set ID KIND [--on] [--off] [--above N] [--for 5m] [--email on|off]
+  [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
+- `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
+  `pt app preview deploy ID NUMBER` deploys one.
+- `--health-cmd "pg_isready -q"` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `health_cmd` in `platinum.toml`,
+  are asked whether an app is well in place of its health path; `--health-path none` asks only whether its program runs. An app with
+  `--access none` needs no port.
+- `--access none` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `access = "none"` in `platinum.toml`, give an app no
+  address, for a worker, a bot or a database. `pt app open` says so instead of asking for a deploy.
+- `pt app log-target add --url URL [--format otlp|jsonl] [--app ID] [--header NAME]` sends the log lines of your apps, or of one, to a
+  service of yours. `ls` shows how that goes, `test ID` sends one line now, `set ID` changes the address or the headers, `--resume`
+  turns one on again that was switched off, and `rm ID` ends it. The values of headers are asked for or read from a pipe, never taken
+  from the command line, and so is the address with `--url -`.
+- `--start-cmd "node worker.js"` on `pt app create`, `pt app deploy <folder>` and `pt app set` is what an app starts with, in place
+  of its image's own command; `pt app set --clear-start-cmd` goes back to the image's. A server that cannot set it yet is
+  told apart, and nothing is deployed there.
+- `start_cmd` and `release_cmd` in `platinum.toml` set the two commands of an app, as `--start-cmd` and `--release-cmd` do.
+- `pt app template ls` lists programs that are ready to run as an app, and `pt app template deploy ID SLUG [--secret K=V] [--wait]`
+  makes one. What the template needs and was not given is asked for without showing it; passwords made for the app are told once.
+- `--watch-path apps/web --watch-path go.mod` on `pt app create` and `pt app set`: only a push that changes one of them deploys
+  the app. `pt app set --clear-watch-paths` deploys on every push again. `pt app get` shows the last push that was left out.
+- `pt app hook create ID` makes an app's deploy hook, a secret address that deploys it, and prints it once as a `curl` line;
+  `--replace` ends the one it has, and `pt app hook rm ID` removes it.
+- `pt app create NAME --repo URL` needs no `--port`: the app takes the one its Dockerfile exposes, else 3000.
+- `--extra-port admin=9000` on `pt app create`, `pt app deploy <folder>` and `pt app set` has an app answer on another port too, at
+  an address of its own, which `pt` prints. `pt app set --clear-extra-port` takes it off. A server that cannot do it yet is told apart in the same way.
+  `extra_port = "admin=9000"` in `platinum.toml` does the same.
+- `--replicas 3` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `replicas = 3` in `platinum.toml`: how many
+  VMs run an app. `pt app set` changes it without a redeploy.
+- `--env-file .env` on `pt app create`, `pt app deploy <folder>` and `pt app env` sets every variable of the file, each as a
+  secret; `--plain LOG_LEVEL,NODE_ENV` names the ones that are none. It says which names it set, never a value. A line it cannot
+  read, a name that is there twice and one the platform uses itself are refused with the number of the line, and nothing is set.
+- `--image-user NAME` with `--image`, on `pt app create` and `pt app deploy ID`, is the login of a registry that asks for one. The
+  password or access token comes from `PT_APP_IMAGE_TOKEN` or `--image-token`. Left out, an app keeps the login it has.
+  `pt app set ID --clear-image-login` forgets it, from the next deploy on.
+- `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
+
+### Changed
+- `--debug` shows no value of `headers` in a request and only the host of a `url`, as either can be a secret.
+- `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
+
+## 0.12.0
+
+### Added
+- `pt browser handoff start ID --mode drive`: the person's live page also has an address bar and opens and closes tabs.
+- `pt member invite EMAIL [--role admin]`, `pt member role MEMBER ROLE`, `pt member rm MEMBER` and `pt member invites revoke EMAIL`
+  manage who is in your organization. A member is an email or a user id. `rm`, `revoke` and making an owner ask
+  first; pass `--yes` in a script.
+- `pt member list` lists the members of your organization, and `pt member invites list` the invitations it sent.
 - `pt sandbox create --gpus N [--gpu-type h100]` asks for GPUs, and for one model of them by name or PCI id.
 - `pt app deploy .` deploys the folder you are in: it packs what git would commit, uploads it, creates the app on the first
-  deploy and updates it after that. The folder needs a Dockerfile. `.env` files are never sent.
+  deploy and updates it after that. A folder without a Dockerfile is built by Railpack. `.env` files are never sent.
 - `pt app create --repo URL [--branch] [--dockerfile] [--subdir] [--connection]` deploys a git repository, and `--secret` and
   `--build-env` set secrets and build variables. `pt app deploy` takes a new source (`--image`, `--repo`), `--wait` follows a
   deploy until it is live and fails when it is not, `pt app env` changes single variables, `pt app cancel` stops a deployment
@@ -19,28 +77,111 @@
 - `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
   `--timeout`, and exits with the command's status (124 at the deadline).
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
+- `pt runner tests summary|flaky|quarantined` show the test results of GitHub Actions jobs, and
+  `pt runner tests quarantine|unquarantine <id>` mark a test as quarantined, or not.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
 - `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
+- `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
+  `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
+  `pt runner logs <job>` prints a finished job's log (the last 8 MiB of a longer one), and `--grep` only the lines that contain a text.
+- `pt runner ssh` takes a job URL only from github.com or your own dashboard, and refuses one that names another repository.
+- `pt runner resources <job>` shows the CPU and memory a job used, and `pt runner rightsize [--days n]` the size each job
+  should ask for, with what the change costs or saves a month.
+- `pt sandbox ps ID` lists the background processes of a sandbox: handle, pid, how each stands and its command.
+- `pt sandbox logs ID --process HANDLE` prints what a background process wrote, and `pt sandbox logs ID` what the
+  command the sandbox starts at boot (its template's entrypoint) wrote. `--tail N` prints only the last lines.
+  `--process HANDLE --follow` keeps printing until the process exits.
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
   `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
+- `pt billing invoices` lists the organization's invoices, and `pt billing invoice-pdf ID [--out FILE]` saves one as a PDF.
+  It writes a new file and never replaces one. On macOS and Linux only you can read it; on Windows, save it into a private folder.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
+- `pt runner usage` shows the minutes and cost of GitHub Actions jobs by repository, label or workflow, for a range or a month.
+  `pt runner repos ls|sync|enable|disable` lists the repositories, reads them from GitHub again
+  (which turns on what is newly granted and off what no longer is) and turns one on or off. `disable` asks first; `--yes` does not.
+- `pt browser extension upload FILE [--name] [--allow-permissions]`, `list`, `get` and `rm` manage the Chrome extensions of your
+  organization. `rm` asks first (`--yes` in a script).
+- `pt browser credential create NAME --origin URL --username U [--login-url] [--totp]`, `list`, `get`, `update` and `rm` manage
+  the saved logins your browsers sign in with. The password and the TOTP secret are asked for, or read from a pipe. `rm` asks
+  first (`--yes` in a script).
+- `pt browser create --extension bex_…` loads extensions, and `--credential NAME` lets the browser sign in with saved logins.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
+- `pt billing auto-topup` shows auto top-up. `--threshold USD --target USD` turns it on after saying what the saved card can be
+  charged and asking (`--yes` in a script), and `--off` turns it off.
 - `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS
   client, no kernel extension), and `pt vol unmount DIR` unmounts it once pending writes are saved. A shared volume
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
+- `pt runner disks ls` lists the sticky disks that keep build caches between GitHub Actions jobs, and `pt runner disks rm <id>`
+  deletes one. It asks first; `--yes` does not.
+- `pt billing buy --pack ID` or `--amount USD` prints a link to a checkout page where a person pays for credits, and opens it
+  on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs, and `pt billing checkout ID` says whether
+  a checkout was paid.
+
+### Changed
+- A sandbox name is looked up with one request, in an organization of any size, when the API can filter by name. With an
+  older API, or an older region, the whole list is searched as before.
+- A sandbox name that is not found is looked for once more in every region, including one the organization may no longer
+  create in. If a region does not answer, the error says that the search was incomplete and names the region.
 
 ### Fixed
+- `pt app list` shows all apps of an organization that has more than 200, and `pt app deploy FOLDER` finds the folder's app among
+  all of them. Both knew the newest 200, without saying so.
+- Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
+  Commands that store a key, such as `pt login`, say so before they make one.
+- `--no-profile`, `--no-api-url` and `--no-output` are refused as unknown flags by the commands that use the profile's settings or key.
+- A key stored under a name such as `alice@example.com` or `my team` is found again. It was written but never read, and the next
+  `pt login` for any profile dropped it. `pt login` refuses a name it could not read back, such as one with `=` in it.
+- `--api-url` and `--apiUrl` with different values are refused, as one flag given twice.
+- `--profile NAME` no longer acts with the key in `PLATINUM_API_KEY` or `PT_TOKEN` when the profile has a different key of its
+  own. The command is refused before it sends anything, and says how to choose.
+- `--profile`, `--api-url` or `--output` given twice with the same value is read as that value. The profile's region and other
+  settings used to be dropped. Different values are refused.
+- A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
+  another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
+  stops before the end, and for a list that keeps changing during the search or that
+  the API does not give to its end. Ids work as before.
+- `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
+- `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
+- Error text from the API is made safe for the terminal, for every command: messages, codes, hints and `--debug` lines. Control
+  characters print as `?`, and each further line of a message starts with `  | `, so it cannot look like one of the CLI's own. So is
+  the text of progress lines, such as those of `pt box move`.
+- `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
+  Also refused now: shortened flags (`--o json`), and a flag given twice with different values.
+- Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used
+  to exit 0, so a script took it as done.
+- Two profiles that each have a box called `main` each get their own `pt box link`. The second got none, while `--status` said it ran.
+  A link that an earlier version started is replaced by the next `pt box attach`; until then `--status` shows `running: null`
+  for it, and `--stop` stops it.
+- `pt box link` ends when its box is deleted. It used to ask for the box forever, and nothing could stop it.
+  It connects again after a refused connection, such as a 502. On Node it used to stop trying.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
+- `pt box rm` asks with the box's id beside its name, since two names can look the same.
+- Commands that open the browser (`pt login`, `pt open`, `pt app open`, `pt sandbox open`) pass the link on as one argument. On
+  Windows a shell used to read it, which cut a link at `&`. Only https links are opened, and http ones on this computer; any
+  other link is printed, without a name and password in it, and without what follows its `?` or `#`: the link of a private
+  preview has its token there. So is a link that no program could open. `pt login` goes on then;
+  it used to stop there. `pt login --no-browser`, and `pt login` over SSH, only print the link.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
+- `pt app` and `pt billing` take these spellings again: a value after the last letter of a group (`-qo json`), `--no-debug` and
+  `--apiUrl=URL` in front of the command, and a flag with its `--no-` form on one line, where the last one counts. The same flag twice with the same
+  value is taken once; two different values are refused. A group of short flags goes in front of the command too
+  (`pt -qo=json billing limits`).
+- An empty argument (`pt app get ""`) is refused as empty by the commands that read their line strictly.
+- `pt browser` refuses a flag or word it does not know, and does not repeat it: it can be a password
+  in the wrong place. `pt browser list --limt 5` used to drop it and carry on. An empty value is refused too, except where a
+  script can have nothing to pass, as in `--cursor "$next"` on a first page: there it counts as not given.
+- `pt browser save-profile --require-origins` and `live-url --allowed-origins` refuse an empty place in their list, which was
+  dropped, and `signing-key rotate --overlap` takes decimal digits only: a blank value was 0, which retires the old key at once.
 - A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
   became part of the command.
+- `pt login` returns as soon as you are logged in. It used to keep running until two minutes after it had started.
 
 ## 0.10.0
 

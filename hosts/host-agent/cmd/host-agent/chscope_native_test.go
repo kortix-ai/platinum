@@ -24,7 +24,7 @@ func TestNativeCreateScopePropertiesMatchLaunchLimits(t *testing.T) {
 	}{{4, 4, 8192, 400, 4000000}, {0, 0, 0, 100, 1000000}, {1, 1, 512, 100, 1000000},
 		// A burst VM (cpu_burst.go): weighted as its charge, capped at its threads.
 		{1, 4, 2048, 100, 4000000}} {
-		props, err := nativeVMScopeProperties(123, tc.cpu, tc.cpuMax, tc.ram)
+		props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 123, tc.cpu, tc.cpuMax, tc.ram)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -32,7 +32,9 @@ func TestNativeCreateScopePropertiesMatchLaunchLimits(t *testing.T) {
 		for _, p := range props {
 			got[p.Name] = p.Value.Value()
 		}
-		want := map[string]any{"PIDs": []uint32{123}, "Slice": "pt-vms.slice", "CollectMode": "inactive-or-failed", "CPUWeight": tc.weight, "CPUQuotaPerSecUSec": tc.quota, "IOWeight": uint64(100), "TasksMax": uint64(1024)}
+		// Before=: a VM scope stops after the agent when the host goes down (hot_pause.go).
+		want := map[string]any{"PIDs": []uint32{123}, "Slice": "pt-vms.slice", "CollectMode": "inactive-or-failed", "CPUWeight": tc.weight, "CPUQuotaPerSecUSec": tc.quota, "IOWeight": uint64(100), "TasksMax": uint64(1024),
+			"Before": []string{hostAgentUnit}}
 		if tc.ram > 0 {
 			want["MemoryHigh"] = uint64(tc.ram*2+192) * 1024 * 1024
 			want["MemoryMax"] = uint64(tc.ram*2+256) * 1024 * 1024
@@ -281,7 +283,7 @@ func TestNativeScopeSetupBoundsStalledAuthentication(t *testing.T) {
 	}
 }
 func TestNativeScopeDBusPropertySignature(t *testing.T) {
-	props, err := nativeVMScopeProperties(123, 4, 4, 8192)
+	props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 123, 4, 4, 8192)
 	if err != nil {
 		t.Fatal(err)
 	}

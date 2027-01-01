@@ -20,12 +20,12 @@ export const browserEventsCommand = defineCommand({
     ...GLOBAL_ARGS,
     id: { type: 'positional', required: false, description: 'Browser id (brw_…); omit for every browser' },
     since: { type: 'string', description: 'Only events at or after this ISO 8601 time' },
-    limit: { type: 'string', description: 'Page size (1-200, default 50)' },
-    cursor: { type: 'string', description: 'next_cursor from the previous page' },
+    limit: { type: 'string', empty: true, description: 'Page size (1-200, default 50)' },
+    cursor: { type: 'string', empty: true, description: 'next_cursor from the previous page' },
   },
   run: handler(async (ctx, args) => {
     const path = args.id ? `/v1/browsers/${resourceIdSegment(String(args.id), 'browser id')}/events` : '/v1/browsers/events';
-    const r = await ctx.client.get(path, { limit: args.limit, cursor: args.cursor, since: args.since });
+    const r = await ctx.client.get(path, { limit: args.limit || undefined, cursor: args.cursor || undefined, since: args.since });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, EVENT_COLS);
     // stdout stays the table alone, so it pipes; the next page goes to stderr.
     if (ctx.output === 'table' && r?.next_cursor) note(ctx, `more events; next page: --cursor ${r.next_cursor}`);

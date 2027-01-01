@@ -43,6 +43,13 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // domains, written through dbGlobal in api/apps.ts) and secrets (a
   // sandbox's BINDINGS to a secret are regional, see below)
   'apps', 'app_custom_domains', 'org_secrets', 'org_secret_versions',
+  // the pull requests an org's app previews are made for. Read and written through dbGlobal only (apps/schema.ts):
+  // no region reads a copy.
+  'app_pull_requests',
+  // the projects an org groups its apps in, with the variables they share. The same (apps/projects.ts).
+  'app_projects',
+  // where an org wants its apps' log lines sent. Through dbGlobal only (apps/schema.ts): no region reads a copy.
+  'app_log_targets',
   // agent profiles: named sets of an org's secrets, used by creates in every region (agentProfiles/).
   'agent_profiles',
   // ChatGPT sign-ins behind a profile's Codex login: refreshed by the global leader only, through
@@ -129,6 +136,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
   // capacity just reserved on this region's hosts, read with their counters (scheduler.ts RESERVATION_GRACE_S)
   'host_recent_reservations',
+  // capacity a delete's report gave back on this region's hosts, folded into their counters (scheduler.ts foldCapacityGivebacks)
+  'host_capacity_givebacks',
   'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
   'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'sandbox_process_idempotency_keys', 'snapshots',
@@ -139,6 +148,12 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // Permanent opaque generation fences, locked with the owning region's create transaction.
   'regional_create_generations',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments', 'app_deployment_logs', 'app_runtime', 'app_vms', 'app_sites', 'app_site_files',
+  // an org's connections to code hosts: written by the control plane that is asked, and read by those that build there
+  'git_connections',
+  // an app's alerts: decided from its releases and the health of its VMs, by the region that has both
+  'app_alert_events', 'app_alert_state',
+  // how each box of the region does with a target of log lines
+  'app_log_target_state',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
   // a browser's CAPTCHA solves: with the browser, and with the billing_events they charge

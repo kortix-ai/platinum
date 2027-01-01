@@ -516,7 +516,7 @@ func volMountIDsOnDisk() map[string]bool {
 func volReconcileStartup(only map[string]bool) {
 	seen := map[string]bool{}
 	var remount []vold.MountInfo
-	chProcs, chOK := scanCHProcs()
+	byVM, sure := scanVMs()
 	deadVMs := map[string]bool{}
 	all := volAllMounts()
 	if all != nil {
@@ -543,7 +543,14 @@ func volReconcileStartup(only map[string]bool) {
 			// (releaseDeadVM): its last writes land if it is still the
 			// writer, and a root disk's are fenced if the sandbox has been
 			// started elsewhere since.
-			if chOK && !isPendingRecovery(m.SandboxID) && chProcs[filepath.Join(jailDirFor(m.SandboxID), "api.sock")] == 0 {
+			//
+			// One that is ending is dead once it cannot run any more. The rest
+			// of its end is followed (vm_end.go), its volumes if need be.
+			dead := sure && len(byVM[m.SandboxID]) == 0 && !isPendingRecovery(m.SandboxID)
+			if vmEnding(m.SandboxID) {
+				dead = !vmMayRun(m.SandboxID)
+			}
+			if dead {
 				deadVMs[m.SandboxID] = true
 			}
 			continue

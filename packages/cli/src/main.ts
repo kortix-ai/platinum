@@ -11,34 +11,36 @@ import { runCommand, showUsage, defineCommand, type CommandDef } from 'citty';
 import { VERSION } from './version';
 import { updateCheck } from './update';
 import { fail } from './util';
+import type { Typed } from './flags';
 import { CliError } from './context';
-import { paint } from './output';
+import { paint, termLines } from './output';
 import { initCommand } from './commands/init';
 import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
 import { configCommand } from './commands/config';
 import { whoamiCommand } from './commands/whoami';
-import { sandboxCommand, shellCommand } from './commands/sandbox';
+import { readSandbox, sandboxCommand, shellCommand } from './commands/sandbox';
 import { volumeCommand, STDIO_OPERAND } from './commands/volume';
 import { templateCommand } from './commands/template';
 import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appListing, readApp } from './commands/app';
+import { memberListing, readMember } from './commands/member';
 import { keyCommand } from './commands/key';
 import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
-import { browserCommand } from './commands/browser';
-import { browserEventsCommand } from './commands/browserEvents';
-import { runnerCommand } from './commands/runner';
+import { browserListing, readBrowser } from './commands/browserStrict';
+import { readRunner, runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
-import { billingCommand } from './commands/billing';
+import { billingListing, readBilling } from './commands/billing';
 import { auditCommand } from './commands/audit';
 import { apiCommand } from './commands/api';
 import { mcpCommand } from './commands/mcp';
 import { openCommand } from './commands/open';
 import { completionCommand } from './commands/completion';
 import { updateCommand } from './commands/update';
+import { deployCommand } from './commands/deploy';
 // Internal-only commands (PTXP) are one import; the public build gets null (internal.public.ts).
 import { INTERNAL } from './internal';
 
@@ -59,16 +61,17 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appListing,   // for the list of commands; `pt app …` is runStrict's, below
+    deploy: deployCommand,
+    app: appListing,   // a listing is only for the list of commands: runStrict, below, reads and runs these
+    member: memberListing,
     key: keyCommand,
-    org: orgListing,   // as app
+    org: orgListing,
     secret: secretCommand,
     webhook: webhookCommand,
-    // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
-    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, typeof browserEventsCommand>), events: browserEventsCommand } },
+    browser: browserListing,
     runner: runnerCommand,
     auth: authCommand,
-    billing: billingCommand,
+    billing: billingListing,
     audit: auditCommand,
     api: apiCommand,
     mcp: mcpCommand,
@@ -110,6 +113,10 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt api /v1/sandboxes', 'authenticated call to any API endpoint'],
   ],
   ...INTERNAL?.examples,
+  'pt deploy': [
+    ['pt deploy kubet/kap', 'show what it runs and costs, ask for its keys, start it, print its private link'],
+    ['OPENAI_API_KEY=sk-… pt deploy kubet/kap --key OPENAI_API_KEY --yes', 'no terminal: each --key is read from its environment variable, no prompt'],
+  ],
   'pt sandbox': [
     ['pt sandbox create', 'create + wait until running (--no-wait to return at once)'],
     ["pt sandbox exec <id> 'uname -a'", 'run a shell command inside'],
@@ -145,11 +152,23 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt runner caches ls', "the org's named caches"],
     ['pt runner ssh <id>', 'a shell in a runner VM'],
     ['pt runner ssh https://github.com/me/app/actions/runs/123/job/456', 'shell into the VM running (or holding) that GitHub job'],
+    ['pt runner runs --status fail --range 7d', 'the GitHub Actions runs that failed this week'],
+    ['pt runner runs <run>', "one run's jobs, with their ids"],
+    ['pt runner logs <job> --grep error', "the lines of a job's log with this text"],
+    ['pt runner rightsize', 'the size each job should ask for, by what it used'],
   ],
   'pt auth': [
     ['pt auth oidc exchange --token "$CI_JOB_JWT_V2"', "store a short-lived key minted from the CI job's OIDC token"],
     ['pt auth oidc exchange --github --audience platinum', 'the same in GitHub Actions (needs id-token: write)'],
     ['pt auth oidc trusts create --issuer https://gitlab.com --audience platinum --subject "project_path:acme/*" --scope sandboxes:write', 'accept those tokens (org admin)'],
+  ],
+  'pt member': [
+    ['pt member list', 'who is in your organization, and their role'],
+    ['pt member invite sam@example.com --role admin', 'email an invitation (the default role is member)'],
+    ['pt member role sam@example.com member', "change a member's role (owners only)"],
+    ['pt member rm sam@example.com', 'remove a member and revoke their API keys (--yes in a script)'],
+    ['pt member invites list', 'the invitations it sent'],
+    ['pt member invites revoke sam@example.com', 'take back a pending invitation'],
   ],
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
@@ -159,6 +178,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt org list', 'your organizations; * marks the one this key acts in'],
     ['pt org current -o json', 'the id, name, slug and your role'],
     ['pt org rename "New Name"', 'rename the one this key acts in (owners and admins)'],
+    ['pt org rename -- "-Name"', 'a name that starts with a dash goes after --'],
   ],
   'pt secret': [
     ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],
@@ -237,8 +257,11 @@ function unknownCommand(w: Walked): never {
     .filter(([, d]) => d <= 2)
     .sort((a, b) => a[1] - b[1])
     .map(([s]) => s);
-  process.stderr.write(paint.red('✗ ') + `unknown command "${w.badToken}" for "${here}"\n`);
+  // Under `pt browser` the word can be a secret in the wrong place (commands/browserStrict.ts): it is not repeated.
+  const plain = w.path[1] === 'browser';
+  process.stderr.write(paint.red('✗ ') + (plain ? `unknown ${here} command` : `unknown command "${w.badToken}" for "${here}"`) + '\n');
   if (near.length) process.stderr.write('  ' + paint.dim('→ did you mean ') + near.map((s) => paint.cyan(`${here} ${s}`)).join(paint.dim(' or ')) + paint.dim('?') + '\n');
+  else if (plain) process.stderr.write('  ' + paint.dim('→ one of ') + subs.join(', ') + '\n');
   process.stderr.write('  ' + paint.dim(`→ run \`${here} --help\` for the full command list`) + '\n');
   process.exit(1);
 }
@@ -284,11 +307,21 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …` and `pt org …` are read strictly, from the words as typed (strict.ts). Every other command goes through citty, below. */
+/** The commands read strictly, from the words as typed (flags.ts), each by its own reader. Every other command goes through citty, below. */
+const STRICT = [
+  readSandbox,
+  readApp,
+  readRunner,
+  readBilling,
+  readBrowser,
+  readMember,
+  readOrg,
+];
 async function runStrict(): Promise<boolean> {
   try {
     const others = Object.keys(main.subCommands as object);
-    const t = readApp(argv, others) ?? readOrg(argv, others);
+    let t: Typed | null = null;
+    for (const read of STRICT) if ((t = read(argv, others))) break;
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });
@@ -320,7 +353,7 @@ async function runStrict(): Promise<boolean> {
     // usage (every argument, examples) so nobody has to re-run with --help.
     if (e instanceof CliError) fail(e);
     await printUsage(w);
-    process.stderr.write(paint.red('✗ ') + ((e as Error)?.message ?? String(e)) + '\n');
+    process.stderr.write(paint.red('✗ ') + termLines((e as Error)?.message ?? e) + '\n');
     process.exit(1);
   }
 })();

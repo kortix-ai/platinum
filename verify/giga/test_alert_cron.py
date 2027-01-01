@@ -132,6 +132,7 @@ class GuestEvidenceCheck(unittest.TestCase):
         self.assertIn('pg.begin', seen[0])
         self.assertIn('throw rollback', seen[0])
         self.assertIn('-u PT_SENTRY_DSN', seen[0])
+        self.assertIn("readConfig({ PT_ENV: 'production' })", c._GUEST_EVIDENCE_TS)
         self.assertEqual(REGISTRY['ops.guest_unreachable_evidence'].kind, 'correctness')
 
     def test_the_script_survives_systemd_run_variable_expansion(self):
@@ -192,3 +193,43 @@ class DenialEvidence(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DbCapacity(unittest.TestCase):
+    def ctx(self):
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        return ctx
+
+    def test_registered_and_passes_on_the_marker_with_the_lane_database_counts(self):
+        ctx, seen = self.ctx(), []
+        def shell(ctx, script, timeout=300):
+            seen.append(script)
+            return 0, 'DB_CAPACITY_PASS used=12 usable=97\n', ''
+        with patch.object(c, '_cp_shell', shell):
+            c.db_capacity_alerts(ctx)
+        self.assertEqual(ctx.metrics, {'db_used_connections': 12, 'db_usable_connections': 97})
+        self.assertEqual(REGISTRY['ops.db_capacity_alerts'].kind, 'correctness')
+        self.assertIn('pg.begin', seen[0])
+        self.assertIn('throw rollback', seen[0])
+        self.assertIn('-u PT_ALERT_WEBHOOK_URL -u PT_SENTRY_DSN', seen[0])
+        # Every template literal of the probe reaches bun as written through systemd-run.
+        ts = seen[0][seen[0].index(' -e ') + 4:]
+        self.assertNotRegex(ts.replace('$$', ''), r'\$\{')
+
+    def test_a_failed_probe_fails_with_its_output_and_shared_targets_are_refused(self):
+        ctx = self.ctx()
+        with patch.object(c, '_cp_shell', return_value=(0, 'FAILED Error: connections alert undefined\n', '')):
+            with self.assertRaisesRegex(Fail, 'connections alert'):
+                c.db_capacity_alerts(ctx)
+        with patch.object(c, '_cp_shell', return_value=(1, '', '')):
+            with self.assertRaises(Fail):
+                c.db_capacity_alerts(ctx)
+        for api in ('https://api-dev.platinum.dev', 'https://api.platinum.dev'):
+            ctx.t.api = api
+            with self.assertRaises(Skip):
+                c.db_capacity_alerts(ctx)
+        off_lane = Ctx()
+        with self.assertRaises(Skip):
+            c.db_capacity_alerts(off_lane)

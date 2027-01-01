@@ -65,6 +65,70 @@ describe('the process-wide class cap (limits.vol_write_global_slots)', () => {
     expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });
   });
 
+  test('a wait outside the class slot lets other volumes run, and the cap still holds once it is over', async () => {
+    const { volumeWriteClassState, withoutClassSlot } = await import('./writeSlots');
+    const cap = 8;
+    const waits = Array.from({ length: cap + 4 }, gate), ends = gate();
+    let running = 0, peak = 0;
+    const runs = waits.map((g, i) => withVolumeWriteSlot(`vol_wait_${i}`, async () => {
+      await withoutClassSlot(() => g.p);
+      running++; peak = Math.max(peak, running);
+      await ends.p;
+      running--;
+    }));
+    await Bun.sleep(5);
+    expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });   // all of them wait, none holds a slot
+    expect(await withVolumeWriteSlot('vol_wait_other', async () => 'ran')).toBe('ran');
+    for (const g of waits) g.open();
+    await Bun.sleep(5);
+    expect(volumeWriteClassState().api).toEqual({ held: cap, waiting: 4 });
+    ends.open();
+    await Promise.all(runs);
+    expect(peak).toBe(cap);
+    expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });
+    // A wait that throws takes its slot back too.
+    await expect(withVolumeWriteSlot('vol_wait_0', () => withoutClassSlot(async () => { throw new Error('gone'); }))).rejects.toThrow('gone');
+    expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });
+  });
+
+  test('one writer\'s waits may nest but not overlap, and none of it moves the count', async () => {
+    const { volumeWriteClassState, withoutClassSlot } = await import('./writeSlots');
+    const idle = { held: 0, waiting: 0 };
+    await withVolumeWriteSlot('vol_nest', async () => {
+      expect(await withoutClassSlot(() => withoutClassSlot(async () => volumeWriteClassState().api))).toEqual(idle);
+      expect(volumeWriteClassState().api).toEqual({ held: 1, waiting: 0 });
+    });
+    // The second call is refused; the writer ends while its first still waits.
+    const g = gate();
+    let first!: Promise<string>;
+    await expect(withVolumeWriteSlot('vol_overlap', () => Promise.all([
+      first = withoutClassSlot(async () => { await g.p; return 'late'; }),
+      withoutClassSlot(async () => 'second'),
+    ]))).rejects.toThrow('overlap');
+    expect(volumeWriteClassState().api).toEqual(idle);
+    g.open();
+    expect(await first).toBe('late');
+    expect(volumeWriteClassState().api).toEqual(idle);
+  });
+
+  test('the wait to take the slot again is counted as a slot wait', async () => {
+    const { volumeWriteClassState, withoutClassSlot, writeSlotWaitMs } = await import('./writeSlots');
+    const wait = gate(), full = gate();
+    const writer = withVolumeWriteSlot('vol_timed', async () => {
+      await withoutClassSlot(() => wait.p);
+      return writeSlotWaitMs();
+    });
+    await Bun.sleep(5);
+    const others = Array.from({ length: 8 }, (_, i) => withVolumeWriteSlot(`vol_fill_${i}`, () => full.p));
+    await Bun.sleep(5);
+    wait.open();
+    await Bun.sleep(60);
+    expect(volumeWriteClassState().api).toEqual({ held: 8, waiting: 1 });
+    full.open();
+    expect(await writer).toBeGreaterThanOrEqual(50);
+    await Promise.all(others);
+  });
+
   test('host submits have their own class: a full /v1 class never blocks them', async () => {
     const { volumeWriteClassState } = await import('./writeSlots');
     const g = gate();

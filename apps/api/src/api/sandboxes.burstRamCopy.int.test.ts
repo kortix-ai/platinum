@@ -11,7 +11,7 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, makeCreditAccount } from '../test/factories';
-import { cfgJson, K, loadConfig, setConfig } from '../config';
+import { cfgJson, K, loadConfig, setConfig, __setConfigValueForTest } from '../config';
 import { init as initSnapshotSig } from '../snapshotSig';
 import { sandboxesRoute } from './sandboxes';
 
@@ -102,6 +102,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  __setConfigValueForTest(K.SNAPSHOT_WARM_CAPTURE, undefined);
   if (!pg) return;
   await setOrgOverride(ORG, null).catch(() => {});
   const ids = ((await pg`SELECT id FROM sandboxes WHERE org_id = ${ORG}`) as any[]).map((r) => r.id);
@@ -138,3 +139,38 @@ for (const route of ['from-snapshot', 'clone', 'fork'] as const) {
     });
   });
 }
+
+// flags.snapshot_warm_capture: the host captures a user snapshot's warm image at the RAM a create from it will boot
+// at, and the image restores at that RAM only (host-agent snapshot_warm.go warmCaptureRam, warmImageFits). For a burst
+// RAM source that is the RAM it asked for (diskCopyRam above), which its sandbox.snapshot names as copyRamMb; for
+// every other snapshot, and with the flag off, the command is what it was.
+dbTest('a user snapshot names the RAM its copies boot at (copyRamMb) with flags.snapshot_warm_capture on, and only then', async () => {
+  const seen: Record<string, unknown> = {};
+  try {
+    for (const [label, host, burst, flag] of [
+      ['flag on, burst source, host boots a disk copy at its RAM', NEW, true, true],
+      ['flag on, burst source, older agent', OLD, true, true],
+      ['flag on, plain source', NEW, false, true],
+      ['flag off, burst source', NEW, true, false],
+    ] as const) {
+      __setConfigValueForTest(K.SNAPSHOT_WARM_CAPTURE, flag);
+      await readyHost(NEW, true);
+      await readyHost(OLD, false);
+      const src = await source(host, burst);
+      const done = finishSnapshot(src);
+      let res: Response;
+      try { res = await post(`/${src}/snapshot`, {}); } finally { await done(); }
+      expect(res.status, `${label}: ${await res.clone().text()}`).toBeLessThan(300);
+      const [cmd] = await pg!`SELECT payload FROM host_commands WHERE sandbox_id = ${src} AND op = 'sandbox.snapshot'`;
+      seen[label] = { kind: cmd.payload?.snapshotKind, copyRamMb: cmd.payload?.copyRamMb, named: 'copyRamMb' in (cmd.payload ?? {}) };
+    }
+  } finally {
+    __setConfigValueForTest(K.SNAPSHOT_WARM_CAPTURE, undefined);
+  }
+  expect(seen).toEqual({
+    'flag on, burst source, host boots a disk copy at its RAM': { kind: 'user', copyRamMb: ASK, named: true },
+    'flag on, burst source, older agent': { kind: 'user', copyRamMb: undefined, named: false },
+    'flag on, plain source': { kind: 'user', copyRamMb: undefined, named: false },
+    'flag off, burst source': { kind: 'user', copyRamMb: undefined, named: false },
+  });
+});

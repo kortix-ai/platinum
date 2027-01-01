@@ -12,6 +12,7 @@ import { Alert as UiAlert, Badge } from '@/components/ui/feedback';
 import { Dialog, DialogContent, Tooltip } from '@/components/ui/overlay';
 import { Field, Input } from '@/components/ui/field';
 import { Select } from '@/components/ui/select';
+import { GpuPips, NvidiaLogo, meterValue } from '@/components/gpu';
 import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowSquareOut, Check, CopySimple as Copy, EnvelopeSimple, PencilSimple, Trash } from '@phosphor-icons/react';
 import { DatePicker } from '@/components/date-picker';
@@ -44,6 +45,7 @@ export type OrgMe = {
   orgRole?: 'owner' | 'admin' | 'member';
   activeOrgId?: string;
   orgs?: OrgSummary[];
+  features?: { gpuEnabled?: boolean };
 } | null;
 
 export type OrgToast = {
@@ -109,6 +111,8 @@ export type OrgQuota = {
     cpu: { used: number; cap: number | null };
     ramMb: { used: number; cap: number | null };
     diskGb: { used: number; cap: number | null };
+    // Absent from a server that has no GPU limit yet.
+    gpus?: { used: number; cap: number | null };
   };
 };
 
@@ -267,13 +271,30 @@ function MeterRow({ label, used, cap, unit, has }: {
         : (
           <span className="dx-meter" data-hot={ratio >= 0.9 ? '' : undefined}>
             {capped && (
-              <span className="dx-meter-track" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={cap!} aria-valuenow={used}>
+              <span className="dx-meter-track" role="meter" aria-label={label} aria-valuenow={Math.min(used, cap!)} {...meterValue(used, cap!)}>
                 <span className="dx-meter-fill" style={{ width: `${ratio * 100}%` }} />
               </span>
             )}
             <span className="dx-meter-value">{capped ? `${used} / ${cap}${suffix}` : `${used}${suffix}, no limit`}</span>
           </span>
         )}
+    </SettingsRow>
+  );
+}
+
+// The org's GPUs, one block each. Only for an org with GPU access or one still using GPUs, and only once the server
+// says what is used. A limit too long to count at a glance, or none, reads as the other rows do.
+const MAX_PIPS = 16;
+export function GpuMeterRow({ access, gpus }: { access: boolean; gpus?: { used: number; cap: number | null } }) {
+  if (!gpus || (!access && !(gpus.used > 0))) return null;
+  const { used, cap } = gpus;
+  if (!cap || cap > MAX_PIPS) return <MeterRow label="GPUs" has used={used} cap={cap} />;
+  return (
+    <SettingsRow title={<span className="inline-flex items-center gap-2"><NvidiaLogo />GPUs</span>}>
+      <span className="dx-meter" data-hot={used >= cap ? '' : undefined}>
+        <GpuPips used={used} cap={cap} />
+        <span className="dx-meter-value">{used} / {cap}</span>
+      </span>
     </SettingsRow>
   );
 }
@@ -631,7 +652,11 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const revokeInvite = useCallback(async (id: string) => {
     if (!await confirm({ title: 'Revoke invite?', body: 'The invitee can no longer accept this code.', confirmLabel: 'Revoke', danger: true })) return;
     try { await api.del('/v1/auth/orgs/invites/' + id); refreshInvites(); }
-    catch (e: any) { toast.error(String(e?.message || e)); }
+    catch (e: any) {
+      toast.error(String(e?.message || e));
+      // It was accepted or declined since the list was read, so the row is out of date.
+      if (e?.body?.code === 'invite_not_pending') refreshInvites();
+    }
   }, [api, confirm, refreshInvites, toast]);
 
   // Editing a pending invite in place, rather than revoke-and-resend: the accept
@@ -756,6 +781,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
               used={gb(quota?.pool?.ramMb.used ?? 0)}
               cap={quota?.pool?.ramMb.cap != null ? gb(quota.pool.ramMb.cap) : null} />
             <MeterRow label="Storage" has={!!quota?.pool} unit="GB" used={quota?.pool?.diskGb.used ?? 0} cap={quota?.pool?.diskGb.cap ?? null} />
+            <GpuMeterRow access={!!me?.features?.gpuEnabled} gpus={quota?.pool?.gpus} />
             {/* Owners and admins: the next pool and what is still missing for it. Nothing for members.
                 The email requirement is the owner's own, so only an owner gets the Verify email action. */}
             {canViewPlan && <NextLimitRow status={tier.status} viewerIsOwner={isOwner} />}

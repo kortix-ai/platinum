@@ -11,10 +11,7 @@ import (
 // A block chosen for eviction and then pinned and re-stored by a fast ack must
 // keep its fresh file: the pending unlink is skipped.
 func TestL1EvictionSkipsABlockPinnedAfterItWasChosen(t *testing.T) {
-	l, err := NewL1(t.TempDir(), 1<<30)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := openL1(t, t.TempDir(), 1<<30)
 	sha := strings.Repeat("ab", 32)
 	raw := bytes.Repeat([]byte{7}, 4096)
 	if err := l.InsertDurable("org", sha, raw); err != nil {
@@ -54,10 +51,7 @@ func TestL1EvictionSkipsABlockPinnedAfterItWasChosen(t *testing.T) {
 
 // Pin + InsertDurable racing EvictTo never loses a pinned block's file.
 func TestL1PinnedInsertDurableRacesEvictTo(t *testing.T) {
-	l, err := NewL1(t.TempDir(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := openScanned(t, t.TempDir())
 	raw := bytes.Repeat([]byte{9}, 4096)
 	shaOf := func(i int) string {
 		return strings.Repeat(string("0123456789abcdef"[i%16]), 62) + string("0123456789abcdef"[(i/16)%16]) + string("0123456789abcdef"[(i/256)%16])

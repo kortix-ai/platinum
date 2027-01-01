@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Added
+- `browsers.handoff.start(id, mode="drive")`: the person's live page also has an address bar and opens and closes tabs.
+  The default stays `control`.
+- `client.apps` (sync and `platinum.aio`), the names of the TypeScript SDK: `list`, `get`, `create`, `update`, `delete`,
+  `deploy`, `rollback`, `stop`, `start`, `restart`, `list_deployments`, `deployments`, `get_deployment`,
+  `deployment_logs`, `cancel_deployment`. `wait_for_live=True` answers once the release has ended, and raises
+  `AppDeploymentNotLiveError` with the release when it did not go live. Apps are in preview, turned on per organization.
+- `client.apps.exec`, `logs` and `metrics`: run a command in an app's live VM, and read its output, CPU, memory and disk.
+- `client.apps.logs_search` and `logs_summary`: find and count an app's saved lines, also of VMs that are gone. `requests`: its
+  visits, how they were answered and how long they waited. `traces` and `trace`: the requests it sent traces of, and one step
+  by step. `telemetry`: how long that is kept and how much of the day's room is used. `exec` and `logs` take `vm`: which VM.
+- `client.apps.domains` (`list`, `add`, `verify`, `remove`), `client.apps.connections` (`list`, `create`, `delete`, `repos`) and
+  `client.apps.github_install`: hostnames of your own, and saved git credentials.
+- `client.apps.previews` (`list`, `deploy`): the previews of an app's pull requests.
+- `client.apps.alerts` (`list`, `set`, `reset`): what an app's owner is alerted about, from which value on and how they are told.
+- `client.apps.log_targets` (`list`, `create`, `update`, `delete`, `test`): send the log lines of your apps, or of one, to a service of
+  yours, and see how that goes. The address and the headers can hold a token, so no answer has them.
+- `ports` on `client.apps.create` and `update`: a port beside the main one, by name (`{"admin": 9000}`). The app answers on it at
+  an address of its own, which `get` shows in `port_urls`. `None` takes it off. An API that cannot set it yet refuses it with a 400.
+
+### Fixed
+- `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
+  `timeout` had passed.
+
 ## 0.12.0
 
 Framework integrations for Inspect AI, smolagents and the Deep Agents CLI (#4849), plus the API models of the releases since 0.11.1 (GPU types, coding agents in a sandbox, the public volume API). Every server feature this release calls is in Production at c5eb5e300.

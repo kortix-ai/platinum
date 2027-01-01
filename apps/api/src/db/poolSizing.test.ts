@@ -19,7 +19,7 @@
 // tell you whether a branch is taken, which is precisely how this shipped.
 import { describe, test, expect } from 'bun:test';
 import { isTransactionPooler, decidePoolSize } from './client';
-import { REQUEST_LIFETIME_TOP_S, requestLifetimeS } from './poolSize';
+import { REQUEST_LIFETIME_TOP_S, controlPlaneDbConnections, controlPlaneFixedDbMax, requestLifetimeS } from './poolSize';
 
 const SRC = await Bun.file('src/db/client.ts').text();
 
@@ -120,5 +120,22 @@ describe('a request connection is retired before the edge ends most of them', ()
     expect(request).toContain('max_lifetime: (() => requestLifetimeS() ?? baseOpts.max_lifetime)');
     const control = SRC.slice(SRC.indexOf('export const sqlControl'), SRC.indexOf('export const dbControl'));
     expect(control).not.toContain('max_lifetime');
+  });
+});
+
+
+describe('control-plane connection budget', () => {
+  test('one colour is request + control + every dedicated client', () => {
+    // request 8 + control 8 + settlement 1 + blockers 1 + sweep 4 + status 2 +
+    // billing 2 + admin 1 + prewarm 1 + catalog 6 + usage 2 + spend guard 1 +
+    // retention 1 + vol loops 2 + live poll 2 + background 4 = 46.
+    expect(controlPlaneFixedDbMax({})).toBe(30);
+    expect(controlPlaneDbConnections({})).toBe(46);
+  });
+
+  test('it follows the environment the pools follow', () => {
+    expect(controlPlaneDbConnections({ PT_DB_POOL_MAX: '16', PT_DB_POOL_CONTROL_MAX: '4' })).toBe(16 + 4 + 30);
+    expect(controlPlaneDbConnections({ PT_DB_CATALOG_MAX: '0' })).toBe(40);
+    expect(controlPlaneDbConnections({ PT_DB_POOL_MAX: 'nonsense' })).toBe(46);
   });
 });

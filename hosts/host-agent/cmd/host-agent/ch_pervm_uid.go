@@ -84,6 +84,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,8 +123,8 @@ var (
 	chUIDLaunchGrace    = 2 * time.Minute
 	chUIDReconcileEvery = 10 * time.Second
 	chUIDNow            = time.Now
-	// chUIDKill is SIGKILL; a var so tests see who would be killed.
-	chUIDKill = func(pid int) { _ = syscall.Kill(pid, syscall.SIGKILL) }
+	// chUIDKill is a var so tests see who would be killed.
+	chUIDKill = killIf
 	// chUIDPidAlive: the pid exists and is not a zombie.
 	chUIDPidAlive = func(pid int) bool {
 		st, _, ok := procStatusOf(strconv.Itoa(pid))
@@ -448,7 +449,7 @@ func (a *chUIDAllocator) reconcile() {
 	if !ok {
 		return // an unreadable /proc proves nothing dead
 	}
-	var kill []int
+	var kill []func()
 	a.mu.Lock()
 	if a.ensureInitLocked() != nil {
 		a.mu.Unlock()
@@ -469,7 +470,7 @@ func (a *chUIDAllocator) reconcile() {
 		}
 		if len(procs) > 0 {
 			for _, p := range procs {
-				kill = append(kill, p.PID)
+				kill = append(kill, func() { chUIDKill(p.PID, func() bool { return chUIDRunsAs(p.PID, uid) }) })
 			}
 			log.Printf("[ch-uid] uid %d (sandbox %q): its CH is gone but %d process(es) still run as it; SIGKILL, released next pass",
 				uid, r.Sandbox, len(procs))
@@ -478,9 +479,16 @@ func (a *chUIDAllocator) reconcile() {
 		a.releaseLocked(r)
 	}
 	a.mu.Unlock()
-	for _, p := range kill {
-		chUIDKill(p)
+	for _, k := range kill {
+		k()
 	}
+}
+
+// chUIDRunsAs reports whether a process has this uid now.
+func chUIDRunsAs(pid, uid int) bool {
+	b, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	uids, _, _ := parseProcStatusUIDs(string(b))
+	return slices.Contains(uids, uid)
 }
 
 func (a *chUIDAllocator) aliveLocked(r *chUIDRecord, procs []chUIDProc, now time.Time) bool {
@@ -498,6 +506,9 @@ func (a *chUIDAllocator) aliveLocked(r *chUIDRecord, procs []chUIDProc, now time
 	// Agent restarted between the launch and bindPID: the CH serving this
 	// record's own jail is its CH.
 	for _, p := range procs {
+		if p.Unread {
+			return true
+		}
 		if p.CH && r.Sandbox != "" && p.Sandbox == r.Sandbox {
 			r.PID = p.PID
 			_ = a.persistLocked(r)
@@ -764,7 +775,11 @@ func chUIDBootScrub(live map[int]bool) int {
 		n += chUIDScrubTree(root, match)
 	}
 	for _, dir := range chSnapshotSourceDirs() {
-		for _, p := range []string{dir, filepath.Join(dir, "state.json"), filepath.Join(dir, "memory-ranges")} {
+		paths := []string{dir, filepath.Join(dir, "state.json"), filepath.Join(dir, "memory-ranges")}
+		// A template's per-org images (restore_mmap.go) are restore sources too: a mapped restore's CH
+		// reads them through the clone's memory-ranges link, and gets their ACL entry the same way.
+		orgImages, _ := filepath.Glob(filepath.Join(dir, orgImagePrefix+"*"))
+		for _, p := range append(paths, orgImages...) {
 			if chUIDRevokeACL(p, match) {
 				n++
 			}
@@ -979,6 +994,7 @@ type chUIDProc struct {
 	PID     int
 	CH      bool   // a cloud-hypervisor
 	Sandbox string // the jail its --api-socket is in, for a CH
+	Unread  bool   // it may be one: its argv does not answer
 }
 
 // chUIDProcScan maps each in-range uid to the live processes that hold it as
@@ -1037,7 +1053,8 @@ func chUIDProcScanAt(procRoot string, cmdline func(pid string) ([]byte, error)) 
 			seen[u] = true
 			p := chUIDProc{PID: pid}
 			if procMayBeCH(procRoot, e.Name()) {
-				if cl, err := cmdline(e.Name()); err == nil {
+				cl, err := cmdline(e.Name())
+				if p.Unread = err != nil; !p.Unread {
 					argv := strings.Split(strings.TrimRight(string(cl), "\x00"), "\x00")
 					if len(argv) > 0 && isCHArgv0(argv[0]) {
 						p.CH = true

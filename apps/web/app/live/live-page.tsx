@@ -6,6 +6,8 @@
 // A drive link also gets an address bar. A link limited to origins (allowed_origins) names them,
 // and a navigation the browser refused (the guest's Platinum.navigationBlocked, or the link's own
 // refusal of an address) is said in words; the refusal itself is the guest's and the relay's.
+// On a handoff started with mode "drive" (`ownTabs`), the person also opens and closes tabs here, and the address
+// bar searches for words as the dashboard's does. Its link's scope already takes each of those commands.
 //
 // A headful browser (Platinum.getLiveInfo's `screen`) is drawn from its display stream instead
 // (app/dashboard/screen-view.tsx), the same link on SCREEN_PATH, once that connects; the CDP socket
@@ -22,13 +24,13 @@
 // handoff_ended (with status). They carry no link and no page content.
 
 import { useEffect, useRef, useState } from 'react';
-import { Crosshair, Globe, Info, LockSimple } from '@phosphor-icons/react';
+import { Crosshair, Globe, Info, LockSimple, Plus, X } from '@phosphor-icons/react';
 import { useLiveView } from '../dashboard/use-live';
 import { isPasteKey, keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
 import { ScreenInput, ScreenView } from '../dashboard/screen-view';
 import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
-import { FIT_DEBOUNCE_MS, fitAsk, isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
+import { addressTarget, FIT_DEBOUNCE_MS, fitAsk, isSecure, needsRescreen, nextAfterClose, screencastSize } from '../dashboard/browser-view';
 import type { Shot } from '../dashboard/live-session';
 import { afterRead, bandsOf, edgeLines, fillStyle, fittedShot, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
 
@@ -114,6 +116,7 @@ function Viewer({ url }: { url: string }) {
   interactRef.current = interact;
   const cvRef = useRef<HTMLCanvasElement | null>(null);
   const screenRef = useRef<HTMLDivElement | null>(null);
+  const addressRef = useRef<HTMLInputElement | null>(null);
 
   const live = useLiveView({
     key: url,
@@ -173,8 +176,9 @@ function Viewer({ url }: { url: string }) {
     cvRef.current?.focus({ preventScroll: true });
   }, [handedId]);
 
-  // Headless Chromium takes input in its front tab only: taking control brings the watched tab forward.
-  useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);   // eslint-disable-line react-hooks/exhaustive-deps
+  // Chromium draws only its front tab: taking control brings the watched tab forward, and so does a switch while
+  // driving, once the new tab is attached (`switching` ends; before that the command has no page to go to).
+  useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched, live.switching]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Every frame goes to this canvas; a newly mounted one starts on the newest frame.
   useEffect(() => {
@@ -294,6 +298,28 @@ function Viewer({ url }: { url: string }) {
     if (m?.result) setEnded(m.result.status);
   };
 
+  // While driving, a press on a tab or an address opened gives the keys back to the page, as a browser's own window does.
+  const toPage = () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); };
+  // The person's own tabs: only on a handoff that asked for a drive link (POST …/handoff {mode: "drive"}).
+  const ownTabs = drive && !!info?.own_handoff && !ended;
+  // The last tab may have closed itself: a new one, or an address, starts over.
+  const canOpen = isLive || (ownTabs && live.state === 'empty');
+  const newTab = async () => { if (await live.openTab()) addressRef.current?.focus(); };
+  const closeTab = async (id: string) => {
+    // The tab beside it is shown first: an answer that comes late never moves a person who went elsewhere meanwhile.
+    const next = nextAfterClose(live.tabs.map((t) => t.id), id, live.watched);
+    if (next && next !== live.watched) live.show(next);
+    toPage();
+    if (!await live.closeTab(id)) setBlocked('This tab could not be closed.');
+  };
+  const go = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const to = ownTabs ? addressTarget(address)?.url : address.trim();
+    if (!to || !await live.navigate(to)) return;
+    setAddress('');
+    toPage();
+  };
+
   const cur = live.tabs.find((t) => t.id === live.watched);
   const handoff = info?.handoff;
   const foot = interact ? 'You are driving. Press Esc to stop.' : control ? 'Press Take control to use your mouse and keyboard.' : '';
@@ -322,12 +348,19 @@ function Viewer({ url }: { url: string }) {
 
       <nav className="lv-tabs" aria-label="Tabs">
         {live.tabs.map((t) => (
-          <button key={t.id} className={'lv-tab' + (t.id === live.watched ? ' on' : '')} title={tabName(t) + '\n' + t.url + (t.id === live.agent ? '\nThe agent is using this tab' : '')}
-            aria-current={t.id === live.watched ? 'true' : undefined} onClick={() => live.show(t.id)}>
-            <span className="lv-tab-ic"><Fav url={t.url} />{t.id === live.agent && <span className="lv-tab-mark" aria-hidden />}</span>
-            <span className="lv-trunc">{tabName(t)}{t.id === live.agent && <span className="lv-sr">, the agent is using this tab</span>}</span>
-          </button>
+          <div key={t.id} className={'lv-tab' + (t.id === live.watched ? ' on' : '')}>
+            <button className="lv-tab-show" title={tabName(t) + '\n' + t.url + (t.id === live.agent ? '\nThe agent is using this tab' : '')}
+              aria-current={t.id === live.watched ? 'true' : undefined} onClick={() => { live.show(t.id); toPage(); }}>
+              <span className="lv-tab-ic"><Fav url={t.url} />{t.id === live.agent && <span className="lv-tab-mark" aria-hidden />}</span>
+              <span className="lv-trunc">{tabName(t)}{t.id === live.agent && <span className="lv-sr">, the agent is using this tab</span>}</span>
+            </button>
+            {/* Not on the last tab: closing it ends a headful Chromium, and the person's control with it. */}
+            {ownTabs && live.tabs.length > 1 && (
+              <button className="lv-tab-btn" aria-label={'Close ' + tabName(t)} title="Close tab" onClick={() => void closeTab(t.id)}><X size={12} aria-hidden /></button>
+            )}
+          </div>
         ))}
+        {ownTabs && <button className="lv-tab-btn lv-tab-new" aria-label="New tab" title="New tab" disabled={!canOpen} onClick={() => void newTab()}><Plus size={16} aria-hidden /></button>}
       </nav>
       <div className="lv-bar">
         <span className={'lv-dot ' + (isLive ? 'on' : live.state === 'closed' ? 'off' : 'wait')} aria-hidden />
@@ -337,8 +370,8 @@ function Viewer({ url }: { url: string }) {
             {cur && isSecure(cur.url) ? <LockSimple size={15} /> : cur?.url && cur.url !== 'about:blank' ? <Info size={15} /> : <Globe size={15} />}
           </span>
           {drive ? (
-            <form className="lv-go" onSubmit={(e) => { e.preventDefault(); if (address.trim()) void live.navigate(address).then((ok) => { if (ok) setAddress(''); }); }}>
-              <input className="lv-address" value={address} onChange={(e) => setAddress(e.target.value)} disabled={!isLive}
+            <form className="lv-go" onSubmit={(e) => void go(e)}>
+              <input className="lv-address" ref={addressRef} value={address} onChange={(e) => setAddress(e.target.value)} disabled={!canOpen}
                 placeholder={cur ? (urlLabel(cur.url) || tabName(cur)) : 'Type an address'} aria-label="Address" spellCheck={false} autoComplete="off" />
             </form>
           ) : <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>}

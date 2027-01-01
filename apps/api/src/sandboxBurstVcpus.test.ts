@@ -109,8 +109,10 @@ test('the keep-list and the bake loop carry the burst captures; the builder boot
   const all = src.slice(src.indexOf('export function allBurstSnapshotConfigs('), src.indexOf('export function allBurstSnapshotConfigs(') + 500);
   expect(all).toContain('burstSnapshotConfigs(rows, sandboxBurstOrgs(), cfgOf)');
   expect(all).toContain('browserBurstSnapshotConfigs(rows, browserBurstOrgs(), cfgOf)');
-  const refresh = src.slice(src.indexOf('export async function refreshStatefulTemplates('));
+  // The read both the baker's refresh and a follower's pass use (readStatefulTemplates).
+  const refresh = src.slice(src.indexOf('async function readStatefulTemplates('));
   expect(refresh.slice(0, refresh.indexOf('export async function invalidateStatefulSnapshot('))).toContain('burstNotGivenUp(allBurstSnapshotConfigs(rows, statefulCfgFor))');
+  expect(src.slice(src.indexOf('export async function refreshStatefulTemplates(')).slice(0, 200)).toContain('await readStatefulTemplates()');
   expect(src).toContain('...statefulResolved.values(), ...burstResolved.values()]');
   const build = src.slice(src.indexOf('async function buildSnapshotTemplate('));
   expect(build).toContain('const builderCpu = cfg.vcpus ?? cfg.cpu;');

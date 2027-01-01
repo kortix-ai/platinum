@@ -13,8 +13,10 @@ package main
 //
 //  1. A hidden builder VM (id warmcap-…) cold-boots a reflink of the snapshot's
 //     rootfs through startVMAt, the path the cold create takes, at the
-//     snapshot's cpu and RAM, with all egress denied, on this host's one
-//     builder address (warmBuilderIPIdx).
+//     snapshot's cpu and at the RAM a create from it will boot with (the
+//     snapshot command's copyRamMb when it names one, else the snapshot's own:
+//     warmCaptureRam), with all egress denied, on this host's one builder
+//     address (warmBuilderIPIdx).
 //  2. When its agent first answers (the moment the cold path reports the clone
 //     running), its root filesystem is frozen (fs_freeze: no disk request in
 //     flight, the dead-disk capture snapshotTemplate's freeze exists for), the
@@ -43,11 +45,40 @@ package main
 // never reach it: the builder boots a copy of the snapshot's rootfs, not the
 // source's live one.
 //
+// THE RAM. A warm image restores only at the RAM it was captured at
+// (warmImageFits), and a disk copy of a burst RAM sandbox boots at the RAM its
+// source asked for, not the burst RAM its guest had and its snapshot records
+// (the control plane's diskCopyRam, restoreVM diskRamMb): prod us-east
+// 2026-12-24, a 1 GiB ask under a 16 GiB burst, every image would have been
+// captured at 16384 MiB and every create from it asks 1024. The control plane
+// names that RAM on the snapshot command (copyRamMb), and the builder boots at
+// it. The image is the cold boot it stands in for, at the same RAM.
+//
 // CAPACITY. A builder is not a sandbox: the control plane never reserved its
 // cpu or RAM. It is bounded here instead: one at a time per host
 // (warmCaptureSlot), at most warmCaptureMaxRamMb of guest RAM, started only when
-// MemAvailable covers that RAM plus warmCaptureMemHeadroomMb, and killed within
-// warmCaptureBudget. Its RAM is a memfd the guest touches only as it boots.
+// MemAvailable covers that RAM plus warmCaptureMemHeadroomMb and the data disk
+// is under warmCaptureMaxDiskPct used, and killed within warmCaptureBudget. Its
+// RAM is a memfd the guest touches only as it boots.
+//
+// DISK. An image is a cache: it goes with its snapshot (quiesceWarm, on every
+// path that removes a snapshot), and before anything else under disk pressure
+// (evictWarmImagesUnderPressure, the first step of reclaimUnderDiskPressure),
+// oldest first, until the disk is back under diskPressureTargetPct. A snapshot
+// whose image went cold-boots, as without the flag; nothing recaptures it.
+//
+// THE DISK A RESTORE GETS. An image is a guest's memory, page cache included,
+// and the disk that page cache belongs to: the builder's own disk, a copy of the
+// snapshot's, reflinked into the image while the builder is frozen (fs_freeze
+// writes back every dirty page and the journal, and holds every new write) and
+// paused (no vCPU runs, no disk request is in flight). So every page the image
+// caches is on that disk as cached, and nothing on the disk is newer than the
+// cache. Each restore gets its own reflink of that disk and the image's memory,
+// the same pair, so its page cache and its disk agree; no other writer ever
+// had either (the source writes only its own live disk, and a clone writes only
+// its own reflink). The disk is the snapshot's plus what the builder's boot
+// wrote before it first answered, which is what a cold boot of the snapshot
+// writes too.
 //
 // ADDRESS. Every builder boots on the same pool address, the last one in this
 // host's window, claimed like a template's baked address (template_ip_claims.go)
@@ -62,9 +93,20 @@ package main
 // CH uid, which a builder's or a clone's uid cannot write into or traverse. Such
 // a host captures nothing and restores nothing warm.
 //
-// ROLLBACK. Flag off: no capture starts and no create reads warm/ (the next
-// heartbeat). An agent without this file ignores warm/ (a cold boot reads only
-// snap-meta.json and rootfs.ext4) and removes it with its snapshot.
+// PER ORG. The control plane decides by the SNAPSHOT's org (its
+// snapshotWarmCapture override, else the flag) and says so on each command:
+// sandbox.snapshot's warmCapture, sandbox.clone's warmRestore. A command that
+// carries its field is followed whatever the flag says; one from a control
+// plane that predates the fields follows the flag (warmWanted). Either way a
+// capture runs and a warm image is restored only while the builder address is
+// claimed (warmCaptureOn): the flag, or the heartbeat's snapshotWarmCaptureAny
+// (the flag or any org's override on). An org's snapshot without the setting
+// is never captured, and no create of it reads warm/.
+//
+// ROLLBACK. Flag and every org's override off: no capture starts and no create
+// reads warm/ (the next heartbeat; a command already says so). An agent
+// without this file ignores warm/ (a cold boot reads only snap-meta.json and
+// rootfs.ext4) and removes it with its snapshot.
 
 import (
 	"context"
@@ -76,6 +118,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,12 +135,19 @@ const (
 	warmBuilderPrefix = "warmcap-"
 	warmMetaVersion   = 1
 
-	// warmCaptureMaxRamMb: a snapshot of a bigger guest is not captured.
+	// warmCaptureMaxRamMb: a snapshot of a bigger guest is not captured, unless the host raises the cap with
+	// PT_SNAPSHOT_WARM_MAX_RAM_MB (warmCaptureMaxRam).
 	warmCaptureMaxRamMb = 4096
+	// warmCaptureMaxRamCeilMb: the most PT_SNAPSHOT_WARM_MAX_RAM_MB may allow.
+	warmCaptureMaxRamCeilMb = 32768
 	// warmCaptureMemHeadroomMb: MemAvailable must exceed the builder's RAM by this much.
 	warmCaptureMemHeadroomMb = 2048
 	// warmCaptureMaxPending: captures waiting for the slot, past which a new one is skipped.
 	warmCaptureMaxPending = 8
+	// warmCaptureMaxDiskPct: a capture is skipped at or above this much of the
+	// data disk used. Where a pressure pass stops evicting caches: a new image
+	// on a fuller disk is one the valve would evict next.
+	warmCaptureMaxDiskPct = diskPressureTargetPct
 )
 
 // Vars for tests.
@@ -115,8 +165,27 @@ var (
 
 // snapshotWarmCapture is the CP's flags.snapshot_warm_capture, as the last
 // heartbeat answer carried it. Off until a CP says otherwise, and off from a
-// CP that predates the field.
+// CP that predates the field. What a command without its own warmCapture or
+// warmRestore follows (warmWanted).
 var snapshotWarmCapture atomic.Bool
+
+// snapshotWarmCaptureAny is the heartbeat's snapshotWarmCaptureAny: the flag,
+// or any org's snapshotWarmCapture override on. Off from a CP that predates it.
+var snapshotWarmCaptureAny atomic.Bool
+
+// warmCaptureOn: may this host capture or restore a warm image at all? Only
+// while the builder address is claimed (noteSnapshotWarmCapture,
+// refreshTemplateIPClaims): the flag, or some org's override.
+func warmCaptureOn() bool { return snapshotWarmCapture.Load() || snapshotWarmCaptureAny.Load() }
+
+// warmWanted is a command's own answer (the control plane's, by the snapshot's
+// org), else the flag: a control plane that predates the field.
+func warmWanted(v *bool) bool {
+	if v != nil {
+		return *v
+	}
+	return snapshotWarmCapture.Load()
+}
 
 // PT_SNAPSHOT_WARM_CAPTURE=1 in host.env starts the agent with it on, for a
 // host whose control plane predates the field (a proof before the control
@@ -128,18 +197,36 @@ func init() {
 	}
 }
 
-// noteSnapshotWarmCapture applies the heartbeat's field. nil: the CP did not
-// send it, and the setting stays as it was.
-func noteSnapshotWarmCapture(v *bool) {
-	if v == nil {
-		return
+// noteSnapshotWarmCapture applies the heartbeat's fields: flag is
+// snapshotWarmCapture, anyOrg snapshotWarmCaptureAny. nil: the CP did not send
+// it, and that setting stays as it was.
+func noteSnapshotWarmCapture(flag, anyOrg *bool) {
+	next := func(v *bool, cur *atomic.Bool) bool {
+		if v == nil {
+			return cur.Load()
+		}
+		return *v
 	}
-	if *v {
+	// The claim and the new settings under templateClaimsMu, as one step: a
+	// refreshTemplateIPClaims between them would read the old settings and drop
+	// the claim it just made.
+	templateClaimsMu.Lock()
+	defer templateClaimsMu.Unlock()
+	if next(flag, &snapshotWarmCapture) || next(anyOrg, &snapshotWarmCaptureAny) {
 		// Before the first capture can run: from here allocIP skips the builder's address.
-		claimTemplateIP(encodeIP(warmBuilderIPIdx()))
+		ipMu.Lock()
+		templateIPClaims[warmBuilderIPIdx()] = true
+		ipMu.Unlock()
 	}
-	if old := snapshotWarmCapture.Swap(*v); old != *v {
-		log.Printf("[host-agent] snapshot warm capture = %v (flags.snapshot_warm_capture; builder address %s)", *v, encodeIP(warmBuilderIPIdx()))
+	if flag != nil {
+		if old := snapshotWarmCapture.Swap(*flag); old != *flag {
+			log.Printf("[host-agent] snapshot warm capture = %v (flags.snapshot_warm_capture; builder address %s)", *flag, encodeIP(warmBuilderIPIdx()))
+		}
+	}
+	if anyOrg != nil {
+		if old := snapshotWarmCaptureAny.Swap(*anyOrg); old != *anyOrg {
+			log.Printf("[host-agent] snapshot warm capture for some org = %v (snapshotWarmCaptureAny; builder address %s)", *anyOrg, encodeIP(warmBuilderIPIdx()))
+		}
 	}
 }
 
@@ -429,7 +516,7 @@ var warmOps = struct {
 		return nil
 	},
 	punch: punchTemplateZeroHoles,
-	stop:  stopVM,
+	stop:  func(id string) { _ = stopVM(id) },
 }
 
 // chSourceKernel is the kernel the running sandbox booted with, from its CH's
@@ -469,10 +556,19 @@ func chInfoKernel(out []byte) (string, error) {
 }
 
 // startWarmCapture starts a capture of a user snapshot that was just taken,
-// in the background. A no-op with the flag off, while a delete is removing
-// the snapshot, or when one is already queued or running for it.
-func startWarmCapture(sandboxID, snapshotID string) {
-	if !snapshotWarmCapture.Load() {
+// in the background. A no-op when its command says no (want: its warmCapture,
+// the control plane's answer for the snapshot's org; nil from a control plane
+// that predates it: the flag), while a delete is removing the snapshot, or
+// when one is already queued or running for it. copyRamMb: the RAM a create
+// from the snapshot boots at when it is not the snapshot's own (the snapshot
+// command's copyRamMb), 0 for the snapshot's.
+func startWarmCapture(sandboxID, snapshotID string, copyRamMb int, want *bool) {
+	if !warmWanted(want) {
+		return
+	}
+	if !warmCaptureOn() {
+		// Asked for before this host heard that any org has it (the next heartbeat).
+		log.Printf("[snapshot-warm] %s/%s: not captured, the builder address is not claimed yet (its creates cold-boot)", sandboxID, snapshotID)
 		return
 	}
 	if validateIdentifier("sandboxId", sandboxID) != nil || validateIdentifier("snapshotId", snapshotID) != nil {
@@ -510,7 +606,7 @@ func startWarmCapture(sandboxID, snapshotID string) {
 			log.Printf("[snapshot-warm] %s/%s: not captured: source kernel: %v", sandboxID, snapshotID, kerr)
 			return
 		}
-		res, err := runWarmCapture(ctx, snapDir, kernel)
+		res, err := runWarmCapture(ctx, snapDir, kernel, copyRamMb, want)
 		switch {
 		case err != nil:
 			log.Printf("[snapshot-warm] %s/%s: not captured (%dms): %v; its creates cold-boot", sandboxID, snapshotID, time.Since(t0).Milliseconds(), err)
@@ -523,9 +619,36 @@ func startWarmCapture(sandboxID, snapshotID string) {
 // errWarmSkip: the snapshot is not one a capture is for; nothing went wrong.
 var errWarmSkip = errors.New("skipped")
 
+// warmCaptureMaxRam is the largest guest a warm builder may boot: warmCaptureMaxRamMb, or the host's
+// PT_SNAPSHOT_WARM_MAX_RAM_MB (read per capture, capped at warmCaptureMaxRamCeilMb).
+//
+// A lone create is often a burst VM: charged 1 vCPU / 1 GiB but restored from an 8 vCPU / 16 GiB image, so
+// its snapshot's guest RAM is 16384 MiB and the default cap skips every one of them (prod us-east
+// 2026-12-24: 8 of 8 captures "skipped: 16384 MiB of guest RAM", 20 of 20 snapshot creates cold-booted).
+// The builder's guest memory is allocated as it is touched, so such a builder may take far less than its
+// layout; a host that has measured it can raise the cap. The MemAvailable check below still holds.
+func warmCaptureMaxRam() int {
+	if v := envInt("PT_SNAPSHOT_WARM_MAX_RAM_MB", warmCaptureMaxRamMb); v < warmCaptureMaxRamCeilMb {
+		return v
+	}
+	return warmCaptureMaxRamCeilMb
+}
+
+// warmCaptureRam is the RAM a builder boots at: the RAM a create from the
+// snapshot will boot at, which is what warmImageFits holds the image to. That is
+// copyRamMb when the control plane named one (a burst RAM source's copies boot
+// at its ask), else the snapshot's own RAM, as restoreVM decides it.
+func warmCaptureRam(sm snapDiskMeta, copyRamMb int) int {
+	if copyRamMb > 0 {
+		return copyRamMb
+	}
+	return sm.RamMb
+}
+
 // runWarmCapture waits for the host's capture slot and captures snapDir's warm
-// image. Returns the capture's timing line.
-func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error) {
+// image. want: the snapshot command's warmCapture (startWarmCapture). Returns
+// the capture's timing line.
+func runWarmCapture(ctx context.Context, snapDir, kernel string, copyRamMb int, want *bool) (string, error) {
 	sm, err := readSnapDiskMeta(snapDir)
 	if err != nil {
 		return "", fmt.Errorf("read snapshot meta: %w", err)
@@ -536,8 +659,9 @@ func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error)
 	if sm.Cpu <= 0 || sm.RamMb <= 0 {
 		return "", fmt.Errorf("%w: snapshot meta has no cpu/RAM (cpu=%d ram=%d)", errWarmSkip, sm.Cpu, sm.RamMb)
 	}
-	if sm.RamMb > warmCaptureMaxRamMb {
-		return "", fmt.Errorf("%w: %d MiB of guest RAM, above the %d MiB a builder may take", errWarmSkip, sm.RamMb, warmCaptureMaxRamMb)
+	ramMb := warmCaptureRam(sm, copyRamMb)
+	if maxMb := warmCaptureMaxRam(); ramMb > maxMb {
+		return "", fmt.Errorf("%w: %d MiB of guest RAM, above the %d MiB a builder may take", errWarmSkip, ramMb, maxMb)
 	}
 	if _, err := os.Stat(filepath.Join(snapDir, warmDirName)); err == nil {
 		return "", nil // captured already
@@ -550,10 +674,11 @@ func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error)
 	}
 	defer func() { <-warmCaptureSlot }()
 	queued := time.Since(tQueue)
-	// Again with the slot: the flag may have gone off (and the builder
-	// address's claim with it) while this capture queued.
-	if !snapshotWarmCapture.Load() {
-		return "", fmt.Errorf("%w: flags.snapshot_warm_capture went off while it queued", errWarmSkip)
+	// Again with the slot: the flag (for a command without warmCapture) or
+	// every org's setting may have gone off, and the builder address's claim
+	// with it, while this capture queued.
+	if !warmWanted(want) || !warmCaptureOn() {
+		return "", fmt.Errorf("%w: warm capture went off while it queued (flags.snapshot_warm_capture, or every org's snapshotWarmCapture)", errWarmSkip)
 	}
 	if chPerVMEnabled() {
 		// snapshotVM locks the snapshot dir to its source's CH uid: a builder
@@ -563,11 +688,16 @@ func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error)
 	}
 	ctx, cancel := context.WithTimeout(ctx, warmCaptureBudget)
 	defer cancel()
-	need := int64(sm.RamMb+warmCaptureMemHeadroomMb) << 20
+	need := int64(ramMb+warmCaptureMemHeadroomMb) << 20
 	if avail := warmOps.memAvailable(); avail > 0 && avail < need {
-		return "", fmt.Errorf("%w: MemAvailable %d MiB, a builder of %d MiB needs %d", errWarmSkip, avail>>20, sm.RamMb, need>>20)
+		return "", fmt.Errorf("%w: MemAvailable %d MiB, a builder of %d MiB needs %d", errWarmSkip, avail>>20, ramMb, need>>20)
 	}
-	res, err := captureWarmImage(ctx, snapDir, sm, kernel)
+	// An unreadable disk is not a full one (dataDiskUsedPct's own rule): the
+	// valve evicts what a capture adds should the disk fill after all.
+	if pct, ok := dataDiskUsedPct(); ok && pct >= warmCaptureMaxDiskPct {
+		return "", fmt.Errorf("%w: data disk %d%% used, a capture needs it under %d%%", errWarmSkip, pct, warmCaptureMaxDiskPct)
+	}
+	res, err := captureWarmImage(ctx, snapDir, sm.Cpu, ramMb, kernel)
 	if err != nil {
 		return "", err
 	}
@@ -614,7 +744,7 @@ func releaseWarmBuilderIP(idx int, give bool) {
 
 // captureWarmImage is the capture itself, with the slot held. Everything it
 // writes goes to warm.partial/, which only a complete capture renames to warm/.
-func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kernel string) (_ string, retErr error) {
+func captureWarmImage(ctx context.Context, snapDir string, cpu, ramMb int, kernel string) (_ string, retErr error) {
 	partial := filepath.Join(snapDir, warmPartialName)
 	_ = os.RemoveAll(partial)
 	// Mkdir, never MkdirAll: a snapshot deleted meanwhile must stay deleted.
@@ -653,7 +783,7 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 	noteLiveResizeOptOut(builderID, true)
 
 	t0 := time.Now()
-	if _, err := warmOps.boot(builderID, sm.Cpu, sm.RamMb, kernel, filepath.Join(snapDir, "rootfs.ext4"), allocBootTestCid(), idx, warmBuilderEgress()); err != nil {
+	if _, err := warmOps.boot(builderID, cpu, ramMb, kernel, filepath.Join(snapDir, "rootfs.ext4"), allocBootTestCid(), idx, warmBuilderEgress()); err != nil {
 		vmsMu.Lock()
 		_, live = vms[builderID]
 		vmsMu.Unlock()
@@ -723,7 +853,7 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 	}
 	msCopy := time.Since(tCopy).Milliseconds()
 	meta := warmMeta{
-		V: warmMetaVersion, Cpu: sm.Cpu, RamMb: sm.RamMb, Kernel: kernel,
+		V: warmMetaVersion, Cpu: cpu, RamMb: ramMb, Kernel: kernel,
 		GuestIP: v.ip, GuestMac: v.mac, FsFrozen: true,
 		BuiltAt: time.Now().UTC().Format(time.RFC3339), BootMs: bootMs, HostBoot: hostBootID(),
 	}
@@ -783,7 +913,7 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 		}
 	}
 	return fmt.Sprintf("boot=%dms freeze+pause=%dms snap=%dms rootfs=%dms punch=%dms fsync=%dms stop=%dms mem=%dMiB cpu=%d ram=%dMiB",
-		bootMs, msFreeze, msSnap, msCopy, msPunch, msSync, msStop, memMiB, sm.Cpu, sm.RamMb), nil
+		bootMs, msFreeze, msSnap, msCopy, msPunch, msSync, msStop, memMiB, cpu, ramMb), nil
 }
 
 // ── the restore ────────────────────────────────────────────────────────────
@@ -849,6 +979,11 @@ func ipIndexOf(ip string) (int, bool) {
 // warmRestoreFn is the restore a fitting warm image gets (a test seam).
 var warmRestoreFn = restoreCloneFrom
 
+// warmBeforeHold runs in warmSnapshotClone after its unlocked reads of the
+// image and before it takes warmMu for its hold (a test seam: an eviction in
+// that window).
+var warmBeforeHold = func(string) {}
+
 // guestSRSOAsked: the control plane asked for this sandbox's cold boot to use
 // the guest SRSO mode.
 func guestSRSOAsked(id string) bool {
@@ -858,13 +993,19 @@ func guestSRSOAsked(id string) bool {
 }
 
 // warmSnapshotClone starts childID from the warm image of sourceID's snapshot
-// when it has one that fits (sandbox.clone, a disk copy). used=false: nothing
-// was started and why says why (empty with the flag off); the caller
-// cold-boots. used=true with err: the warm restore failed and cleaned up after
-// itself; the caller cold-boots.
-func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb int, egress *egresspolicy.Wire) (ip string, used bool, why string, err error) {
-	if !snapshotWarmCapture.Load() {
+// when it has one that fits (sandbox.clone, a disk copy). want: the command's
+// warmRestore, the control plane's answer for the snapshot's org (nil from one
+// that predates it: the flag). used=false: nothing was started and why says
+// why (empty when the command or the flag says no); the caller cold-boots.
+// used=true with err: the warm restore failed and cleaned up after itself; the
+// caller cold-boots.
+func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb int, egress *egresspolicy.Wire, want *bool) (ip string, used bool, why string, err error) {
+	if !warmWanted(want) {
 		return "", false, "", nil
+	}
+	if !warmCaptureOn() {
+		// A restore wakes holding the builder address, which only its claim keeps from a new sandbox.
+		return "", false, "the builder address is not claimed yet (no org's snapshots are captured here)", nil
 	}
 	if validateIdentifier("sourceSandboxId", sourceID) != nil || validateIdentifier("snapshotId", snapshotID) != nil {
 		return "", false, "invalid snapshot path", nil
@@ -908,10 +1049,19 @@ func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb i
 	if !warmBakedAddressFree(m.GuestIP) {
 		return "", false, fmt.Sprintf("its baked address %s is held", m.GuestIP), nil
 	}
+	warmBeforeHold(snapDir)
 	warmMu.Lock()
 	if warmClosingLocked(snapDir) {
 		warmMu.Unlock()
 		return "", false, "the snapshot is being deleted", nil
+	}
+	// Under warmMu, where an eviction unpublishes an image (unpublishWarmImage):
+	// still published here, it stays until this restore lets go of it. An
+	// eviction between the reads above and here is a miss, not a restore of a
+	// half-removed image.
+	if _, err := os.Stat(filepath.Join(warmDir, warmMetaName)); err != nil {
+		warmMu.Unlock()
+		return "", false, "warm image evicted", nil
 	}
 	warmUsers[snapDir]++
 	warmMu.Unlock()
@@ -935,6 +1085,91 @@ func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb i
 	log.Printf("[perf] %s snapshot-warm restore from %s/%s TOTAL=%dms waited=%dms (cpu=%d ram=%dMiB)",
 		childID, sourceID, snapshotID, time.Since(t0).Milliseconds(), waited.Milliseconds(), m.Cpu, m.RamMb)
 	return ip, true, "", nil
+}
+
+// ── disk pressure ──────────────────────────────────────────────────────────
+
+// evictWarmImagesUnderPressure is a step of the disk-pressure valve
+// (reclaimUnderDiskPressure), after the steps that free only garbage and before
+// scratch disks and the caches every sandbox reads: it removes warm images,
+// oldest first, until the data disk is under diskPressureTargetPct. An image is
+// a cache of a cold boot, cheap to lose: its snapshot cold-boots from then on,
+// as without the flag. An image a capture is still finishing or a restore is
+// reading is left for the next pass. Flag on or off: images captured while it
+// was on stay until their snapshot goes or this evicts them.
+//
+// It may evict more than the target needs: a removed image's blocks come back
+// only once nothing holds them (a warm clone's CH can keep memory-ranges open
+// for its on-demand faults), so the disk can read over the mark after enough
+// is already gone. For a cache that is a slower create, never lost data.
+func evictWarmImagesUnderPressure() int {
+	images, _ := filepath.Glob(filepath.Join(dataRoot, "snapshots", "*", "*", warmDirName))
+	if len(images) == 0 {
+		return 0
+	}
+	type image struct {
+		snapDir string
+		at      time.Time
+	}
+	list := make([]image, 0, len(images))
+	for _, d := range images {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+			list = append(list, image{filepath.Dir(d), fi.ModTime()})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
+	before, _ := dataDiskUsedPct()
+	n := 0
+	for _, im := range list {
+		// An unreadable disk is not a full one: nothing more goes.
+		if pct, ok := dataDiskUsedPct(); !ok || pct < diskPressureTargetPct {
+			break
+		}
+		if unpublishWarmImage(im.snapDir) {
+			n++
+		}
+	}
+	if n > 0 {
+		after, _ := dataDiskUsedPct()
+		log.Printf("[snapshot-warm] disk pressure: evicted %d of %d warm image(s), oldest first (data disk %d%% -> %d%%); their snapshots cold-boot",
+			n, len(list), before, after)
+	}
+	return n
+}
+
+// unpublishWarmImage takes snapDir's warm image from every later create and
+// removes it, unless a capture of the snapshot is still running or a restore
+// holds it (false: left as it is). The rename happens under warmMu, where a
+// restore takes its hold (warmSnapshotClone), so no restore starts on an image
+// that is going; only that rename runs under the lock, the removal after it. It renames to warm.partial/, the name no restore reads and
+// every sweep removes (captureWarmImage, sweepWarmLeftovers), so a removal cut
+// short leaves nothing a create could use.
+func unpublishWarmImage(snapDir string) bool {
+	partial := filepath.Join(snapDir, warmPartialName)
+	var err error
+	for try := 0; try < 2; try++ {
+		warmMu.Lock()
+		if warmRuns[snapDir] != nil || warmUsers[snapDir] > 0 || warmClosingLocked(snapDir) {
+			warmMu.Unlock()
+			return false
+		}
+		err = os.Rename(filepath.Join(snapDir, warmDirName), partial)
+		warmMu.Unlock()
+		if err == nil || try > 0 {
+			break
+		}
+		// A warm.partial/ an agent restart cut short (no capture runs here: the
+		// check above) is in the way: removed outside the lock, then once more.
+		_ = os.RemoveAll(partial)
+	}
+	if err != nil {
+		log.Printf("[snapshot-warm] %s: evict: %v", snapDir, err)
+		return false
+	}
+	if err := os.RemoveAll(partial); err != nil {
+		log.Printf("[snapshot-warm] %s: evicted image not fully removed (the startup sweep finishes it): %v", snapDir, err)
+	}
+	return true
 }
 
 // ── leftovers ──────────────────────────────────────────────────────────────
@@ -964,7 +1199,7 @@ func sweepWarmLeftovers() {
 		vmsMu.Lock()
 		_, tracked := vms[filepath.Base(p)]
 		vmsMu.Unlock()
-		if tracked {
+		if tracked || vmEnding(filepath.Base(p)) {
 			continue
 		}
 		if err := os.RemoveAll(p); err != nil {
@@ -986,13 +1221,13 @@ func sweepWarmLeftovers() {
 	idx := warmBuilderIPIdx()
 	ip := encodeIP(idx)
 	vmsMu.Lock()
-	held := false
+	held := len(endingVMs) > 0
 	for _, v := range vms {
 		held = held || (v != nil && v.ip == ip)
 	}
 	vmsMu.Unlock()
 	if held || len(pendingIDs()) > 0 {
-		log.Printf("[snapshot-warm] builder address %s kept reserved (a VM holds it or awaits re-adoption): captures wait for the next start", ip)
+		log.Printf("[snapshot-warm] builder address %s kept reserved (a VM holds it, awaits re-adoption or is ending): captures wait for the next start", ip)
 		return
 	}
 	releaseIP(idx)

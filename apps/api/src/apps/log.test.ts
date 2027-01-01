@@ -41,27 +41,31 @@ describe('following a build through a window that slides', () => {
 
 describe('the summary of an ended build', () => {
   // As hosts/host-agent templates.go writes it for a build from a repository.
-  type Phases = { clone: string; nixpacks?: string; podman?: string; script?: string; fail?: string };
+  type Phases = { clone: string; nixpacks?: string; plan?: string; railpack?: string; podman?: string; script?: string; fail?: string };
   const HEREDOCS = '\x1b[36m▶\x1b[0m Expanded Dockerfile heredocs (podman 4.9 lacks native support)\n\x1b[36m▶\x1b[0m 2 build variable(s) in the environment of 3 RUN step(s)\n';
   const summary = (p: Phases) => {
     let logs = `---- git clone (https://git.test/a/b) ----\n${p.clone}`;
     if (p.nixpacks !== undefined) logs += `\n---- nixpacks (framework detect) ----\n${p.nixpacks}`;
+    if (p.plan !== undefined) logs += `\n---- railpack (plan) ----\n${p.plan}`;
+    if (p.railpack !== undefined) logs += `\n---- railpack (build) ----\n${p.railpack}`;
     if (p.podman !== undefined) logs += `\n---- podman build ----\n${p.podman}`;
     if (p.script !== undefined) logs += `\n---- template-from-docker.sh ----\n${p.script}`;
     const bytes = Buffer.from(logs), end = bytes.subarray(Math.max(0, bytes.length - 32768)).toString();
     const sent = bytes.length <= 32768 ? logs : p.script === undefined ? end : `…(truncated)…\n${end}`;
     return buildLogsForCompletion(p.fail === undefined, sent, p.fail)!;
   };
-  const stream = (p: Phases) => `${p.clone}${p.nixpacks ?? ''}${HEREDOCS}${p.podman ?? ''}${p.script ?? ''}`;
+  const stream = (p: Phases) => `${p.clone}${p.nixpacks ?? ''}${p.plan ?? ''}${p.railpack ?? ''}${p.podman === undefined ? '' : HEREDOCS}${p.podman ?? ''}${p.script ?? ''}`;
   const FAILED: Phases = { clone: 'Cloning into repo\n', podman: 'STEP 1/2: FROM a\nSTEP 2/2: RUN make\nmissing header.h\n', fail: 'podman build: exit status 1' };
   const BUILT: Phases = { clone: 'Cloning into repo\n', nixpacks: 'node 20\n', podman: 'STEP 1/1: FROM a\nCOMMIT\n', script: 'mkfs\nsealed\n' };
 
+  const RAILPACK: Phases = { clone: 'Cloning into repo\n', plan: 'node 22.23.5\n', railpack: '#9 npm ci\n#9 DONE 2.1s\n', script: 'mkfs\nsealed\n' };
+
   test('adds what came after the last look, wherever that was, and says nothing twice', () => {
-    for (const p of [FAILED, BUILT]) {
+    for (const p of [FAILED, BUILT, RAILPACK, { ...RAILPACK, script: undefined, fail: 'Railpack build failed: a step exited with status 1' }]) {
       const live = stream(p), end = summary(p);
       const note = live.indexOf(HEREDOCS);
       for (let at = 0; at <= live.length; at++) {
-        if (at > note && at < note + HEREDOCS.length) continue; // the host sends its own line whole
+        if (note >= 0 && at > note && at < note + HEREDOCS.length) continue; // the host sends its own line whole
         const seen = look('', live.slice(0, at)), all = look(seen, end, true);
         const told = all.replace(HEREDOCS, '').replace(/\n?---- .* ----\n/g, '');
         expect(told).toBe(`${p.fail ? live.trimEnd() : live}${p.fail ? `\n\n[build failed] ${p.fail}` : ''}`.replace(HEREDOCS, ''));

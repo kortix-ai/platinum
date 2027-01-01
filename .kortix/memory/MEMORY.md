@@ -70,6 +70,15 @@ any more (see "Access and keys" below). Read the prod DB on a CP with
   actual Sentry envelope; `db/zombieBackends.int.test.ts` proves Postgres recovery.
   This diagnostic does not establish or fix the stuck-connection root cause.
 
+- **Wait evidence must precede the error** (2026-12-31 Apps investigation):
+  an error-triggered snapshot can miss a five-second burst. The default-off
+  `flags.db_wait_sampling_until_ms` sampler retains fixed aggregate wait classes
+  locally on the region leader; no root cause or Production rollout is claimed.
+  TCP close is not immediate backend cancellation: keep collector admission closed
+  through the server statement budget before replacing its socket. Enforced by
+  `dbWaitSampling.int.test.ts` (real PostgreSQL phase offsets, timeout and recovery).
+  See `docs/internal/db-wait-sampling.md` for limits and operator-only activation.
+
 - **`invm-agent` is baked into the rootfs at build time.** Fixing it reaches
   sandboxes only when a template is **rebuilt** — existing boxes keep the old
   agent. Roll hosts so new builds pick it up.
@@ -216,7 +225,7 @@ Postgres); transport: `scripts/alert-cron.evidence.test.ts`; lane:
 `ops.guest_unreachable_evidence`. The original guest wedge is not yet diagnosed.
 ## CH death investigations: preserve the grouped event's wait status (KRTX-3466, 2026-12-14)
 
-`watchCHExit` knows the child wait status; `watchCHByPid` can only say recovered/unknown. The synthetic `/commands/complete` used to discard both: `ch_died` had only `synthetic=true`. A seven-day Dev read found 45 grouped CP events and only 11 detailed host messages, all `exit status 0`; that does not prove a tracked guest's disappearance is expected. Do not mute the page or change lifecycle on that evidence. `flags.ch_exit_evidence` (default off) carries the bounded status, not guest-controlled ch.log, into the durable grouped event. Enforced by `TestCHDeathCompletionEvidence` and `hosts.ch-exit-evidence.int.test.ts`; live crash/root-cause and quiet-window proof remain unverified.
+`watchCHExit` knows the child wait status; `watchCHByPid` can only say recovered/unknown. The synthetic `/commands/complete` used to discard both: `ch_died` had only `synthetic=true`. A seven-day Dev read found 45 grouped CP events and only 11 detailed host messages, all `exit status 0`. The recurring pattern (27 occurrences in three days after PR #4552) was the giga sysrq-o guest power-off: a clean exit status 0 is expected and must stay failed-start/failed cleanup, but is not a crash to page. `cleanExit: true` now rides the completion unconditionally (only an exact boolean true; abnormal exits and re-adopted PIDs omit it), and the CP records that event at warn, which never pages. Host-agent also skips its Sentry `captureErr` for clean exits. `flags.ch_exit_evidence` (default off) still only adds the bounded wait-status text (`chExit`), not guest-controlled ch.log. Enforced by `TestCHDeathCompletionEvidence`, `hosts.ch-exit-evidence.int.test.ts` and `hosts.ch_exit_evidence`; live 24h quiet window remains unverified until rollout.
 
 ### 2026-12-21 — refusal pages need aggregate causes, not suppression (KRTX-5495)
 
@@ -242,3 +251,23 @@ window remain unverified; this is the missing-evidence slice, not a capacity fix
   adapter; `sharedfsEvidenceCold.test.ts` proves no cold DB import. This is
   refusal evidence, not metad/FDB root-cause or recovery proof. Successful
   HTTP responses whose JSON later fails are outside this diagnostic's scope.
+
+- **Pregrow cleanup must spare active copies** (KRTX-6218): both the stale
+  variant sweep and template eviction could unlink a `.grown-*.tmp` between
+  guestfs commands. Track active copy paths under the cleanup mutex; let the
+  builder remove its own copy, and retain the final template-identity check.
+  `TestPregrowCleanupSparesActiveCopy` reproduces both deletion paths and
+  verifies eviction does not publish an obsolete variant. The exact Dev
+  event's interleaving and post-deploy 24-hour quietness remain unverified.
+
+- **A regional control plane's global-database breaker could stay half-open for
+  ever**: `db/breaker.ts` handed back the bare query from `.values()`, so when a
+  drizzle select was the half-open trial its outcome was never recorded and every
+  later global write was refused against a healthy database. Production us-east
+  2026-12-29, about 21:12-23:58 UTC: template builds answered 503 `database
+  connection reset`, some creates 500 `.values is not a function` (a refusal was a
+  bare rejected promise), both outboxes grew. `platinum_global_db_circuit_open`
+  read 0 all along, while `_circuit_refused_total` climbed. A wrapper around a
+  lazy query must return itself from every chainable method, and any single-flight
+  permit needs an expiry. `src/db/breaker.test.ts` holds both (9 tests red without
+  the fix). What broke the link the first time is unverified.

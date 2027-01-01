@@ -11,7 +11,7 @@ EXPECTED = [
     ("POST", "/v1/browsers/brw_1/live-url", {}),
     ("POST", "/v1/browsers/brw_1/live-url", {"mode": "control", "ttl_seconds": 600}),
     ("DELETE", "/v1/browsers/brw_1/live-url/lvl_1", None),
-    ("POST", "/v1/browsers/brw_1/handoff", {"instructions": "Solve the CAPTCHA", "timeout_seconds": 300, "block": "all"}),
+    ("POST", "/v1/browsers/brw_1/handoff", {"instructions": "Solve the CAPTCHA", "timeout_seconds": 300, "block": "all", "mode": "drive"}),
     ("GET", "/v1/browsers/brw_1", None),
     ("POST", "/v1/browsers/brw_1/handoff/complete", {"result": "failed", "note": "no code"}),
 ]
@@ -31,7 +31,7 @@ def test_live_links_and_handoff_send_what_they_name():
     assert dn.browsers.live_url("brw_1")["url"] == "https://platinum.dev/live#wss://x"
     dn.browsers.live_url("brw_1", mode="control", ttl_seconds=600)
     dn.browsers.revoke_live_url("brw_1", "lvl_1")
-    dn.browsers.handoff.start("brw_1", instructions="Solve the CAPTCHA", timeout_seconds=300, block="all")
+    dn.browsers.handoff.start("brw_1", instructions="Solve the CAPTCHA", timeout_seconds=300, block="all", mode="drive")
     dn.browsers.handoff.get("brw_1")
     dn.browsers.handoff.complete("brw_1", result="failed", note="no code")
     assert seen == EXPECTED
@@ -45,7 +45,7 @@ def test_async_live_links_and_handoff():
             await dn.browsers.live_url("brw_1")
             await dn.browsers.live_url("brw_1", mode="control", ttl_seconds=600)
             await dn.browsers.revoke_live_url("brw_1", "lvl_1")
-            await dn.browsers.handoff.start("brw_1", instructions="Solve the CAPTCHA", timeout_seconds=300, block="all")
+            await dn.browsers.handoff.start("brw_1", instructions="Solve the CAPTCHA", timeout_seconds=300, block="all", mode="drive")
             await dn.browsers.handoff.get("brw_1")
             await dn.browsers.handoff.complete("brw_1", result="failed", note="no code")
     asyncio.run(go())

@@ -19,6 +19,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'code-execution-sandbox-ai-agents': { art: 'code-interpreter', label: 'Code execution' },
   'code-interpreter-state': { art: 'code-interpreter', label: 'Code interpreter' },
   'coding-agent-start-times': { art: 'coding-agents', label: 'Coding agents' },
+  'computer-use-agent': { art: 'isolate', label: 'Browsers' },
   'docker-sandboxes-alternative': { art: 'boot', label: 'Docker' },
   'e2b-compatible-sandbox': { art: 'code-interpreter', label: 'E2B compatibility' },
   'firecracker-vs-cloud-hypervisor': { art: 'hallmark', label: 'MicroVMs' },

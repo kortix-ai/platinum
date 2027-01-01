@@ -24,11 +24,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -51,6 +52,28 @@ type buildEnv struct {
 	Vars map[string]string
 	// Key changes whenever a variable does (the control plane's keyed hash).
 	Key string
+	// Secrets names the ones the app marked secret.
+	Secrets []string
+}
+
+// names is every variable's, in order, or an error for one no shell can export.
+func (env buildEnv) names() ([]string, error) {
+	names := slices.Sorted(maps.Keys(env.Vars))
+	for _, k := range names {
+		if !buildEnvName.MatchString(k) {
+			return nil, fmt.Errorf("build variable %q is not a name a shell can export", k)
+		}
+	}
+	return names, nil
+}
+
+// shell is the commands that export the variables.
+func (env buildEnv) shell(names []string) string {
+	var sh strings.Builder
+	for _, k := range names {
+		sh.WriteString("export " + k + "='" + strings.ReplaceAll(env.Vars[k], "'", `'\''`) + "'\n")
+	}
+	return sh.String()
 }
 
 // apply makes env available to every RUN step of the Containerfile at dfPath,
@@ -65,17 +88,9 @@ func (env buildEnv) apply(dfPath, workDir string, say func([]byte)) ([]string, e
 	if !buildEnvKey.MatchString(env.Key) {
 		return nil, fmt.Errorf("build variables without a fingerprint")
 	}
-	names := make([]string, 0, len(env.Vars))
-	for k := range env.Vars {
-		if !buildEnvName.MatchString(k) {
-			return nil, fmt.Errorf("build variable %q is not a name a shell can export", k)
-		}
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	var sh strings.Builder
-	for _, k := range names {
-		sh.WriteString("export " + k + "='" + strings.ReplaceAll(env.Vars[k], "'", `'\''`) + "'\n")
+	names, err := env.names()
+	if err != nil {
+		return nil, err
 	}
 
 	src, err := os.ReadFile(dfPath)
@@ -100,7 +115,7 @@ func (env buildEnv) apply(dfPath, workDir string, say func([]byte)) ([]string, e
 		return nil, fmt.Errorf("build variables: %w", err)
 	}
 	secret := filepath.Join(dir, "vars")
-	if err := os.WriteFile(secret, []byte(sh.String()), 0o600); err != nil {
+	if err := os.WriteFile(secret, []byte(env.shell(names)), 0o600); err != nil {
 		return nil, fmt.Errorf("build variables: %w", err)
 	}
 	if err := writeContextFileNoFollow(filepath.Dir(dfPath), filepath.Base(dfPath), []byte(out)); err != nil {

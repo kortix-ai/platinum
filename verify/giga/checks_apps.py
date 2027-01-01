@@ -1,9 +1,10 @@
 """Apps (/v1/apps): code behind a permanent URL, as an organization that was granted it uses it.
 
 Apps is off everywhere until an operator turns it on, and then only for the organizations granted it. So
-every check here first asserts the off contract on its own org (404, like a route that does not exist), then,
+a check here first asserts the off contract on its own org (404, like a route that does not exist), then,
 with the target's operator credential (meta.admin_key_file), turns it on for this org alone and puts both
-switches back after. A target with no such credential (production, Dev) proves the off contract and Skips the
+switches back after. In a run of many (giga.py) the first of them does, and Apps stays on until the last. A target
+with no such credential (production, Dev) proves the off contract and Skips the
 rest. Serial: flags.apps_enabled is one switch for the whole deployment.
 
 An app is visited the way its visitors are routed: its own hostname in Host, sent to the API's address, which
@@ -15,10 +16,12 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -26,17 +29,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from types import SimpleNamespace
+from urllib.parse import quote, urlencode, urlsplit
 
-from checks_agents import _grant, _operator_key, _set
+from apps_switch import FLAG
+from checks_agents import _operator_key
 from checks_cli_volume_labels import _cli
 from checks_deep_network import _expose
 from checks_deep_template import presign, upload_presigned
 from checks_deep_volumes import _VOL, Vols
 from core import Fail, Skip, check
 
-FLAG = "flags.apps_enabled"
 SETTLE_S = 90      # every control-plane node re-reads its configuration every 20 s
+OFF_S, ON_S = 25, 20  # so after this long all of them have, a change that takes Apps away and one that gives it
 DEPLOY_S = 420     # a first pull of the base image on a cold host
 IMAGE = "nginx:1.27-alpine"
 OVER = ("live", "superseded", "failed", "cancelled")
@@ -53,6 +58,11 @@ def _until(what, look, timeout, every=1.0):
         time.sleep(every)
 
 
+def _name(ctx):
+    """A slug no other check of this run has. A second is not enough to tell two checks apart."""
+    return f"giga-{ctx.run_id[-6:].lower()}-{secrets.token_hex(3)}"
+
+
 class Apps:
     """This org's apps, all deleted at the end."""
 
@@ -66,8 +76,7 @@ class Apps:
         return b
 
     def create(self, source, **extra):
-        slug = f"giga-{self.ctx.run_id[-6:].lower()}-{len(self.made)}-{int(time.time()) % 100000}"
-        app = self.call("POST", "", {"slug": slug, "port": 80, "source": source, **extra})
+        app = self.call("POST", "", {"slug": _name(self.ctx), "port": 80, "source": source, **extra})
         self.made.append(app["id"])
         return app
 
@@ -91,34 +100,72 @@ class Apps:
             self.ctx.req("DELETE", f"/v1/apps/{a}", retry_503=False)
 
 
+def _visible(ctx):
+    return ctx.req("GET", "/v1/apps", retry_503=False)[0] != 404
+
+
 @contextlib.contextmanager
-def apps_on(ctx):
-    """Apps off for this org, proven; then on for it alone, and back as it was."""
-    key = _operator_key(ctx)
-    visible = lambda: ctx.req("GET", "/v1/apps", retry_503=False)[0] != 404
-    if not key:
-        if visible():
+def _switched_on(ctx):
+    """Apps off for this org, proven; then on for it alone, and back as it was, also when this run is killed."""
+    if not _operator_key(ctx):
+        if _visible(ctx):
             raise Skip("this org has Apps and the target gives no operator credential to say who should")
         raise Skip("Apps is off for this org (404, as it should be); turning it on needs meta.admin_key_file")
     code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
     org = (me or {}).get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:
         raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
-    old_grant = _grant(ctx, key, org, {"unset": ["apps"]}).get("apps")
-    old_flag = _set(ctx, key, FLAG, True)
-    apps = Apps(ctx)
+    switch = subprocess.Popen([sys.executable, str(Path(__file__).with_name("apps_switch.py")), ctx.t.name, org, str(OFF_S)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+
+    def said(want):
+        line = switch.stdout.readline().strip()
+        if line != want:
+            raise Fail(f"turning Apps on: {line or 'the process that does it is gone'}")
     try:
-        time.sleep(25)  # the flag alone, on every node, must not be enough
-        if visible():
+        said("on")
+        time.sleep(OFF_S)  # the flag alone, on every node, must not be enough
+        if _visible(ctx):
             raise Fail(f"{FLAG} is on and this org was not granted Apps, yet GET /v1/apps answers")
-        _grant(ctx, key, org, {"set": {"apps": 20}})
-        _until("the grant to reach /v1/apps", visible, SETTLE_S, 2)
-        time.sleep(20)  # and every other node
-        yield apps
+        switch.stdin.write("grant\n")
+        switch.stdin.flush()
+        said("granted")
+        _until("the grant to reach /v1/apps", lambda: _visible(ctx), SETTLE_S, 2)
+        time.sleep(ON_S)  # and every other node
+        yield
     finally:
-        apps.cleanup()
-        _grant(ctx, key, org, {"unset": ["apps"]} if old_grant is None else {"set": {"apps": old_grant}})
-        _set(ctx, key, FLAG, old_flag is True)
+        rest, _ = switch.communicate()  # the end of its stdin is what it waits for
+        if switch.returncode not in (0, 1):
+            raise Fail(f"Apps is not as it was before this run: {rest.strip()[-300:] or f'exit {switch.returncode}'}")
+
+
+_kept = None  # inside kept_on(): what is switched on, and whether it is
+
+
+@contextlib.contextmanager
+def kept_on():
+    """The first check in here that needs Apps switches it on, and it stays on for the others: once 45 s, not each time."""
+    global _kept
+    with ExitStack() as switches:
+        _kept = SimpleNamespace(switches=switches, on=False)
+        try:
+            yield
+        finally:
+            _kept = None
+
+
+@contextlib.contextmanager
+def apps_on(ctx):
+    """Apps for this org while a check runs, and this check's own apps, deleted after it."""
+    with ExitStack() as own:
+        # On, and off again: somebody else switched it off, and this check starts as the first one did.
+        if not (_kept and _kept.on and _visible(ctx)):
+            (_kept.switches if _kept else own).enter_context(_switched_on(ctx))
+            if _kept:
+                _kept.on = True
+        apps = Apps(ctx)
+        own.callback(apps.cleanup)
+        yield apps
 
 
 @check("apps.experimental_visibility", "lifecycle", kind="correctness", cost="light")
@@ -142,6 +189,21 @@ def deploys(ctx):
         first = _until("the first deployment", lambda: apps.call("GET", f"/{a['id']}/deployments"), 30)[-1]
         apps.live(a["id"], first["id"])
         _until("the live app to answer", lambda: apps.visit(a)[0] == 200, 30)
+
+
+@check("apps.preview_names", "lifecycle", kind="correctness", cost="light", serial=True)
+def preview_names(ctx):
+    """A name that the preview of a pull request would have is refused, says why and makes no app; one like it is taken."""
+    with apps_on(ctx) as apps:
+        stem = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}"
+        code, b, _ = ctx.req("POST", "/v1/apps", {"slug": f"{stem}-pr-12-1a2b3c4d", "port": 80}, retry_503=False)
+        if isinstance(b, dict) and b.get("id"):
+            apps.made.append(b["id"])
+        if code != 400 or "preview of a pull request" not in str(b):
+            raise Fail(f"an app named {stem}-pr-12-1a2b3c4d -> HTTP {code}, want 400 and why: {str(b)[:300]}")
+        if any(a["slug"].startswith(stem) for a in apps.call("GET", "")):
+            raise Fail("the refused name made an app")
+        apps.made.append(apps.call("POST", "", {"slug": f"{stem}-pr-12", "port": 80})["id"])
 
 
 @check("apps.newest_deploy_wins", "lifecycle", kind="correctness", cost="light", serial=True)
@@ -207,6 +269,8 @@ def recovers(ctx):
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE})
         apps.live(a["id"], a["deployment"]["id"])
+        # Else an address that never answers looks like a recovery that failed.
+        _until("the app to answer at its address before its VM is deleted", lambda: apps.visit(a)[0] == 200, 30)
         vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
         code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{vm}", retry_503=False)
         if code not in (200, 202, 204):
@@ -287,7 +351,7 @@ def custom_domain(ctx):
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE})
         apps.live(a["id"], a["deployment"]["id"])
-        name = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}.example.com"  # as in apps.domain_added: it can never verify
+        name = f"{_name(ctx)}.example.com"  # as in apps.domain_added: it can never verify
         apps.call("POST", f"/{a['id']}/domains", {"hostname": name}, ok=(201,))
         # Unproven: its Host reaches no app. By its Host alone it is the API's, like any name; by the front
         # proxy's site for customers' names, which marks what it sends, it is nobody's. Where the target has a
@@ -326,7 +390,7 @@ def domain_added(ctx):
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE})
         # example.com: a real public name whose DNS no one taking this check controls, so it can never verify.
-        name = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}.example.com"
+        name = f"{_name(ctx)}.example.com"
         d = apps.call("POST", f"/{a['id']}/domains", {"hostname": f" {name.upper()}. "}, ok=(201,))
         dns = d.get("dns_instructions") or {}
         if (d.get("hostname"), d.get("status")) != (name, "pending") or dns.get("txt", {}).get("host") != f"_platinum-verify.{name}" \
@@ -346,6 +410,30 @@ def domain_added(ctx):
         apps.call("DELETE", f"/{a['id']}/domains/{d['id']}")
         if apps.call("GET", f"/{a['id']}/domains"):
             raise Fail("a deleted domain is still listed")
+
+
+@check("apps.domain_redirect", "lifecycle", kind="correctness", cost="light", serial=True)
+def domain_redirect(ctx):
+    """A domain says where it sends its visitors, and never to a name that does not serve: that would be a dead address."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        # Neither can ever verify (apps.domain_added), so this holds the refusals; the redirect itself needs a proved name.
+        one, two = (apps.call("POST", f"/{a['id']}/domains", {"hostname": f"{_name(ctx)}-{n}.example.com"}, ok=(201,)) for n in "ab")
+        if one.get("redirect_to", "") is not None:
+            raise Fail(f"a new domain has no redirect_to of null: {str(one)[:300]}")
+        put = lambda to: ctx.req("PATCH", f"/v1/apps/{a['id']}/domains/{one['id']}", {"redirect_to": to}, retry_503=False)[:2]
+        for to, want in ((one["hostname"], (409, "redirect_loop")), (two["hostname"], (409, "redirect_not_serving")),
+                         (f"nobody-{one['hostname']}", (409, "redirect_not_serving")), ("https://x.example.com/", (400, "invalid_redirect"))):
+            code, b = put(to)
+            if (code, (b or {}).get("code")) != want:
+                raise Fail(f"PATCH redirect_to {to} -> HTTP {code}: {str(b)[:200]}, want {want}")
+        code, b = put(None)
+        if code != 200 or b.get("redirect_to", "") is not None:
+            raise Fail(f"PATCH redirect_to null -> HTTP {code}: {str(b)[:200]}")
+        listed = [x["redirect_to"] for x in apps.call("GET", f"/{a['id']}/domains")]
+        ctx.metric("apps_domains_listed", len(listed))
+        if listed != [None, None]:
+            raise Fail(f"GET /domains lists redirects {listed} after only refused ones")
 
 
 # Counts what reaches it under /asked, says which headers it was sent, and echoes over a WebSocket.
@@ -702,7 +790,7 @@ def cli_config(ctx):
 
 @check("apps.all_deployments", "lifecycle", kind="correctness", cost="light", serial=True)
 def all_deployments(ctx):
-    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app."""
+    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app; in pages as well, each saying where the next begins."""
     with apps_on(ctx) as apps:
         made = [apps.create({"kind": "image", "image": IMAGE}) for _ in range(2)]
         rows = [(d["app"]["id"], d["id"]) for d in apps.call("GET", "/deployments")]
@@ -710,6 +798,14 @@ def all_deployments(ctx):
         ctx.metric("apps_listed_together", sum(w in rows for w in want))
         if [r for r in rows if r in want] != want:
             raise Fail(f"two apps just deployed are not both there, newest first: {rows[:4]}")
+        paged, cursor = [], ""
+        while cursor is not None and len(paged) < len(rows):
+            page = apps.call("GET", f"/deployments?limit=1{cursor and '&cursor=' + quote(cursor)}")
+            paged += [(d["app"]["id"], d["id"]) for d in page["deployments"]]
+            cursor = page["next_cursor"]
+        ctx.metric("apps_deployments_pages", len(paged))
+        if paged != rows[:len(paged)] or len(paged) < 2:
+            raise Fail(f"pages of one give {paged[:4]}, the list {rows[:4]}")
 
 
 @check("apps.env_merge", "lifecycle", kind="correctness", cost="light", serial=True)

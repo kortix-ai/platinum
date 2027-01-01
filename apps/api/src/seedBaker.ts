@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserBurstOrgs, browserBurstVcpusFor, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, burstColdPayloadOf, burstRamOf, cfgNumber, guestSrsoMicrocodeEnabled, orgDefaultTemplate, orgGrantedPools, orgSpecLimits, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstRamDefaultTemplateOnly, sandboxBurstRamMbFor, sandboxBurstVcpusFor, templateCompactEnabled, templateDensifyEnabled, templateZeroHolesEnabled } from "./config";
+import { K, browserBurstOrgs, cfgBool, browserBurstVcpusFor, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, burstColdPayloadOf, burstRamOf, cfgNumber, guestSrsoMicrocodeEnabled, orgDefaultTemplate, orgGrantedPools, orgSpecLimits, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstRamDefaultTemplateOnly, sandboxBurstRamMbFor, sandboxBurstVcpusFor, templateCompactEnabled, templateDensifyEnabled, templatePageCacheWarmCmd, templateZeroHolesEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec, type BrowserVcpu } from "./browsers/image";
 
@@ -201,14 +201,27 @@ export function isDynamicPoolTemplate(name: string): boolean {
   return DYNAMIC_SNAPSHOTS.some((d) => name.startsWith(d.prefix));
 }
 
-async function refreshDynamicSnapshots(): Promise<void> {
-  // Rebuild from scratch each tick: resolve ALL ready gens per prefix that were
+/** Tests: the dynamic families to resolve (none ship today), so a test can drive the dynamic map. */
+export function __setDynamicFamiliesForTests(families: DynamicSnapshot[]): void {
+  DYNAMIC_SNAPSHOTS.splice(0, DYNAMIC_SNAPSHOTS.length, ...families);
+}
+
+/** Replaces `target`'s entries with `next`'s with no await in between, so a create reading the map
+ *  (snapshotConfigForTemplate) sees the previous set or the new one, never an empty map. */
+function swapIn(target: Map<string, SnapshotConfig>, next: Map<string, SnapshotConfig>): void {
+  target.clear();
+  for (const [k, v] of next) target.set(k, v);
+}
+
+/** The dynamic families' configs as the database has them now. Read-only. */
+async function readDynamicSnapshots(): Promise<Map<string, SnapshotConfig>> {
+  // Rebuilt from scratch each tick: ALL ready gens per prefix that were
   // spawned-from within the recency window (keyed by template name, not prefix —
   // multiple gens can be warm at once for multi-env). A gen nothing has spawned
   // from (last_used_at NULL, e.g. a startup pre-build never booted) is NOT baked
   // until its first real spawn bumps last_used_at — that first spawn is the
   // accepted one-time cold boot; everything after it is warm.
-  dynamicResolved.clear();
+  const next = new Map<string, SnapshotConfig>();
   for (const d of DYNAMIC_SNAPSHOTS) {
     const rows = await db.execute(sql`
       SELECT name FROM ${templates}
@@ -219,9 +232,17 @@ async function refreshDynamicSnapshots(): Promise<void> {
     const { prefix, ...rest } = d;
     for (const r of rows as any[]) {
       const name = r.name as string;
-      dynamicResolved.set(name, { ...rest, template: name, snapshotName: `warm-${name}` });
+      next.set(name, { ...rest, template: name, snapshotName: `warm-${name}` });
     }
   }
+  return next;
+}
+
+/** Resolves the dynamic families into dynamicResolved. The map was cleared BEFORE the per-family
+ *  queries, so every create that read it while one was in flight (every 2 s tick) found no config
+ *  and cold-booted; it is now built aside and swapped in once complete. */
+export async function refreshDynamicSnapshots(): Promise<void> {
+  swapIn(dynamicResolved, await readDynamicSnapshots());
 }
 
 // Deprecate dynamic-pool gens that are abandoned — zero live sandboxes and
@@ -551,7 +572,9 @@ async function statefulWarmEligible() {
       OR ${templates.createdAt} >= NOW() - make_interval(secs => ${liveSecs}::double precision)))`;
 }
 
-export async function refreshStatefulTemplates(): Promise<void> {
+/** The stateful templates' configs (by template id) and the burst captures the grants want of them
+ *  (by snapshot name), as the database has them now. Read-only. */
+async function readStatefulTemplates(): Promise<{ stateful: Map<string, SnapshotConfig>; burst: Map<string, SnapshotConfig> }> {
   // The two-second maintain loop needs only the warm config. build_spec can
   // contain megabytes of source; selecting the whole catalogue dominated DB egress.
   const rows = await db.select({
@@ -561,18 +584,24 @@ export async function refreshStatefulTemplates(): Promise<void> {
     captureEnv: templates.captureEnv,
   }).from(templates)
     .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
-  const burst = burstNotGivenUp(allBurstSnapshotConfigs(rows, statefulCfgFor));
-  const wanted = new Set([...rows.map(t => `stateful-${t.id}`), ...burst.keys()]);
+  return {
+    stateful: new Map(rows.map((t) => [t.id, statefulCfgFor(t)])),
+    burst: burstNotGivenUp(allBurstSnapshotConfigs(rows, statefulCfgFor)),
+  };
+}
+
+export async function refreshStatefulTemplates(): Promise<void> {
+  const { stateful, burst } = await readStatefulTemplates();
+  const wanted = new Set([...[...stateful.values()].map((c) => c.snapshotName), ...burst.keys()]);
   // An idle snapshot can be evicted while this process stays up. If its
   // template becomes active again, rediscover/rebuild from host inventory.
+  // The baker's own cache: the follower pass (resolveSnapshotsAsFollower) never prunes it.
   for (const key of snapshotsBuiltPerHost.keys()) {
     const name = key.slice(key.indexOf('|') + 1);
     if (name.startsWith('stateful-') && !wanted.has(name)) snapshotsBuiltPerHost.delete(key);
   }
-  statefulResolved.clear();
-  for (const t of rows) statefulResolved.set(t.id, statefulCfgFor(t));
-  burstResolved.clear();
-  for (const [name, cfg] of burst) burstResolved.set(name, cfg);
+  swapIn(statefulResolved, stateful);
+  swapIn(burstResolved, burst);
 }
 
 // invalidateStatefulSnapshot — a capture='stateful' template was REBUILT, so
@@ -1039,6 +1068,47 @@ export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | nu
     && ALL_BROWSER_TEMPLATE_PREFIXES.some((p) => cfg.template.startsWith(p));
 }
 
+// A template listed in templates.page_cache_warm (by id) keeps its page cache too, after its builder ran the
+// listed command (warmPageCache below): a clone's first run of that runtime then reads its pages from the
+// template's memory image, one file every clone shares in the host page cache, instead of its own reflinked
+// rootfs. Prod us-east 2026-12-24, node22-us (cache dropped): a fresh clone's first `node -v` read ~22 MB in
+// 188 major faults, 74-195 ms; the second took 5 ms; and a burst of 100 clones reads that 100 times from NVMe.
+// The image does not grow: CH writes every page the guest touched either way (host-agent prepTemplateGuest).
+// Only keepPageCache follows it; a browser template's other behaviour (keepsPageCache) is unchanged.
+/** Does this capture keep a warmed page cache (templates.page_cache_warm)? */
+export function warmsPageCache(cfg: { templateId?: string }): boolean {
+  return templatePageCacheWarmCmd(cfg.templateId) !== null;
+}
+
+/** How long a builder's warm command may run before the capture goes ahead without it. */
+export const PAGE_CACHE_WARM_TIMEOUT_MS = 60_000;
+
+/**
+ * Runs the template's warm command (templates.page_cache_warm) in its builder, best-effort: a command that
+ * fails or times out is logged and the capture goes ahead (it keeps whatever the command did read). Returns
+ * what happened, for the log and the tests; 'none' when the template is not listed.
+ */
+export async function warmPageCache(
+  builderId: string,
+  cfg: { snapshotName: string; templateId?: string },
+  exec: (sandboxId: string, cmd: string[], timeoutMs: number) => Promise<{ exit_code?: number; stderr?: string }>,
+): Promise<'none' | 'ok' | 'failed'> {
+  const cmd = templatePageCacheWarmCmd(cfg.templateId);
+  if (cmd === null) return 'none';
+  const t0 = Date.now();
+  try {
+    const r = await exec(builderId, ['sh', '-c', cmd], PAGE_CACHE_WARM_TIMEOUT_MS);
+    if (r.exit_code === 0) {
+      console.log(`[seed-baker] ${cfg.snapshotName}: page cache warmed in ${Date.now() - t0} ms`);
+      return 'ok';
+    }
+    console.warn(`[seed-baker] ${cfg.snapshotName}: warm command exited ${r.exit_code} (${(r.stderr ?? '').slice(0, 200)}); capturing anyway`);
+  } catch (e: any) {
+    console.warn(`[seed-baker] ${cfg.snapshotName}: warm command failed (${e?.message ?? e}); capturing anyway`);
+  }
+  return 'failed';
+}
+
 /**
  * The env a snapshot builder boots with: the template's capture env, and for a platform browser
  * template captured while flags.browser_proxy_prestart is on, PROXY_PRESTART_ENV (image.ts): its
@@ -1067,14 +1137,14 @@ export function templateSnapshotBuilderEnv(cfg: { template: string; ownerOrgId?:
  * older than it ignores the field.
  */
 export function templateSnapshotPayload(
-  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
+  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null; templateId?: string },
   builderId: string,
 ): { sandboxId: string; templateName: string; keepPageCache?: true; densify?: true; compact?: true; zeroHoles?: true } {
   const densify = templateDensifyEnabled(cfg.ownerOrgId) || (keepsPageCache(cfg) && browserTemplateDensifyEnabled());
   return {
     sandboxId: builderId,
     templateName: cfg.snapshotName,
-    ...(keepsPageCache(cfg) ? { keepPageCache: true as const } : {}),
+    ...(keepsPageCache(cfg) || warmsPageCache(cfg) ? { keepPageCache: true as const } : {}),
     ...(densify ? { densify: true as const } : {}),
     ...(!densify && templateCompactEnabled(cfg.ownerOrgId) ? { compact: true as const } : {}),
     ...(templateZeroHolesEnabled(cfg.ownerOrgId) ? { zeroHoles: true as const } : {}),
@@ -1129,9 +1199,10 @@ export function hostSnapshotsFrom(snaps: unknown, pageCacheV: unknown): HostSnap
 const CURRENT_BROWSER_TEMPLATES: ReadonlySet<string> = new Set(
   (Object.keys(BROWSER_KINDS) as Array<keyof typeof BROWSER_KINDS>).flatMap((k) => BROWSER_VCPUS.map((v) => browserSpec(k, v).template)));
 
-/** A current browser template's snapshot this host baked with the cache dropped, on a host that now keeps it. */
-export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null }, inv?: HostSnapshots): boolean {
-  return !!inv && inv.pageCacheV >= 1 && !cfg.ownerOrgId && CURRENT_BROWSER_TEMPLATES.has(cfg.template)
+/** A current browser template's snapshot, or a templates.page_cache_warm one's, this host baked with the cache dropped,
+ *  on a host that now keeps it. */
+export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null; templateId?: string }, inv?: HostSnapshots): boolean {
+  return !!inv && inv.pageCacheV >= 1 && ((!cfg.ownerOrgId && CURRENT_BROWSER_TEMPLATES.has(cfg.template)) || warmsPageCache(cfg))
     && inv.names.has(cfg.snapshotName) && !inv.kept.has(cfg.snapshotName);
 }
 
@@ -1159,7 +1230,7 @@ export type PageCacheStep = 'skip' | 'bake' | 'none';
 
 export async function pageCacheRebakeStep(
   hostId: string,
-  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
+  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null; templateId?: string },
   inv: HostSnapshots | undefined,
   readyHostIds: readonly string[],
   now: number = Date.now(),
@@ -1597,6 +1668,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string,
     }
   }
 
+  // A template listed in templates.page_cache_warm: its runtime's pages go into the page cache the capture keeps.
+  await warmPageCache(builderId, cfg, async (id, cmd, ms) => (await import("./invmAgent")).execInvm(id, cmd, ms));
+
   const snapCmd = await enqueueHostCommand({
     hostId: placement.hostId,
     sandboxId: builderId,
@@ -1850,6 +1924,8 @@ async function maintainOnce(): Promise<void> {
 export function startSeedBaker(): void {
   if (started) return;
   started = true;
+  // The baker writes the resolved maps from here on: a follower loop in this process stops now.
+  stopSnapshotResolveFollower('leader');
   (async () => {
     await ensurePoolOrg();
     while (true) {
@@ -1865,4 +1941,131 @@ export function startSeedBaker(): void {
       await Bun.sleep(2000);
     }
   })().catch((e) => console.error(`[seed-baker] maintenance loop crashed (fatal, before loop): ${e}`));
+}
+
+// ── Followers resolve too (flags.snapshot_resolve_followers) ──────────────
+// snapshotConfigForTemplate reads dynamicResolved, statefulResolved and burstResolved, and only
+// maintainOnce filled them: the region leader's baker. Every other process that serves creates (a
+// second control-plane node, the new colour of a blue-green swap until the old one lets the lease
+// go, any process after a failover) held them empty, so each of its creates of a stateful or
+// dynamic template found no config and cold-booted. Prod us-east 2026-12-25: 6/6 creates through
+// the standby node cold-booted (301-528 ms) while 6/6 through the leader restored (184-315 ms).
+//
+// With the flag on, a process that does not bake runs the same two reads every
+// FOLLOWER_RESOLVE_MS and swaps the three maps in. Reads only: it builds, reaps, drops and deletes
+// nothing, and leaves the baker's per-host built cache (snapshotsBuiltPerHost) and failure counts
+// alone. It stops for good once this process bakes (the region lease came here, startSeedBaker),
+// and a pass that was in flight then is discarded, so the two never both write the maps.
+export const FOLLOWER_RESOLVE_MS = 5_000;
+const follower = {
+  timer: null as ReturnType<typeof setInterval> | null,
+  inflight: null as Promise<void> | null,
+  stoppedBecause: null as null | 'leader' | 'shutdown',
+  // The maps hold what a follower pass put there (dropped again when the flag goes off).
+  holding: false,
+  passes: 0,
+  failures: 0,
+  lastPassAt: null as number | null,
+  lastError: null as string | null,
+};
+
+/** One follower pass: reads the dynamic families and the stateful templates, then swaps all three
+ *  maps in at once, unless this process started baking meanwhile or `stillFollower()` says no.
+ *  Returns whether it swapped. */
+export async function resolveSnapshotsAsFollower(stillFollower: () => boolean = () => true): Promise<boolean> {
+  const dynamic = await readDynamicSnapshots();
+  const { stateful, burst } = await readStatefulTemplates();
+  if (started || !stillFollower()) return false;
+  swapIn(dynamicResolved, dynamic);
+  swapIn(statefulResolved, stateful);
+  swapIn(burstResolved, burst);
+  return true;
+}
+
+/** Starts the follower loop in a process that may not hold the region lease (server.ts: every
+ *  process). Each tick: nothing once this process bakes or leads (the loop stops for good); while
+ *  flags.snapshot_resolve_followers is off, no query (and the configs a pass resolved are dropped once);
+ *  nothing while a pass is still in flight; else one pass. A pass that fails is logged and the next
+ *  tick tries again. */
+export function startSnapshotResolveFollower(isLeader: () => boolean, everyMs = FOLLOWER_RESOLVE_MS): void {
+  if (follower.timer || follower.stoppedBecause) return;
+  const tick = () => {
+    if (!follower.timer) return;
+    if (started || isLeader()) { stopSnapshotResolveFollower('leader'); return; }
+    if (follower.inflight) return;
+    if (!cfgBool(K.SNAPSHOT_RESOLVE_FOLLOWERS)) {
+      // Turned off: back to what a follower held before this loop (nothing; its creates cold-boot),
+      // not configs that go stale from here on.
+      if (follower.holding) {
+        dynamicResolved.clear();
+        statefulResolved.clear();
+        burstResolved.clear();
+        follower.holding = false;
+        console.log('[seed-baker] flags.snapshot_resolve_followers off: the follower dropped the configs it resolved');
+      }
+      return;
+    }
+    follower.inflight = resolveSnapshotsAsFollower(() => !isLeader() && !follower.stoppedBecause && cfgBool(K.SNAPSHOT_RESOLVE_FOLLOWERS))
+      .then((swapped) => {
+        if (!swapped) return;
+        follower.holding = true;
+        follower.passes++;
+        follower.lastPassAt = Date.now();
+        follower.lastError = null;
+      }, (e: any) => {
+        follower.failures++;
+        follower.lastError = String(e?.message ?? e).slice(0, 200);
+        console.warn(`[seed-baker] follower resolve (continuing): ${follower.lastError}`);
+      })
+      .finally(() => { follower.inflight = null; });
+  };
+  follower.timer = setInterval(tick, everyMs);
+  follower.timer.unref?.();
+  tick();
+}
+
+/** Stops the follower loop for good (shutdown, or this process bakes now: startSeedBaker calls it).
+ *  A pass in flight is discarded when it lands. */
+export function stopSnapshotResolveFollower(why: 'leader' | 'shutdown' = 'shutdown'): void {
+  const wasRunning = !!follower.timer;
+  if (follower.timer) { clearInterval(follower.timer); follower.timer = null; }
+  follower.stoppedBecause ??= why;
+  if (wasRunning && why === 'leader') console.log('[seed-baker] this process bakes now: the follower resolve loop stops');
+}
+
+/** GET /internal/admin/snapshot-resolve: what this process resolves and whether its follower loop
+ *  runs. Counts only: a stateful config carries the template's capture env. */
+export function snapshotResolveStatus(isLeader: boolean) {
+  return {
+    leader: isLeader,
+    baking: started,
+    flag: cfgBool(K.SNAPSHOT_RESOLVE_FOLLOWERS),
+    follower: {
+      running: !!follower.timer,
+      stoppedBecause: follower.stoppedBecause,
+      passes: follower.passes,
+      failures: follower.failures,
+      lastPassAt: follower.lastPassAt == null ? null : new Date(follower.lastPassAt).toISOString(),
+      lastError: follower.lastError,
+    },
+    resolved: {
+      static: SNAPSHOT_CONFIGS.length,
+      dynamic: dynamicResolved.size,
+      stateful: statefulResolved.size,
+      burst: burstResolved.size,
+    },
+  };
+}
+
+/** Tests: the follower loop as at boot, and no pass counted. */
+export function __resetSnapshotResolveFollowerForTests(): void {
+  if (follower.timer) clearInterval(follower.timer);
+  Object.assign(follower, { timer: null, inflight: null, stoppedBecause: null, holding: false, passes: 0, failures: 0, lastPassAt: null, lastError: null });
+}
+
+/** Tests: empties the three maps, as in a process that never resolved. */
+export function __clearResolvedForTests(): void {
+  dynamicResolved.clear();
+  statefulResolved.clear();
+  burstResolved.clear();
 }

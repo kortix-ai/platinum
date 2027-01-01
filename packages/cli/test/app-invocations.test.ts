@@ -18,13 +18,13 @@ const LINES: [string[], string, string?][] = [
   [d('--unknown'), DEPLOYS, 'unknown flag --unknown'],
   [['app', 'deploy', '--bogus', 'app_1'], '1 | Missing required positional argument: ID', 'unknown flag --bogus'],
   [d('--wait'), FOLLOWS],
-  [d('--wait=false', '--wait=false'), FOLLOWS, '--wait was given more than once'],
+  [d('--wait=false', '--wait=true'), FOLLOWS, '--wait was given more than once'],
   [d('--wait=maybe'), FOLLOWS, '--wait is on or off'],
   [d('--wait', 'false'), DEPLOYS],
   [['app', 'deploy', '--wait', 'true', 'app_1'], FOLLOWS],
   [d('--no-wait'), DEPLOYS],
   [d('--no-wait=false'), DEPLOYS, '--no-wait takes no value'],
-  [d('-qo', 'json'), DEPLOYS, 'write -o on its own, with its value after it'],
+  [d('-qo', 'json'), DEPLOYS],
   [d('--no-q'), DEPLOYS, 'unknown flag --no-q'],
   [d('--no-no-input'), DEPLOYS, 'unknown flag --no-no-input'],
   [d('--no-input'), DEPLOYS],
@@ -56,7 +56,7 @@ const LINES: [string[], string, string?][] = [
   [['--version', 'app', 'list'], LISTS, '--version is in the wrong place'], [['app', 'list', '--version'], LISTS, 'unknown flag --version'], [['app', 'list', '--json'], LISTS, 'unknown flag --json'],
   // The flags every command has, in each place: before app, after the command, at the end.
   // Written another way, a flag every command has is not one: what followed it was read by guesswork.
-  [['-ojson', ...d('--bogus')], DEPLOYS, '-o is in the wrong place'], [['--o', ...d('--bogus')], DEPLOYS, '--o is in the wrong place'], [['-ojson', 'app', '--profile', 'deploy', 'list'], '0 | POST /v1/apps/list/deploy', '--profile is in the wrong place'],
+  [['-ojson', ...d('--bogus')], DEPLOYS, 'write -o on its own, with its value after it'], [['--o', ...d('--bogus')], DEPLOYS, '--o is in the wrong place'], [['-ojson', 'app', '--profile', 'deploy', 'list'], '0 | POST /v1/apps/list/deploy', '--profile is in the wrong place'],
   // A word after app is never the value of a flag before it.
   [['-q', 'app', 'rm', 'false'], '0 | DELETE /v1/apps/false'], [['-q', 'app', 'rm', 'false', 'shop'], '0 | DELETE /v1/apps/false', 'too many words: only ID is expected'],
   [['--debug', 'app', 'delete', 'true', 'shop'], '0 | DELETE /v1/apps/true', 'too many words: only ID is expected'], [['--no-input', 'app', 'deploy', 'false', 'shop'], '0 | POST /v1/apps/false/deploy', 'too many words: only ID is expected'],

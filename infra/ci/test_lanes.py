@@ -6,8 +6,8 @@
   test_lanes.py lanes --suite tests                    print the lane table
 
 A lane is a set of jobs plus the repository paths those jobs read (their INPUTS). Every
-lane's inputs also hold SHARED: the workflow that runs it and this file, so a change to how a
-lane runs re-runs it.
+lane's inputs also hold SHARED: the workflow that runs it, its install (bun-install.sh) and this
+file, so a change to how a lane runs re-runs it.
 
 tests.yml (`plan`): the lane's DIGEST is a sha256 over the blob ids and paths of its inputs in
 HEAD's tree. After a lane passes, tests.yml's `gate` job uploads an empty-content artifact
@@ -40,7 +40,7 @@ ALL = ["*"]
 
 SUITES = {
     "tests": {
-        "shared": [".github/workflows/tests.yml", "infra/ci/test_lanes.py", "package.json", "bun.lock"],
+        "shared": [".github/workflows/tests.yml", "infra/ci/test_lanes.py", "infra/ci/bun-install.sh", "package.json", "bun.lock"],
         "lanes": {
             # test-guards greps apps/ packages/ hosts/ verify/ and runs infra/ci, evidence/,
             # verify/giga, research_notes/autoeng-loop and every infra/test suite: the whole tree.
@@ -55,9 +55,9 @@ SUITES = {
                      "include": ["apps/edge/", "apps/runner-cache/", "apps/api/", "packages/", "tests/"]},
             # Of apps/api the packages read only the spec (mcp's fragment test, sdk-ts's
             # generator); cli reads skills/ and ptxp/, compat-matrix.json names verify/ and docs/.
-            # mastra reads only packages/ (sdk-ts and its own).
+            # mastra reads only packages/ (sdk-ts and its own). cli runs through api's test-files.sh.
             "sdk": {"jobs": ["sdk", "mcp", "cli", "mastra", "ci-gitlab", "ci-buildkite"],
-                    "include": ["packages/", "apps/api/openapi.codegen.json", "ptxp/", "skills/", "docs/", "verify/"]},
+                    "include": ["packages/", "apps/api/openapi.codegen.json", "apps/api/scripts/test-files.sh", "ptxp/", "skills/", "docs/", "verify/"]},
             # apps/web imports nothing outside itself; its tests read ptxp/ and docs/.
             "web": {"jobs": ["web-unit"],
                     "include": ["apps/web/", "packages/", "ptxp/", "docs/", "scripts/"]},
@@ -73,7 +73,7 @@ SUITES = {
         },
     },
     "quality": {
-        "shared": [".github/workflows/quality.yml", "infra/ci/test_lanes.py", "package.json", "bun.lock"],
+        "shared": [".github/workflows/quality.yml", "infra/ci/test_lanes.py", "infra/ci/bun-install.sh", "package.json", "bun.lock"],
         "lanes": {
             # apps/api imports apps/edge/src; its postinstall builds sdk-ts and mcp.
             "api": {"jobs": ["api-typecheck", "api-coverage", "route-coverage"],

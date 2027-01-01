@@ -99,7 +99,7 @@ import { and, asc, desc, eq, isNull, inArray, lt, sql as sqlExpr } from 'drizzle
 import { db } from '../db/client';
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE, type DbTx } from '../db/global';
 import { hosts, sandboxes, webhookCreateReceipts } from '../db/schema';
-import { globalCreateIdempotencyEnabled } from '../config';
+import { globalCreateIdempotencyEnabled, regionalCreateIdempotencyEnabled } from '../config';
 import { idemKeyInvalid } from '../idempotency';
 import { createKeyReused, globalCreateReceipt, lockGlobalCreate, matchesSecretCreate, secretCreateFingerprint } from '../globalCreateReceipt';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
@@ -1501,7 +1501,11 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (confined) return confined;
 
     const body = await jsonBody(c);
-    const key = globalCreateIdempotencyEnabled(auth.orgId) ? c.req.header('idempotency-key') : undefined;
+    const suppliedKey = c.req.header('idempotency-key');
+    const enabled = globalCreateIdempotencyEnabled(auth.orgId) || regionalCreateIdempotencyEnabled(auth.orgId);
+    if (!enabled && suppliedKey !== undefined && !idemKeyInvalid(suppliedKey)
+      && (await globalCreateReceipt(dbGlobal, auth.orgId, suppliedKey))?.operationId) return c.json(createKeyReused.response, createKeyReused.status);
+    const key = enabled ? suppliedKey : undefined;
     if (key !== undefined && idemKeyInvalid(key)) {
       return c.json({ error: 'Idempotency-Key must have 8-255 characters', code: 'idempotency_key_invalid' }, 400);
     }

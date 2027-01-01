@@ -138,6 +138,8 @@ export function decideProxySpeak(hostId: string, reachable: boolean, prevReachab
 export function __resetProxyDebounce(): void {
   consecProxyFail.clear();
   announcedProxyDown.clear();
+  consecEdgeFail.clear();
+  announcedEdgeDown.clear();
   lastEdgeVia.clear();
 }
 
@@ -237,6 +239,55 @@ export function startHostReachabilityProbe(): void {
   })();
 }
 
+// Consecutive failed edge probes per host, and whether we have already
+// announced the outage. Mirrors the :18048 debounce above: a host roll restarts
+// the edge for seconds of planned work, while the probe cadence is ~33s, so a
+// roll can fail at most one probe. At N=1 (the old behaviour) that single sample
+// cordoned the host and booked severity='error' (edge_unreachable), which paged.
+// Two consecutive failures confirm a real outage; a success on either side
+// resets the count.
+const consecEdgeFail = new Map<string, number>();
+const announcedEdgeDown = new Set<string>();
+
+/**
+ * What one edge probe sample means for a host.
+ *
+ * Exported and pure so the test exercises THE REAL DECISION, like
+ * decideProxySpeak. `prevOk` is the durable hosts.metadata.edgeOk:
+ *   true  — the edge answered on the previous probe cycle
+ *   false — a previous cycle confirmed it down (possibly by another CP process)
+ *   null  — never observed before
+ *
+ * `down` is true only after UNREACHABLE_PROBES_TO_ALERT consecutive failures
+ * (or when durable state already says down), so containment waits for
+ * confirmation instead of cordoning on one timeout. `speak` is true on the
+ * single transition that announces a confirmed outage (from durable ok=true)
+ * or its recovery. A durable false adopted after a CP restart is already
+ * announced and is never re-announced.
+ */
+export function decideEdgeHealth(
+  hostId: string,
+  ok: boolean,
+  prevOk: boolean | null,
+): { down: boolean; speak: boolean } {
+  if (prevOk === false && !announcedEdgeDown.has(hostId)) {
+    // Already down in durable state (another CP process, or before a restart):
+    // adopt it as announced so a fresh process never re-pages it.
+    if (!consecEdgeFail.has(hostId)) consecEdgeFail.set(hostId, UNREACHABLE_PROBES_TO_ALERT);
+    announcedEdgeDown.add(hostId);
+  }
+  if (ok) {
+    consecEdgeFail.delete(hostId);
+    return { down: false, speak: prevOk === false && announcedEdgeDown.delete(hostId) };
+  }
+  const fails = (consecEdgeFail.get(hostId) ?? 0) + 1;
+  consecEdgeFail.set(hostId, fails);
+  const down = fails >= UNREACHABLE_PROBES_TO_ALERT || prevOk === false;
+  const speak = prevOk === true && fails === UNREACHABLE_PROBES_TO_ALERT;
+  if (speak) announcedEdgeDown.add(hostId);
+  return { down, speak };
+}
+
 // Apply the edge verdict. Records the transition, and contains a dead edge with
 // a cordon — reversible, self-healing, and never applied while it would take the
 // last serving host out.
@@ -252,6 +303,10 @@ async function reconcileEdgeHealth(
   `)) as Array<{ prev: string; cordon_reason: string }>;
   const prev = !row || row.prev === '' ? null : row.prev === 'true';
   const cordonedForEdge = row?.cordon_reason === 'edge_down';
+  const decision = decideEdgeHealth(h.id, ok, prev);
+  // A single failed sample is not an outage: leave durable state, cordon and
+  // events untouched so the next healthy probe makes it as if nothing happened.
+  if (!ok && !decision.down) return;
 
   // ::text is REQUIRED on the bound parameter. Inside jsonb_build_object()
   // Postgres cannot infer a bare $1's type and fails the whole statement with
@@ -284,7 +339,7 @@ async function reconcileEdgeHealth(
     `).catch((e: any) => console.warn(`[host-health] edge uncordon ${h.id}: ${e?.message ?? e}`));
   }
 
-  if (prev === null || prev === ok) return;   // only speak on a transition
+  if (!decision.speak) return;   // only speak on the confirmed transition
   const planned = h.state === 'quarantined';
   recordHostEvent({
     hostId: h.id,

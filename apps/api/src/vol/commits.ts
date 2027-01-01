@@ -327,11 +327,11 @@ function checkRootWriter(root: SoleWriter | null, vol: { headCommitId: string | 
  * hold writes (vold keeps a closed mount's overlay until it saves them) and
  * send them later. rootMountOf no longer sees the row, so such a save used to
  * be judged like a shared mount's: merged file by file over whatever the head
- * held by then. It never is now. With no live single writer on the volume, a
- * save of the row's last generation, from its host, based on the head with
- * nothing queued, is that writer's own fast-forward and lands. Any other is
- * kept as a side commit whose merge job is given up as it is recorded
- * (keptLateSave): never merged, retrievable by its commit id.
+ * held by then. It never is now. With no writable mount of the volume made
+ * since, a save of the row's last generation, from its host, based on the
+ * head with nothing queued, is that writer's own fast-forward and lands. Any
+ * other is kept as a side commit whose merge job is given up as it is
+ * recorded (keptLateSave): never merged, retrievable by its commit id.
  */
 function endedSoleWriter(row: GivenRow | null): boolean {
   return !!row && row.unmountedAt != null && (row.mountPath === '/' || row.exclusive === true);
@@ -341,6 +341,9 @@ function endedSoleWriter(row: GivenRow | null): boolean {
 function keptLateSave(row: GivenRow, root: SoleWriter | null, vol: { headCommitId: string | null }, busy: unknown,
   args: Pick<SubmitArgs, 'hostId' | 'generation' | 'baseCommitId'>, subPath: string): string | null {
   if (root) return 'another sandbox now holds the volume';
+  // An unmoved head does not say that nobody took over: a later mount may be
+  // writing and not have saved yet, or have come and gone.
+  if (row.takenSince) return 'another sandbox has mounted the volume since';
   if (!args.hostId || args.hostId !== row.hostId || args.generation == null || Number(args.generation) !== Number(row.generation)) {
     return `generation ${args.generation ?? 'unknown'} on host ${args.hostId ?? 'unknown'} is not the one that last held the mount`;
   }
@@ -436,7 +439,7 @@ const GIVEN_CHAIN_MAX = 64;
 type GivenRow = {
   mountPath: string; generation: number; state: string; mounted: string | null; base: string | null; last: string | null;
   /** The row as a single writer: endedSoleWriter reads these. */
-  exclusive?: boolean; hostId?: string | null; unmountedAt?: Date | string | null;
+  exclusive?: boolean; hostId?: string | null; unmountedAt?: Date | string | null; takenSince?: boolean;
   subCurrent: string | null; prevGeneration: number | null; prevMounted: string | null; prevBase: string | null;
   syncedHeadSeq: number | null; driveLogReadSeq: number | null;
   prevSyncedHeadSeq: number | null; prevDriveLogReadSeq: number | null;
@@ -456,6 +459,12 @@ function givenRowQuery(tx: Tx, volumeId: string, mountId: string) {
     prevMounted: volumeMounts.prevMountedCommitId, prevBase: volumeMounts.prevBaseCommitId,
     syncedHeadSeq: volumeMounts.syncedHeadSeq, driveLogReadSeq: volumeMounts.driveLogReadSeq,
     prevSyncedHeadSeq: volumeMounts.prevSyncedHeadSeq, prevDriveLogReadSeq: volumeMounts.prevDriveLogReadSeq,
+    // Of an ended single writer only (keptLateSave): whether a writable mount
+    // of the volume was made after it. None can be while its row is live, and
+    // a mount keeps its created_at through every start.
+    takenSince: sql<boolean>`CASE WHEN volume_mounts.unmounted_at IS NOT NULL AND (volume_mounts.mount_path = '/' OR volume_mounts.exclusive)
+      THEN EXISTS (SELECT 1 FROM volume_mounts o WHERE o.volume_id = volume_mounts.volume_id AND o.created_at > volume_mounts.created_at AND NOT o.read_only)
+      ELSE false END`,
   }).from(volumeMounts).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
 }
 
@@ -845,7 +854,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
             lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(a.volumeId, next, pending.length > 0),
           }).where(eq(volumes.id, a.volumeId)),
           ...commitMetaQueries(tx, { commitId: a.commitId, volumeId: a.volumeId, orgId: hint.orgId }, meta),
-          ...(pending.length ? pendingBlockQueries(tx, { commitId: a.commitId, volumeId: a.volumeId, orgId: hint.orgId, hostId: a.hostId!, l2Node: a.l2Node ?? null }, pending, a.pendingNodes) : []),
+          ...(pending.length ? pendingBlockQueries(tx, { commitId: a.commitId, volumeId: a.volumeId, orgId: hint.orgId, hostId: a.hostId!, l2Node: a.l2Node ?? null, settles: a.stats?.settles_behind === true }, pending, a.pendingNodes) : []),
           ...(a.intentId ? [finishIntentQuery(tx, a.intentId, 'done')] : []),
           sql`
             UPDATE volume_merge_jobs j SET superseded_at = now()
@@ -1128,7 +1137,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // exists without the metadata and pending-block records it depends on.
     writes.push(...commitMetaQueries(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId }, meta));
     if (pending.length) {
-      writes.push(...pendingBlockQueries(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending, args.pendingNodes));
+      writes.push(...pendingBlockQueries(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null, settles: args.stats?.settles_behind === true }, pending, args.pendingNodes));
     }
     if (args.intentId) writes.push(finishIntentQuery(tx, args.intentId, 'done'));
     // A mount whose job was parked rebases onto that side commit's own base
@@ -1145,7 +1154,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
            AND s.id <> ${args.commitId}`);
     }
     if (args.mountId) {
-      writes.push(tx.update(volumeMounts).set({ baseCommitId: args.commitId, lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
+      // A save kept aside is not what its mount left the volume at: the row goes on naming that one (gc.ts pinnedCommitIds).
+      writes.push(tx.update(volumeMounts).set({ ...(keptWhy ? {} : { baseCommitId: args.commitId }), lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
         .where(and(eq(volumeMounts.id, args.mountId), eq(volumeMounts.volumeId, vol.id))));
       const saved = saveAfterQuery(args);
       if (saved) writes.push(saved);

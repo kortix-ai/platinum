@@ -1,4 +1,4 @@
-// Internal coordinator only: public create routes do not call this yet.
+// Global coordinator, consumed by the restricted native create canary.
 // Never retain a global transaction while invoking a regional database.
 import { and, eq, or, sql } from 'drizzle-orm';
 import { dbGlobal } from './db/global';
@@ -25,6 +25,9 @@ export async function admitGlobalRegionalCreate(globalDb: GlobalDb, request: Req
   if (!request.orgId || !request.key || !request.requestHash || !request.ownerRegion) throw new Error('create admission identity is required');
   return globalDb.transaction(async tx => {
     await lockGlobalCreate(tx, request.orgId);
+    // Authoritative writer read, serialized with the erasure admission barrier.
+    const [archived] = await tx.execute(sql`SELECT 1 FROM org_tombstones WHERE org_id = ${request.orgId}`);
+    if (archived) return { kind: 'archived' as const };
     const [prior] = await tx.select({ row: receipts,
       expired: sql<boolean>`${receipts.createdAt} <= clock_timestamp() - interval '24 hours'`,
     }).from(receipts).where(and(eq(receipts.orgId, request.orgId), eq(receipts.key, request.key)));
@@ -57,7 +60,8 @@ export async function completeGlobalRegionalCreate(globalDb: GlobalDb, id: Globa
   result: { resourceId: string; status: number; response: Record<string, unknown> }): Promise<boolean> {
   if (!result.resourceId || !Number.isInteger(result.status) || result.status < 200 || result.status > 599) throw new Error('invalid create result');
   const rows = await globalDb.update(receipts).set({ phase: 'complete', webhookId: result.resourceId,
-    responseStatus: result.status, response: result.response }).where(and(where(id), eq(receipts.phase, 'active'))).returning({ key: receipts.key });
+    responseStatus: result.status, response: result.response }).where(and(where(id), eq(receipts.phase, 'active'),
+      sql`${receipts.createdAt} > clock_timestamp() - interval '24 hours'`)).returning({ key: receipts.key });
   return rows.length === 1;
 }
 

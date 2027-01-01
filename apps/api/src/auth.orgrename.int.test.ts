@@ -13,13 +13,22 @@ import { requiredScope } from './scopes';
 import { suspensionAllows, tombstoneAllows } from './writeGatePolicy';
 import type { AuthCtx } from './auth';
 
-const pg = intPg(2);
+const pg = intPg(4);
 const PATH = '/v1/auth/orgs/current';
 const orgs: string[] = [];
+
+const USER = `usr_rename_${Math.random().toString(36).slice(2, 10)}`;
+/** The caller's row in the org: a member with this role, in place of any other. */
+async function member(id: string, role: string) {
+  await pg`INSERT INTO bauth_user (id, name, email, email_verified) VALUES (${USER}, 'Rename', ${`${USER}@example.test`}, true) ON CONFLICT DO NOTHING`;
+  await pg`DELETE FROM bauth_member WHERE organization_id = ${id}`;
+  await pg`INSERT INTO bauth_member (id, organization_id, user_id, role) VALUES (${`mem_${id}`}, ${id}, ${USER}, ${role})`;
+}
 
 async function org(): Promise<string> {
   const id = await makeOrg(pg, { internal: true });
   orgs.push(id);
+  await member(id, 'owner');
   _resetOrgSuspensionCache();
   _resetOrgTombstoneCache();
   return id;
@@ -28,7 +37,7 @@ async function org(): Promise<string> {
 async function rename(auth: Partial<AuthCtx> & { orgId: string }, body: unknown = { name: 'New Name' }) {
   const app = new Hono();
   app.use('*', async (c: any, next: any) => {
-    c.set('auth', { apiKeyId: 'key_rename', userId: 'usr_rename', role: 'org', orgRole: 'owner', scopes: ['*'], ...auth } as AuthCtx);
+    c.set('auth', { apiKeyId: 'key_rename', userId: USER, role: 'org', orgRole: 'owner', scopes: ['*'], ...auth } as AuthCtx);
     await next();
   });
   app.onError((e: any, c: any) => c.json({ code: e?.name === 'ZodError' ? 'bad_request' : 'internal' }, e?.name === 'ZodError' ? 400 : 500));
@@ -56,6 +65,7 @@ afterAll(async () => {
       await pg`DELETE FROM org_tombstones WHERE org_id = ${id}`;
       await cleanupOrg(pg, id);
     }
+    await pg`DELETE FROM bauth_user WHERE id = ${USER}`;
   }
   await pg.end();
 });
@@ -65,7 +75,8 @@ describe('PATCH /v1/auth/orgs/current', () => {
     const id = await org();
     const other = await org();
     const r = await rename({ orgId: id }, { name: '  Acme  ' });
-    expect(r).toEqual({ status: 200, json: { id, name: 'Acme', slug: id, my_role: 'owner' } });
+    expect(r).toEqual({ status: 200, json: { id, name: 'Acme', previous_name: 'test org', slug: id, my_role: 'owner' } });
+    await member(id, 'admin');
     expect((await rename({ orgId: id, orgRole: 'admin' }, { name: 'Acme Two' })).status).toBe(200);
     expect((await row(id)).name).toBe('Acme Two');
     expect((await row(other)).name).toBe('test org');
@@ -126,5 +137,73 @@ describe('PATCH /v1/auth/orgs/current', () => {
       await refused(id, {}, 400, 'bad_request', body);
     }
     expect((await rename({ orgId: id }, { name: 'x'.repeat(80) })).status).toBe(200);
+  });
+
+  dbTest('several roles in one string count, and come back as they are stored', async () => {
+    const id = await org();
+    await member(id, 'member,admin');
+    const r = await rename({ orgId: id, orgRole: 'member,admin' as AuthCtx['orgRole'] });
+    expect({ status: r.status, my_role: r.json.my_role }).toEqual({ status: 200, my_role: 'member,admin' });
+  });
+
+  dbTest('the role is read from the row, not taken from the cached caller', async () => {
+    const id = await org();
+    await member(id, 'member');
+    await refused(id, { orgRole: 'owner' }, 403, 'forbidden');
+    await pg`DELETE FROM bauth_member WHERE organization_id = ${id}`;
+    await refused(id, { orgRole: 'owner' }, 403, 'forbidden');
+  });
+
+  // The change is made but not committed when the rename starts, so everything the rename read before its
+  // transaction still allows it. It has to wait for the change, and then see it.
+  const suspend = (until: string) => (tx: any, id: string) => tx`
+    INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${id}, 'abuse review', now() + ${until}::interval)
+    ON CONFLICT (org_id) DO UPDATE SET expires_at = EXCLUDED.expires_at`;
+  for (const [what, change, status, code, before] of [
+    ['the role is taken away', (tx: any, id: string) => tx`UPDATE bauth_member SET role = 'member' WHERE organization_id = ${id}`, 403, 'forbidden'],
+    ['the member is removed', (tx: any, id: string) => tx`DELETE FROM bauth_member WHERE organization_id = ${id}`, 403, 'forbidden'],
+    ['the org is suspended', suspend('1 day'), 403, 'organization_suspended'],
+    ['the org is suspended again after a suspension that ran out', suspend('1 day'), 403, 'organization_suspended', suspend('-1 day')],
+    ['the org is deleted', (tx: any, id: string) => tx`INSERT INTO org_tombstones (org_id) VALUES (${id})`, 410, 'organization_deleted'],
+  ] as [string, (tx: any, id: string) => Promise<unknown>, number, string, ((tx: any, id: string) => Promise<unknown>)?][]) {
+    dbTest(`${what} between the first check and the commit: refused`, async () => {
+      const id = await org();
+      await before?.(pg, id);
+      let answer!: ReturnType<typeof rename>, answered = false;
+      await pg.begin(async (tx: any) => {
+        const [{ pid }] = await tx`SELECT pg_backend_pid() AS pid`;
+        await change(tx, id);
+        answer = rename({ orgId: id });
+        void answer.then(() => { answered = true; });
+        for (let i = 0; !answered; i++) {
+          const [w] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))`;
+          if (w!.n > 0) break;
+          if (i > 200) throw new Error('the rename neither waited nor answered');
+          await Bun.sleep(20);
+        }
+        expect(answered).toBe(false);
+      });
+      const r = await answer;
+      expect({ status: r.status, code: r.json.code }).toEqual({ status, code });
+      expect((await row(id))!.name).toBe('test org');
+      expect(await audits(id)).toHaveLength(0);
+    });
+  }
+
+  dbTest('a suspension and a role change that come during the rename wait for it, and none deadlocks', async () => {
+    const id = await org();
+    const all = await Promise.all(Array.from({ length: 12 }, (_, i) => (i % 3 === 0
+      ? rename({ orgId: id }, { name: `Name ${i}` }).then((r) => r.status)
+      : i % 3 === 1
+        ? pg.begin(async (tx: any) => {
+            await tx`SELECT id FROM bauth_member WHERE organization_id = ${id} AND role = 'owner' FOR UPDATE`;
+            await tx`UPDATE bauth_member SET role = 'owner' WHERE organization_id = ${id}`;
+          }).then(() => 0)
+        : suspend('1 day')(pg, id).then(() => 0))));
+    expect(all.every((s) => s === 0 || s === 200 || s === 403)).toBe(true);
+    // Suspended by now, whatever name the race left.
+    const was = (await row(id))!.name;
+    expect((await rename({ orgId: id })).json.code).toBe('organization_suspended');
+    expect((await row(id))!.name).toBe(was);
   });
 });

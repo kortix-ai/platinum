@@ -22,11 +22,25 @@ REPO = Path(__file__).resolve().parents[2]
 MIRROR = os.environ.get("GIGA_REPO_MIRROR", "/var/lib/release-gate/repo.git")
 
 
+# What candidate_egress reads from apps/api besides the installed dependencies.
+STAGED_NEEDS = ("node_modules/postgres", "drizzle/migrations/meta/_journal.json", "migrations", "src/browsers/guest")
+
+
+def staged_tree_complete(api):
+    """True when apps/api at `api` has the dependencies and every source candidate_egress copies."""
+    return all((api / need).exists() for need in STAGED_NEEDS)
+
+
 @contextmanager
 def candidate_api(bun):
-    """Use this revision's patched API dependencies, including a staged release-gate tree."""
+    """Use this revision's patched API dependencies, including a staged release-gate tree.
+
+    A staged tree is used only when it carries everything candidate_egress copies: the release gate's
+    trees hold node_modules but, since 2026-12-24, not drizzle/ (FileNotFoundError on
+    drizzle/migrations/meta/_journal.json failed three gates in a row); such a tree falls back to the
+    revision's archive like an unstaged one."""
     api = REPO / "apps/api"
-    if (api / "node_modules/postgres").exists():
+    if staged_tree_complete(api):
         yield api
         return
     revision = REPO.name
