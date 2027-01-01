@@ -129,7 +129,11 @@ export const GUEST_CONTRACT = 6;
  *  (infra/test/pt-app-volumes-first.test.sh), and no default template runs an app. */
 /* 2026-12-29 (digest only): --store and --keep-free-mb say where a build's image and
  *  scratch are and how much disk must stay free. Nothing that reaches a guest changes. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'd1e6a2914034894ea59511000fa2322d453e39cc5e5775adb934627a4a01b38f';
+/* 2027-01-02 (digest only, #5128): pt-init sets what PT_APP_OTEL says for an app's
+ *  OpenTelemetry SDK, unless the image or the app has exporter settings of its own
+ *  (infra/test/pt-init-app-otel.test.sh). Only an app's VM is given that variable,
+ *  and no default template runs an app. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'aca88f85a3e3a0e685ef044ffd4093f4c53a845ee25d0e89b3da46c9238f0381';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

@@ -1,8 +1,8 @@
 """An app of a check's own whose VM sends traces from inside, as an app that people run does.
 
-It sends with what the platform told the VM. No release tells its VMs yet (config.traces_to, which #5125 reads and nothing
-on main writes): there the check asks the control plane's own code what it would tell this VM (apps/traceVars.ts) and
-gives it that, and notes so in its result (GAVE). Once a release tells its VMs, that is used and nothing else.
+It sends with what the platform told the VM. A release tells it in PT_APP_OTEL, and the image's pt-init makes the SDK's
+variables of that. An image that a host built before it knew of them leaves it unread: there the check asks the control
+plane's own code what it would tell this VM (apps/traceVars.ts) and gives it that, and notes so in its result (GAVE).
 
 The VM's key is in this process and in the VM: never on a command line, in an answer or in what a check prints.
 """
@@ -16,7 +16,7 @@ from checks_apps import IMAGE
 from core import Fail, Skip
 from cp_copy import refuse_production, with_copy
 
-GAVE = "the check gave the VM its key; no release does yet"
+GAVE = "the check gave the VM its key; its image was built by a host that does not pass it on yet"
 TOLD = "/tmp/giga-traces"
 NOWHERE = "this installation gives its apps nowhere to send traces yet"
 
@@ -76,7 +76,7 @@ class TraceVm:
         return no_key(r["stdout"])
 
     def _give(self):
-        # Goes with the change that lets a release tell its VMs (#5128): from then on a VM that was told nothing is a fault.
+        # Goes once every host builds images that pass on what a release tells its VMs: from then on a VM that was told nothing is a fault.
         try:
             refuse_production(self.ctx)
             row = db(self.ctx, f"SELECT id FROM app_vms WHERE sandbox_id = '{self.vm}'")

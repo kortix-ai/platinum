@@ -4011,7 +4011,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, one_of: { type: 'integer', minimum: 2, description: 'One trace in so many was kept, on average over the spans of that time.' },
     }, required: ['since', 'until', 'one_of'] } },
     routes: { type: 'array', items: { type: 'string' }, description: 'The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first.' },
-    sends: { type: 'boolean', description: 'Whether what the app runs now was told where to send its traces. False: it cannot send any here yet.' },
+    sends: { type: 'boolean', description: 'Whether what the app runs now was told to send its traces here. False: nothing of it is live yet, it was deployed before there was a place for them, or its own variables send them elsewhere. Exporter settings that its image was built with win too, and are not seen here.' },
   }, required: ['traces', 'older', 'kept_since', 'capped', 'sampled', 'routes', 'sends'] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/traces/{trace}': { '200': { type: 'object', description: 'Every span of one trace that this app sent, in the order they began.', properties: {
     id: { type: 'string' },

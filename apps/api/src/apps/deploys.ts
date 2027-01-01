@@ -17,6 +17,7 @@ import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
+import { tracesTo } from './traceVars';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
@@ -370,7 +371,9 @@ async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<Deployme
   const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
   const early = !!o.restore && !!o.by && !adopted && await startsEarly(o.restore, app, tx);
   if (early && made.config.release_cmd?.length) throw new RestoreRefused('its image was built before an app could wait for its volumes');
-  const { app_url: was, ...config } = made.config;
+  const { app_url: was, traces_to: told, ...config } = made.config;
+  // A VM that is taken over was told already. Any other is told anew, also of a release brought back.
+  const traces = isSite(made.source) ? {} : !adopted ? tracesTo(made.envSnapshot) : told ? { traces_to: told } : {};
   // The live release booted again is told what it was, and a VM that is taken over knows it. A rollback is told where the app is now.
   const at = isSite(made.source) ? undefined : adopted || (o.restore && !o.rollbackOf) ? was : await addressOf(g, app);
   const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id)
@@ -381,7 +384,7 @@ async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<Deployme
     // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
     // and wakes by its own. One from before the policy was always on. Booting the live release again
     // changes nothing about the app: its policy stays what the owner last set, in place.
-    config: { ...config, ...(o.restore && o.rollbackOf ? { sleep_after_minutes: config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : {}), ...(at ? { app_url: at } : {}) },
+    config: { ...config, ...(o.restore && o.rollbackOf ? { sleep_after_minutes: config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : {}), ...(at ? { app_url: at } : {}), ...traces },
     buildKey: buildKeyOf(made.source, commit, made.buildEnv),
     templateId: early ? null : o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,

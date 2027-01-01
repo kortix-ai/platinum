@@ -9118,7 +9118,7 @@ export interface operations {
                         }[];
                         /** @description The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first. */
                         routes: string[];
-                        /** @description Whether what the app runs now was told where to send its traces. False: it cannot send any here yet. */
+                        /** @description Whether what the app runs now was told to send its traces here. False: nothing of it is live yet, it was deployed before there was a place for them, or its own variables send them elsewhere. Exporter settings that its image was built with win too, and are not seen here. */
                         sends: boolean;
                     };
                 };
