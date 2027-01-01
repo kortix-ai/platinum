@@ -3,7 +3,7 @@
 import { expect, mock, test } from 'bun:test';
 
 mock.module('../db/client', () => ({ db: {}, sql: {}, url: '' }));
-const { appTemplates, parseTemplate, templateView } = await import('./templates');
+const { answersRefusal, appTemplates, fillIn, parseTemplate, templateView } = await import('./templates');
 
 const GOOD = `name = "Shop"
 about = "Sells things"
@@ -28,7 +28,7 @@ test('is shown in the words of the API, with what a deploy has to be given', () 
   const t = parseTemplate('shop', `${GOOD}[env]\nLOG_LEVEL = "info"\nDATABASE_URL = { ask = "The address of a database" }\n`);
   expect(templateView(t)).toEqual({
     id: 'shop', name: 'Shop', about: 'Sells things', docs: 'https://example.com/docs', image: 'docker.io/acme/shop:1.2.3', port: 3000, health_path: '/healthz',
-    cpu: 1, ram_mb: 512, sleep_after_minutes: 0, access_mode: 'password', asks: [{ key: 'DATABASE_URL', ask: 'The address of a database' }],
+    cpu: 1, ram_mb: 512, sleep_after_minutes: 0, access_mode: 'password', asks: [{ key: 'DATABASE_URL', ask: 'The address of a database' }], note: null,
   });
 });
 
@@ -60,4 +60,38 @@ test('a secret is never in a file, and the message does not repeat it', () => {
     expect(said).not.toContain('hunter22');
   }
   expect(why(`${GOOD}[env]\nADMIN_PASSWORD = { ask = "One you choose" }\nKEYBOARD = "de"\n`)).toBe('taken');
+});
+
+test('is filled in with the answers, the address and values made for this app alone, which are told once', () => {
+  const t = parseTemplate('shop', `${GOOD}[env]\nLOG_LEVEL = "info"\nDB = { ask = "A database" }\nSESSION_KEY = { generate = "hex32" }\nBASE = { url = true }\n`);
+  const { settings, generated } = fillIn(t, { DB: 'postgres://x' }, 'https://shop.apps.example.com');
+  expect(settings).toMatchObject({ source: { kind: 'image', image: t.image }, port: 3000, access_mode: 'password', access_secret: generated.access_secret });
+  expect(settings.runtime_env).toEqual({
+    LOG_LEVEL: { value: 'info' }, DB: { value: 'postgres://x', secret: true }, SESSION_KEY: { value: generated.env.SESSION_KEY, secret: true }, BASE: { value: 'https://shop.apps.example.com' },
+  });
+  expect(generated).toEqual({ env: { SESSION_KEY: expect.stringMatching(/^[0-9a-f]{64}$/) }, access_secret: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(fillIn(t, { DB: 'x' }, '').generated.env).not.toEqual(generated.env);
+  // One that was given is not repeated, and a public app has none.
+  expect(fillIn(t, { DB: 'x' }, '', 'my own secret')).toMatchObject({ settings: { access_secret: 'my own secret' }, generated: { env: {} } });
+  expect(fillIn(t, { DB: 'x' }, '', 'my own secret').generated).not.toHaveProperty('access_secret');
+  expect(fillIn({ ...t, access: 'public', env: {} }, {}, '').generated).toEqual({ env: {} });
+});
+
+test('takes exactly the answers it asks for, and no message repeats one', () => {
+  const t = parseTemplate('shop', `${GOOD}[env]\nLOG_LEVEL = "info"\nDB = { ask = "A database" }\n`);
+  expect(answersRefusal(t, { DB: 'postgres://x' })).toBeNull();
+  for (const given of [{}, { DB: '' }, { DB: '  ' }] as Record<string, string>[]) expect(answersRefusal(t, given)).toMatchObject({ code: 'template_needs_env', missing: [{ key: 'DB', ask: 'A database' }] });
+  const said = answersRefusal(t, { DB: 'x', LOG_LEVEL: 'hunter22' });
+  expect(said).toMatchObject({ code: 'template_env_unknown', unknown: ['LOG_LEVEL'] });
+  expect(JSON.stringify(said)).not.toContain('hunter22');
+});
+
+test('who may open each one, and what it asks for, is decided here', () => {
+  expect(Object.fromEntries(appTemplates().map((t) => [t.id, [t.access, ...templateView(t).asks.map((a) => a.key)].join(' ')]))).toEqual({
+    excalidraw: 'public',
+    gotenberg: 'token',
+    searxng: 'password',
+    hasura: 'public HASURA_GRAPHQL_DATABASE_URL',
+    miniflux: 'public DATABASE_URL',
+  });
 });

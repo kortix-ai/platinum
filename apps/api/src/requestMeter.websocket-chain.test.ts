@@ -35,7 +35,7 @@ const edge = Bun.serve<WsProxyData>({
     const target = new URL(req.url).pathname === '/tcp-refused'
       ? 'ws://127.0.0.1:1/' : `ws://127.0.0.1:${guest.port}${new URL(req.url).pathname}`;
     try {
-      const prepared = await prepareWsProxy({ upstreamUrl: target, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 }, { pendingBufferBytes: 1024 }, req.signal);
+      const prepared = await prepareWsProxy({ upstreamUrl: target, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 }, {}, req.signal);
       if (!srv.upgrade(req, { data: { upstreamUrl: target, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } })) {
         prepared.close(1011, 'edge client upgrade failed');
         return new Response('upgrade failed', { status: 500 });

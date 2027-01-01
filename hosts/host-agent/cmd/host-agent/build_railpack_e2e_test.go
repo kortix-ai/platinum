@@ -116,6 +116,17 @@ func TestRailpackE2E(t *testing.T) {
 			t.Errorf("left: %s", l)
 		}
 	})
+	t.Run("a step over the build's memory ends the build, and says so", func(t *testing.T) {
+		buildMemory(t, 2)
+		files := node("node hog.js")
+		files["hog.js"] = "const a=[];for(;;)a.push(Buffer.alloc(1<<26,1))"
+		if logs, err := build("rp-memory", repo(t, files), ""); err != (errBuildMemory{2}) {
+			t.Errorf("%v\n%s", err, logs)
+		}
+		if l := left(); l != "" {
+			t.Errorf("left: %s", l)
+		}
+	})
 	// The apps apps.railpack_* deploys: a language is taken because one of its apps
 	// was built here, not because Railpack names it.
 	t.Run("the fixture apps", func(t *testing.T) {

@@ -400,7 +400,7 @@ async function queryCustomDomainRoute(hostname: string, key: string): Promise<Ro
 async function readCustomDomainRoute(hostname: string): Promise<RouteRow | null> {
   // At most one verified or active row per hostname (app_custom_domains_verified_hostname_uniq), so one app.
   const rows = await readDomains((tx) => tx(ROUTES_BY_HOSTNAME, hostname));
-  return overVms(rows.map((r) => ({ ...appVisitOf(r), publicHost: hostname, customHost: hostname })));
+  return overVms(rows.map((r) => ({ ...appVisitOf(r), publicHost: hostname, customHost: hostname, ...(r.redirect_to ? { redirectTo: r.redirect_to as string } : {}) })));
 }
 
 /**
@@ -584,6 +584,8 @@ type RouteRow = {
   among?: number;
   /** Custom-domain routes: the hostname. Its sockets are held to it as well as to the app's rule. */
   customHost?: string;
+  /** Custom-domain routes: the app's other hostname its visitors are sent to. */
+  redirectTo?: string;
   /** App routes: the live release is a static site, served by this process (no VM, no edge). */
   staticSite?: StaticSiteRoute;
   // The host edge's published certificate for this CP's TLS leg (edgeTls.ts), if any.
@@ -976,6 +978,14 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(payload)));
   return { payload, sig: toB64u(sig) };
 }
+
+/**
+ * To the same address on another domain of the app. A browser may keep a 308 for ever, and the domain it names can be
+ * removed: this one is not to be kept, so that whoever comes next is told what is true then. A WebSocket is not sent on,
+ * as no client follows: it reaches the app by either domain (resolveUpgrade).
+ */
+const sendOn = (hostname: string, at: URL): Response =>
+  new Response(null, { status: 308, headers: { location: `https://${hostname}${at.pathname}${at.search}`, 'cache-control': 'no-store' } });
 
 function notFound(reason: string, status = 404, message = 'This sandbox URL is not active.'): Response {
   return new Response(`<!doctype html><meta charset=utf-8><title>${status}</title>
@@ -1709,7 +1719,7 @@ const edgeLegOpts = (data: SandboxProxyWSData) => ({
   budget: cpWsBudget, sandboxKey: data.sbxId, relayClose: (code: number, reason: string) => relayedClose(code, reason),
   log: (l: string) => console.log(l.replace('[edge-ws]', `[sbx-proxy-ws] ${data.sbxId}:`)),
 });
-const edgeLegLimits = () => ({ maxMessageBytes: SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES, pendingBufferBytes: SANDBOX_PROXY_PENDING_BUFFER_BYTES });
+const edgeLegLimits = () => ({ maxMessageBytes: SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES, answerMs: PROXY_RESPONSE_HEAD_TIMEOUT_S * 1000 });
 
 /**
  * Dial the edge BEFORE the browser's 101 (server.ts), as the edge dials its
@@ -2062,6 +2072,8 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
     return tried.answer();
   }
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
+  // Before the app's gate, which the visitor meets where they are sent. No VM is woken for it, and it is no visit.
+  if (route.redirectTo)   return sendOn(route.redirectTo, url);
   // An app's own gate (apps/access.ts), before the route is signed or the host
   // dialled: a visitor turned away here never reaches, wakes or bills the app.
   const access = await checkAppAccess(req, route.appAccess, url);

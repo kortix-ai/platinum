@@ -171,7 +171,7 @@ func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string, store
 		if useBuildSlice() {
 			leaf := rootlessBuildCgroup()
 			argv = append(argv, "--cgroup", leaf)
-			done = func() { _ = os.Remove(leaf) }
+			done = func() { removeBuildLeaf(leaf) }
 		}
 		// The launcher re-checks the scope and runs podman with TMPDIR=$home/tmp/s-<scope>.
 		argv = append(argv, "--cache-scope", scope)

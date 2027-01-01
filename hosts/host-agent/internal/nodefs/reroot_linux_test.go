@@ -280,10 +280,7 @@ func TestRerootMovesALiveSessionOffTheOldMount(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dir, err := os.Open(g.path(""))
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := openFile(t, g.path(""), os.O_RDONLY)
 	defer dir.Close()
 	first, err := dir.Readdirnames(10)
 	if err != nil {

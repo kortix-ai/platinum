@@ -43,6 +43,9 @@ var tenantInputUnusable = regexp.MustCompile(
 // failed command (the retry and the reaper both depend on that), and it is still
 // logged locally; it just stops waking someone.
 //
+// It also refuses while the sandbox's VM has not ended. This host goes on ending
+// that one (endVM), and a hypervisor that outlives SIGKILL has its own alert.
+//
 // volume.sync gives up the same way when the mount's own commit has not merged
 // into head yet: the next head move or the control plane's minute reconcile
 // sends it again (vol_sync.go). A volume.gateway.merge that lost the race for
@@ -52,7 +55,8 @@ func isDeferredNotFailed(op, errMsg string) bool {
 	case "template.evict":
 		return strings.Contains(errMsg, "template.evict deferred: materialize in flight")
 	case "sandbox.delete":
-		return strings.Contains(errMsg, "deferred: another command is still executing")
+		return strings.Contains(errMsg, "deferred: another command is still executing") ||
+			strings.Contains(errMsg, "deferred: its VM has not ended")
 	case "volume.gateway.merge":
 		// Optimistic: head moved under the merge and the CP requeued its jobs.
 		return strings.Contains(errMsg, "the head moved while the merge ran; the jobs were requeued")
@@ -139,6 +143,10 @@ func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	// A step of a Railpack build failed, or the source could not be planned
 	// (build_railpack.go). The host's own words too.
 	if strings.HasPrefix(errMsg, railpackFailedPrefix+": ") {
+		return true
+	}
+	// The build was killed at its memory limit (build_memory.go).
+	if strings.HasPrefix(errMsg, buildMemoryPrefix) {
 		return true
 	}
 	// The exit code alone is never the signal: 125 means podman itself failed,
