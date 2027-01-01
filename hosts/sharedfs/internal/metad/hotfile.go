@@ -527,6 +527,7 @@ func (v *Volume) runHot(kind byte, all []*hotOp) (*wire2.Inode, string) {
 	var stamp []byte
 	var n int
 	var err error
+	open := false // a commit whose outcome the store did not say (do)
 	for kvTries := 0; ; {
 		res, stamp, n, err = v.srv.kv.Update(func(rtx Tx) (out any, ferr error) {
 			defer func() {
@@ -549,6 +550,7 @@ func (v *Volume) runHot(kind byte, all []*hotOp) (*wire2.Inode, string) {
 		if errors.Is(err, errHotRetry) {
 			continue
 		}
+		open = open || err != nil && kvErrno(err) == wire2.EUNKNOWN
 		var gp *groupPanic
 		if err == nil || errors.As(err, &gp) || kvTries >= 8 {
 			break
@@ -574,7 +576,9 @@ func (v *Volume) runHot(kind byte, all []*hotOp) (*wire2.Inode, string) {
 			continue
 		}
 		if err != nil {
-			if o.resp = result(nil, err); o.resp.Errno == 0 {
+			if o.resp = result(nil, err); open {
+				o.resp.Errno = wire2.EUNKNOWN
+			} else if o.resp.Errno == 0 {
 				o.resp.Errno = wire2.EIO
 			}
 			if errors.As(err, new(*groupPanic)) {

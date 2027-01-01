@@ -542,7 +542,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	if fl.req.ID == 0 {
 		fl.req.ID, fl.req.First = c.k.nextID.Add(1), c.knownHead()
 	}
-	fl.req.HeldVer, fl.req.HeldGen = fd.heldBy() // as it is now: the lock may be gone since the last try
+	fd.nameLock(&fl.req) // as it is now: the lock may be gone since the last try
 	if !hold {
 		fd.mu.Unlock()
 	}

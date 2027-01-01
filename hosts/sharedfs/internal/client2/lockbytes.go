@@ -271,6 +271,16 @@ func (fd *fileData) allLocked() []*lockedBytes {
 	return all
 }
 
+// nameLock has a publish of the file name the lock its bytes were written under.
+// fd.mu held.
+func (fd *fileData) nameLock(r *wire2.Req) {
+	r.HeldVer, r.HeldGen = fd.heldBy()
+	r.HeldTill = 0
+	if t := fd.heldTill(fd.allLocked(), nil); !t.IsZero() {
+		r.HeldTill = t.Add(-heldMargin).UnixNano()
+	}
+}
+
 // heldBy: the lock a publish of the file names (Req.HeldVer, HeldGen). Bytes
 // whose lock is gone, or only this mount knows of, are named first: metad
 // applies the publish if nobody else has changed the file since the version
@@ -300,24 +310,31 @@ func (fd *fileData) heldBy() (ver uint64, gen int64) {
 // has every lock its bytes were written under, so no other can have changed
 // the file, nor can one before l is handed back. fd.mu held.
 func (fd *fileData) journalOK(l *lease) bool {
+	return time.Now().Before(fd.heldTill(fd.locked, l))
+}
+
+// heldTill: until when this mount has every lock bs were written under for sure,
+// those served under l aside. Zero: it may have lost one. fd.mu held.
+func (fd *fileData) heldTill(bs []*lockedBytes, l *lease) time.Time {
 	t := &fd.c.locks
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	now := time.Now()
-	for _, b := range fd.locked {
-		if b.lease == l {
+	all := time.Now().Add(time.Hour) // none
+	for _, b := range bs {
+		if l != nil && b.lease == l {
 			continue
 		}
-		held := false
+		var till time.Time
 		for k := range t.byH[b.h] {
-			e := t.held[k]
-			held = held || e != nil && !e.lost && b.gen != 0 && e.gen == b.gen && now.Before(e.until)
+			if e := t.held[k]; e != nil && !e.lost && b.gen != 0 && e.gen == b.gen && e.until.After(till) {
+				till = e.until
+			}
 		}
-		if !held {
-			return false
+		if till.Before(all) {
+			all = till
 		}
 	}
-	return true
+	return all
 }
 
 // lockGone: k goes to metad for release with bytes written under it still

@@ -141,6 +141,10 @@ type HelloOK struct {
 	// Tails: metad knows Req.Tail. Absent: appended bytes are sent by
 	// themselves.
 	Tails bool `json:"tls,omitempty"`
+	// Held: metad checks the lock a publish names (Req.HeldVer). Absent: it
+	// ignores it, and a client that may have that lock no more must not have
+	// it applied (client2 conn.go writeReq).
+	Held bool `json:"hv,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when
@@ -253,10 +257,10 @@ type Req struct {
 	Dl int64 `json:"dln,omitempty"`
 	// Since (shared mutations, only on a request sent again): the newest
 	// position of the volume's log this client knew as it first sent it, so a
-	// record of it has a later one. metad deletes old records and knows the
-	// newest it has deleted (metad TrimOps): if that is later than Since, and
-	// there is no record, the request may have been applied, and metad does
-	// nothing and answers EFORGOT. Positions are the store's own order: no
+	// record of it has a later one. metad deletes old records and knows up to
+	// where (metad TrimOps): if that is later than Since, and there is no
+	// record, the request may have been applied, and metad does nothing and
+	// answers EFORGOT. Positions are the store's own order: no
 	// clock of the client or of a metad counts. Older metads ignore it.
 	Since string `json:"sn,omitempty"`
 	// First (client-local, never on the wire): Since, for when it is sent again.
@@ -315,11 +319,14 @@ type Req struct {
 	// If that lease does not hold, the publish applies only if no other
 	// client has written the file since HeldVer or holds a lock on it, else
 	// ENOLCK carrying the current inode (nothing done). Older metads ignore
-	// both.
+	// both (HelloOK.Held).
 	HeldVer uint64 `json:"hv,omitempty"`
 	HeldGen int64  `json:"hg,omitempty"`
-	Cursor  string `json:"cur,omitempty"`
-	From    int    `json:"from,omitempty"`
+	// HeldTill (client-local, never on the wire): until when the client has
+	// that lock for sure, as Dl (0: it may be gone).
+	HeldTill int64  `json:"-"`
+	Cursor   string `json:"cur,omitempty"`
+	From     int    `json:"from,omitempty"`
 	// Leaves (getchunks): answer the names of the list's leaf blocks
 	// (clist.Fanout chunks each) instead of chunk names; empty for a
 	// version without a list tree. A client that holds an older list

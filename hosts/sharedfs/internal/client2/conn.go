@@ -68,6 +68,7 @@ type call struct {
 	resp  *wire2.RespL
 	sent  time.Time
 	again atomic.Bool // resent on a later connection
+	late  atomic.Bool // sent with an earlier deadline than the caller's: writeReq
 }
 
 var (
@@ -229,11 +230,28 @@ func (k *conn) refusedStore(addr, why string) error {
 	return fmt.Errorf("metad %s: %s: %w", addr, why, errStoreRefused)
 }
 
+// heldMargin: clocks of two hosts differ by less.
+const heldMargin = time.Second
+
+// writeReq sends cl. wmu held.
+//
+// A metad that does not check the lock a publish names (HelloOK.Held) would put
+// bytes written under a lock that is gone over another client's. But it does
+// nothing after a request's deadline, unless it did it before. So the deadline is
+// the end of that lock: past it, the publish is refused here as metad does it
+// now (refusedHere).
 func (k *conn) writeReq(cl *call) error {
 	req := &cl.req
-	if cl.again.Load() {
+	late := req.HeldVer != 0 && !k.hello.Held && (req.Dl == 0 || req.HeldTill < req.Dl)
+	cl.late.Store(late)
+	if cl.again.Load() || late {
 		cp := cl.req
-		cp.Since = cp.First
+		if cl.again.Load() {
+			cp.Since = cp.First
+		}
+		if late {
+			cp.Dl = max(cp.HeldTill, 1)
+		}
 		req = &cp
 	}
 	if len(cl.pl) > 0 {
@@ -546,6 +564,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 		if cl.again.Load() && cl.resp != nil {
 			cl.resp.Resent = true
 		}
+		if cl.late.Load() && cl.resp != nil && cl.resp.Errno == wire2.ETIMEDOUT {
+			cl.resp.Errno, cl.resp.Detail = wire2.ENOLCK, "this mount may not have the lock any more, and metad does not check it"
+		}
 		if cl.resp != nil && cl.resp.Errno == 0 && cl.resp.Stamp != "" {
 			k.c.noteAcked(cl.resp.Stamp)
 		}
@@ -631,6 +652,9 @@ func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 		} else if r != nil {
 			r.Resent = resent // an earlier copy of it was
 		}
+		if errno == syscall.ENOLCK && req.HeldVer != 0 && r.Inode == nil {
+			return c.refusedHere(r, req.Ino, deadline)
+		}
 		if errno == syscall.EBUSY && resent && (try >= 4 && (r == nil || r.RetryMs == 0) || time.Now().After(deadline)) {
 			// shed again, but an earlier copy of this id may have committed:
 			// the outcome is unknown, not "nothing done"
@@ -663,6 +687,17 @@ func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 		c.logf("%s p=%d n=%q: EBUSY (%s), retrying", req.Op, req.Parent, req.Name, detail(r))
 		time.Sleep(time.Duration(50*(try+1)) * time.Millisecond)
 	}
+}
+
+// refusedHere: publish answer r is a refusal of this client's own (writeReq). It
+// gets what metad's has: the file as it is now.
+func (c *Client) refusedHere(r *wire2.Resp, ino uint64, deadline time.Time) (*wire2.Resp, syscall.Errno) {
+	g, errno := c.call1(wire2.Req{Op: wire2.OGetattr, Ino: ino}, deadline)
+	if errno != 0 {
+		return g, errno
+	}
+	r.Inode = g.Inode
+	return r, syscall.ENOLCK
 }
 
 func (c *Client) call1(req wire2.Req, deadline time.Time) (*wire2.Resp, syscall.Errno) {

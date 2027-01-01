@@ -58,7 +58,7 @@ func (k *keys) lexp(dir uint64) []byte         { return cat(k.p, pack("lexp", di
 // ("opdone", cid, ep) → LE max: the client's Done (ORenew; TrimOps)
 func (k *keys) opDone(cid, ep string) []byte { return cat(k.p, pack("opdone", cid, ep)) }
 
-// ("opfloor") → the stamp of the newest op record deleted so far (TrimOps)
+// ("opfloor") → no op record with a later stamp is deleted so far (TrimOps)
 func (k *keys) opFloor() []byte { return cat(k.p, pack("opfloor")) }
 
 // The lease row ("lease", dir) changes only on grant and release; renew

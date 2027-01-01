@@ -530,6 +530,17 @@ func (c *Client) payNext(k lockKey, o *owedReqs) syscall.Errno {
 	if !answered(errno) {
 		return errno
 	}
+	if errno == syscall.EINVAL && q.Op == wire2.OLockEnd {
+		// metad cannot say what that request took (it may predate OLockEnd): all
+		// its owner has there goes, for else nobody would ever release it
+		if e := t.held[k]; e != nil && len(q.LockKeep) > 0 {
+			c.markLostLocked(k, e, "a request for more, which failed, could not be taken back alone")
+		}
+		u := unlockAll(k)
+		u.ID, u.LockStart, u.LockLen = q.ID, q.LockStart, q.LockLen
+		o.qs[0] = u
+		return 0
+	}
 	if e := t.held[k]; e != nil && errno == 0 && r.LockShort {
 		c.markLostLocked(k, e, "a request for a read lock, which had no answer, replaced a write lock, and another owner reads there since")
 	}
@@ -694,6 +705,9 @@ func (c *Client) askLock(ctx context.Context, k lockKey, q wire2.ReqL, deadline 
 	case errno == syscall.EINVAL: // it cannot say: the lock's own answer has to do
 		if a.errno == syscall.EINTR {
 			a = <-got
+		}
+		if a.r == nil { // its time is up, but it may have been granted
+			c.owe(k, end)
 		}
 		return a.r, a.errno
 	}
