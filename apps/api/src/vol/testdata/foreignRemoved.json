@@ -22,10 +22,10 @@
   {
     "name": "a name that is not UTF-8",
     "saves": [
-      {"id": "vc_01J00000000000000000000005", "base": "vc_01J00000000000000000000001", "merge": "pending", "stats": {"foreign_removed": ["/"]}}
+      {"id": "vc_01J00000000000000000000005", "base": "vc_01J00000000000000000000001", "merge": "pending", "stats": {"foreign_removed": ["bad\ufffd/"]}}
     ],
     "jobs": [
-      {"side": {"commitId": "vc_01J00000000000000000000005"}, "base": {"commitId": "vc_01J00000000000000000000001"}, "foreignRemoved": ["/"]}
+      {"side": {"commitId": "vc_01J00000000000000000000005"}, "base": {"commitId": "vc_01J00000000000000000000001"}, "foreignRemoved": ["bad\ufffd/"]}
     ]
   },
   {

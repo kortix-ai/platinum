@@ -155,7 +155,7 @@ func TestVolSaveTakesOnlyItsOwnRemovalsFromTheVolume(t *testing.T) {
 			file(fs, img, "own2")
 		}},
 		id(5): {gone("bad\xff"), func(fs *volimg.Volfs, img *volimg.Layered) {
-			remove(fs, "bad\xff", "bad\uFFFD")
+			remove(fs, "bad\xff", "bad\uFFFD", "mine")
 			file(fs, img, "own")
 		}},
 		id(6): {nil, func(fs *volimg.Volfs, img *volimg.Layered) { file(fs, img, "x.db-wal") }},
@@ -169,7 +169,7 @@ func TestVolSaveTakesOnlyItsOwnRemovalsFromTheVolume(t *testing.T) {
 	want := [][]string{
 		{"-mine", "-both/mine", "-copy", "own"},
 		{"-mine", "-both/mine", "-copy", "own"}, // own2 was merged before the restore, which took it out
-		{"own"},                                 // bad\uFFFD, which the program deleted, is back once: the names cannot say which of the two it was
+		{"-mine", "own"},                        // bad\uFFFD, which the program deleted, is back once: the names cannot say which of the two it was
 		{"x.db-wal", "own"},
 	}
 	for i, c := range cases {
@@ -260,8 +260,9 @@ func TestVolForeignRemovedNames(t *testing.T) {
 		{"a folder is one name", del("d/s/x", "d/s", "d/y", "d", "d2"), gone("d", "d/s", "d/s/x", "d/y", "d2"), []string{"d/", "d2/"}},
 		{"a folder the program deleted something in", del("d", "d/s", "d/s/x", "d/s/mine", "d/y"), gone("d", "d/s", "d/s/x", "d/y"), []string{"d", "d/s", "d/s/x/", "d/y/"}},
 		{"a folder with a file that stays", del("d/x"), gone("d/x"), []string{"d/x/"}},
-		{"a name that is not UTF-8", del("bad\xff", "mine"), gone("bad\uFFFD"), []string{"/"}},
-		{"a name that can be of another file", del("bad\uFFFD", "mine"), gone("bad\uFFFD"), []string{"/"}},
+		{"a name that is not UTF-8", del("bad\xff", "mine"), gone("bad\uFFFD"), []string{"bad\uFFFD/"}},
+		{"a name that can be of another file", del("bad\uFFFD", "bad\xff", "mine"), gone("bad\uFFFD"), []string{"bad\uFFFD/"}},
+		{"in a folder whose name is not UTF-8", del("d\xff", "d\xff/x", "d\xff/mine"), gone("d\uFFFD", "d\uFFFD/x"), []string{"d\uFFFD", "d\uFFFD/x/"}},
 		{"such a name of its own", del("a", "bad\xff"), gone("a"), []string{"a/"}},
 		{"as long as allowed", del("0123456789", "1123456789", "mine"), gone("0123456789", "1123456789"), []string{"0123456789/", "1123456789/"}},
 		{"longer", del("0123456789", "1123456789", "2123456789", "mine"), gone("0123456789", "1123456789", "2123456789"), []string{"/"}},

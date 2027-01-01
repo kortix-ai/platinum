@@ -390,6 +390,7 @@ function foreignRemovedOf(stats: unknown[]): string[] {
   for (const s of stats) {
     const list = (s as Record<string, unknown> | null | undefined)?.foreign_removed;
     for (const p of Array.isArray(list) ? list : []) {
+      if (p === '/') return ['/'];
       if (typeof p !== 'string' || out.has(p)) continue;
       if ((size += p.length + 4) > FOREIGN_REMOVED_BYTES) return ['/'];
       out.add(p);
@@ -1598,6 +1599,8 @@ function statNum(stats: unknown, k: string): number {
  * a merged one too: against the origin's base they are the side's changes again.
  * The copies removed before a commit held them come from the own commits alone:
  * a merge has taken the others from head, and a restore may have brought them back.
+ * The names of thousands of commits are not read under the lock: the statement
+ * stops at a few times what one job may name, and says "/" from there on.
  */
 export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord[]): Promise<Map<string, OwnCommits>> {
   const out = new Map<string, OwnCommits>();
@@ -1617,8 +1620,12 @@ export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord
   // lower bound is the origin's time at millisecond precision, as it was read
   // in JS before.
   const list = (xs: string[]) => sql`string_to_array(${xs.join(',')}::text, ',')`;
+  type OwnRow = { side_id: string; id: string; own: boolean; stats: unknown; foreign_removed: unknown };
   const rows = await tx.execute(sql`
-    SELECT x.side_id, c.id, c.stats, c.own
+    SELECT x.side_id, c.id, c.own, CASE WHEN NOT c.own THEN '{}'::jsonb WHEN jsonb_typeof(c.stats) = 'object' THEN c.stats - 'foreign_removed' ELSE c.stats END AS stats,
+           CASE WHEN sum(octet_length((c.stats->'foreign_removed')::text)) OVER
+                  (PARTITION BY x.ord ORDER BY c.own DESC, c.created_at, c.id ROWS UNBOUNDED PRECEDING) > ${4 * FOREIGN_REMOVED_BYTES}
+                THEN '["/"]'::jsonb ELSE c.stats->'foreign_removed' END AS foreign_removed
       FROM unnest(${list(asked.map((a) => a.side.id))}, ${list(asked.map((a) => a.origin))},
                   ${list(asked.map((a) => a.side.mountId!))}, ${list(asked.map((a) => a.upper))}::timestamptz[])
            WITH ORDINALITY AS x(side_id, origin, mount_id, upper, ord)
@@ -1633,8 +1640,8 @@ export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord
           AND (m.own OR jsonb_exists(c.stats, 'foreign_removed'))
         ORDER BY m.own DESC, (c.id = x.origin) DESC, c.created_at, c.id
         LIMIT ${MAX_OWN_COMMITS + 1}) c
-     ORDER BY x.ord, c.own DESC, (c.id = x.origin) DESC, c.created_at, c.id`) as Array<{ side_id: string; id: string; stats: unknown; own: boolean }>;
-  const bySide = new Map<string, Array<{ id: string; stats: unknown; own: boolean }>>();
+     ORDER BY x.ord, c.own DESC, (c.id = x.origin) DESC, c.created_at, c.id`) as unknown as OwnRow[];
+  const bySide = new Map<string, OwnRow[]>();
   for (const r of rows) {
     const l = bySide.get(r.side_id);
     if (l) l.push(r); else bySide.set(r.side_id, [r]);
@@ -1644,7 +1651,7 @@ export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord
     const all = bySide.get(side.id) ?? [], mine = all.filter((r) => r.own);
     if (mine.length > MAX_OWN_COMMITS) { res.overflow = true; continue; }
     // Cut short, the list may lack a name: then none of the removals counts.
-    res.foreignRemoved = all.length > MAX_OWN_COMMITS ? ['/'] : foreignRemovedOf([side.stats, ...all.map((r) => r.stats)]);
+    res.foreignRemoved = all.length > MAX_OWN_COMMITS ? ['/'] : foreignRemovedOf([side.stats, ...all]);
     res.removedCopies = [...res.removedCopies, ...mine.flatMap((r) => removedCopiesOf(r.stats))].slice(0, REMOVED_COPIES_MAX);
     for (const r of mine) {
       res.ids.push(r.id);

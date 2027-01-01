@@ -1,15 +1,30 @@
 package volimg
 
-import "context"
+import (
+	"context"
+	"unicode/utf8"
+)
 
 // ForeignRemoved are the removals of a side commit that are not its mount's own:
 // a sync or the change log removed the paths in the guest, because another mount
 // had. Merged as the mount's own, they took the files from a volume that had
 // since been restored to a version with them. "a/d" is that path, "a/d/" also
-// everything in it, and "/" every path.
+// everything in it, and "/" every path. The names are as RecordPath has them: one
+// with U+FFFD is of each file that reads like that, so a file the mount deleted
+// itself beside such a one comes back once, and no other.
 type ForeignRemoved map[string]bool
 
+// RecordPath is p as a host's record of it has it. The records are JSON, which
+// holds U+FFFD for a byte that is not UTF-8.
+func RecordPath(p string) string {
+	if utf8.ValidString(p) {
+		return p
+	}
+	return string([]rune(p))
+}
+
 func (f ForeignRemoved) has(p string) bool {
+	p = RecordPath(p)
 	if f[p] || f["/"] {
 		return true
 	}

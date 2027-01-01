@@ -11,6 +11,10 @@ import (
 )
 
 func TestForeignRemovedSplit(t *testing.T) {
+	lookalikes := []Change{{Path: "n\xff", Del: true}, {Path: "n\uFFFD/x", Del: true}, {Path: "n", Del: true}}
+	if own, foreign := (ForeignRemoved{"n\uFFFD/": true}).Split(lookalikes); len(own) != 1 || own[0].Path != "n" || !foreign["n\xff"] || !foreign["n\uFFFD/x"] {
+		t.Errorf("a name that is not UTF-8: the mount's own are %v and the others %v", own, foreign)
+	}
 	changes := []Change{{Path: "a", Del: true}, {Path: "b"}, {Path: "d", Del: true}, {Path: "d/x", Del: true}, {Path: "d/y"}, {Path: "dd", Del: true}}
 	for _, c := range []struct {
 		names        ForeignRemoved

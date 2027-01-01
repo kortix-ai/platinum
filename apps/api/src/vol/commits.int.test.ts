@@ -727,6 +727,10 @@ dbTest('a commit sent again names every removal that is not its mount\'s own, or
   const long = (c: string) => Array.from({ length: 40 }, (_, i) => `${c}${i}/`.padStart(1000, 'x'));
   expect(await named([{ foreign_removed: long('a') }])).toHaveLength(40);
   expect(await named([{ foreign_removed: long('a') }, { foreign_removed: long('b') }])).toEqual(['/']);
+  // The same names again and again are no more names, until there is too much to read.
+  expect(await named(Array.from({ length: 5 }, () => ({ foreign_removed: long('a') })))).toHaveLength(40);
+  expect(await named(Array.from({ length: 9 }, () => ({ foreign_removed: long('a') })))).toEqual(['/']);
+  expect(await named([{ foreign_removed: ['a/f'] }, { foreign_removed: ['/'] }])).toEqual(['/']);
 });
 
 dbTest('a merge that died with the gateway\'s agent goes back to the FIFO at the next heartbeat, nobody charged', async () => {
