@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 const restoreTestGeneration = "1786663000123-0123456789abcdef0123456789abcdef"
@@ -1288,6 +1290,124 @@ func TestResumeConsumesTheMemoryImageBeforeTheHypervisorStarts(t *testing.T) {
 	if strings.Count(body, "undoConsume()") != 1 {
 		t.Fatal("the consumed image may only be restored on the exec-failure branch")
 	}
+}
+
+// A start that cannot resume the memory image boots the kept disk without it,
+// and so do a resize and a restore from a backup. The boot changes the disk and
+// its VM may end without a stop, so it uses the image up as a resume does: no
+// later start, upload or clone pairs the old memory with the newer disk.
+func TestAColdBootUsesUpTheMemoryImage(t *testing.T) {
+	const id = "sbx_cold_boot_image"
+	token := restoreTestToken(2)
+	refs := localRestoreTestRefs(token, restoreTestGeneration)
+	// A sandbox whose stop saved its memory, on a host without the module disk of
+	// that image: a start gives the memory up. Its boots end where they wait for
+	// their volumes: past all they do to the disk, before there is a VM.
+	stopped := func(t *testing.T) (jail, kernel string) {
+		t.Helper()
+		resetIPState(t)
+		setVoldClient(t, nil)
+		jail = withStopMemoryJail(t, id)
+		writeRestoreTestGeneration(t, jail, "local")
+		writeRestoreTestMarker(t, jail, token, restoreTestGeneration)
+		writeRestoreTestFile(t, filepath.Join(jail, "stop-snap", "config.json"),
+			`{"cpus":{"boot_vcpus":1},"memory":{"size":1048576},"disks":[{"path":"`+filepath.Join(guestKmodDir(), "gone.img")+`"}]}`)
+		kernel = filepath.Join(guestKmodDir(), "vmlinux")
+		writeRestoreTestFile(t, kernel, "kernel")
+		p := &volBootPrep{done: make(chan struct{}), err: errors.New("stop here")}
+		close(p.done)
+		volBootMu.Lock()
+		volBootPreps[id] = p
+		volBootMu.Unlock()
+		t.Cleanup(func() { volDropBootPrepare(id) })
+		return jail, kernel
+	}
+	start := func(string, string) error { _, err := loadAndResume(id, nil); return err }
+	fromBackup := func(jail, kernel string) error {
+		backup := filepath.Join(dataRoot, "backup.ext4")
+		if err := os.WriteFile(backup, []byte("backup-root"), 0o644); err != nil {
+			return err
+		}
+		_, err := startVM(id, 1, 512, 0, 0, kernel, backup, 4242, nil)
+		return err
+	}
+	for _, c := range []struct {
+		name, ends string
+		boot       func(jail, kernel string) error
+	}{
+		{"a start", "stop here", start},
+		{"a resize that fails while the disk grows", "grow rootfs", func(jail, kernel string) error {
+			_, err := startVM(id, 1, 512, 0, 1, kernel, filepath.Join(jail, "rootfs.ext4"), 4242, nil)
+			return err
+		}},
+		{"a restore from a backup", "stop here", fromBackup},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			jail, kernel := stopped(t)
+			if err := c.boot(jail, kernel); err == nil || !strings.Contains(err.Error(), c.ends) {
+				t.Fatalf("the boot ended elsewhere: %v", err)
+			}
+			if _, fetches := runRestoreTestStart(t, id, jail, &refs, nil); fetches != 0 {
+				t.Fatal("the next start took the last stop's snapshot in place of the newer disk")
+			}
+			if valid, diskOnly := localStopSnapshotValid(jail); !valid || !diskOnly {
+				t.Fatalf("valid=%t diskOnly=%t: the next start would resume the old memory over the newer disk", valid, diskOnly)
+			}
+			if ok, _ := localCaptureStillPushable(jail, token); ok {
+				t.Fatal("the old memory would be uploaded as a pair with the newer disk")
+			}
+		})
+	}
+
+	// Refused before its boot, the disk is as the stop left it: the next try has
+	// the memory again.
+	t.Run("a start refused for a volume keeps the image", func(t *testing.T) {
+		jail, kernel := stopped(t)
+		volStashStart(id, []vold.VolMount{{MountID: "vm_excl", MountPath: "/work", Generation: 2, Exclusive: true}})
+		if err := start(jail, kernel); !errors.Is(err, errVolUnavailable) {
+			t.Fatalf("a start without its exclusive volume: %v", err)
+		}
+		if valid, diskOnly := localStopSnapshotValid(jail); !valid || diskOnly {
+			t.Fatalf("valid=%t diskOnly=%t: the refused start threw the memory away", valid, diskOnly)
+		}
+	})
+
+	// Unless the disk was owed a repair, which ran before the refusal.
+	t.Run("a start refused after it repaired the disk does not", func(t *testing.T) {
+		jail, kernel := stopped(t)
+		noteRootfsDamage(jail, "bitmap differences")
+		volStashStart(id, []vold.VolMount{{MountID: "vm_excl", MountPath: "/work", Generation: 2, Exclusive: true}})
+		if err := start(jail, kernel); !errors.Is(err, errVolUnavailable) {
+			t.Fatalf("a start without its exclusive volume: %v", err)
+		}
+		if valid, diskOnly := localStopSnapshotValid(jail); !valid || !diskOnly {
+			t.Fatalf("valid=%t diskOnly=%t: the next start would resume the old memory over the repaired disk", valid, diskOnly)
+		}
+	})
+
+	// No start can read such a record, so it stands in nobody's way.
+	t.Run("a record that does not parse does not stop a restore from a backup", func(t *testing.T) {
+		jail, kernel := stopped(t)
+		writeRestoreTestFile(t, filepath.Join(jail, "stop-snap", "stop-meta.json"), "not-json")
+		if err := fromBackup(jail, kernel); err == nil || !strings.Contains(err.Error(), "stop here") {
+			t.Fatalf("the boot ended elsewhere: %v", err)
+		}
+	})
+
+	t.Run("an image that cannot be marked keeps its disk", func(t *testing.T) {
+		jail, kernel := stopped(t)
+		record := filepath.Join(jail, "stop-snap", "stop-meta.json")
+		before, _, _ := restoreTestContents(t, jail)
+		if err := errors.Join(os.Remove(record), os.Mkdir(record, 0o755)); err != nil {
+			t.Fatal(err)
+		}
+		if err := fromBackup(jail, kernel); err == nil || !strings.Contains(err.Error(), "memory image as used") {
+			t.Fatalf("the boot went on without the mark: %v", err)
+		}
+		if after, _, _ := restoreTestContents(t, jail); after != before {
+			t.Fatalf("the disk was replaced all the same: %q", after)
+		}
+	})
 }
 
 // A stop that force-terminates a wedged hypervisor writes no snapshot but still

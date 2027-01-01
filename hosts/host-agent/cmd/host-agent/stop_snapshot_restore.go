@@ -306,6 +306,30 @@ func consumeStopSnapMemoryImage(snapDir string) (undo func() error, err error) {
 	return staged.publish()
 }
 
+// retireStopSnapMemory is the cold boot's half (startVMAt): the disk is about to
+// be grown, replaced or run without the memory image the last stop left beside
+// it, so that image is used up as if it had been resumed. Unmarked it outlives
+// this boot, and when the VM ends without a stop the next start resumes the old
+// memory over what the VM wrote. Nothing to do for a new jail, for an image
+// already used up and for a record that does not parse: no start resumes from
+// any of them.
+func retireStopSnapMemory(jailDir string) error {
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	b, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var meta stopSnapMeta
+	if json.Unmarshal(b, &meta) != nil || meta.DiskOnly {
+		return nil
+	}
+	_, err = consumeStopSnapMemoryImage(snapDir)
+	return err
+}
+
 // preparedStopSnap syncs the downgrade privately. The lifecycle fence must be
 // held from preparation through publication/cleanup. A network failure before
 // publication leaves the original image resumable; no early disk-only marker.
