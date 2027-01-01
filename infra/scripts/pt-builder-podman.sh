@@ -2,7 +2,7 @@
 # podman as pt-builder, against pt-builder's own image store: the rootless half
 # of PT_BUILD_ROOTLESS=1 (hosts/host-agent/cmd/host-agent/build_rootless.go).
 #
-#   pt-builder-podman.sh [--cgroup <dir>] [--cache-scope <scope> | --store <name>] <podman args...>
+#   pt-builder-podman.sh [--cgroup <dir>] [--cache-scope <scope> | --store <name>] [--https-only] <podman args...>
 #
 # Run as root. The host agent runs `podman build` and the store's prune through
 # it, and template-from-docker.sh --rootless its create/export/inspect, so the
@@ -21,6 +21,10 @@
 #                    store is removed when the leaf is empty.
 #   otherwise        the shared pt.slice/pt-builds.slice/rootless, best effort
 #                    (the wrapper's export, the prune).
+#
+# --https-only is for a pull with a login (registry_login.go): a registry can send podman
+# on to an address without TLS, and the login or its token with it. Plain HTTP goes
+# through a proxy at port 0, which nothing can be.
 #
 # --cache-scope <scope> is the build's org (16 lowercase hex characters, the
 # CP's hash of the template's org; build_cache.go), mandatory for a build.
@@ -60,7 +64,7 @@ die() { echo "ERROR: rootless build: $*. Refusing to build as root (infra/script
 as_builder() {
   [ -z "$own" ] || set -- --root "$own/storage" --runroot "$own/run" --tmpdir "$own/tmp" "$@"
   set -- setpriv --reuid="$user" --regid="$user" --clear-groups --reset-env -- \
-    env XDG_RUNTIME_DIR="${own:-$rundir}${own:+/run}" TMPDIR="$tmp" ${own:+HOME="$own" CONTAINERS_CONF_OVERRIDE="$etc/own-store.conf"} \
+    env XDG_RUNTIME_DIR="${own:-$rundir}${own:+/run}" TMPDIR="$tmp" ${https:+HTTP_PROXY=http://127.0.0.1:0} ${own:+HOME="$own" CONTAINERS_CONF_OVERRIDE="$etc/own-store.conf"} \
     CONTAINERS_CONF="$etc/containers.conf" CONTAINERS_STORAGE_CONF="$etc/storage.conf" \
     podman "$@"
   # A new namespace of podman's, which its pause process keeps, has a copy of every
@@ -94,7 +98,7 @@ pause_alive() {
 }
 shared=""
 [ -d "$parent" ] && shared="$parent/rootless"
-cgroup="" must=0 scope="" scoped=0 own=""
+cgroup="" must=0 scope="" scoped=0 own="" https=""
 while [ $# -gt 0 ]; do
   case $1 in
     --cgroup) [ $# -ge 2 ] || die "--cgroup needs a directory"; cgroup=$2 must=1; shift 2 ;;
@@ -102,6 +106,7 @@ while [ $# -gt 0 ]; do
     --store) [ $# -ge 2 ] || die "--store needs a name"
       valid_store "$2" || die "--store must be the name of a build's cgroup leaf"
       own="$stores/$2/p" cgroup="$parent/$2" must=1; shift 2 ;;
+    --https-only) https=1; shift ;;
     *) break ;;
   esac
 done

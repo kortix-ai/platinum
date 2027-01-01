@@ -12,12 +12,24 @@ MARKERS = (
     "It writes the Dockerfile and deploys for you.",
     "No GitHub account connected",
     "Sleep when idle",
+    '"Wake"',
     '"aria-label":"Access"',  # an app's settings; the word alone is in many places
     'label:"Access",hint:',  # and the form for a new app
+    'label:"Extra port",hint:',  # an extra port in that form
     "The app stops answering on it.",
+    "Nobody can open it. For workers, bots and databases.",
+    '"ap-urls"',  # the address of an extra port beside the app's own: it has no words of its own
     "Folder in the volume",
+    "From the Dockerfile",
+    " vCPU (default)",
+    "No watched file changed",
+    "ap-three ap-four",  # the number of VMs, beside the size
+    "Create deploy hook",
     "Release command",
     "Start command",
+    "Health command",
+    '"Use port "',
+    "Whoever can open the app can open this address too.",
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",
@@ -31,6 +43,11 @@ MARKERS = (
     "No recent data",
     "An open pull request gets one with its next push.",
     "There is no monthly maximum.",
+    " healthy`",  # of the VMs of an app, how many
+    "ap-why",  # what a failing health check saw
+    "Leave it empty if the app answers no HTTP.",
+    "Stored encrypted and used only to pull the image.",
+    "The login is used from the next deploy.",
 )
 
 

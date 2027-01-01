@@ -1,0 +1,11 @@
+# Behind a token: it opens any page it is asked to, for whoever can ask.
+name = "Gotenberg"
+about = "An API that turns web pages and office files into PDF"
+docs = "https://gotenberg.dev/docs/getting-started/introduction"
+image = "docker.io/gotenberg/gotenberg:9.17.1"
+port = 3000
+health_path = "/health"
+cpu = 1
+ram = 2048
+sleep = 15
+access = "token"

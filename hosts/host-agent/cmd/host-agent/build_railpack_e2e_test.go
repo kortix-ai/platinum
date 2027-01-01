@@ -76,7 +76,7 @@ func TestRailpackE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer done()
-		logs, err := buildTemplateFromGit(context.Background(), id, "", id, repo, "", "", subdir, railpackFence, "", railpack, nil, env, 0, 0, rootfs)
+		logs, err := buildTemplateFromGit(context.Background(), id, "", id, repo, "", "", subdir, railpackFence, repoToken{}, railpack, nil, env, 0, 0, rootfs)
 		if err == nil {
 			if st, serr := os.Stat(rootfs); serr != nil || st.Size() == 0 {
 				t.Errorf("%s: no rootfs: %v", id, serr)
@@ -112,6 +112,17 @@ func TestRailpackE2E(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+		if l := left(); l != "" {
+			t.Errorf("left: %s", l)
+		}
+	})
+	t.Run("a step over the build's memory ends the build, and says so", func(t *testing.T) {
+		buildMemory(t, 2)
+		files := node("node hog.js")
+		files["hog.js"] = "const a=[];for(;;)a.push(Buffer.alloc(1<<26,1))"
+		if logs, err := build("rp-memory", repo(t, files), ""); err != (errBuildMemory{2}) {
+			t.Errorf("%v\n%s", err, logs)
+		}
 		if l := left(); l != "" {
 			t.Errorf("left: %s", l)
 		}
