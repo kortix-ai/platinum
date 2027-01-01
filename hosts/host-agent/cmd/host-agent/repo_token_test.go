@@ -171,7 +171,7 @@ func TestCancelEndsTheWaitForARepoToken(t *testing.T) {
 			go func() {
 				defer close(ended)
 				_, err = buildTemplateFromGit(context.Background(), "tpl_w", "", "x", "https://git.invalid/a/b", "", "", "", "",
-					repoToken{askAs: "cmd_1"}, nil, nil, buildEnv{}, 0, 0, filepath.Join(t.TempDir(), "rootfs"))
+					repoToken{askAs: "cmd_1"}, nil, nil, nil, buildEnv{}, 0, 0, filepath.Join(t.TempDir(), "rootfs"))
 			}()
 			if when == "before its slot" {
 				for _, ok := buildWaits.Load("tpl_w"); !ok; _, ok = buildWaits.Load("tpl_w") {

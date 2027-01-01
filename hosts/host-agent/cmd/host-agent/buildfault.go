@@ -137,7 +137,8 @@ func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	// The host refused the tenant's Containerfile before podman ran
 	// (containerfile_guard.go, specLineField). The message is the host's own,
 	// never build output, so it is matched on errMsg alone.
-	if strings.HasPrefix(errMsg, containerfileRefusedPrefix+": ") || strings.HasPrefix(errMsg, containerfileRefusedPrefix+" at line ") {
+	// So is what is wrong with the folder of a site (build_folder.go).
+	if strings.HasPrefix(errMsg, siteRefused) || strings.HasPrefix(errMsg, containerfileRefusedPrefix+": ") || strings.HasPrefix(errMsg, containerfileRefusedPrefix+" at line ") {
 		return true
 	}
 	// A step of a Railpack build failed, or the source could not be planned

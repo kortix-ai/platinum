@@ -169,7 +169,9 @@ func TestAskRegistryLogin(t *testing.T) {
 	} {
 		asks, unknown, status, body = 0, c.unknown, c.status, c.body
 		buildSlotAt.Store("tpl_ask", time.Now().Add(-time.Hour))
+		began := time.Now()
 		l, err := askRegistryLogin(context.Background(), "tpl_ask", "cmd_1")
+		waited := time.Since(began)
 		if c.says == "" && (err != nil || l != (registryLogin{"r.test/a", "u", "p"})) {
 			t.Errorf("%s: %v, %v", c.name, l, err)
 		}
@@ -180,8 +182,10 @@ func TestAskRegistryLogin(t *testing.T) {
 			t.Errorf("%s: asked %d times", c.name, asks)
 		}
 		built := map[string]any{}
-		if stampBuildActive(built, "tpl_ask"); built["buildActiveMs"].(int64) > 60_000 {
-			t.Errorf("%s: %v ms are billed", c.name, built["buildActiveMs"])
+		stampBuildActive(built, "tpl_ask")
+		// The hour before it asked is the build's, the wait is not.
+		if more := built["buildActiveMs"].(int64) - time.Hour.Milliseconds(); more < 0 || (asks > 1 && more > waited.Milliseconds()/2) {
+			t.Errorf("%s: of a wait of %s, %d ms are billed", c.name, waited, more)
 		}
 	}
 	// One that is stopped does not ask.
