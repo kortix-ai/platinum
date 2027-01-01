@@ -69,13 +69,22 @@ dbTest('a login is removed from the image the app has by then: a deploy of anoth
   const images = async () => (await pg`SELECT source->>'image' AS image FROM app_deployments WHERE app_id = ${id} ORDER BY seq`).map((d) => d.image);
   const source = async () => (await rig.call('GET', `/${id}`)).body.source;
 
-  // Whoever removes it has read web:1. Then both wait for the app at once, and come in either order.
+  // Whoever removes it has read web:1. Then a deploy of web:2 waits for the app, and the edit behind it.
   expect((await source()).image).toBe(IMAGE);
   let both!: [ReturnType<typeof patch>, ReturnType<typeof patch>];
   await pg.begin(async (t) => {
     await t`SELECT 1 FROM apps WHERE id = ${id} FOR UPDATE`;
-    both = [rig.call('POST', `/${id}/deploy`, { source: two }), patch(id, gone)];
-    await Bun.sleep(400);
+    const waiting = async (n: number) => {
+      for (const until = Date.now() + 10_000; Date.now() < until; await Bun.sleep(20)) {
+        const [w] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0`;
+        if (w!.n >= n) return;
+      }
+      throw new Error(`no ${n} wait for the app`);
+    };
+    const deploy = rig.call('POST', `/${id}/deploy`, { source: two });
+    await waiting(1);
+    both = [deploy, patch(id, gone)];
+    await waiting(2);
   });
   const [d, e] = await Promise.all(both);
   expect([d.status, e.status, e.body.deployment ?? null, e.body.redeploy_queued]).toEqual([202, 200, null, false]);
