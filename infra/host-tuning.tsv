@@ -42,6 +42,21 @@
 23.29.127.142  net.ipv4.tcp_slow_start_after_idle  0    # no cwnd reset after idle, as on OVH and the CPs
 23.29.127.142  PT_TEARDOWN_IDLE_WEIGHT             1    # a dying VM's scope at cpu.weight 20, as on OVH (its host.env, read 12-27)
 
+# us-east: a restore's background prefault on several threads (CH patch 0014,
+# prefault_threads.go), always with the prefault threads at SCHED_IDLE so in a
+# restore storm the extra threads take only idle CPU. us-node1 needs it most: a
+# browser restore's prefault window p50 807 ms there vs 202 ms on OVH (12-23),
+# and a first CDP WebSocket opened inside it takes 263-387 ms vs 35-125 ms.
+# A/B on OVH 2026-12-28 (1 -> 2 -> 4 threads, bench-lab): lone browser prefault-done
+# p50 227 -> 126 -> 101 ms, OVH browser connect p50 83 -> 74 -> 74 ms, board c100
+# 85.94 -> 87.69 -> 87.06 (2 runs each, all 100/100, no journal errors). Under a
+# 100-restore burst 4 was worse than 2: OVH tti p50 808 -> 917 ms, connect p95 89 ->
+# 145 ms, so 2 (the bursts are what the bench runs). A CH without 0014 ignores it.
+40.160.19.203  PT_CH_PREFAULT_THREADS              2    # replaces its hand-set 4 (host.env since 12-28 15:01Z)
+40.160.19.203  PT_PREFAULT_SCHED_IDLE              1    # set by hand on OVH 12-27 (release 16 host flags); managed here from now on
+23.29.127.142  PT_CH_PREFAULT_THREADS              2    # as on OVH; CH with 0014 since the 12-25 ch=patched roll
+23.29.127.142  PT_PREFAULT_SCHED_IDLE              1    # the pairing the A/B measured on OVH
+
 # Development h3 (platinum-dev-h3, the host Dev's restore bursts land on: 105
 # of 110 on 2026-12-26): no helper process per TAP, measured there before any
 # prod host. A 50-restore burst on prod OVH (2026-12-26) ran 130 ip, 108

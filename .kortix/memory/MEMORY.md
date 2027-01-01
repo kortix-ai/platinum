@@ -70,6 +70,15 @@ any more (see "Access and keys" below). Read the prod DB on a CP with
   actual Sentry envelope; `db/zombieBackends.int.test.ts` proves Postgres recovery.
   This diagnostic does not establish or fix the stuck-connection root cause.
 
+- **Wait evidence must precede the error** (2026-12-31 Apps investigation):
+  an error-triggered snapshot can miss a five-second burst. The default-off
+  `flags.db_wait_sampling_until_ms` sampler retains fixed aggregate wait classes
+  locally on the region leader; no root cause or Production rollout is claimed.
+  TCP close is not immediate backend cancellation: keep collector admission closed
+  through the server statement budget before replacing its socket. Enforced by
+  `dbWaitSampling.int.test.ts` (real PostgreSQL phase offsets, timeout and recovery).
+  See `docs/internal/db-wait-sampling.md` for limits and operator-only activation.
+
 - **`invm-agent` is baked into the rootfs at build time.** Fixing it reaches
   sandboxes only when a template is **rebuilt** — existing boxes keep the old
   agent. Roll hosts so new builds pick it up.

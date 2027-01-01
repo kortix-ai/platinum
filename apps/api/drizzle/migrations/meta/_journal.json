@@ -2066,6 +2066,13 @@
       "when": 1798545323398,
       "tag": "0306_app_time_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 307,
+      "version": "7",
+      "when": 1798545383398,
+      "tag": "0307_app_autoscale",
+      "breakpoints": true
     }
   ]
 }

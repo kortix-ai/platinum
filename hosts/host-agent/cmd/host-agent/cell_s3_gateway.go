@@ -213,6 +213,19 @@ func releaseCellS3Identity(sandboxID string) {
 	removeCellFleetMarker(sandboxID)
 }
 
+// releaseCellS3IdentityAt is releaseCellS3Identity for as long as the credential is bound
+// to guestIP, the address of a VM that has gone. A start may have minted it anew
+// meanwhile, for the next one.
+func releaseCellS3IdentityAt(sandboxID, guestIP string) {
+	cellS3Mu.RLock()
+	id, ok := cellS3BySandbox[sandboxID]
+	bound := ok && guestIP != "" && id.GuestIP == guestIP
+	cellS3Mu.RUnlock()
+	if bound {
+		releaseCellS3Identity(sandboxID)
+	}
+}
+
 // lookupCellS3Identity resolves an access key id. Returns nil for unknown keys
 // — the caller must answer identically for "no such key" and "wrong signature",
 // or the gateway becomes an oracle for which sandboxes exist.

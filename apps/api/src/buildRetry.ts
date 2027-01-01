@@ -632,7 +632,8 @@ export function isVolOpOfEndedSandbox(op: string | null | undefined, sandbox: { 
 }
 
 /**
- * The host refused a delete because another command still owns that sandbox.
+ * The host refused a delete because another command still owns that sandbox, or
+ * because its VM has not ended yet: the host goes on ending that one itself.
  * This is expected safety behaviour, but it is intentionally NOT part of
  * isBenignCommandFailure: callers use that predicate to suppress retries for a
  * subject that has already gone away. A deferred delete still needs delivery
@@ -654,7 +655,7 @@ export function isVanishedJailResume(op?: string | null, errorMessage?: string |
 
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
   return (op === 'sandbox.delete'
-    && /deferred: another command is still executing/i.test(errorMessage ?? ''))
+    && /deferred: another command is still executing|deferred: its VM has not ended/i.test(errorMessage ?? ''))
     || (op === 'template.evict' && (errorMessage ?? '').includes('template.evict deferred: materialize in flight'));
 }
 

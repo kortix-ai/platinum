@@ -78,18 +78,15 @@ func TestScopeLookupWithABuildVM(t *testing.T) {
 	f := newCHFixture(t)
 	f.ch("100", "sbx_A", true)
 	f.buildCH("300", "buildvm-1", "pt-builds.slice")
-	if !chScopeIndexHolds(f.proc, f.cg, os.ReadFile) {
+	if !chScopeIndexHolds() {
 		t.Fatal("a build VM in its own slice must not end the scope lookup of sandboxes")
 	}
-	if pid, ok := chPidForSockInScope(f.proc, f.cg, f.sock("buildvm-1"), os.ReadFile); !ok || pid != 300 {
-		t.Fatalf("build VM: got pid=%d ok=%v, want 300 true", pid, ok)
-	}
-	if pid, ok := chPidForSockInScope(f.proc, f.cg, f.sock("sbx_A"), os.ReadFile); !ok || pid != 100 {
-		t.Fatalf("sbx_A: got pid=%d ok=%v, want 100 true", pid, ok)
-	}
+	f.byScope()
+	f.want("buildvm-1", []int{300}, true)
+	f.want("sbx_A", []int{100}, true)
 	// In the sandboxes' slice it is not where its id says: the lookup is off.
 	f.buildCH("301", "buildvm-2", "pt-vms.slice")
-	if chScopeIndexHolds(f.proc, f.cg, os.ReadFile) {
+	if chScopeIndexHolds() {
 		t.Fatal("a build VM outside the builds' slice must end the scope lookup")
 	}
 }
