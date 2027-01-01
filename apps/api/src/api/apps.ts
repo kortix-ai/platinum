@@ -853,7 +853,9 @@ async function portNameTaken(slug: string, ports: Record<string, number> | null 
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews']);
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews',
+  // The next release has them, but they are no reason for one.
+  'start_timeout_minutes', 'release_timeout_minutes']);
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
@@ -930,11 +932,40 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
   }
 }
 
+/** How long a request that waits for a release is silent, and how often it says from then on that it is still there. */
+export const WAITED = { silentMs: 40_000, everyMs: 15_000 };
+/**
+ * ?wait_for_state=live: what `say` answers for release `d` once it ended. Nobody holds a silent connection for as long as
+ * that can take: this server cuts one that came without a body after SERVER_IDLE_TIMEOUT_S, the proxy in front of it
+ * (infra/caddy/Caddyfile) any after 90 s, and Node's fetch after 300 s. So an answer
+ * that is not there by then begins: 202, and a blank now and then, which JSON may begin with. Its status was sent before
+ * the release ended; what became of it is in the body, `deployment.status`, as ever.
+ */
+async function onceEnded(c: any, d: DeploymentRow, say: (end: DeploymentRow) => Promise<[body: Record<string, unknown>, status: number]>): Promise<Response> {
+  let gone = false;
+  const ended = waitForEnd(d, () => gone).then(say);
+  const soon = await Promise.race([ended, Bun.sleep(WAITED.silentMs)]);
+  if (soon) return c.json(...soon);
+  let beat: Timer;
+  return c.body(new ReadableStream<Uint8Array>({
+    start(out) {
+      const send = (text: string) => { if (!gone) out.enqueue(new TextEncoder().encode(text)); };
+      send(' ');
+      beat = setInterval(() => send(' '), WAITED.everyMs);
+      void ended.then(([body]) => body, (e) => {
+        if (!(e instanceof AppGone)) console.warn(`[apps] waiting for ${d.id}: ${e?.message ?? e}`);
+        const error = e instanceof AppGone ? 'the app was deleted' : 'the release could not be followed to its end';
+        return { error, code: e instanceof AppGone ? 'not_found' : 'internal', deployment: { ...deploymentRef(d), error } };
+      }).then((body) => { clearInterval(beat); send(JSON.stringify(body)); if (!gone) out.close(); });
+    },
+    cancel() { gone = true; clearInterval(beat); },
+  }), 202, { 'content-type': 'application/json' });
+}
+
 /** Answer for a release just queued: at once, or with ?wait_for_state=live once it ended. */
 async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> = {}): Promise<Response> {
   if (c.req.query('wait_for_state') !== 'live') return c.json({ queued: true, ...extra, deployment: deploymentRef(d) }, 202);
-  const end = await waitForEnd(d.id);
-  return c.json({ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
+  return onceEnded(c, d, async (end) => [{ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502]);
 }
 
 /** Make an app and queue its first release, or say why not. The handler audits what was made, then answers with created(). */
@@ -1022,8 +1053,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
 async function created(c: any, { id, d }: { id: string; d: DeploymentRow | null }, beside: Record<string, unknown> = {}): Promise<Response> {
   if (!d) return c.json({ ...await currentView(id), ...beside }, 201);
   if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d), ...beside }, 201);
-  const end = await waitForEnd(d.id);
-  return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage }, ...beside }, end.status === 'live' ? 201 : 502);
+  return onceEnded(c, d, async (end) => [{ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage }, ...beside }, end.status === 'live' ? 201 : 502]);
 }
 
 /**
@@ -1312,8 +1342,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (resized) await makeDue(resized);
     if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
     if (c.req.query('wait_for_state') === 'live') {
-      const end = await waitForEnd(d.id);
-      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } });
+      return onceEnded(c, d, async (end) => [{ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } }, 200]);
     }
     return c.json({ ...await currentView(found.id), redeploy_queued: true, deployment: deploymentRef(d) });
   }))

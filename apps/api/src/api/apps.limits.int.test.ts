@@ -54,7 +54,49 @@ dbTest('a change of them deploys nothing and counts from the next deploy, which 
   }
   const second = await rig.ended(await rig.deploy(a.id, 'web:limits'));
   expect([second.seq, limits(second.config)]).toEqual([2, [10, 20]]);
+  // Nor are they a reason to deploy what else waits for a release.
+  await pg`UPDATE apps SET start_cmd = '["serve"]' WHERE id = ${a.id}`;
+  for (const edit of [{ start_timeout_minutes: 11 }, { release_timeout_minutes: null, name: 'n' }]) {
+    const r = (await rig.call('PATCH', `/${a.id}`, edit)).body;
+    expect([edit, r.redeploy_queued, r.deployment]).toEqual([edit, false, undefined]);
+  }
+  const third = (await rig.call('PATCH', `/${a.id}`, { start_timeout_minutes: 12, health_path: '/up' })).body;
+  expect([third.redeploy_queued, limits((await rig.ended(third.deployment.id)).config)]).toEqual([true, [12, undefined]]);
   await remove(a.id);
+});
+
+dbTest('a request that waits for a release hears of it for as long as the release may take, and is never silent for long', async () => {
+  const [{ WAITED }, { LIMITS, waitMs }] = await Promise.all([import('./apps'), import('../apps/limits')]);
+  const minutes = (cfg: object) => waitMs(cfg as any) / 60_000;
+  expect([{}, { start_timeout_minutes: 1 }, { start_timeout_minutes: LIMITS.start.max, release_timeout_minutes: LIMITS.release.max }].map(minutes)).toEqual([20, 20, 57]);
+  const was = { ...WAITED };
+  // As server.ts serves, but that it cuts a silent connection (of a request without a body) within 8 s and not after a minute.
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', idleTimeout: 5, fetch: (req, srv) => rig.api.fetch(req, srv) });
+  const ask = async (method: string, path: string, body?: object, during?: () => Promise<unknown>) => {
+    rig.holdBoots = !!during;
+    const r = fetch(`http://127.0.0.1:${server.port}${path}?wait_for_state=live`, { method, ...(body && { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }) });
+    await during?.();
+    rig.holdBoots = false;
+    const res = await r, text = await res.text();
+    return { status: res.status, silent: !text.startsWith(' '), body: JSON.parse(text) };
+  };
+  const source = (image: string) => ({ source: { kind: 'image', image } }), long = (ms: number) => () => Bun.sleep(ms);
+  try {
+    const slug = rig.slug(), soon = await ask('POST', '/', { slug, port: 8080, ...source('web:w1') }), id = soon.body.id as string;
+    expect([soon.status, soon.silent, soon.body.deployment.status]).toEqual([201, true, 'live']);
+    Object.assign(WAITED, { silentMs: 300, everyMs: 300 });
+    const late = await ask('POST', `/${id}/deploy`, undefined, long(10_000));
+    expect([late.status, late.silent, late.body.status, late.body.deployment.status]).toEqual([202, false, 'live', 'live']);
+    const edit = await ask('PATCH', `/${id}`, { health_path: '/up' }, long(1_000));
+    expect([edit.status, edit.body.id, edit.body.deployment.status]).toEqual([202, id, 'live']);
+    rig.builds.set('docker.io/library/web:w3', { ms: 1_500, fail: 'no such image' });
+    const failed = await ask('POST', `/${id}/deploy`, source('web:w3'));
+    expect([failed.status, failed.body.deployment.status, failed.body.error.includes('no such image')]).toEqual([202, 'failed', true]);
+    // One that is over in time says so in its status too, as ever.
+    Object.assign(WAITED, was);
+    expect((await ask('POST', `/${id}/deploy`, source('web:w3'))).status).toBe(502);
+    await remove(id);
+  } finally { Object.assign(WAITED, was); rig.holdBoots = false; await server.stop(true); }
 });
 
 dbTest('a release that ran out of time names the field that gives it more, unless it had the most there is', async () => {
@@ -93,6 +135,8 @@ dbTest('a release that ran out of time names the field that gives it more, unles
       rig.inside = inside;
       const { error } = await rig.ended(await rig.deploy(a.id, 'web:late'));
       expect([inside.is, error.code, error.hint.includes('set start_timeout_minutes on the app')]).toEqual([inside.is, 'health_failed', said]);
+      // Beside what it says anyway.
+      if (said) expect(error.hint).toStartWith("How the health command went is at the end of the build log, and the app's own log below it. It had 3 minutes");
     }
   } finally { rig.inside = { is: 'well' }; }
   await remove(a.id);

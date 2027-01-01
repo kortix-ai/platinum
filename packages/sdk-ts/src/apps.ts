@@ -603,8 +603,8 @@ export type AppLogTargetTest = { ok: boolean; http_status: number | null; error:
 
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
-/** Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time. */
-const WAIT_FOR_LIVE_MS = 21 * 60_000;
+/** Longest a waited release takes: the API waits up to 20 minutes, 37 more for an app with the longest time limits, plus the request's own time. */
+const WAIT_FOR_LIVE_MS = 58 * 60_000;
 
 /**
  * A waited release (`waitForLive`) that ended without going live: failed,
