@@ -26,7 +26,7 @@ dbTest('who may run a command in the app gets one, and nobody else', () => {
   const no = (status: number, code: string, state: string | null = null) => ({ status, code, state });
   expect(of('refused')).toEqual({
     reads: no(403, 'insufficient_scope'), theirs: no(404, 'not_found'), nobody: no(401, 'unauthorized'), otherVm: no(404, 'vm_not_found'), byQuery: no(400, 'bad_request'),
-    noUpgrade: no(426, 'upgrade_required'), person: no(426, 'upgrade_required'), preview: no(403, 'forbidden'),
+    noUpgrade: no(426, 'upgrade_required'), person: no(426, 'upgrade_required'), preview: no(403, 'forbidden'), beside: no(403, 'forbidden'),
   });
   expect(of('notRunning')).toEqual({ stopped: no(409, 'not_running', 'stopped'), asleep: no(409, 'not_running', 'sleeping'),
     // A plain GET, for a client whose WebSocket gives no reason.

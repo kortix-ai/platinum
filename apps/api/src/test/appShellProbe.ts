@@ -123,6 +123,8 @@ say('refused', {
   noUpgrade: await refused(path, full, { upgrade: 'h2c' }),
   // The same session is let through by all but the last thing that is asked, and only from a page of ours.
   person: await refused(path, null, { cookie, upgrade: 'h2c' }), preview: await refused(path, null, { cookie, origin: 'null' }),
+  // A page beside ours that is neither ours nor a preview: the browser sends the session there, and says where it comes from.
+  beside: await refused(path, null, { cookie, origin: 'https://someone.platinum.dev', 'sec-fetch-site': 'same-site' }),
 });
 const stopped = await liveApp({ stopped_at: new Date() }), asleep = await liveApp({ sleep_after_minutes: 5 });
 await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${asleep.vm}`;
