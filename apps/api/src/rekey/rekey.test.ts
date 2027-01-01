@@ -22,6 +22,7 @@ test('every column with something sealed is known, so that none is forgotten whe
 const CALLS: Record<string, [calls: number, ...places: string[]]> = {
   'agents/service.ts': [4, 'agent_sessions.env_enc', 'agent_sessions.worker_token_enc', 'agent_sessions.worker_preview_token_enc'],
   'api/apps.ts': [5, 'apps.source', 'app_deployments.source', 'apps.access_secret_enc', 'git_connections.token_enc', 'apps.runtime_env', 'apps.build_env', 'app_deployments.env_snapshot', 'app_deployments.build_env'],
+  'api/appProjects.ts': [2, 'app_projects.runtime_env', 'app_projects.build_env'],
   'api/providers.ts': [1, 'cloud_providers.secrets_enc'],
   'api/webhooks.ts': [1, 'webhooks.secret_enc'],
   'apps/env.ts': [1, 'apps.previews'],

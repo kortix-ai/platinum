@@ -4559,6 +4559,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('ref', 'string', false, { description: 'A branch or a tag. Without it, the default branch.' }),
     q('dir', 'string', false, { description: 'The folder that holds `platinum.json`. Without it, the root.' }),
   ],
+  'POST /v1/apps/projects/{id}/deploy': [q('after', 'string', false, { maxLength: 64, description: '`next` of the answer before. One call asks a limited number of apps, and has `next` and `not_asked` while there are more.' })],
   'GET /v1/apps/{id}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/vms/{vm}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/logs/search': [

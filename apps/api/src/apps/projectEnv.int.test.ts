@@ -1,6 +1,7 @@
 // What a project shares with its apps, in their releases, over the real routes and a real Postgres (apps/testRig.ts
 // says what stands in for a host). Run: bun test src/apps/projectEnv.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import postgres from 'postgres';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -172,6 +173,23 @@ dbTest("a project's variables are edited and shown as an app's are, and changed 
   expect((await rig.call('GET', `/projects/${id}`)).body.build_env).toEqual({ B: { secret: false, value: 'b' } });
 });
 
+dbTest('while a control plane from before projects still runs, none can be shared, but taken away', async () => {
+  const p = await project();
+  await share(p, { K: { value: '1' } });
+  const old = postgres((await import('../db/client')).url, { max: 1, connection: { application_name: 'platinum-cp-ctl-vms-4711' } });
+  const env = { runtime_env: { K: { value: '2' } } }, late = { status: 409, body: { code: 'update_in_progress' } };
+  await old`SELECT 1`;
+  try {
+    expect(await rig.call('PATCH', `/projects/${p}`, env)).toMatchObject(late);
+    expect(await rig.call('POST', '/projects', { name: 'too early', build_env: env.runtime_env })).toMatchObject(late);
+    expect((await rig.call('PATCH', `/projects/${p}`, { name: 'renamed', runtime_env: { K: null } })).body).toMatchObject({ name: 'renamed', runtime_env: {} });
+    // It knows several VMs of an app: that is not held up.
+    expect(await (await import('./vms')).olderRuns()).toBe(false);
+  } finally { await old.end({ timeout: 2 }); }
+  // Its connection is gone a moment after it.
+  await rig.until('shared', async () => (await rig.call('PATCH', `/projects/${p}`, env)).status === 200);
+});
+
 dbTest('which apps of a project an edit waits for: not one never deployed, one on its way, or one with its own value', async () => {
   const p = await project();
   await share(p, { K: { value: '1' } });
@@ -276,7 +294,7 @@ const threeWaiting = async () => {
   await share(p, { K: { value: '1' } });
   // As they are asked.
   made.sort((x, y) => (x.slug < y.slug ? -1 : 1));
-  return { p, made, ids: made.map((x) => x.id), deploy: () => rig.call('POST', `/projects/${p}/deploy`) };
+  return { p, made, ids: made.map((x) => x.id), deploy: (after?: string) => rig.call('POST', `/projects/${p}/deploy${after ? `?after=${after}` : ''}`) };
 };
 const audited = async (p: string) => (await pg`SELECT resource_id FROM audit_events WHERE action = 'app.deploy' AND metadata->>'project' = ${p}`).map((x: any) => x.resource_id).sort();
 
@@ -297,7 +315,7 @@ for (const when of ['BEFORE', 'AT COMMIT']) dbTest(`one app that fails for no re
 });
 
 dbTest('credits that run out on the way stop the apps after that, and one call deploys no more than its limit', async () => {
-  const { ids, deploy } = await threeWaiting();
+  const { p, made, ids, deploy } = await threeWaiting();
   const { K, resetConfig, setConfig } = await import('../config');
   await setConfig(K.BILLING_ENFORCED, true, 'project-env');
   try {
@@ -315,9 +333,17 @@ dbTest('credits that run out on the way stop the apps after that, and one call d
   const { DEPLOY } = await import('../api/appProjects'), { atOnce } = DEPLOY;
   DEPLOY.atOnce = 1;
   try {
-    const [one, two] = [await deploy(), await deploy()];
-    expect([one, two].map((r) => [r.body.deployments.map((x: any) => x.app_id), r.body.not_asked])).toEqual([[[ids[1]], 1], [[ids[2]], undefined]]);
+    const one = await deploy(), two = await deploy(one.body.next);
+    expect([one, two].map((r) => [r.body.deployments.map((x: any) => x.app_id), r.body.not_asked, r.body.next])).toEqual([[[ids[1]], 1, made[1]!.slug], [[ids[2]], undefined, undefined]]);
     for (const r of [one, two]) await live(r.body.deployments[0].deployment.id);
+    // As many that are refused each time as one call takes: the next goes on behind them.
+    await pg`UPDATE apps SET volumes = ${pg.json({ '/data': { volume: 'vol_gone' } })} WHERE id = ${ids[0]!}`;
+    await share(p, { K: { value: '2' } });
+    const bad = await deploy(), good = await deploy(bad.body.next);
+    expect([bad.status, bad.body.refused.map((x: any) => x.app_id), bad.body.not_asked]).toEqual([409, [ids[0]], 2]);
+    expect([good.status, good.body.deployments.map((x: any) => x.app_id), good.body.next]).toEqual([202, [ids[1]], made[1]!.slug]);
+    await live(good.body.deployments[0].deployment.id);
+    await pg`UPDATE apps SET volumes = '{}' WHERE id = ${ids[0]!}`;
   } finally { DEPLOY.atOnce = atOnce; }
   for (const id of ids) await done(id);
 });

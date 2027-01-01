@@ -8,18 +8,28 @@ import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } 
 import { MAX_SHARED_BYTES, ProjectGone, ProjectHasApps, SharesTooMuch, TooManyProjects, appsIn, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type AppIn, type ProjectRow } from '../apps/projects';
 import type { DeploymentRow } from '../apps/state';
 import { spendRefusal } from '../apps/spend';
+import { olderRuns } from '../apps/vms';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
+import { db } from '../db/client';
 import { isUniqueViolation } from '../db/pgErrors';
 import { gate, refusals } from './apps';
 
-/** The most apps that one call to deploy a project makes a release for or is refused for; the next call goes on. */
+/** The most apps that one call to deploy a project makes a release for or is refused for. It says where the next goes on. */
 export const DEPLOY = { atOnce: 100 };
 
 const NameZ = z.string().trim().min(1).max(64).refine((s) => !s.includes('\0'), 'must not contain NUL');
 const CreateBody = z.object({ name: NameZ, runtime_env: EnvInZ.optional(), build_env: EnvInZ.optional() }).strict();
 /** The variables as an app's own are edited (PATCH /v1/apps/:id). */
 const PatchBody = z.object({ name: NameZ.optional(), runtime_env: EnvEditZ.optional(), build_env: EnvEditZ.optional(), env_mode: z.enum(['replace', 'merge']).optional() }).strict();
+
+/** One from before projects would release an app without what its project shares, and by a rollback give it that as its own. */
+class OlderRuns extends Error { constructor() { super('the platform is being updated, and part of it does not know the variables of a project yet; try again in a few minutes'); } }
+/** Where it cannot be told, they are shared: then only the release made in those minutes is without them, and its app says so. */
+const mayShare = async (): Promise<void> => { if (await olderRuns(db, undefined, 'env')) throw new OlderRuns(); };
+const sets = (...envs: Array<object | undefined>) => envs.some((env) => Object.values(env ?? {}).some((v) => v !== null));
+/** `after`: the `next` of the call before. */
+const DeployQuery = z.object({ after: z.string().max(64).default('') });
 
 const view = (p: ProjectRow, apps: AppIn[]) => ({
   id: p.id, name: p.name, runtime_env: maskEnv(p.runtimeEnv), build_env: maskEnv(p.buildEnv),
@@ -39,6 +49,7 @@ async function answered(c: any, work: (auth: AuthCtx) => Promise<Response>): Pro
     if (e instanceof ProjectGone) return c.json({ error: e.message, code: 'project_not_found' }, 404);
     if (e instanceof ProjectHasApps) return c.json({ error: e.message, code: 'project_has_apps', apps: e.apps.map((a) => a.slug) }, 409);
     if (e instanceof SharesTooMuch) return c.json({ error: e.message, code: 'project_env_too_large', max: MAX_SHARED_BYTES, bytes: e.bytes }, 400);
+    if (e instanceof OlderRuns) return c.json({ error: e.message, code: 'update_in_progress' }, 409);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof TooManyProjects) return c.json({ error: e.message, code: 'project_limit_exceeded' }, 429);
     if (isUniqueViolation(e)) return c.json({ error: 'the organization has a project with this name', code: 'project_name_taken' }, 409);
@@ -49,6 +60,7 @@ async function answered(c: any, work: (auth: AuthCtx) => Promise<Response>): Pro
 export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', (c) => answered(c, async (auth) => {
     const body = CreateBody.parse(await c.req.json());
+    if (sets(body.runtime_env, body.build_env)) await mayShare();
     const p = await createProject({ orgId: auth.orgId, name: body.name, createdBy: auth.userId ?? null, runtimeEnv: sealEnv(body.runtime_env), buildEnv: sealEnv(body.build_env) });
     await audit(c, 'app_project.create', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(await viewOf(p), 201);
@@ -64,6 +76,7 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   }))
   .patch('/:id', (c) => answered(c, async (auth) => {
     const body = PatchBody.parse(await c.req.json());
+    if (sets(body.runtime_env, body.build_env)) await mayShare();
     const edit = (stored: ProjectRow['runtimeEnv'], to: z.infer<typeof EnvEditZ>) => (body.env_mode === 'merge' ? patchEnv(stored, to) : editEnv(stored, to));
     // Made to the project as it then is: two people each adding a variable both keep theirs.
     const p = await onProject(auth.orgId, c.req.param('id'), (p, tx) => saveProject(tx, p, {
@@ -75,12 +88,14 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(await viewOf(p));
   }))
   // Deploys the apps that an edit of the project waits for, each with the code it has. One that is refused, or fails,
-  // keeps none of the others from it.
+  // keeps none of the others from it. Of more than one call takes, it says after which app the next goes on: asked from the
+  // first again, those refused would be refused again, and with enough of them no call got past.
   .post('/:id/deploy', (c) => answered(c, async (auth) => {
-    const p = await projectOf(auth.orgId, c.req.param('id'));
+    const { after } = DeployQuery.parse(c.req.query()), p = await projectOf(auth.orgId, c.req.param('id'));
     if (!p) throw new ProjectGone();
     const behind = await behindIn(p), deployments: object[] = [], refused: object[] = [];
-    const waiting = (await appsIn(auth.orgId, p.id)).filter((a) => behind.has(a.id));
+    // Ordered here, as `after` is compared: the database may sort a hyphen in another way.
+    const waiting = (await appsIn(auth.orgId, p.id)).filter((a) => behind.has(a.id) && a.slug > after).sort((a, b) => (a.slug < b.slug ? -1 : 1));
     let asked = 0;
     for (const { id, slug } of waiting) {
       if (deployments.length + refused.length >= DEPLOY.atOnce) break;
@@ -108,7 +123,7 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     const left = waiting.length - asked;
-    return c.json({ deployments, refused, ...(left ? { not_asked: left } : {}) }, deployments.length ? 202 : refused.length ? 409 : 200);
+    return c.json({ deployments, refused, ...(left ? { not_asked: left, next: waiting[asked - 1]!.slug } : {}) }, deployments.length ? 202 : refused.length ? 409 : 200);
   }))
   .delete('/:id', (c) => answered(c, async (auth) => {
     const id = c.req.param('id');

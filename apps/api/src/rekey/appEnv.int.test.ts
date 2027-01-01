@@ -1,12 +1,12 @@
-// The kinds `app-env` and `release-env` over a real Postgres. Run: bun test src/rekey/appEnv.int.test.ts
+// The kinds `app-env`, `project-env` and `release-env` over a real Postgres. Run: bun test src/rekey/appEnv.int.test.ts
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { decryptEnv, sealEnv } from '../apps/env';
 import { DB_READY, dbTest } from '../test/integration';
 import { KEYS, NOT_SEALED, RekeyRig, opens } from './testRig';
 
-const rig = new RekeyRig('app-env'), releases = new RekeyRig('release-env'), { pg } = rig, id = (n: number) => `app_rke${n}_${process.pid}`, dpl = (n: number) => `dpl_rke${n}_${process.pid}`;
+const rig = new RekeyRig('app-env'), releases = new RekeyRig('release-env'), projects = new RekeyRig('project-env'), { pg } = rig, id = (n: number) => `app_rke${n}_${process.pid}`, dpl = (n: number) => `dpl_rke${n}_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM app_deployments WHERE org_id = ${rig.org}`; await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await rig.down(); } await releases.pg.end(); }, 30_000);
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM app_deployments WHERE org_id = ${rig.org}`; await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await pg`DELETE FROM app_projects WHERE org_id = ${rig.org}`; await rig.down(); } await releases.pg.end(); await projects.pg.end(); }, 30_000);
 const env = (secret: string) => sealEnv({ TOKEN: { value: secret, secret: true }, constructor: { value: `${secret}-2`, secret: true }, MODE: { value: 'prod' } });
 /** As a control plane that has only this key reads it: what does not open is null. */
 const read = (e: any, keys = KEYS.settled) => e && Object.fromEntries(Object.entries(e).map(([k, v]: any) => [k, v.secret ? { secret: opens(v.secret, null, keys) } : v]));
@@ -54,6 +54,17 @@ dbTest('a number beside the variables of previews that would come back as anothe
   const [a] = await pg`SELECT runtime_env, previews FROM apps WHERE id = ${id(202)}`;
   expect([read(a!.runtime_env), read(a!.previews.runtime_env), a!.previews.repo]).toEqual([plain('r202'), plain('p202'), { repositoryId: 9007199254740991, installationId: 1.5 }]);
   await pg`DELETE FROM apps WHERE id = ANY(${[200, 201, 202].map(id)})`;
+}, 30_000);
+
+dbTest('so do those that a project shares, where they are', async () => {
+  await pg`INSERT INTO app_projects (id, org_id, name, runtime_env, build_env) VALUES (${`prj_rke1_${process.pid}`}, ${rig.org}, 'one', ${pg.json(env('shared-run') as any)}, ${pg.json(env('shared-build') as any)}), (${`prj_rke2_${process.pid}`}, ${rig.org}, 'two', '{}', '{}')`;
+  const rows = () => pg`SELECT * FROM app_projects WHERE org_id = ${rig.org} ORDER BY id`, was = await rows();
+  projects.org = rig.org; (projects as any).role = (rig as any).role;
+  const r = await projects.run(), now = await rows();
+  expect([r.err, r.n.previous, read(was[0]!.runtime_env)]).toEqual(['', 0, shut]);
+  expect([read(now[0]!.runtime_env), read(now[0]!.build_env)]).toEqual([plain('shared-run'), plain('shared-build')]);
+  same(now.slice(0, 1), was.slice(0, 1), ['runtime_env', 'build_env']);
+  expect(now[1]).toEqual(was[1]);
 }, 30_000);
 
 dbTest('so do those of its releases, where they are, and one that cannot be opened stays beside those that can', async () => {

@@ -128,17 +128,18 @@ export function agree(rows: VmRow[], app: AppRow): boolean {
 }
 
 /**
- * Whether a control plane that knows an app's one VM only works on this database, or null: it cannot be told. Every one
+ * Whether a control plane works on this database that does not know `what` yet, or null: it cannot be told. `vms`: that an
+ * app can have several. `env`: that its project can share variables with it (apps/projects.ts). Every one
  * of them holds a connection of this name, all the time (db/client.ts CONTROL_POOL). app_vms and the releases are here
  * and not where apps are written, so one that works on them is seen here, whichever region it is in.
  *
  * It cannot be told behind a transaction pooler, where a backend has the name of whoever used it last, nor where this
  * control plane does not see its own name. No app is given its second VM unless the answer is no.
  */
-export async function olderRuns(ex: Tx | typeof db = db, dbUrl?: string): Promise<boolean | null> {
+export async function olderRuns(ex: Tx | typeof db = db, dbUrl?: string, what: 'vms' | 'env' = 'vms'): Promise<boolean | null> {
   const client: Partial<typeof import('../db/client')> = await import('../db/client');
   if (client.isTransactionPooler?.(dbUrl ?? client.url ?? '')) return null;
-  const [r] = await ex.execute(sql`SELECT bool_or(application_name ~ '^platinum-cp-ctl-[0-9]+$') AS older, bool_or(pid = pg_backend_pid() AND application_name LIKE 'platinum-cp%') AS seen
+  const [r] = await ex.execute(sql`SELECT bool_or(application_name ~ ${what === 'vms' ? '^platinum-cp-ctl-[0-9]+$' : '^platinum-cp-ctl-(vms-)?[0-9]+$'}) AS older, bool_or(pid = pg_backend_pid() AND application_name LIKE 'platinum-cp%') AS seen
     FROM pg_stat_activity WHERE datname = current_database()`) as any[];
   return r?.older ? true : r?.seen ? false : null;
 }
