@@ -7,7 +7,7 @@
 
 import { Hono } from 'hono';
 import { storedBytesCache } from '../vol/limitsStoredCache';
-import { and, desc, eq, gte, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
@@ -31,7 +31,7 @@ import { runtimeRefusal } from '../runtimeGate';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, apiPath, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
-import { guardedMountUpdate } from '../vol/volumeMountState';
+import { detachOf, guardedMountUpdate } from '../vol/volumeMountState';
 import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
@@ -2296,13 +2296,6 @@ async function rowLeft(mountId: string, commandId: string, state: string, ms: nu
   }
 }
 
-/** The detach a mount that is 'unmounting' waits for; null once its command has failed. */
-async function detachRunning(cmdId: string | null): Promise<{ cmdId: string; since: Date } | null> {
-  const [cmd] = await db.select({ cmdId: hostCommands.id, since: hostCommands.createdAt }).from(hostCommands)
-    .where(and(eq(hostCommands.id, cmdId ?? ''), ne(hostCommands.status, 'failed'))).limit(1);
-  return cmd ?? null;
-}
-
 function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fallback: 'commit_failed' | 'unavailable'): VolConflict {
   const r = (cmd.result ?? {}) as Record<string, any>;
   const msg = cmd.errorMessage ?? r.error ?? 'the host could not complete the volume operation';
@@ -2796,11 +2789,20 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // Ended here instead, the row said detached while the host still saved the
     // last writes: a new mount of the volume opened without them, and a detach
     // the host then refused had no mount to go back to. One that has failed is
-    // sent again.
-    const running = m.state === 'unmounting' ? await detachRunning(m.commandId) : null;
-    const { cmdId, since } = running ?? await db.transaction(async (tx: any) => {
-      const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
+    // sent again. Whether the changes are saved is the first caller's word until
+    // the detach has ended: one that asks for the other is refused, not joined,
+    // and never sent in its place. Decided under the row's lock, or two that
+    // come at once each send their own.
+    const { cmdId, since, joined } = await db.transaction(async (tx: any) => {
       await leaveMove(tx, m);
+      const [row] = await tx.select({ state: volumeMounts.state, commandId: volumeMounts.commandId, now: sql<Date | string>`now()` }).from(volumeMounts)
+        .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt))).limit(1).for('update');
+      const last = row?.state === 'unmounting' ? await detachOf(tx, row.commandId) : null;
+      if (last && m.shareEffective !== 'node' && ((last.payload as any).commit !== false) !== commit) {
+        throw new VolConflict(409, 'detach_in_progress', `a detach that ${commit ? 'drops this mount\'s changes (commit=false)' : 'saves this mount\'s changes'} is under way; one that ${commit ? 'saves' : 'drops'} them is refused until it has ended`);
+      }
+      if (last && last.status !== 'failed') return { cmdId: last.id, since: last.createdAt, joined: true };
+      if (row?.state !== m.state) throw changed();
       // A shared-volume attachment commits nothing of its own: the host only
       // takes the share out of the guest.
       const id = m.shareEffective === 'node'
@@ -2808,13 +2810,11 @@ export const sandboxVolumesRoute = new Hono<Env>()
         : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
-      const moved = await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() })
-        .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
-      if (!moved.length) throw changed(); // rolls the command back too
-      return { cmdId: id, since: new Date(now) };
+      await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
+      return { cmdId: id, since: new Date(row.now), joined: false };
     });
-    if (!running) wakeHost(sbx.hostId);
-    await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit, joined: !!running } });
+    if (!joined) wakeHost(sbx.hostId);
+    await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit, joined } });
     const cmd = await waitForCommand(cmdId, DETACH_WAIT_MS);
     if (!cmd) {
       // The final commit is still running on the host. The row settles when

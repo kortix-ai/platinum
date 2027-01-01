@@ -162,10 +162,14 @@ dbTest('a detach completion ends only the row that detach still owns', async () 
   await onVolCommandComplete(unmountCmd(cmd, repointed), { status: 'failed', result: { code: 'commit_failed' } }, null);
   expect((await row(repointed.id)).state).toBe('pending');
 
-  // Another detach owns it now.
+  // Another detach owns it now, of a Disk or of a Drive.
   const other = await mountOn('unmounting', { commandId: 'cmd_other_detach' });
-  await onVolCommandComplete(unmountCmd(cmd, other), { status: 'done' }, null);
-  expect(await row(other.id)).toMatchObject({ state: 'unmounting', unmounted_at: null });
+  for (const late of [unmountCmd(cmd, other), { ...unmountCmd(cmd, other), op: 'volume.share.detach', payload: { attachmentId: other.id } }]) {
+    for (const answer of [{ status: 'done' as const }, { status: 'failed' as const, errorMessage: 'files are open' }]) {
+      await onVolCommandComplete(late, answer, null);
+      expect(await row(other.id)).toMatchObject({ state: 'unmounting', command_id: 'cmd_other_detach', unmounted_at: null });
+    }
+  }
 
   // Its own detach: the row ends; a commit_failed leaves it unflushed.
   const own = await mountOn('unmounting', { commandId: cmd });

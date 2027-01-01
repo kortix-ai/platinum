@@ -35,7 +35,7 @@ app.route('/v1/sandboxes', sandboxVolumesRoute);
 const attach = (sbx: string, body: Record<string, unknown>) => app.request(`/v1/sandboxes/${sbx}/volumes/_`, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
 });
-const detach = async (sbx: string, path: string) => app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent(path)}`, { method: 'DELETE' });
+const detach = async (sbx: string, path: string, query = '') => app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent(path)}${query}`, { method: 'DELETE' });
 
 // The stand-in host: completes every volume.mount; fails the next volume.unmount
 // with `unmountFailure` (then clears it) and completes later ones. Each
@@ -134,30 +134,51 @@ dbTest('a detach the guest did not answer stays mounted, and the retry sends it 
 // Two detaches of one mount: a client that asks again because its first call
 // took long, or was answered "retry". The second one ended the mount at once,
 // 200 with no commit, whatever the host was doing with the disk.
-async function twoDetaches(path: string) {
+async function twoDetaches(path: string, query = '') {
   const { sbx, mountId } = await mountedSandbox(path);
   unmountsRun = true;
-  const first = detach(sbx, path);
+  const first = detach(sbx, path, query);
   while ((await mountRow(mountId)).state !== 'unmounting') await Bun.sleep(10);
-  const second = detach(sbx, path);
+  const second = detach(sbx, path, query);
   expect(await Promise.race([second.then((r) => r.status), Bun.sleep(400).then(() => 'waits')])).toBe('waits');
   expect(await mountRow(mountId)).toEqual({ state: 'unmounting', unmounted_at: null });
   return { sbx, mountId, answers: async () => { unmountsRun = false; return Promise.all([first, second]); } };
 }
 
-dbTest('a second detach waits for the one that runs, and both answers name its commit', async () => {
-  const commitId = newCommitId();
-  const { sbx, mountId, answers } = await twoDetaches('/drives/slow');
-  finalCommit = { commitId, outcome: 'fast' };
-  try {
-    for (const r of await answers()) {
-      expect(r.status).toBe(200);
-      expect(((await r.json()) as any).commit.commit_id).toBe(commitId);
-    }
-  } finally { finalCommit = null; }
-  expect((await mountRow(mountId)).state).toBe('unmounted');
-  expect(await unmountsOf(sbx)).toBe(1);
+const SAVE = '', DROP = '?commit=false';
+const codeOf = async (r: Response) => [r.status, ((await r.json()) as any).code];
+
+dbTest('a second detach waits for the one that runs, and both answers name its commit; one that asks the other way is refused', async () => {
+  for (const [path, way, other] of [['/drives/slow', SAVE, DROP], ['/drives/slowdrop', DROP, SAVE]] as const) {
+    const commitId = newCommitId();
+    const { sbx, mountId, answers } = await twoDetaches(path, way);
+    expect(await codeOf(await detach(sbx, path, other)), path).toEqual([409, 'detach_in_progress']);
+    if (way === SAVE) finalCommit = { commitId, outcome: 'fast' };
+    // A save that ran already when the first of them asked for none has landed all the same.
+    else await pg`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written, created_at)
+                  SELECT ${commitId}, ${volId}, ${ORG}, 'side', 'sandbox', ${mountId}, ${sha('2')}, ${sha('e')}, 1073741824, true, created_at + interval '1 ms'
+                    FROM host_commands WHERE sandbox_id = ${sbx} AND op = 'volume.unmount'`;
+    try {
+      for (const r of await answers()) {
+        expect(r.status).toBe(200);
+        expect(((await r.json()) as any).commit.commit_id).toBe(commitId);
+      }
+    } finally { finalCommit = null; }
+    expect((await mountRow(mountId)).state).toBe('unmounted');
+    expect(await unmountsOf(sbx)).toBe(1);
+  }
 }, 30_000);
+
+/** Detaches that come at once: all have read the mount by the time the first of them may change it. */
+async function atOnce(sbx: string, path: string, mountId: string, queries: readonly string[]): Promise<Response[]> {
+  let answers!: Promise<Response[]>;
+  await pg.begin(async (tx: any) => {
+    await tx`SELECT 1 FROM volume_mounts WHERE id = ${mountId} FOR UPDATE`;
+    answers = Promise.all(queries.map((q) => detach(sbx, path, q)));
+    while ((await pg`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%volume_mounts%'`).length < queries.length) await Bun.sleep(10);
+  });
+  return answers;
+}
 
 dbTest('a detach refused because a file is open refuses the second one too, and the mount stays', async () => {
   const { sbx, mountId, answers } = await twoDetaches('/drives/busy');
@@ -177,9 +198,22 @@ dbTest('a detach asked again, as a 503 says, goes to the host again', async () =
   expect(first.status).toBe(503);
   expect(await first.json()).toMatchObject({ code: 'unavailable', retryable: true });
   expect(await mountRow(mountId)).toEqual({ state: 'unmounting', unmounted_at: null });
-  expect((await detach(sbx, '/drives/again')).status).toBe(200);
+  // Not the other way: what the first caller was told is being saved stays saved.
+  expect(await codeOf(await detach(sbx, '/drives/again', DROP))).toEqual([409, 'detach_in_progress']);
+  expect(await unmountsOf(sbx)).toBe(1);
+  expect((await atOnce(sbx, '/drives/again', mountId, [SAVE, SAVE])).map((r) => r.status)).toEqual([200, 200]);
   expect(await unmountsOf(sbx)).toBe(2);
   expect((await mountRow(mountId)).state).toBe('unmounted');
+}, 30_000);
+
+dbTest('of two first detaches that come at once one is sent, and the other waits for it or is refused', async () => {
+  const waits = await mountedSandbox('/drives/both');
+  expect((await atOnce(waits.sbx, '/drives/both', waits.mountId, [SAVE, SAVE])).map((r) => r.status)).toEqual([200, 200]);
+  expect(await unmountsOf(waits.sbx)).toBe(1);
+  const refused = await mountedSandbox('/drives/either');
+  const answers = await Promise.all((await atOnce(refused.sbx, '/drives/either', refused.mountId, [SAVE, DROP])).map(codeOf));
+  expect(answers.sort()).toEqual([[200, undefined], [409, 'detach_in_progress']]);
+  expect(await unmountsOf(refused.sbx)).toBe(1);
 }, 30_000);
 
 dbTest('the late word on a refused detach does not end the one sent after it', async () => {
