@@ -272,6 +272,117 @@ func TestVolPullDoesNotWaitForeverForARequest(t *testing.T) {
 	}
 }
 
+// A path that reaches the volume by a symlink is a path on the volume: a pull
+// waits for its request, and it waits for a pull.
+func TestVolPullAndAPathThroughASymlink(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp, other := filepath.Join(dir, "data"), filepath.Join(dir, "other")
+	for _, d := range []string{mp + "/sub", other + "/sub", dir + "/work"} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for at, target := range map[string]string{
+		"work/abs":     mp,
+		"work/rel":     "../data/sub",
+		"work/twice":   other + "/on",
+		"other/on":     mp,
+		"data/out":     other,
+		"work/file":    mp + "/f",
+		"work/loop":    "loop",
+		"work/nowhere": mp + "/sub/new",
+		"work/passes":  mp + "/sub/../../other",
+		"work/mounted": mp,
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	withMountinfo(t, nil)
+	withAwaitBound(t, 50*time.Millisecond)
+	prev := volUseBound
+	volUseBound = 20 * time.Millisecond
+	t.Cleanup(func() { volUseBound = prev })
+	for _, c := range []struct {
+		path, mount string
+		on          bool
+	}{
+		{mp + "/f", mp, true},
+		{dir + "/work/abs/f", mp, true},
+		{dir + "/work/abs/not/yet/f", mp, true},
+		{dir + "/work/rel/f", mp, true},
+		{dir + "/work/twice/f", mp, true},
+		{dir + "/work/twice/f", other, true}, // the second symlink is on it
+		{dir + "/work/file", mp, true},
+		{dir + "/work/nowhere/f", mp, true},
+		{dir + "/work/passes/f", mp, true},
+		{mp + "/out/f", other, true},
+		{mp + "/out/f", mp, true},
+		{mp + "/f", dir + "/work/mounted", true}, // the mount path is the symlink
+		{dir + "/work/loop/f", mp, false},
+		{dir + "/work/f", mp, false},
+		{dir + "/work/f", dir + "/work/mounted", false},
+		{other + "/f", mp, false},
+	} {
+		leave, refused := volEnter(c.path)
+		if refused != "" {
+			t.Fatalf("%s: %s", c.path, refused)
+		}
+		if free := volBeginHold(c.mount); free == c.on {
+			t.Errorf("a request at %s is under way: the pull of %s may unmount = %v", c.path, c.mount, free)
+		}
+		leave()
+		leave, refused = volEnter(c.path)
+		if (refused != "") != c.on {
+			t.Errorf("a pull of %s is under way: a request at %s is answered %q", c.mount, c.path, refused)
+		}
+		if leave != nil {
+			leave()
+		}
+		volEndHold(c.mount)
+	}
+}
+
+// A volume that is away hides its symlinks. A request that looked then looks
+// again once the volume is back, and is known to the volume it really goes to.
+func TestVolPathBehindAVolumeThatWasAway(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	for _, d := range []string{a, b} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a's symlink to b is there only from the second look at the mounts on.
+	var once sync.Once
+	withMountinfo(t, nil)
+	volHoldMountinfo = func() ([]mountEntry, error) {
+		once.Do(func() {
+			if err := os.Symlink(b, a+"/link"); err != nil {
+				t.Error(err)
+			}
+		})
+		return nil, nil
+	}
+	prev := volUseBound
+	volUseBound = 20 * time.Millisecond
+	t.Cleanup(func() { volUseBound = prev; volEndHold(b) })
+	leave, refused := volEnter(a + "/link/f")
+	if refused != "" {
+		t.Fatal(refused)
+	}
+	defer leave()
+	if volBeginHold(b) {
+		t.Error("the pull may unmount the volume that the request goes to")
+	}
+}
+
 func withAwaitBound(t *testing.T, d time.Duration) {
 	t.Helper()
 	prev, prevTick := volAwaitBound, volAwaitRecheck

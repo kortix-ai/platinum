@@ -29,8 +29,10 @@ package main
 import (
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,7 +49,7 @@ const volErrVolumeBusy = "volume_busy"
 
 var (
 	volHoldMu      sync.Mutex
-	volHoldPending = map[string]bool{}         // mount paths whose unmount is under way with a hold
+	volHoldPending = map[string]string{}       // mount paths whose unmount is under way with a hold, and the directory each one is
 	volAway        = map[string]*volAwayWait{} // mount paths file-API requests wait on
 	volUsed        = map[*volUse]struct{}{}    // file-API requests under way (volEnter)
 	// volHoldMaybe is false only once mountinfo showed no hold and none was
@@ -111,12 +113,13 @@ func volMountPathTaken(mounts []mountEntry, mountPoint string) (mountEntry, bool
 // refuses paths under it until volEndHold. It returns once no request that came
 // before (volEnter) uses one, or false if one still does after volUseBound.
 func volBeginHold(mountPath string) bool {
+	_, dir := volWalk(mountPath)
 	volHoldMu.Lock()
-	volHoldPending[mountPath] = true
+	volHoldPending[mountPath] = dir
 	volHoldMaybe.Store(true)
 	var before []*volUse
 	for u := range volUsed {
-		if pathWithin(u.path, mountPath) {
+		if slices.ContainsFunc(u.paths, func(p string) bool { return pathWithin(p, mountPath) || pathWithin(p, dir) }) {
 			before = append(before, u)
 		}
 	}
@@ -136,21 +139,25 @@ func volBeginHold(mountPath string) bool {
 // have to open their file: an open file makes the unmount fail as busy.
 var volUseBound = time.Second
 
-// volUse is a file-API request using path; done is closed when it no longer is.
+// volUse is a file-API request using paths; done is closed when it no longer is.
 type volUse struct {
-	path string
-	done chan struct{}
+	paths []string
+	done  chan struct{}
 }
 
 // volEnter is the file API's gate for path (volAwaitPath). A request it lets
 // through is known to a pull until it calls leave, so the volume is not
-// unmounted between this check and the request's use of the path.
+// unmounted between this check and the request's use of the path. That holds
+// for every volume the path goes through, also by a symlink.
 func volEnter(path string) (leave func(), refused string) {
 	for {
-		if refused := volAwaitPath(path); refused != "" {
-			return nil, refused
+		paths, _ := volWalk(path)
+		for _, p := range paths {
+			if refused := volAwaitPath(p); refused != "" {
+				return nil, refused
+			}
 		}
-		u := &volUse{filepath.Clean(path), make(chan struct{})}
+		u := &volUse{paths, make(chan struct{})}
 		volHoldMu.Lock()
 		volUsed[u] = struct{}{}
 		volHoldMu.Unlock()
@@ -161,11 +168,66 @@ func volEnter(path string) (leave func(), refused string) {
 			close(u.done)
 		})
 		// Looked at again now that a pull would wait: one may have begun since.
-		if _, busy := volBusyMount(path); !busy {
+		// The path is walked again too. A volume that was away during the first
+		// walk hid its symlinks, and with them where the path goes from there.
+		busy := slices.ContainsFunc(paths, func(p string) bool { _, b := volBusyMount(p); return b })
+		if again, _ := volWalk(path); !busy && slices.Equal(again, paths) {
 			return leave, ""
 		}
 		leave()
 	}
+}
+
+// volWalk returns the places that opening path goes through: path as it is
+// written, each symlink on the way, and the end of it, which it also returns by
+// itself. What does not exist yet counts as plain directories. It only looks
+// where the open itself will.
+func volWalk(path string) (places []string, end string) {
+	abs := path
+	if !filepath.IsAbs(abs) {
+		if wd, err := os.Getwd(); err == nil {
+			abs = wd + "/" + abs
+		}
+	}
+	places = []string{filepath.Clean(path)}
+	add := func(p string) {
+		if !slices.Contains(places, p) {
+			places = append(places, p)
+		}
+	}
+	at, rest, missing := "/", strings.Split(abs, "/"), false
+	for links := 0; len(rest) > 0; {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			add(at)
+			at, missing = filepath.Dir(at), false
+			continue
+		}
+		next := filepath.Join(at, name)
+		if !missing {
+			fi, err := os.Lstat(next)
+			missing = err != nil
+			if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(next)
+				if links++; err != nil || links > 40 { // the kernel's limit: the open fails as well
+					break
+				}
+				add(next)
+				if filepath.IsAbs(target) {
+					at = "/"
+				}
+				rest = append(strings.Split(target, "/"), rest...)
+				continue
+			}
+		}
+		at = next
+	}
+	add(at)
+	return places, at
 }
 
 // volEndHold ends volBeginHold's mark: the volume is back, or a hold
@@ -222,8 +284,8 @@ func volBusyMount(path string) (string, bool) {
 	}
 	p := filepath.Clean(path)
 	volHoldMu.Lock()
-	for mp := range volHoldPending {
-		if pathWithin(p, mp) {
+	for mp, dir := range volHoldPending {
+		if pathWithin(p, mp) || pathWithin(p, dir) {
 			volHoldMu.Unlock()
 			return mp, true
 		}
