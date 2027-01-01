@@ -260,6 +260,7 @@ func snapshotLiveGuestExec(t *testing.T, sandboxID, command string) string {
 
 func mustSnapshotLiveEnv(t *testing.T, name string) string {
 	t.Helper()
+	chProcRoot = "/proc" // its hypervisors are real ones (fake_ch_test.go)
 	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
 		return value
 	}

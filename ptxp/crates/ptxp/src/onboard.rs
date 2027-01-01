@@ -1484,9 +1484,37 @@ pub async fn refresh_box_key(ctx: &Ctx, home: &str) -> anyhow::Result<bool> {
     let made = refresh_box_key_on(ctx, &vol, &Tk::none()).await?;
     if made {
         // Written through the API while boxes mount the home (fresh.rs).
-        let _ = crate::fresh::after_home_write(ctx, home, &Default::default()).await;
+        if let Ok(rep) = crate::fresh::after_home_write(ctx, home, &Default::default()).await {
+            own_key_files(ctx, &rep).await;
+        }
     }
     Ok(made)
+}
+
+/// The box key's files given back to dev on a box ([`refresh_box_key`]):
+/// the volume files API writes as root, and root's 0600 credentials left
+/// the box's ptxp signed out until its next boot (main, 2026-12-29 11:02Z;
+/// only box setup chowned them). Only files not dev's are changed.
+pub const OWN_KEY_FILES: &str = "d=/home/dev/.config/platinum; for f in $d $d/credentials $d/config.toml; do [ -e \"$f\" ] && [ \"$(stat -c %U \"$f\" 2>/dev/null)\" != dev ] && chown dev:dev \"$f\" 2>/dev/null; done; chmod 600 $d/credentials 2>/dev/null; true";
+
+/// The boxes whose mount of the home saw the write ([`crate::fresh::Report`]):
+/// at the head or the host's live copy. A box not running (or a mount that
+/// stayed stale) has them owned by its next setup.
+pub fn boxes_to_own(rep: &crate::fresh::Report) -> Vec<String> {
+    use crate::fresh::Freshness;
+    let mut ids: Vec<String> = rep.mounts.iter().filter(|m| m.ok && matches!(m.after, Freshness::Current | Freshness::Live)).map(|m| m.sandbox_id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+async fn own_key_files(ctx: &Ctx, rep: &crate::fresh::Report) {
+    for id in boxes_to_own(rep) {
+        let Ok(b) = boxes::get(ctx, &id).await else { continue };
+        if b.is_running() {
+            let _ = ptxp_api::exec::exec(ctx, &b, OWN_KEY_FILES, Duration::from_secs(20)).await;
+        }
+    }
 }
 
 /// Box keys whose revoke failed (`pending-revokes.json` in the state
@@ -1769,6 +1797,27 @@ pub fn launch_agent_with(agent: &Agent, plan: Option<&Plan>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A renewed box key went up through the volume API, which writes as
+    /// root: each box that sees it gets the files back as dev's (main was
+    /// signed out from 11:02Z on 2026-12-29 until someone chowned them).
+    #[test]
+    fn a_renewed_box_key_is_given_back_to_dev_on_each_box_that_sees_it() {
+        use crate::fresh::{Fixed, Freshness, Report};
+        let m = |id: &str, after: Freshness, ok: bool| Fixed { sandbox_id: id.into(), box_name: id.into(), mount_id: format!("vm_{id}"), before: after, repairs: vec![], unseen: 0, after, head: "vc_9".into(), ok, ms: 0, error: None };
+        let rep = Report {
+            mounts: vec![m("sbx_a", Freshness::Current, true), m("sbx_b", Freshness::Live, true), m("sbx_c", Freshness::Stale, false), m("sbx_d", Freshness::Inert, true), m("sbx_a", Freshness::Current, true)],
+            ..Default::default()
+        };
+        assert_eq!(boxes_to_own(&rep), ["sbx_a", "sbx_b"]);
+        let n = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(OWN_KEY_FILES).output().unwrap();
+        assert!(n.status.success(), "{}", String::from_utf8_lossy(&n.stderr));
+        for f in ["$d/credentials", "$d/config.toml", "chown dev:dev", "chmod 600 $d/credentials", "!= dev"] {
+            assert!(OWN_KEY_FILES.contains(f), "{f}");
+        }
+        // Only the login's files, never a walk of the home (the manifest stays root's).
+        assert!(!OWN_KEY_FILES.contains("find ") && !OWN_KEY_FILES.contains("-R"));
+    }
 
     #[test]
     fn a_box_key_is_known_by_its_listed_prefix() {

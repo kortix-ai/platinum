@@ -4,11 +4,12 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg } from '../test/factories';
-import { RESPONSES } from '../openapi/registry';
+import { REQUEST_BODIES, RESPONSES } from '../openapi/registry';
 import { unlike } from '../openapi/unlike.fixture';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 const { appsRoute } = await import('./apps');
+const { appProjectsRoute } = await import('./appProjects');
 const { apiOnError } = await import('../apiOnError');
 const { K, __setConfigValueForTest: set } = await import('../config');
 
@@ -16,10 +17,11 @@ const pg = intPg(2);
 let org = '';
 const api = new Hono<{ Variables: { auth: any } }>();
 api.use('*', async (c, next) => { c.set('auth', { orgId: org, role: 'org', userId: null, apiKeyId: null }); await next(); });
+api.route('/v1/apps/projects', appProjectsRoute);
 api.route('/v1/apps', appsRoute);
 api.onError(apiOnError);
 
-/** Asks, and holds the answer to what the reference says of `op` for that status. */
+/** Asks, and holds the answer to what the reference says of `op` for that status. What the API takes, the reference has to offer. */
 async function ask(op: string, path: string, body?: unknown, status = 200): Promise<any> {
   const [method, route] = op.split(' ');
   const r = await api.request(path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -29,7 +31,8 @@ async function ask(op: string, path: string, body?: unknown, status = 200): Prom
   expect(said, `${op} describes a ${status}`).toBeTruthy();
   // A refusal can say more than ApiError does: which field, which limit.
   const wrong = unlike(said!, answer).filter((w) => status < 400 || !w.endsWith('is not described'));
-  expect({ op, status, wrong }).toEqual({ op, status, wrong: [] });
+  const asked = status < 300 && body !== undefined ? unlike(REQUEST_BODIES[op]!, body, 'the request') : [];
+  expect({ op, status, wrong, asked }).toEqual({ op, status, wrong: [], asked: [] });
   return answer;
 }
 
@@ -38,11 +41,13 @@ beforeAll(async () => {
   org = await makeOrg(pg);
   set(K.APPS_ENABLED, true);
   set(K.ORG_OVERRIDES, { [org]: { apps: true } });
+  set(K.ORG_MAX_APPS, 50);
 });
 afterAll(async () => {
-  for (const k of [K.APPS_ENABLED, K.ORG_OVERRIDES]) set(k, undefined);
+  for (const k of [K.APPS_ENABLED, K.ORG_OVERRIDES, K.ORG_MAX_APPS]) set(k, undefined);
   if (DB_READY) {
     await pg`DELETE FROM apps WHERE org_id = ${org}`;
+    await pg`DELETE FROM app_projects WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
   await pg.end();
@@ -72,6 +77,59 @@ dbTest('an app: made, listed, changed, refused and deleted', async () => {
 
   expect(await ask('DELETE /v1/apps/{id}', `/v1/apps/${full.id}`)).toEqual({ id: full.id, state: 'deleted' });
   await ask('DELETE /v1/apps/{id}', `/v1/apps/${full.id}`, undefined, 404);
+});
+
+dbTest('a worker without a port, one asked by a command, an image with a login, and a second port', async () => {
+  const worker = await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), access_mode: 'none', source: IMAGE }, 201);
+  expect(worker).toMatchObject({ url: '', healthPath: null, health_cmd: null, access_mode: 'none', port_urls: {} });
+  expect(await ask('GET /v1/apps/{id}', `/v1/apps/${worker.id}`)).toMatchObject({ healthPath: null, vms: [], skipped_push: null });
+  expect((await ask('PATCH /v1/apps/{id}', `/v1/apps/${worker.id}`, { health_cmd: ['pg_isready'] })).health_cmd).toEqual(['pg_isready']);
+  expect((await ask('POST /v1/apps/{id}/domains', `/v1/apps/${worker.id}/domains`, { hostname: 'a.example.com' }, 409)).code).toBe('app_has_no_address');
+
+  const source = { kind: 'image', image: 'registry.example/team/web:1', username: 'ci', token: 'a-token' };
+  const app = await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), port: 80, source, health_path: null, health_cmd: ['true'], ports: { admin: 9000 } }, 201), at = `/v1/apps/${app.id}`;
+  expect(app).toMatchObject({ source: { username: 'ci', has_token: true }, ports: { admin: 9000 } });
+  expect((await ask('PATCH /v1/apps/{id}', at, { health_path: '/up', health_cmd: null, ports: null })).ports).toEqual({});
+  expect((await ask('PATCH /v1/apps/{id}', at, { source: { kind: 'image', token: null } })).source).toEqual({ kind: 'image', image: source.image });
+  expect((await ask('PATCH /v1/apps/{id}', at, { source: { kind: 'image', token: null } }, 400)).code).toBe('no_image_login');
+  // Its release says which user the image needs, and has no login itself.
+  expect((await ask('GET /v1/apps/{id}', at)).deployments.at(-1).source).toEqual({ kind: 'image', image: source.image, username: 'ci' });
+});
+
+dbTest('a static site, and an app from a repository that watches paths and has a deploy hook', async () => {
+  const site = await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), port: 80 }, 201);
+  await pg`UPDATE apps SET source = ${pg.json({ kind: 'static', bundle_s3_key: 'k', spa: true })} WHERE id = ${site.id}`;
+  expect(await ask('GET /v1/apps/{id}', `/v1/apps/${site.id}`)).toMatchObject({ size: null, vms: [], source: { kind: 'static' } });
+
+  const git = await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), port: 80 }, 201);
+  await pg`UPDATE apps SET source = ${pg.json({ kind: 'git', repo: 'https://git.example/a/b' })} WHERE id = ${git.id}`;
+  expect((await ask('PATCH /v1/apps/{id}', `/v1/apps/${git.id}`, { watch_paths: ['apps/web'] })).watch_paths).toEqual(['apps/web']);
+  await ask('POST /v1/apps/{id}/deploy-hook', `/v1/apps/${git.id}/deploy-hook`, undefined, 201);
+  expect((await ask('GET /v1/apps/{id}', `/v1/apps/${git.id}`)).deploy_hook).toHaveProperty('created_at');
+  await ask('DELETE /v1/apps/{id}/deploy-hook', `/v1/apps/${git.id}/deploy-hook`);
+});
+
+dbTest('lists in pages, projects, and an app from a template', async () => {
+  for (let i = 0; i < 2; i++) await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), port: 80, source: IMAGE }, 201);
+  const page = await ask('GET /v1/apps', '/v1/apps?limit=1');
+  expect(page.apps).toHaveLength(1);
+  expect((await ask('GET /v1/apps', `/v1/apps?limit=1&cursor=${encodeURIComponent(page.next_cursor)}`)).apps[0].id).not.toBe(page.apps[0].id);
+  await ask('GET /v1/apps', '/v1/apps?cursor=no', undefined, 400);
+  expect((await ask('GET /v1/apps/deployments', '/v1/apps/deployments?limit=1')).deployments).toHaveLength(1);
+
+  const name = uniq(), { id } = await ask('POST /v1/apps/projects', '/v1/apps/projects', { name }, 201), at = `/v1/apps/projects/${id}`;
+  expect((await ask('POST /v1/apps/projects', '/v1/apps/projects', { name: name.toUpperCase() }, 409)).code).toBe('project_name_taken');
+  expect(await ask('GET /v1/apps/projects', '/v1/apps/projects')).toHaveLength(1);
+  await ask('PATCH /v1/apps/projects/{id}', at, { name: 'another' });
+  expect((await ask('GET /v1/apps/projects/{id}', at)).name).toBe('another');
+  await ask('DELETE /v1/apps/projects/{id}', at);
+  await ask('GET /v1/apps/projects/{id}', at, undefined, 404);
+
+  const { templates } = await ask('GET /v1/apps/templates', '/v1/apps/templates'), t = templates.find((x: any) => x.asks.length && x.access_mode !== 'public') ?? templates[0];
+  const env = Object.fromEntries(t.asks.map((a: any) => [a.key, 'an-answer'])), to = `/v1/apps/templates/${t.id}/deploy`;
+  expect((await ask('POST /v1/apps/templates/{id}/deploy', to, { slug: uniq(), env }, 201)).generated).toHaveProperty('env');
+  expect((await ask('POST /v1/apps/templates/{id}/deploy', to, { slug: uniq(), env: { ...env, NOPE: 'x' } }, 400)).code).toBe('template_env_unknown');
+  await ask('POST /v1/apps/templates/{id}/deploy', '/v1/apps/templates/none/deploy', { slug: uniq() }, 404);
 });
 
 /** The release as it is after the deploy worker took it to where it serves: here there is none. */
@@ -147,6 +205,10 @@ dbTest('a hostname of its own: added, refused, verified and taken away', async (
     expect((await ask('POST /v1/apps/{id}/domains/{did}/verify', `${at}/${d.id}/verify`, undefined, 503)).code).toBe('dns_timeout');
     resolver({ resolveTxt: async () => [[txt.value]], resolveCname: async () => [cname.target], resolve4: none, resolve6: none });
     expect((await ask('POST /v1/apps/{id}/domains/{did}/verify', `${at}/${d.id}/verify`)).status).toBe('verified');
+    const other = `${uniq()}.example.com`, o = await ask('POST /v1/apps/{id}/domains', at, { hostname: other }, 201);
+    expect((await ask('PATCH /v1/apps/{id}/domains/{did}', `${at}/${o.id}`, { redirect_to: hostname })).redirect_to).toBe(hostname);
+    expect((await ask('PATCH /v1/apps/{id}/domains/{did}', `${at}/${d.id}`, { redirect_to: hostname }, 409)).code).toBe('redirect_loop');
+    await ask('DELETE /v1/apps/{id}/domains/{did}', `${at}/${o.id}`);
     // Once it serves, what is wrong with it is told in the list too.
     resolver({ resolveTxt: none, resolveCname: none, resolve4: none, resolve6: none });
     await ask('POST /v1/apps/{id}/domains/{did}/verify', `${at}/${d.id}/verify`, undefined, 422);

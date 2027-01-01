@@ -121,9 +121,10 @@ test('POST /v1/volumes/{v}/redactions publishes the fields parseRedactBody reads
 test('an app\'s create and change publish every field they take, and none they drop', () => {
   const apps = src('api/apps.ts');
   for (const [op, marker, required] of [['POST /v1/apps', 'const CreateBody = z.object({', ['slug']], ['PATCH /v1/apps/{id}', 'const PatchBody = z.object({', []]] as const) {
-    // `ports` takes null alone so far, which asks for nothing.
-    const accepted = zodKeys(apps, marker).filter((k) => k !== 'ports');
-    expect(accepted).toContain('start_cmd');
+    // Those that take null alone so far ask for nothing: NoProjectYetZ and the like.
+    const notYet = new Set([...apps.matchAll(/^  (\w+): No\w+YetZ,/gm)].map((m) => m[1]!));
+    const accepted = zodKeys(apps, marker).filter((k) => !notYet.has(k));
+    expect(accepted).toEqual(expect.arrayContaining(['start_cmd', 'health_cmd', 'ports', 'watch_paths']));
     expect({ op, ...published(op) }).toEqual({ op, fields: accepted.sort(), required: [...required] });
   }
 });
@@ -136,4 +137,7 @@ test('an app\'s deploy and rollback publish what they take', () => {
   expect(published('POST /v1/apps/{id}/deploy')).toEqual({ fields: taken('/:id/deploy'), required: [] });
   expect(published('POST /v1/apps/{id}/rollback')).toEqual({ fields: taken('/:id/rollback'), required: [] });
   expect(taken('/:id/rollback')).toEqual(['to_deployment_id', 'to_release']);
+  const template = [...apps.slice(apps.indexOf('const TemplateDeployBody'), apps.indexOf('const PatchBody')).matchAll(/^  (\w+): /gm)].map((m) => m[1]!);
+  expect(template).toContain('env');
+  expect(published('POST /v1/apps/templates/{id}/deploy')).toEqual({ fields: template.sort(), required: ['slug'] });
 });

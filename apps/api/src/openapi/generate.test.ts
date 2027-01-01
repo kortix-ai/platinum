@@ -84,6 +84,13 @@ test('public route (/health) has no bearer security + ops tag', () => {
   expect(g.paths['/health'].get.tags).toEqual(['ops']);
 });
 
+test('what a signature or a key of its own opens is not said to take an API key; the routes beside it do', () => {
+  const app = new Hono().post('/v1/apps/:id/git-push', (c) => c.text('')).post('/v1/apps/:id/deploy-hook/run', (c) => c.text('')).post('/v1/apps/:id/deploy-hook', (c) => c.text(''));
+  const op = (path: string) => (generateOpenApi(app).paths as any)[`/v1/apps/{id}/${path}`].post;
+  expect([op('git-push').security, op('deploy-hook/run').security, op('deploy-hook').security]).toEqual([[], [], [{ bearerAuth: [] }]]);
+  expect(op('git-push').parameters.find((p: any) => p.in === 'header' && p.required)?.name).toBe('X-Hub-Signature-256');
+});
+
 test('routeCoverage lists every operation', () => {
   const cov = routeCoverage(makeApp());
   expect(cov.total).toBeGreaterThan(6);

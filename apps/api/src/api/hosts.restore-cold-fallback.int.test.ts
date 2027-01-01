@@ -117,6 +117,16 @@ dbTest('a restore_clone the host reports unreachable is re-enqueued as one cold 
   expect(fin.status).toBe('done');
 });
 
+// jsonb refuses half an emoji: the fallback was undone, at every resend.
+dbTest('it falls back also when what is kept of the error ends inside an emoji', async () => {
+  const { sandboxId, commandId } = await seedRestore();
+  const said = UNREACHABLE.padEnd(299, 'x');
+  const res = await complete(sandboxId, commandId, 'failed', `${said}😀 and more`);
+  expect(await res.json()).toMatchObject({ retry: true, attempts: 1, fallback: 'cold-boot' });
+  const [sbx] = await pg!`SELECT metadata FROM sandboxes WHERE id = ${sandboxId}` as any[];
+  expect(sbx.metadata.restore_fallback).toMatchObject({ from: commandId, reason: `${said}\ufffd` });
+});
+
 dbTest('a cold boot that also fails is final: failed-start, no second fallback', async () => {
   const { sandboxId, commandId } = await seedRestore();
   await complete(sandboxId, commandId, 'failed', UNREACHABLE);

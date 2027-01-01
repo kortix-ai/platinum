@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"strings"
@@ -89,7 +90,11 @@ func TestOrgStoreLayout(t *testing.T) {
 // format, one store, one dedup namespace.
 func TestOrgStoreSharesBlockWritersChunks(t *testing.T) {
 	e, f := s3Env(t, testVolRoot)
-	block := randChunk(1 << 20)
+	// The same bytes every time: where a chunk is cut, and so how much an
+	// edit stores again, depends on them.
+	same := rand.New(rand.NewSource(1))
+	block := make([]byte, 1<<20)
+	same.Read(block)
 	sha := volfmt.Sum(block)
 	// the block writer: FastCDC along the data, one pack, the block's recipe
 	pb := volfmt.NewPackBuilder()
@@ -122,7 +127,7 @@ func TestOrgStoreSharesBlockWritersChunks(t *testing.T) {
 	// the same bytes in a new file: an edit of them shares every piece
 	// but the edited one
 	edit := append([]byte(nil), block...)
-	copy(edit[600<<10:], randChunk(2048))
+	same.Read(edit[600<<10:][:2048])
 	packs := f.countUnder("r/vol/org_a/packs/")
 	cs, _ := e.s.orgs.For("org_a")
 	before := cs.newPieceBytes.Load()

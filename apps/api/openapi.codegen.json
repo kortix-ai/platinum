@@ -26,6 +26,7 @@
               "app_down",
               "deploy_failed",
               "cpu",
+              "memory",
               "disk"
             ]
           },
@@ -116,6 +117,7 @@
               "app_down",
               "deploy_failed",
               "cpu",
+              "memory",
               "disk"
             ]
           },
@@ -156,7 +158,7 @@
               "number",
               "null"
             ],
-            "description": "For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so."
+            "description": "For `cpu`, `memory` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so."
           },
           "limit": {
             "type": [
@@ -232,6 +234,133 @@
           "limit",
           "detail",
           "notices"
+        ]
+      },
+      "AppLogTarget": {
+        "type": "object",
+        "description": "A place the log lines of apps are sent to. Its address and headers are not shown again: `host` and `header_names` say which it is. The counts are of the region that is asked.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "otlp",
+              "jsonl"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "header_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "app_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null: all apps of the organization, also those to come."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "failing",
+              "off",
+              "no_data"
+            ],
+            "description": "`failing`: the last try failed; lines wait and are sent later. `off`: it took nothing for 3 days and is not tried any more, until it is changed. `no_data`: there was no line for it yet."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "http_status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "What the target last answered; null when it gave no answer."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "address",
+              "name",
+              "timeout",
+              "certificate",
+              "unreachable",
+              "key",
+              null
+            ],
+            "description": "Why there was no answer. `address`: it leads to an address that is private, or ours. `name`: its name was not found. `key`: we cannot read the stored address any more; send it again."
+          },
+          "last_sent_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "sent_lines": {
+            "type": "integer"
+          },
+          "sent_bytes": {
+            "type": "integer",
+            "description": "Before they were compressed."
+          },
+          "dropped_lines": {
+            "type": "integer",
+            "description": "Lines that were never sent: 24 hours or 64 MiB waited already, or the target refused them. A line in the target says so too, where it was our doing."
+          },
+          "waiting_bytes": {
+            "type": "integer"
+          },
+          "oldest_waiting_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "format",
+          "host",
+          "header_names",
+          "app_id",
+          "status",
+          "since",
+          "http_status",
+          "error",
+          "last_sent_at",
+          "sent_lines",
+          "sent_bytes",
+          "dropped_lines",
+          "waiting_bytes",
+          "oldest_waiting_at",
+          "created_at",
+          "updated_at"
         ]
       },
       "RunnerSpec": {
@@ -7690,6 +7819,21 @@
               "image": {
                 "type": "string",
                 "description": "With a tag other than `latest`, or a digest."
+              },
+              "username": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "For a registry that asks for a login, with `token`."
+              },
+              "token": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "The password or access token that goes with it. It is never shown again. Not sent, the stored login is kept while the image stays in the same repository; null removes it."
               }
             },
             "required": [
@@ -7812,6 +7956,17 @@
               },
               "image": {
                 "type": "string"
+              },
+              "username": {
+                "type": "string",
+                "description": "The user name its registry is given."
+              },
+              "has_token": {
+                "type": "boolean",
+                "enum": [
+                  true
+                ],
+                "description": "Absent when no login is stored, and on a release."
               }
             },
             "required": [
@@ -7918,7 +8073,7 @@
           },
           "url": {
             "type": "string",
-            "description": "It stays the same over all releases. Empty where this API serves no apps domain."
+            "description": "It stays the same over all releases. Empty for an app without an address, and where this API serves no apps domain."
           },
           "state": {
             "type": "string",
@@ -7941,19 +8096,48 @@
               "sleeping",
               "unknown"
             ],
-            "description": "What was seen last when its health path was asked."
+            "description": "What its health check said last."
           },
           "source": {
             "$ref": "#/components/schemas/AppSourceView"
           },
           "port": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Where it listens for HTTP. One that has neither an address nor a port has a number here too, which nobody asks."
           },
           "healthPath": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: it is not asked over HTTP."
           },
           "health_allow_auth": {
             "type": "boolean"
+          },
+          "health_cmd": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The command that says whether it is well, in place of its health path. With neither: it is well while its program runs."
+          },
+          "ports": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "The ports it answers on beside `port`, by name."
+          },
+          "port_urls": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The URL of each of them. Empty where it has none."
           },
           "release_cmd": {
             "type": [
@@ -8036,6 +8220,29 @@
               "null"
             ]
           },
+          "size": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM.",
+            "properties": {
+              "cpu": {
+                "type": "integer"
+              },
+              "ram_mb": {
+                "type": "integer"
+              },
+              "disk_gb": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cpu",
+              "ram_mb",
+              "disk_gb"
+            ]
+          },
           "replicas": {
             "type": "integer",
             "description": "How many VMs it is to run on."
@@ -8073,8 +8280,10 @@
             "enum": [
               "public",
               "password",
-              "token"
-            ]
+              "token",
+              "none"
+            ],
+            "description": "`none`: it has no address."
           },
           "has_access_secret": {
             "type": "boolean",
@@ -8090,6 +8299,29 @@
               "null"
             ],
             "description": "`rollback`: a rollback paused it, until the next deploy by hand."
+          },
+          "watch_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The folders and files of its repository that a push has to touch to be deployed. Empty: every push is."
+          },
+          "deploy_hook": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Whether the app has a deploy hook. Its address is shown once, when it is made.",
+            "properties": {
+              "created_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "created_at"
+            ]
           },
           "sleep_after_minutes": {
             "type": [
@@ -8154,6 +8386,9 @@
           "port",
           "healthPath",
           "health_allow_auth",
+          "health_cmd",
+          "ports",
+          "port_urls",
           "release_cmd",
           "start_cmd",
           "runtime_env",
@@ -8162,6 +8397,7 @@
           "cpu",
           "ramMb",
           "diskGb",
+          "size",
           "replicas",
           "region",
           "volumes",
@@ -8169,6 +8405,8 @@
           "has_access_secret",
           "auto_deploy",
           "auto_deploy_paused_by",
+          "watch_paths",
+          "deploy_hook",
           "sleep_after_minutes",
           "stopped_at",
           "currentDeploymentId",
@@ -8284,9 +8522,10 @@
               "manual",
               "push",
               "env",
-              "rollback"
+              "rollback",
+              "hook"
             ],
-            "description": "What queued it: the new app, a deploy by hand, a push, a change of the app, or a rollback."
+            "description": "What queued it: the new app, a deploy by hand, a push, a change of the app, a rollback, or its deploy hook."
           },
           "commit": {
             "type": [
@@ -8424,6 +8663,10 @@
                   "null"
                 ],
                 "description": "What can be done about it."
+              },
+              "listens_on": {
+                "type": "integer",
+                "description": "The port the app listens on in place of the one it is set to, when its health check failed for that."
               }
             },
             "required": [
@@ -8568,6 +8811,129 @@
           }
         ]
       },
+      "AppProject": {
+        "type": "object",
+        "description": "A project that groups apps.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "created_by",
+          "updated_at"
+        ]
+      },
+      "AppTemplate": {
+        "type": "object",
+        "description": "A program that is ready to run as an app.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "about": {
+            "type": "string",
+            "description": "What it is, in a line."
+          },
+          "docs": {
+            "type": "string",
+            "description": "The address of its own documentation."
+          },
+          "image": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "health_path": {
+            "type": "string"
+          },
+          "cpu": {
+            "type": "integer"
+          },
+          "ram_mb": {
+            "type": "integer"
+          },
+          "sleep_after_minutes": {
+            "type": "integer",
+            "description": "0: it is always on."
+          },
+          "access_mode": {
+            "type": "string",
+            "enum": [
+              "public",
+              "password",
+              "token",
+              "none"
+            ]
+          },
+          "asks": {
+            "type": "array",
+            "description": "The variables that `env` of a deploy has to give.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "ask": {
+                  "type": "string",
+                  "description": "What it is for."
+                }
+              },
+              "required": [
+                "key",
+                "ask"
+              ]
+            }
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to know before it is used."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "about",
+          "docs",
+          "image",
+          "port",
+          "health_path",
+          "cpu",
+          "ram_mb",
+          "sleep_after_minutes",
+          "access_mode",
+          "asks",
+          "note"
+        ]
+      },
       "AppCustomDomain": {
         "type": "object",
         "description": "A hostname of yours that serves an app once it is verified.",
@@ -8645,6 +9011,13 @@
               "code",
               "message"
             ]
+          },
+          "redirect_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The hostname of the app that its visitors are sent to. null: it serves the app itself."
           },
           "dns_instructions": {
             "type": "object",
@@ -8726,6 +9099,7 @@
           "checked_at",
           "failing_since",
           "reason",
+          "redirect_to",
           "dns_instructions"
         ]
       },
@@ -9070,6 +9444,13 @@
               "url": {
                 "type": "string"
               },
+              "port_urls": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The address of each further port it serves, by the name of the port. A preview has the ports that its app had when it was last deployed."
+              },
               "state": {
                 "type": "string",
                 "description": "As an app's."
@@ -9098,6 +9479,7 @@
               "id",
               "slug",
               "url",
+              "port_urls",
               "state",
               "health",
               "live_sha",
@@ -9294,6 +9676,348 @@
         }
       }
     },
+    "/v1/apps/log-targets/{id}": {
+      "delete": {
+        "operationId": "deleteV1AppsLogtargetsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app."
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1AppsLogtargetsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "What waits goes to the target as it is after the change.",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "If the target has headers, `headers` must be sent with it."
+                  },
+                  "headers": {
+                    "type": "object",
+                    "maxProperties": 5,
+                    "additionalProperties": {
+                      "type": "string",
+                      "maxLength": 2048
+                    },
+                    "description": "All of them: the ones before are gone."
+                  },
+                  "resume": {
+                    "type": "boolean",
+                    "enum": [
+                      true
+                    ],
+                    "description": "Try again now, also one that was switched off."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppLogTarget"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`bad_url`, or `headers_required`: a new `url` needs the headers again."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/projects/{id}": {
+      "delete": {
+        "operationId": "deleteV1AppsProjectsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_has_apps`: `apps` names them."
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1AppsProjectsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppProject"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1AppsProjectsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Every project of the organization has another one."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppProject"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_name_taken`"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}": {
       "delete": {
         "operationId": "deleteV1AppsId",
@@ -9414,7 +10138,7 @@
                         },
                         "vms": {
                           "type": "array",
-                          "description": "Each takes POST /v1/apps/{id}/vms/{vm}/exec and GET /v1/apps/{id}/vms/{vm}/logs by its `id`.",
+                          "description": "The VMs that serve it now, the oldest first. Empty for a static site, and before its first release. Each takes POST /v1/apps/{id}/vms/{vm}/exec and GET /v1/apps/{id}/vms/{vm}/logs by its `id`.",
                           "items": {
                             "type": "object",
                             "properties": {
@@ -9423,7 +10147,7 @@
                               },
                               "state": {
                                 "type": "string",
-                                "description": "As a sandbox's, or `gone`."
+                                "description": "Of the VM; `gone` when it no longer exists."
                               },
                               "health": {
                                 "type": "string",
@@ -9433,14 +10157,61 @@
                                   "sleeping",
                                   "unknown"
                                 ]
+                              },
+                              "detail": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "Why it is unhealthy, at most 500 bytes; null for one that is not. It can be the app's own words, such as what a check in it printed: show it as text and do not act on it. The values of the app's secrets are taken out."
                               }
                             },
                             "required": [
                               "id",
                               "state",
-                              "health"
+                              "health",
+                              "detail"
                             ]
                           }
+                        },
+                        "skipped_push": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "description": "The last push since its newest release that was not deployed, as it touched none of `watch_paths`.",
+                          "properties": {
+                            "sha": {
+                              "type": "string"
+                            },
+                            "message": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "author": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "files": {
+                              "type": "integer",
+                              "description": "How many files it changed."
+                            },
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            }
+                          },
+                          "required": [
+                            "sha",
+                            "message",
+                            "author",
+                            "files",
+                            "at"
+                          ]
                         },
                         "git_webhook": {
                           "type": "object",
@@ -9511,7 +10282,8 @@
                       },
                       "required": [
                         "deployments",
-                        "vms"
+                        "vms",
+                        "skipped_push"
                       ]
                     }
                   ]
@@ -9585,7 +10357,31 @@
                     "maxLength": 128
                   },
                   "source": {
-                    "$ref": "#/components/schemas/AppSource"
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/AppSource"
+                      },
+                      {
+                        "type": "object",
+                        "description": "Removes the login of its image, which stays as it is.",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "image"
+                            ]
+                          },
+                          "token": {
+                            "type": "null"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "token"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
                   },
                   "port": {
                     "type": "integer",
@@ -9594,10 +10390,42 @@
                     "description": "Where the app listens for HTTP."
                   },
                   "health_path": {
-                    "type": "string",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "minLength": 1,
                     "maxLength": 512,
-                    "description": "A release is asked this before it serves, and has to answer 2xx or 3xx."
+                    "description": "A release is asked this before it serves, and has to answer 2xx or 3xx. null: it is not asked over HTTP."
+                  },
+                  "health_cmd": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": "A command that is run in the app's VM in place of asking its health path: the app is well when it exits 0. The program and its arguments, not a shell line. null: none. With neither this nor a health path, the app is well while its program runs."
+                  },
+                  "ports": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "maxProperties": 1,
+                    "propertyNames": {
+                      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                    },
+                    "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
+                    },
+                    "description": "One more port that it answers on, by a name that becomes part of its address: {\"admin\": 9000}. Who may open the app may open it too. null or {}: none."
                   },
                   "health_allow_auth": {
                     "type": "boolean",
@@ -9633,6 +10461,15 @@
                   "auto_deploy": {
                     "type": "boolean",
                     "description": "A push to the branch of an app that is built from a repository deploys it."
+                  },
+                  "watch_paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 200
+                    },
+                    "maxItems": 20,
+                    "description": "The folders and files of its repository that a push has to touch to be deployed, such as `apps/web`. Empty: every push is."
                   },
                   "runtime_env": {
                     "type": "object",
@@ -9774,9 +10611,10 @@
                     "enum": [
                       "public",
                       "password",
-                      "token"
+                      "token",
+                      "none"
                     ],
-                    "description": "Who may open its URL: anyone, or who has its password or token. A change applies at once, without a release."
+                    "description": "Who may open its URL: anyone, or who has its password or token. `none`: it has no address, as a worker that nobody visits. A change applies at once, without a release."
                   },
                   "access_secret": {
                     "type": [
@@ -9965,7 +10803,7 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "As for a new app. `env_key_not_stored`: a variable to keep is not there."
+                  "description": "As for a new app. `env_key_not_stored`: a variable to keep is not there. `no_image_login`: there is no login to remove. `previews_need_address`: an app with previews cannot have `access_mode` `none`."
                 }
               }
             }
@@ -10011,7 +10849,7 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "`app_is_preview`: it follows its pull request. `app_stopped`: it was stopped meanwhile. `source_changed`: its source was, again and again. `previews_unavailable`: it cannot have previews, and `reason` says why. `region_unsupported`: there are none in this region yet. `upload_expired`, `update_in_progress`, `several_vms_unsupported`: as for a new app."
+                  "description": "`app_is_preview`: it follows its pull request. `app_stopped`: it was stopped meanwhile. `source_changed`: its source was, again and again. `previews_unavailable`: it cannot have previews, and `reason` says why. `region_unsupported`: there are none in this region yet. `slug_taken`: another app has the address of its port. `upload_expired`, `update_in_progress`, `several_vms_unsupported`: as for a new app."
                 }
               }
             }
@@ -10117,7 +10955,7 @@
                     "type": "number",
                     "minimum": 1,
                     "maximum": 100,
-                    "description": "Percent, for `cpu` (the average over the app's VMs) and `disk` (its fullest VM). It fires above it."
+                    "description": "Percent, for `cpu` (the average over the app's VMs), `memory` (its fullest VM, without what is only file cache; files in /tmp count, as they are kept in memory) and `disk` (its fullest VM). It fires above it."
                   },
                   "for_minutes": {
                     "type": "integer",
@@ -10161,6 +10999,118 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/deploy-hook": {
+      "delete": {
+        "operationId": "deleteV1AppsIdDeployhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The app has no deploy hook now. The same when it had none.",
+                  "properties": {
+                    "deploy_hook": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "deploy_hook"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1AppsIdDeployhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The hook, and the end of the one before it.",
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "Its secret address on this API, shown this once. One POST to it, with no body, deploys the app as it is. What follows `?key=` is its key: a tool that can send a header sends it as `Authorization: Bearer` instead, as a proxy on the way can log an address."
+                    },
+                    "created_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "created_at"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -10239,6 +11189,112 @@
                   "required": [
                     "error"
                   ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1AppsIdDomainsDid",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "did",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "redirect_to": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Another hostname of the app, which serves. null: this one serves the app itself."
+                  }
+                },
+                "required": [
+                  "redirect_to"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppCustomDomain"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`invalid_redirect`: `redirect_to` is no hostname that an app can have."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app or domain.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`redirect_not_serving`: the other one is not of this app, or not verified. `redirect_loop`: it is the same one. `redirect_chain`: one of the two redirects, or is redirected to, already."
                 }
               }
             }
@@ -13695,6 +14751,29 @@
     "/v1/apps": {
       "get": {
         "operationId": "getV1Apps",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 200,
+              "description": "How many on a page."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The `next_cursor` of the page before."
+            }
+          }
+        ],
         "security": [
           {
             "bearerAuth": []
@@ -13706,12 +14785,52 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "maxItems": 200,
-                  "items": {
-                    "$ref": "#/components/schemas/AppInfo"
-                  },
-                  "description": "The newest first. Without previews of pull requests: those are in GET /v1/apps/{id}/previews."
+                  "description": "The newest first. Without previews of pull requests: those are in GET /v1/apps/{id}/previews.",
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "maxItems": 200,
+                      "items": {
+                        "$ref": "#/components/schemas/AppInfo"
+                      },
+                      "description": "Without `limit` and `cursor`: the newest alone, and no word of whether there are more."
+                    },
+                    {
+                      "type": "object",
+                      "description": "With either of them.",
+                      "properties": {
+                        "apps": {
+                          "type": "array",
+                          "maxItems": 200,
+                          "items": {
+                            "$ref": "#/components/schemas/AppInfo"
+                          }
+                        },
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Ask with it for the next page; null on the last."
+                        }
+                      },
+                      "required": [
+                        "apps",
+                        "next_cursor"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "The cursor is not one that this list gave."
                 }
               }
             }
@@ -13768,14 +14887,45 @@
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 65535,
-                    "description": "Where the app listens for HTTP. Required, but for a static site."
+                    "description": "Where the app listens for HTTP. Required of an app from an image or an uploaded folder, unless its `access_mode` is `none` and no health path is given. From a repository: what its Dockerfile exposes, or 3000."
                   },
                   "health_path": {
-                    "type": "string",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "minLength": 1,
                     "maxLength": 512,
-                    "default": "/",
-                    "description": "A release is asked this before it serves, and has to answer 2xx or 3xx."
+                    "description": "A release is asked this before it serves, and has to answer 2xx or 3xx. null: it is not asked over HTTP. Not sent: `/`, or null for an app with neither an address nor a port."
+                  },
+                  "health_cmd": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": "A command that is run in the app's VM in place of asking its health path: the app is well when it exits 0. The program and its arguments, not a shell line. null: none. With neither this nor a health path, the app is well while its program runs."
+                  },
+                  "ports": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "maxProperties": 1,
+                    "propertyNames": {
+                      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                    },
+                    "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
+                    },
+                    "description": "One more port that it answers on, by a name that becomes part of its address: {\"admin\": 9000}. Who may open the app may open it too. null or {}: none."
                   },
                   "health_allow_auth": {
                     "type": "boolean",
@@ -13812,6 +14962,15 @@
                     "type": "boolean",
                     "default": true,
                     "description": "A push to the branch of an app that is built from a repository deploys it."
+                  },
+                  "watch_paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 200
+                    },
+                    "maxItems": 20,
+                    "description": "The folders and files of its repository that a push has to touch to be deployed, such as `apps/web`. Empty: every push is."
                   },
                   "runtime_env": {
                     "type": "object",
@@ -13897,10 +15056,11 @@
                     "enum": [
                       "public",
                       "password",
-                      "token"
+                      "token",
+                      "none"
                     ],
                     "default": "public",
-                    "description": "Who may open its URL: anyone, or who has its password or token. A change applies at once, without a release."
+                    "description": "Who may open its URL: anyone, or who has its password or token. `none`: it has no address, as a worker that nobody visits. A change applies at once, without a release."
                   },
                   "access_secret": {
                     "type": [
@@ -13976,7 +15136,7 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "Among others: `bad_source`, `repo_not_found`, `ref_not_found`, `region_unsupported`, `spec_below_minimum`, `access_secret_required`."
+                  "description": "Among others: `bad_source`, `repo_not_found`, `ref_not_found`, `region_unsupported`, `spec_below_minimum`, `access_secret_required`, `port_refused`."
                 }
               }
             }
@@ -14022,7 +15182,7 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "`slug_taken`, also by an app that another organization deleted in the last 30 days. `upload_expired`: upload it again. `update_in_progress`: several VMs cannot be had for some minutes. `several_vms_unsupported`: nor ever, on this installation."
+                  "description": "`slug_taken`, also by an app that another organization deleted in the last 30 days, or by one that has the address of a port. `upload_expired`: upload it again. `update_in_progress`: several VMs cannot be had for some minutes. `several_vms_unsupported`: nor ever, on this installation."
                 }
               }
             }
@@ -14312,6 +15472,29 @@
     "/v1/apps/deployments": {
       "get": {
         "operationId": "getV1AppsDeployments",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 100,
+              "description": "How many on a page."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The `next_cursor` of the page before."
+            }
+          }
+        ],
         "security": [
           {
             "bearerAuth": []
@@ -14323,51 +15506,130 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "maxItems": 100,
                   "description": "The newest releases of all the organization's apps, the newest first. Without those of previews.",
-                  "items": {
-                    "allOf": [
-                      {
-                        "$ref": "#/components/schemas/AppDeployment"
-                      },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "app": {
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "maxItems": 100,
+                      "items": {
+                        "allOf": [
+                          {
+                            "$ref": "#/components/schemas/AppDeployment"
+                          },
+                          {
                             "type": "object",
                             "properties": {
-                              "id": {
-                                "type": "string"
-                              },
-                              "slug": {
-                                "type": "string"
-                              },
-                              "name": {
-                                "type": [
-                                  "string",
-                                  "null"
+                              "app": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "slug": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
+                                  "state": {
+                                    "type": "string",
+                                    "description": "As an app's, but that one which fell asleep, or was woken, a moment ago can still be told as before."
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "slug",
+                                  "name",
+                                  "state"
                                 ]
-                              },
-                              "state": {
-                                "type": "string",
-                                "description": "As an app's, but that one which fell asleep, or was woken, a moment ago can still be told as before."
                               }
                             },
                             "required": [
-                              "id",
-                              "slug",
-                              "name",
-                              "state"
+                              "app"
+                            ]
+                          }
+                        ]
+                      },
+                      "description": "Without `limit` and `cursor`: the newest alone, and no word of whether there are more."
+                    },
+                    {
+                      "type": "object",
+                      "description": "With either of them.",
+                      "properties": {
+                        "deployments": {
+                          "type": "array",
+                          "maxItems": 100,
+                          "items": {
+                            "allOf": [
+                              {
+                                "$ref": "#/components/schemas/AppDeployment"
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "app": {
+                                    "type": "object",
+                                    "properties": {
+                                      "id": {
+                                        "type": "string"
+                                      },
+                                      "slug": {
+                                        "type": "string"
+                                      },
+                                      "name": {
+                                        "type": [
+                                          "string",
+                                          "null"
+                                        ]
+                                      },
+                                      "state": {
+                                        "type": "string",
+                                        "description": "As an app's, but that one which fell asleep, or was woken, a moment ago can still be told as before."
+                                      }
+                                    },
+                                    "required": [
+                                      "id",
+                                      "slug",
+                                      "name",
+                                      "state"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "app"
+                                ]
+                              }
                             ]
                           }
                         },
-                        "required": [
-                          "app"
-                        ]
-                      }
-                    ]
-                  }
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Ask with it for the next page; null on the last."
+                        }
+                      },
+                      "required": [
+                        "deployments",
+                        "next_cursor"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "The cursor is not one that this list gave."
                 }
               }
             }
@@ -14413,6 +15675,301 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
                   "description": "`github_app_unconfigured`: this API has no GitHub App. `user_required`: only a person who is signed in can do it."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/log-targets": {
+      "get": {
+        "operationId": "getV1AppsLogtargets",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "log_targets": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AppLogTarget"
+                      }
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "description": "How many an organization can have."
+                    }
+                  },
+                  "required": [
+                    "log_targets",
+                    "limit"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app."
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1AppsLogtargets",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "format": {
+                    "type": "string",
+                    "enum": [
+                      "otlp",
+                      "jsonl"
+                    ],
+                    "description": "`otlp`: OTLP over HTTP, as protobuf. `jsonl`: one JSON object a line. Both are gzipped POST requests."
+                  },
+                  "url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "https, on port 443, and a service outside this platform. For `otlp` without a path, /v1/logs is added."
+                  },
+                  "headers": {
+                    "type": "object",
+                    "maxProperties": 5,
+                    "additionalProperties": {
+                      "type": "string",
+                      "maxLength": 2048
+                    },
+                    "description": "Sent with every request, such as {\"authorization\": \"Bearer …\"}. Kept encrypted and never shown again."
+                  },
+                  "app_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Send only the logs of this app. Without it: of all apps of the organization, also those to come."
+                  }
+                },
+                "required": [
+                  "format",
+                  "url"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppLogTarget"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`bad_url` says what the address must be."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app."
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`log_target_limit`: the organization has as many as it can have."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/projects": {
+      "get": {
+        "operationId": "getV1AppsProjects",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "maxItems": 50,
+                  "items": {
+                    "$ref": "#/components/schemas/AppProject"
+                  },
+                  "description": "By name."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1AppsProjects",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Every project of the organization has another one."
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppProject"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_name_taken`, in any case of its letters."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_limit_exceeded`: an organization can have 50."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/templates": {
+      "get": {
+        "operationId": "getV1AppsTemplates",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "templates": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AppTemplate"
+                      }
+                    }
+                  },
+                  "required": [
+                    "templates"
+                  ]
                 }
               }
             }
@@ -14883,7 +16440,7 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "`domain_exists`: this app has it already. `domain_taken`: another app has it, and its DNS still says so. `app_is_preview`: a preview has no domains of its own."
+                  "description": "`domain_exists`: this app has it already. `domain_taken`: another app has it, and its DNS still says so. `app_is_preview`: a preview has no domains of its own. `app_has_no_address`: its `access_mode` is `none`."
                 }
               }
             }
@@ -15727,7 +17284,7 @@
                               "number",
                               "null"
                             ],
-                            "description": "Memory in use, added up over the VMs that ran."
+                            "description": "Memory in use as their hosts see it, file cache included, added up over the VMs that ran."
                           },
                           "vms": {
                             "type": "integer",
@@ -15739,6 +17296,14 @@
                               "null"
                             ],
                             "description": "What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept."
+                          },
+                          "mem_own_mb": {
+                            "type": "integer",
+                            "description": "What the programs in those VMs hold, as the VMs' own kernels count it: file cache is not in it. Absent when one of them did not report it, past 24 h, and of one VM."
+                          },
+                          "mem_own_limit_mb": {
+                            "type": "integer",
+                            "description": "What those VMs have by the same count. Read this point's mem_own_mb against it."
                           },
                           "disk_used_mb": {
                             "type": [
@@ -24005,6 +25570,98 @@
         }
       }
     },
+    "/v1/apps/log-targets/{id}/test": {
+      "post": {
+        "operationId": "postV1AppsLogtargetsIdTest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "description": "The target answered 2xx."
+                    },
+                    "http_status": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Why there was no answer, in the words of `error` of a log target."
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "http_status",
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: ask again."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/static/presign": {
       "post": {
         "operationId": "postV1AppsStaticPresign",
@@ -24092,6 +25749,226 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
                   "description": "`unavailable`: this API has no object storage."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/templates/{id}/deploy": {
+      "post": {
+        "operationId": "postV1AppsTemplatesIdDeploy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wait_for_state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "live"
+              ],
+              "description": "Answer when the release that this queues has ended, or after 20 minutes. Without it the answer comes at once."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                    "description": "Its name in its URL, which nobody else can have. No two hyphens in a row, and no end like -pr-12-1a2b3c4d."
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "The template's when it is not set."
+                  },
+                  "region": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Only one that this API serves itself, which it is without this."
+                  },
+                  "env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "The answers to what the template `asks` for: all of them, and nothing else."
+                  },
+                  "access_secret": {
+                    "type": "string",
+                    "minLength": 8,
+                    "maxLength": 512,
+                    "description": "The password or the token of an app that is not public. Not sent, one is made up, and is in the answer."
+                  }
+                },
+                "required": [
+                  "slug"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/AppMutation"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "generated": {
+                          "type": "object",
+                          "description": "What was made up for this app. It is in this answer and in no other.",
+                          "properties": {
+                            "env": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "type": "string"
+                              }
+                            },
+                            "access_secret": {
+                              "type": "string",
+                              "description": "Its password or token, when none was sent and it is not public."
+                            }
+                          },
+                          "required": [
+                            "env"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "generated"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`template_needs_env`: `missing` says which variables. `template_env_unknown`: the template does not ask for those in `unknown`. The others are as for a new app."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`template_not_found`"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`slug_taken`"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`org_app_quota_exceeded`"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/AppMutation"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "generated": {
+                          "type": "object",
+                          "description": "What was made up for this app. It is in this answer and in no other.",
+                          "properties": {
+                            "env": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "type": "string"
+                              }
+                            },
+                            "access_secret": {
+                              "type": "string",
+                              "description": "Its password or token, when none was sent and it is not public."
+                            }
+                          },
+                          "required": [
+                            "env"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "generated"
+                      ]
+                    }
+                  ],
+                  "description": "With `wait_for_state=live`: the app is there, and its first release did not go live."
                 }
               }
             }
@@ -24200,7 +26077,7 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "Among others: `bad_source`, `repo_not_found`, `ref_not_found`."
+                  "description": "Among others: `bad_source`, `repo_not_found`, `ref_not_found`, `port_refused`."
                 }
               }
             }
@@ -24265,6 +26142,98 @@
                     }
                   ],
                   "description": "With `wait_for_state=live`: it did not go live. Or `git_unreachable`: then nothing was queued."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/deploy-hook/run": {
+      "post": {
+        "operationId": "postV1AppsIdDeployhookRun",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The key of the hook. Or send it as `Authorization: Bearer`, which counts alone when both are there."
+            }
+          }
+        ],
+        "security": [],
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queued": {
+                      "type": "boolean"
+                    },
+                    "deployment": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "queued",
+                    "deployment"
+                  ]
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "There is no such app, it has no deploy hook, or the key is not its key."
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`app_stopped`, `rolled_back`, `volumes_changed` or `no_source`: the app is not deployed by its hook as it is now."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -24884,6 +26853,153 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/git-push": {
+      "post": {
+        "operationId": "postV1AppsIdGitpush",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "`sha256=` and the HMAC-SHA256 of the body in hex, with the secret in `git_webhook` of the app. It takes the place of an API key."
+          },
+          {
+            "name": "X-GitHub-Event",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "push"
+            },
+            "description": "`push` or `ping`. Any other is answered and ignored."
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The push was taken. `deploying`: a release was queued for it. `ignored`: why none was.",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "deploying": {
+                      "type": "boolean"
+                    },
+                    "ignored": {
+                      "type": "string"
+                    },
+                    "branch": {
+                      "type": "string"
+                    },
+                    "deployment": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "pong": {
+                      "type": "boolean",
+                      "description": "The answer to a ping."
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`repo_not_found` or `ref_not_found`: the repository cannot be read any more, or has no such branch."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "The signature is not one with the secret of `git_webhook`."
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`volumes_changed`: the app has other volumes now, and `git_webhook` another secret."
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`git_unreachable` or `push_not_found`: the repository did not say what the branch holds. Nothing was deployed. Send the push again."
+                }
+              }
+            }
           }
         }
       }

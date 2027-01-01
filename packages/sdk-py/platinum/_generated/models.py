@@ -14,6 +14,7 @@ class Kind(Enum):
     app_down = 'app_down'
     deploy_failed = 'deploy_failed'
     cpu = 'cpu'
+    memory = 'memory'
     disk = 'disk'
 
 
@@ -78,10 +79,61 @@ class AppAlertEvent(BaseModel):
     fired_at: AwareDatetime
     resolved_at: AwareDatetime | None
     resolution: Resolution | None = Field(..., description='Why it is over; null while it lasts.')
-    value: float | None = Field(..., description='For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.')
+    value: float | None = Field(..., description='For `cpu`, `memory` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.')
     limit: float | None
     detail: str | None
     notices: list[Notice] = Field(..., description='What was told of it.')
+
+
+class Format(Enum):
+    otlp = 'otlp'
+    jsonl = 'jsonl'
+
+
+class Status(Enum):
+    """
+    `failing`: the last try failed; lines wait and are sent later. `off`: it took nothing for 3 days and is not tried any more, until it is changed. `no_data`: there was no line for it yet.
+    """
+    ok = 'ok'
+    failing = 'failing'
+    off = 'off'
+    no_data = 'no_data'
+
+
+class Error(Enum):
+    """
+    Why there was no answer. `address`: it leads to an address that is private, or ours. `name`: its name was not found. `key`: we cannot read the stored address any more; send it again.
+    """
+    address = 'address'
+    name = 'name'
+    timeout = 'timeout'
+    certificate = 'certificate'
+    unreachable = 'unreachable'
+    key = 'key'
+    NoneType_None = None
+
+
+class AppLogTarget(BaseModel):
+    """
+    A place the log lines of apps are sent to. Its address and headers are not shown again: `host` and `header_names` say which it is. The counts are of the region that is asked.
+    """
+    id: str
+    format: Format
+    host: str
+    header_names: list[str]
+    app_id: str | None = Field(..., description='Null: all apps of the organization, also those to come.')
+    status: Status = Field(..., description='`failing`: the last try failed; lines wait and are sent later. `off`: it took nothing for 3 days and is not tried any more, until it is changed. `no_data`: there was no line for it yet.')
+    since: AwareDatetime | None
+    http_status: int | None = Field(..., description='What the target last answered; null when it gave no answer.')
+    error: Error | None = Field(..., description='Why there was no answer. `address`: it leads to an address that is private, or ours. `name`: its name was not found. `key`: we cannot read the stored address any more; send it again.')
+    last_sent_at: AwareDatetime | None
+    sent_lines: int
+    sent_bytes: int = Field(..., description='Before they were compressed.')
+    dropped_lines: int = Field(..., description='Lines that were never sent: 24 hours or 64 MiB waited already, or the target refused them. A line in the target says so too, where it was our doing.')
+    waiting_bytes: int
+    oldest_waiting_at: AwareDatetime | None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
 
 
 class Size(Enum):
@@ -335,7 +387,7 @@ class BrowserHandoff(BaseModel):
     note: str | None = Field(..., description='What the person or the API said when it ended.')
 
 
-class Status(Enum):
+class Status1(Enum):
     """
     Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.
     """
@@ -383,7 +435,7 @@ class Viewport(BaseModel):
     height: int
 
 
-class Status1(Enum):
+class Status2(Enum):
     """
     recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
     """
@@ -413,7 +465,7 @@ class BrowserRecording(BaseModel):
     """
     id: str = Field(..., description='brec_<ulid>')
     browser_id: str
-    status: Status1 = Field(..., description='recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.')
+    status: Status2 = Field(..., description='recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.')
     started_at: str = Field(..., description='When its first frame was taken.')
     ended_at: str | None = Field(..., description='When its last frame was taken; null while recording.')
     end_reason: EndReason | None = Field(..., description='Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.')
@@ -486,7 +538,7 @@ class Mode(Enum):
     manual = 'manual'
 
 
-class Status2(Enum):
+class Status3(Enum):
     pending = 'pending'
     passed = 'passed'
     solved = 'solved'
@@ -506,7 +558,7 @@ class BrowserCaptchaSolve(BaseModel):
     type: Type = Field(..., description='datadome: DataDome\'s "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).')
     host: str | None = Field(None, description="The page's host (never its path).")
     mode: Mode | None = None
-    status: Status2
+    status: Status3
     method: Method | None = None
     code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ...')
     via_exit: bool | None = Field(None, description="Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver).")
@@ -622,7 +674,7 @@ class CdpAccess(Enum):
     restricted = 'restricted'
 
 
-class Format(Enum):
+class Format1(Enum):
     """
     state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.
     """
@@ -1056,7 +1108,7 @@ class InferenceUsage(BaseModel):
     series: list[Series]
 
 
-class Error(BaseModel):
+class Error1(BaseModel):
     message: str
     type: str | None = None
     code: int | str | None = None
@@ -1066,7 +1118,7 @@ class InferenceError(BaseModel):
     """
     OpenAI error shape.
     """
-    error: Error
+    error: Error1
 
 
 class BrowserEventType(Enum):
@@ -1570,7 +1622,7 @@ class Problem(BaseModel):
     reason: str
 
 
-class Error1(BaseModel):
+class Error2(BaseModel):
     code: str | None = None
     message: str | None = None
 
@@ -1596,7 +1648,7 @@ class VolumeSourceRun(BaseModel):
     resumable: bool | None = Field(None, description='A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped.')
     summary: dict[str, float] | None = Field(None, description="A verify run's counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed.")
     problems: list[Problem] | None = Field(None, max_length=100)
-    error: Error1 | None = None
+    error: Error2 | None = None
 
 
 class Provider(Enum):
@@ -1626,7 +1678,7 @@ class VolumeSource(BaseModel):
     bucket: str
     prefix: str = Field(..., description='Keys under it are the volume files; empty for the whole bucket.')
     state: State3
-    error: Error1 | None = None
+    error: Error2 | None = None
     last_import_at: str | None = None
     last_export_at: str | None = None
     created_at: str
@@ -1684,7 +1736,7 @@ class VolumeDiffSide(BaseModel):
     mtime: int = Field(..., description='Unix milliseconds.')
 
 
-class Status3(Enum):
+class Status4(Enum):
     added = 'added'
     modified = 'modified'
     deleted = 'deleted'
@@ -1692,7 +1744,7 @@ class Status3(Enum):
 
 
 class VolumeDiffChange(BaseModel):
-    status: Status3
+    status: Status4
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
     type: Type6
@@ -2180,7 +2232,7 @@ class State7(Enum):
     ready = 'ready'
 
 
-class Status4(Enum):
+class Status5(Enum):
     ready = 'ready'
 
 
@@ -2191,7 +2243,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State7
-    status: Status4
+    status: Status5
 
 
 class State8(Enum):
@@ -2200,7 +2252,7 @@ class State8(Enum):
     failed = 'failed'
 
 
-class Status5(Enum):
+class Status6(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -2213,11 +2265,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State8
-    status: Status5
+    status: Status6
     retry_after_ms: conint(ge=1)
 
 
-class Status6(Enum):
+class Status7(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -2226,7 +2278,7 @@ class Status6(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status6
+    status: Status7
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -2450,6 +2502,8 @@ class AppSource1(BaseModel):
     """
     kind: Kind4
     image: str = Field(..., description='With a tag other than `latest`, or a digest.')
+    username: constr(min_length=1, max_length=256) | None = Field(None, description='For a registry that asks for a login, with `token`.')
+    token: constr(min_length=1, max_length=4096) | None = Field(None, description='The password or access token that goes with it. It is never shown again. Not sent, the stored login is kept while the image stays in the same repository; null removes it.')
 
 
 class Kind5(Enum):
@@ -2503,12 +2557,21 @@ class Kind8(Enum):
     image = 'image'
 
 
+class HasToken(Enum):
+    """
+    Absent when no login is stored, and on a release.
+    """
+    boolean_True = True
+
+
 class AppSourceView1(BaseModel):
     """
     What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
     """
     kind: Kind8
     image: str
+    username: str | None = Field(None, description='The user name its registry is given.')
+    has_token: HasToken | None = Field(None, description='Absent when no login is stored, and on a release.')
 
 
 class Kind9(Enum):
@@ -2573,7 +2636,7 @@ class State13(Enum):
 
 class Health1(Enum):
     """
-    What was seen last when its health path was asked.
+    What its health check said last.
     """
     healthy = 'healthy'
     unhealthy = 'unhealthy'
@@ -2591,6 +2654,15 @@ class BuildEnv(BaseModel):
     value: str | None = Field(None, description='Absent for a secret.')
 
 
+class Size1(BaseModel):
+    """
+    What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM.
+    """
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+
+
 class Volumes(BaseModel):
     volume: str = Field(..., description='Its id.')
     read_only: bool | None = None
@@ -2598,9 +2670,20 @@ class Volumes(BaseModel):
 
 
 class AccessMode(Enum):
+    """
+    `none`: it has no address.
+    """
     public = 'public'
     password = 'password'
     token = 'token'
+    none = 'none'
+
+
+class DeployHook(BaseModel):
+    """
+    Whether the app has a deploy hook. Its address is shown once, when it is made.
+    """
+    created_at: AwareDatetime
 
 
 class AppInfo(BaseModel):
@@ -2608,13 +2691,16 @@ class AppInfo(BaseModel):
     orgId: str
     slug: str = Field(..., description='Its name in its URL.')
     name: str | None
-    url: str = Field(..., description='It stays the same over all releases. Empty where this API serves no apps domain.')
+    url: str = Field(..., description='It stays the same over all releases. Empty for an app without an address, and where this API serves no apps domain.')
     state: State13 = Field(..., description='`created`: nothing was deployed yet. `degraded`: not all of it that should serve does. `failed`: none of its releases ever served, and the newest failed.')
-    health: Health1 = Field(..., description='What was seen last when its health path was asked.')
+    health: Health1 = Field(..., description='What its health check said last.')
     source: AppSourceView
-    port: int
-    healthPath: str
+    port: int = Field(..., description='Where it listens for HTTP. One that has neither an address nor a port has a number here too, which nobody asks.')
+    healthPath: str | None = Field(..., description='null: it is not asked over HTTP.')
     health_allow_auth: bool
+    health_cmd: list[str] | None = Field(..., description='The command that says whether it is well, in place of its health path. With neither: it is well while its program runs.')
+    ports: dict[str, int] = Field(..., description='The ports it answers on beside `port`, by name.')
+    port_urls: dict[str, str] = Field(..., description='The URL of each of them. Empty where it has none.')
     release_cmd: list[str] | None
     start_cmd: list[str] | None
     runtime_env: dict[str, RuntimeEnv]
@@ -2623,13 +2709,16 @@ class AppInfo(BaseModel):
     cpu: int | None = Field(..., description='null: the usual size, as for the two after it.')
     ramMb: int | None
     diskGb: int | None
+    size: Size1 | None = Field(..., description="What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM.")
     replicas: int = Field(..., description='How many VMs it is to run on.')
     region: str | None
     volumes: dict[str, Volumes] = Field(..., description='By the path in the app.')
-    access_mode: AccessMode
+    access_mode: AccessMode = Field(..., description='`none`: it has no address.')
     has_access_secret: bool = Field(..., description='A password or a token is stored.')
     auto_deploy: bool = Field(..., description='A push deploys it now: that is turned on, and not paused.')
     auto_deploy_paused_by: str | None = Field(..., description='`rollback`: a rollback paused it, until the next deploy by hand.')
+    watch_paths: list[str] = Field(..., description='The folders and files of its repository that a push has to touch to be deployed. Empty: every push is.')
+    deploy_hook: DeployHook | None = Field(..., description='Whether the app has a deploy hook. Its address is shown once, when it is made.')
     sleep_after_minutes: int | None = Field(..., description='null: it is always on.')
     stopped_at: AwareDatetime | None = Field(..., description='Since when it is stopped by hand.')
     currentDeploymentId: str | None = Field(..., description='The release that serves.')
@@ -2640,7 +2729,7 @@ class AppInfo(BaseModel):
     deletedAt: AwareDatetime | None
 
 
-class Status7(Enum):
+class Status8(Enum):
     queued = 'queued'
     building = 'building'
     booting = 'booting'
@@ -2664,12 +2753,12 @@ class AppDeploymentRef(BaseModel):
     """
     id: str
     seq: int = Field(..., description='Its number: 1, 2, 3 and so on.')
-    status: Status7
+    status: Status8
     error: str | None = Field(None, description='Only of one that was waited for: why it did not go live.')
     release_cmd_may_have_run: ReleaseCmdMayHaveRun | None = Field(None, description='It ended without going live after its release command was sent, which may have run.')
 
 
-class Status8(Enum):
+class Status9(Enum):
     """
     `superseded`: it served, and another took its place; or another was queued before it began.
     """
@@ -2690,13 +2779,14 @@ class EnvSnapshot(BaseModel):
 
 class Trigger(Enum):
     """
-    What queued it: the new app, a deploy by hand, a push, a change of the app, or a rollback.
+    What queued it: the new app, a deploy by hand, a push, a change of the app, a rollback, or its deploy hook.
     """
     create = 'create'
     manual = 'manual'
     push = 'push'
     env = 'env'
     rollback = 'rollback'
+    hook = 'hook'
 
 
 class Commit(BaseModel):
@@ -2720,7 +2810,7 @@ class Name(Enum):
     switch = 'switch'
 
 
-class Status9(Enum):
+class Status10(Enum):
     pending = 'pending'
     running = 'running'
     done = 'done'
@@ -2730,7 +2820,7 @@ class Status9(Enum):
 
 class Step(BaseModel):
     name: Name = Field(..., description='`release`: its release command is run. `switch`: visitors are sent to it.')
-    status: Status9
+    status: Status10
     started_at: AwareDatetime | None
     finished_at: AwareDatetime | None
 
@@ -2757,7 +2847,7 @@ class Step1(Enum):
     NoneType_None = None
 
 
-class Error3(BaseModel):
+class Error4(BaseModel):
     """
     Why it did not go live.
     """
@@ -2765,6 +2855,7 @@ class Error3(BaseModel):
     step: Step1 | None = Field(..., description='Where it failed.')
     message: str
     hint: str | None = Field(..., description='What can be done about it.')
+    listens_on: int | None = Field(None, description='The port the app listens on in place of the one it is set to, when its health check failed for that.')
 
 
 class AppDeployment(BaseModel):
@@ -2775,14 +2866,14 @@ class AppDeployment(BaseModel):
     appId: str
     orgId: str
     seq: int = Field(..., description='Its number: 1, 2, 3 and so on.')
-    status: Status8 = Field(..., description='`superseded`: it served, and another took its place; or another was queued before it began.')
+    status: Status9 = Field(..., description='`superseded`: it served, and another took its place; or another was queued before it began.')
     source: AppSourceView
     env_snapshot: dict[str, EnvSnapshot] = Field(..., description='The variables that it runs with.')
-    trigger: Trigger = Field(..., description='What queued it: the new app, a deploy by hand, a push, a change of the app, or a rollback.')
+    trigger: Trigger = Field(..., description='What queued it: the new app, a deploy by hand, a push, a change of the app, a rollback, or its deploy hook.')
     commit: Commit | None = Field(..., description='Of a git repository.')
     rollback_of: str | None = Field(..., description='The release that it brings back.')
     steps: list[Step] = Field(..., description='In the order they are taken.')
-    error: Error3 | None = Field(..., description='Why it did not go live.')
+    error: Error4 | None = Field(..., description='Why it did not go live.')
     errorMessage: str | None
     release_cmd_may_have_run: ReleaseCmdMayHaveRun | None = Field(None, description='It ended without going live after its release command was sent, which may have run.')
     can_rollback: bool = Field(..., description='It served once, and what it is made of is still kept.')
@@ -2816,7 +2907,49 @@ class AppMutation(AppInfo):
     redeployed: Redeployed | None = Field(None, description='Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.')
 
 
-class Status10(Enum):
+class AppProject(BaseModel):
+    """
+    A project that groups apps.
+    """
+    id: str
+    name: str
+    created_at: AwareDatetime
+    created_by: str | None
+    updated_at: AwareDatetime
+
+
+class AccessMode1(Enum):
+    public = 'public'
+    password = 'password'
+    token = 'token'
+    none = 'none'
+
+
+class Ask(BaseModel):
+    key: str
+    ask: str = Field(..., description='What it is for.')
+
+
+class AppTemplate(BaseModel):
+    """
+    A program that is ready to run as an app.
+    """
+    id: str
+    name: str
+    about: str = Field(..., description='What it is, in a line.')
+    docs: str = Field(..., description='The address of its own documentation.')
+    image: str
+    port: int
+    health_path: str
+    cpu: int
+    ram_mb: int
+    sleep_after_minutes: int = Field(..., description='0: it is always on.')
+    access_mode: AccessMode1
+    asks: list[Ask] = Field(..., description='The variables that `env` of a deploy has to give.')
+    note: str | None = Field(..., description='What to know before it is used.')
+
+
+class Status11(Enum):
     """
     `pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.
     """
@@ -2884,12 +3017,13 @@ class AppCustomDomain(BaseModel):
     id: str
     app_id: str
     hostname: str
-    status: Status10 = Field(..., description='`pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.')
+    status: Status11 = Field(..., description='`pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.')
     verified_at: AwareDatetime | None
     created_at: AwareDatetime
     checked_at: AwareDatetime | None = Field(..., description='When its DNS was looked at last.')
     failing_since: AwareDatetime | None = Field(..., description='Since when its DNS is wrong; null while it is right.')
     reason: Reason | None = Field(..., description='What was wrong with it last.')
+    redirect_to: str | None = Field(..., description='The hostname of the app that its visitors are sent to. null: it serves the app itself.')
     dns_instructions: DnsInstructions = Field(..., description='The records to set.')
 
 
@@ -2971,6 +3105,7 @@ class Preview(BaseModel):
     id: str
     slug: str
     url: str
+    port_urls: dict[str, str] = Field(..., description='The address of each further port it serves, by the name of the port. A preview has the ports that its app had when it was last deployed.')
     state: str = Field(..., description="As an app's.")
     health: str = Field(..., description="As an app's.")
     live_sha: str | None = Field(..., description='The commit that its address serves; null before the first.')
@@ -3040,7 +3175,7 @@ class RunnerLive(BaseModel):
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
-    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.')
+    status: Status1 = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.')
     sandbox_id: str | None
     headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
     max_duration_minutes: conint(ge=1, le=10080) | None = Field(None, description='The longest the browser runs in one go, as created; null = no limit.')
@@ -3086,7 +3221,7 @@ class BrowserProfile(BaseModel):
     """
     id: str = Field(..., description='bpf_<ulid>')
     name: str
-    format: Format = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
+    format: Format1 = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
     archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
     chromium_restarted: bool | None = Field(None, description='Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.')
     cookie_count: int
