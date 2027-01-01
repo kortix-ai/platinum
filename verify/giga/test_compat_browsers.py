@@ -1,5 +1,6 @@
 """Local tests for checks_compat_browsers; they do not replace the live check."""
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -94,6 +95,62 @@ class SdkDir(unittest.TestCase):
             for p in c.PACKAGES:
                 os.makedirs(os.path.join(d, "node_modules", p.rsplit("@", 1)[0]))
             self.assertEqual(c.sdk_dir(), d)
+
+
+class SdkDirWithoutNpm(unittest.TestCase):
+    """The bench's load lane has node and bun but no npm (gate 011ec326c: browsers.set_content skipped there)."""
+
+    def _which(self, have):
+        return lambda name: f"/usr/bin/{name}" if name in have else None
+
+    def test_without_npm_a_caller_that_does_not_ask_for_bun_still_skips(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}), \
+                patch.object(c.shutil, "which", self._which({"bun", "node"})), \
+                patch.object(c.subprocess, "run") as run:
+            with self.assertRaisesRegex(Skip, "no npm on PATH"):
+                c.sdk_dir(("playwright-core@1.65.1",), env="GIGA_TEST_UNSET_DIR")
+            run.assert_not_called()
+
+    def test_without_npm_bun_installs_for_a_caller_that_asks(self):
+        calls = []
+
+        def fake_run(cmd, cwd, **kw):
+            calls.append((cmd, cwd))
+            os.makedirs(os.path.join(cwd, "node_modules", "playwright-core"))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}), \
+                patch.object(c.shutil, "which", self._which({"bun", "node"})), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            d = c.sdk_dir(("playwright-core@1.65.1",), env="GIGA_TEST_UNSET_DIR", bun_ok=True)
+        self.assertEqual(calls[0][0], ["/usr/bin/bun", "add", "--exact", "playwright-core@1.65.1"])
+        self.assertEqual(calls[0][1], d)
+
+    def test_a_bun_install_that_leaves_the_package_out_skips(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}), \
+                patch.object(c.shutil, "which", self._which({"bun"})), \
+                patch.object(c.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            with self.assertRaisesRegex(Skip, "left out playwright-core"):
+                c.sdk_dir(("playwright-core@1.65.1",), env="GIGA_TEST_UNSET_DIR", bun_ok=True)
+
+    def test_npm_is_still_preferred_when_present(self):
+        calls = []
+
+        def fake_run(cmd, cwd, **kw):
+            calls.append(cmd)
+            os.makedirs(os.path.join(cwd, "node_modules", "playwright-core"))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}), \
+                patch.object(c.shutil, "which", self._which({"npm", "bun"})), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            c.sdk_dir(("playwright-core@1.65.1",), env="GIGA_TEST_UNSET_DIR", bun_ok=True)
+        self.assertEqual(calls[0][0], "/usr/bin/npm")
+
+    def test_set_content_asks_for_bun(self):
+        import inspect
+        import checks_browsers_set_content as sc
+        self.assertIn("bun_ok=True", inspect.getsource(sc.browsers_set_content))
 
 
 class MoreVendors(unittest.TestCase):

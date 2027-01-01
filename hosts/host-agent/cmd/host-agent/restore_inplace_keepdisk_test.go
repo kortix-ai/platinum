@@ -114,8 +114,9 @@ func TestRestoreVMInPlaceFailureKeepsTheDisk(t *testing.T) {
 // A clone's jail is the new sandbox's own: its failures keep removing it, as
 // the clone handler's other failure branches (stopVM) do.
 func TestRestoreVMFailTeardownRemovesOnlyAClonesJail(t *testing.T) {
+	withDataRoot(t, t.TempDir())
 	for _, clone := range []bool{false, true} {
-		jail := t.TempDir()
+		jail := vmJail(t, "sbx_teardown_pick")
 		withVMs(t, map[string]*vmEntry{"sbx_teardown_pick": {jailDir: jail}}, func() {
 			restoreVMFailTeardown("sbx_teardown_pick", clone)
 		})

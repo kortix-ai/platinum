@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -10,25 +12,37 @@ import (
 // chscope.go: a hypervisor is found through its sandbox's own scope, and only
 // while one full /proc walk has proven every hypervisor is in its scope.
 
+// chFixture is a made-up /proc and the sandboxes' slice beside it. No process of this
+// machine is in it: the numbers of its own can be anybody's, so they are only looked up
+// and never opened.
 type chFixture struct {
-	t         *testing.T
-	proc, cg  string
-	scopeName map[string]string
+	t        *testing.T
+	proc, cg string
 }
 
 func newCHFixture(t *testing.T) *chFixture {
 	t.Helper()
 	root := t.TempDir()
-	old := dataRoot
-	dataRoot = filepath.Join(root, "data")
-	t.Cleanup(func() { dataRoot = old })
-	f := &chFixture{t: t, proc: filepath.Join(root, "proc"), cg: filepath.Join(root, "cg", "pt-vms.slice"), scopeName: map[string]string{}}
+	f := &chFixture{t: t, proc: filepath.Join(root, "proc"), cg: filepath.Join(root, "cg", "pt-vms.slice")}
 	for _, d := range []string{f.proc, f.cg} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	data, proc, scopes, exact := dataRoot, chProcRoot, chScopeDir, chScopeExact.Load()
+	dataRoot, chProcRoot, chScopeDir = filepath.Join(root, "data"), f.proc, f.cg
+	t.Cleanup(func() { dataRoot, chProcRoot, chScopeDir = data, proc, scopes; chScopeExact.Store(exact) })
 	return f
+}
+
+// byScope trusts the scopes, as the agent does once they are proven.
+func (f *chFixture) byScope() { chScopeExact.Store(true) }
+
+func (f *chFixture) want(vm string, pids []int, sure bool) {
+	f.t.Helper()
+	if got, ok := vmPids(vm); !slices.Equal(got, pids) || ok != sure {
+		f.t.Errorf("%s: %v sure=%v, want %v sure=%v", vm, got, ok, pids, sure)
+	}
 }
 
 func (f *chFixture) sock(sbx string) string { return filepath.Join(dataRoot, "vms", sbx, "api.sock") }
@@ -66,47 +80,59 @@ func (f *chFixture) ch(pid, sbx string, inScope bool) {
 func TestScopeLookupFindsTheHypervisorAndProvesAbsence(t *testing.T) {
 	f := newCHFixture(t)
 	f.ch("100", "sbx_A", true)
-	f.proc_("200", "bash", []string{"bash"}, "0::/user.slice")
-	if pid, ok := chPidForSockInScope(f.proc, f.cg, f.sock("sbx_A"), os.ReadFile); !ok || pid != 100 {
-		t.Fatalf("sbx_A: got pid=%d ok=%v, want 100 true", pid, ok)
-	}
-	if pid, ok := chPidForSockInScope(f.proc, f.cg, f.sock("sbx_B"), os.ReadFile); !ok || pid != 0 {
-		t.Fatalf("sbx_B has no scope: got pid=%d ok=%v, want 0 true", pid, ok)
-	}
+	f.ch("120", "sbx_C", false) // which only a walk of /proc finds
+	f.want("sbx_C", []int{120}, true)
+	f.byScope()
+	f.want("sbx_A", []int{100}, true)
+	f.want("sbx_B", nil, true)
+	f.want("sbx_C", nil, true)
 }
 
-func TestScopeLookupIgnoresANonHypervisorAndAnotherSandboxesSocket(t *testing.T) {
+// What sits in a sandbox's scope and is no hypervisor is not taken for one.
+func TestScopeLookupIgnoresANonHypervisor(t *testing.T) {
 	f := newCHFixture(t)
+	f.byScope()
 	f.ch("100", "sbx_A", true)
-	// A helper in sbx_A's scope, and a hypervisor whose argv names another jail.
 	scope := "pt-vm-sbx_A-1793406122394100000.scope"
-	if err := os.WriteFile(filepath.Join(f.cg, scope, "cgroup.procs"), []byte("101\n102\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(f.cg, scope, "cgroup.procs"), []byte("101\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f.proc_("101", "virtiofsd", []string{"/usr/libexec/virtiofsd", "--api-socket", f.sock("sbx_A")}, "")
-	f.proc_("102", "cloud-hyperviso", []string{"/usr/local/bin/cloud-hypervisor", "--api-socket", f.sock("sbx_Z")}, "")
-	if pid, ok := chPidForSockInScope(f.proc, f.cg, f.sock("sbx_A"), os.ReadFile); !ok || pid != 0 {
-		t.Fatalf("got pid=%d ok=%v, want 0 true", pid, ok)
-	}
+	f.proc_("101", "virtiofsd", []string{"/usr/libexec/virtiofsd", "--api-socket", f.sock("sbx_A")}, "0::/pt.slice/pt-vms.slice/"+scope)
+	f.want("sbx_A", nil, true)
 }
 
+// Without the slice every process is looked at, and without /proc nothing is known.
 func TestScopeLookupDefersWhenItCannotBeSure(t *testing.T) {
 	f := newCHFixture(t)
-	if _, ok := chPidForSockInScope(f.proc, f.cg, "/tmp/elsewhere/api.sock", os.ReadFile); ok {
-		t.Fatal("a socket outside <dataRoot>/vms must go to the full walk")
-	}
+	f.byScope()
 	f.ch("100", "sbx_A", true)
-	boom := func(p string) ([]byte, error) {
-		if strings.HasSuffix(p, "cmdline") {
-			return nil, os.ErrPermission
-		}
-		return os.ReadFile(p)
+	chScopeDir = filepath.Join(f.cg, "missing")
+	f.want("sbx_A", []int{100}, true)
+	chProcRoot = filepath.Join(f.proc, "missing")
+	f.want("sbx_A", nil, false)
+}
+
+// A hypervisor whose argv does not answer is known by its scope. In no VM's scope
+// nothing tells: the walk says so, and what else it found is right all the same.
+func TestASlowHypervisorIsKnownByItsScope(t *testing.T) {
+	f := newCHFixture(t)
+	f.ch("100", "sbx_A", true)
+	f.ch("110", "sbx_B", true)
+	slow := filepath.Join(f.proc, "100")
+	if err := errors.Join(os.Remove(slow+"/cmdline"), os.Mkdir(slow+"/cmdline", 0o755)); err != nil { // reading it fails now
+		t.Fatal(err)
 	}
-	if _, ok := chPidForSockInScope(f.proc, f.cg, f.sock("sbx_A"), boom); ok {
-		t.Fatal("an unreadable cmdline must go to the full walk")
+	f.want("sbx_A", []int{100}, true)
+	if !chScopeIndexHolds() {
+		t.Error("every hypervisor is in its scope")
 	}
-	if _, ok := chPidForSockInScope(f.proc, filepath.Join(f.cg, "missing"), f.sock("sbx_A"), os.ReadFile); ok {
-		t.Fatal("a missing slice must go to the full walk")
+	if err := os.WriteFile(slow+"/cgroup", []byte("0::/user.slice\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.want("sbx_A", nil, false)
+	f.want("sbx_B", []int{110}, false)
+	if chScopeIndexHolds() {
+		t.Error("the scopes are not proven while one hypervisor cannot be placed")
 	}
 }
 
@@ -114,11 +140,12 @@ func TestScopeIndexHoldsOnlyWhenEveryHypervisorIsInItsOwnScope(t *testing.T) {
 	f := newCHFixture(t)
 	f.ch("100", "sbx_A", true)
 	f.ch("110", "sbx_B", true)
-	if !chScopeIndexHolds(f.proc, f.cg, os.ReadFile) {
-		t.Fatal("every hypervisor is in its scope: the index must hold")
+	f.proc_("130", "cloud-hyperviso", []string{"/usr/local/bin/cloud-hypervisor", "--api-socket", "/elsewhere/vms/sbx_D/api.sock"}, "0::/user.slice")
+	if !chScopeIndexHolds() {
+		t.Fatal("every hypervisor of this agent is in its scope: the index must hold")
 	}
 	f.ch("120", "sbx_C", false) // launched outside the slice
-	if chScopeIndexHolds(f.proc, f.cg, os.ReadFile) {
+	if chScopeIndexHolds() {
 		t.Fatal("a hypervisor outside its scope must disable the scope lookup")
 	}
 }
@@ -129,7 +156,7 @@ func TestScopeIndexNeverHoldsInAnotherSandboxesScope(t *testing.T) {
 	// sbx_B's hypervisor sits in sbx_A's scope: a lookup for sbx_B would miss it.
 	f.proc_("110", "cloud-hyperviso", []string{"/usr/local/bin/cloud-hypervisor", "--api-socket", f.sock("sbx_B")},
 		"0::/pt.slice/pt-vms.slice/pt-vm-sbx_A-1793406122394100000.scope")
-	if chScopeIndexHolds(f.proc, f.cg, os.ReadFile) {
+	if chScopeIndexHolds() {
 		t.Fatal("a hypervisor in another sandbox's scope must disable the scope lookup")
 	}
 }

@@ -11,7 +11,7 @@ import type { AuthCtx } from './auth';
 import { AuthOverloadedError, AuthUnavailableError } from './authSemaphore';
 import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
 import { captureException } from './observability';
-import { isPostgresClientFailure, isReadOnlyDbError, isDatabaseUnavailableError, isTransientDbConnectionError } from './dbErrors';
+import { isDbOutcomeUnknownError, isPostgresClientFailure, isReadOnlyDbError, isDatabaseUnavailableError, isTransientDbConnectionError } from './dbErrors';
 import { maybeLogDbBlockers } from './dbBlockers';
 import { createNotSent } from './createCommit';
 import { isRpcReplyTooLarge } from './api/guestFileErrors';
@@ -125,6 +125,23 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
   }
   const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
+  // A write the global database did not answer in time after a connection had
+  // taken it (db/breaker.ts): cancelled, but it may have been applied before the
+  // cancel reached it. 500, not 503, as for an exec whose outcome is unknown
+  // (api/sandboxes.ts isExecOutcomeUnknown): a 503 tells clients to send it
+  // again, and that could apply it twice. Reported, grouped per episode
+  // (dbErrors.infraFingerprint 'db-outcome-unknown').
+  if (isDbOutcomeUnknownError(err)) {
+    console.warn(`[server] ${c.req.method} ${path} database write outcome unknown (no answer within the deadline after it was sent) → 500 outcome_unknown`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbOutcomeUnknown: true });
+    } catch { /* enrichment must never mask the original error */ }
+    return c.json({
+      error: 'the database did not answer in time after this change was sent; it may or may not have been applied, so read it back before sending it again',
+      code: 'outcome_unknown',
+    }, 500);
+  }
   // Transient DB pooler drop — PlanetScale/PSBouncer reaps a pooled connection
   // the client still believed was live, so an in-flight query rejects with
   // `write CONNECTION_ENDED|CLOSED <host>:6432`. NOT a server bug: the next query

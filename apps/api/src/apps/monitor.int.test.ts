@@ -273,6 +273,18 @@ describe('health after going live', () => {
 
     // A deploy does.
     expect((await rig.ended(await rig.deploy(a.id, 'web:2'))).status).toBe('live');
+
+    // One named by its digest is the same image again: it is built, and the app is back by itself.
+    const same = `web@sha256:${'c'.repeat(64)}`;
+    const v6 = await rig.ended(await rig.deploy(a.id, same));
+    await rig.settled(a.id);
+    await loseImage(v6);
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${v6.sandbox_id}`;
+    await pg`UPDATE app_runtime SET next_restart_at = NULL WHERE app_id = ${a.id}`;
+    await monitorPass();
+    await rig.until('the recovery', async () => (await rig.app(a.id)).current_seq === v6.seq + 1);
+    const v7 = await rig.release((await rig.app(a.id)).current_deployment_id);
+    expect([v7.restore_of, v7.template_id === v6.template_id, rig.built.get(v7.template_id).image]).toEqual([v6.id, false, `docker.io/library/${same}`]);
     await remove(a.id);
   });
 });

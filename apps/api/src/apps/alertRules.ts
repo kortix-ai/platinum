@@ -17,6 +17,7 @@ const DEFAULTS: Record<AppAlertKind, { on: boolean; for_minutes: number | null; 
   deploy_failed: { on: true, for_minutes: null, threshold: null },
   // How much is too much is the app's own: only its owner turns these on.
   cpu: { on: false, for_minutes: 10, threshold: 90 },
+  memory: { on: false, for_minutes: 10, threshold: 90 },
   disk: { on: false, for_minutes: 10, threshold: 80 },
 };
 export const ALERT_KINDS = Object.keys(DEFAULTS) as AppAlertKind[];

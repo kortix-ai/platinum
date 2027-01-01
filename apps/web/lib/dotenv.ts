@@ -3,6 +3,7 @@
 //   KEY=value            → { key: 'KEY', value: 'value' }
 //   export KEY="a b"     → { key: 'KEY', value: 'a b' }      (export prefix and matching quotes dropped)
 //   KEY='x' # note       → { key: 'KEY', value: 'x' }        (a comment after a quoted value is dropped)
+//   KEY="a\nb"           → a line break; \" is a quote and \\ a backslash, in double quotes only
 //   A=1 B=2              → two pairs (one line, every word KEY=value)
 //   # comment / blank    → skipped
 //
@@ -52,7 +53,8 @@ export function parseDotenv(text: string): EnvPair[] | null {
       const after = value.slice(close + 1).trim();
       if (after && !after.startsWith('#')) return null;
       value = value.slice(1, close);
-      if (q === '"') value = value.replace(/\\n/g, '\n').replace(/\\"/g, '"');
+      // In one pass: the backslash of "C:\\new" is one that is written, and its n is a letter.
+      if (q === '"') value = value.replace(/\\([\\n"])/g, (_, c) => (c === 'n' ? '\n' : c));
     } else {
       // An unquoted value ends at an inline comment (" #").
       const hash = value.search(/\s#/);

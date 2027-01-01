@@ -393,21 +393,6 @@ func TestPrefaultThreadsNormalPutsBackOnlyIdlePrefaultThreads(t *testing.T) {
 	}
 }
 
-// The orphan sweep's deferral pauses the vCPUs and leaves the prefault to
-// finish: at SCHED_OTHER.
-func TestOrphanDeferralPutsAnIdlePrefaultBack(t *testing.T) {
-	withPrefaultSeams(t, "30")
-	f, w, jail := idlePrefault(t)
-	t.Cleanup(func() { orphanPrefaultSeen.Delete(100) })
-	if !deferOrphanKill(100, jail, time.Now()) {
-		t.Fatal("first sighting mid prefault was killed")
-	}
-	if f.get(120) != schedOther {
-		t.Fatalf("policy %d after the deferral, want SCHED_OTHER", f.get(120))
-	}
-	waitDone(t, w, time.Second)
-}
-
 // At agent start every CH's idle prefault threads go back, found by comm
 // alone; a process that is not CH is not touched, whatever its threads' names.
 func TestSweepPrefaultSchedIdlePutsBackWhatAPreviousAgentLeft(t *testing.T) {

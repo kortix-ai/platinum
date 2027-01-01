@@ -228,10 +228,16 @@ class Check:
     doc: str = ""
     serial: bool = False   # runs alone after the parallel pass (it loads the host), whatever its cost
     needs: tuple = ()      # target capabilities (NEEDS); the check Skips on a target that lacks one
+    requires_meta: tuple = ()  # target meta keys; without every one set the check is not selected at all (giga.py select)
 
 
-def check(id, category, kind="correctness", cost="light", serial=False, needs=()):
+def check(id, category, kind="correctness", cost="light", serial=False, needs=(), requires_meta=()):
+    """requires_meta: target meta keys that must all be set for the check to be selected (giga.py select). Unlike
+    needs, which Skips, a check without them is not part of the run: for a check that would otherwise fail every run
+    of a target until that target is set up for it (db.global_breaker_recovers before the lane's second global-database
+    address exists)."""
     needs = tuple(needs)
+    requires_meta = tuple(requires_meta)
     unknown = [n for n in needs if n not in NEEDS]
     if unknown:
         raise ValueError(f"check {id}: unknown needs {unknown} (known: {list(NEEDS)})")
@@ -240,7 +246,7 @@ def check(id, category, kind="correctness", cost="light", serial=False, needs=()
         if id in REGISTRY:
             raise ValueError(f"duplicate check id {id}")
         REGISTRY[id] = Check(id=id, fn=fn, category=category, kind=kind, cost=cost, doc=(fn.__doc__ or "").strip(),
-                             serial=serial, needs=needs)
+                             serial=serial, needs=needs, requires_meta=requires_meta)
         return fn
     return deco
 

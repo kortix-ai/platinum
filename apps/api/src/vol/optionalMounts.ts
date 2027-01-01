@@ -84,7 +84,9 @@ const requestOf = (m: Pick<MountRow, 'errorDetail'>): HeldRequest => {
  * volume.mount or volume.share.attach failed, or it reported it failed):
  * the mount is held pending for the retry loop instead of ended. True when
  * the row was optional and is now held; false for a required mount (the
- * caller ends it as before), a mount already ended, or a deleted sandbox.
+ * caller ends it, and its request fails), a mount already ended, or a
+ * deleted sandbox. A required mount the retry loop attached (attempts > 0:
+ * it was held before) has no request waiting for it: held again too.
  * Its device, share and replica are let go: the next attach decides them
  * again.
  */
@@ -93,7 +95,7 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).limit(1);
   // A detach in flight owns the row (hostApi volume.mount): its completion ends it.
-  if (!row || row.m.required !== false || row.deleted || row.m.state === 'unmounting') return false;
+  if (!row || (row.m.required !== false && !row.m.attempts) || row.deleted || row.m.state === 'unmounting') return false;
   const code = f.code && /^[a-z0-9_]{1,64}$/.test(f.code) ? f.code : 'attach_failed';
   // A guest built before volumes cannot mount anything, and no retry changes
   // the guest: held failed once and never retried (retry_at null), with the fix
@@ -217,10 +219,13 @@ async function retryHeld(mountId: string): Promise<boolean> {
     const sent = await db.transaction(async (tx: Tx) => {
       const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, m.sandboxId)).limit(1).for('update');
       if (!locked || locked.deletedAt || locked.state !== 'running' || locked.hostId !== hostId) return false;
+      // The volume before its mount row, as whatever locks both takes them
+      // (a move that changes its type, a rewind); assertAttachBeside reads it.
+      await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${prepared.vol.id} FOR KEY SHARE`);
       const [cur] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1).for('update') as MountRow[];
       if (!cur || cur.unmountedAt || !isHeld(cur) || (cur.state !== 'pending' && cur.state !== 'failed')) return false;
       // The one-writer checks a hot attach makes, under the same lock.
-      await (await import('./rootVolume')).assertAttachBeside(tx, prepared.vol);
+      await (await import('./rootVolume')).assertAttachBeside(tx, prepared.vol, { pinned: !!prepared.pinnedCommitId });
       // The image it was prepared with is still its version's, read as an
       // attach reads it (mounts.ts mountedImages): the held row names no
       // version, so a redaction does not see it as a blocker until this

@@ -53,7 +53,19 @@ const live = async (id: string) => rig.release((await rig.app(id)).current_deplo
 const makeOld = (d: any, caps: string[] | null = ['vol1', 'vol1.nodefs']) => pg`UPDATE templates SET guest_caps = ${caps && pg.json(caps)} WHERE id = ${d.template_id}`;
 /** What the host was asked to do with this VM. */
 const askedOf = async (vm: string) => (await pg`SELECT op FROM host_commands WHERE sandbox_id = ${vm} AND op IN ('sandbox.create', 'sandbox.stop', 'sandbox.start') ORDER BY created_at`).map((c) => c.op.slice('sandbox.'.length)).join(' ');
+/** Named by its digest: built again it is the same. A tag can have moved, and is refused (the test with a release command). */
+const byDigest = (c: string) => `web@sha256:${c.repeat(64)}`;
 const onVolume = async () => ({ volumes: { '/data': { volume: await shared() } } });
+const host = async () => (await pg`SELECT state FROM hosts WHERE id = ${rig.host}`)[0]!.state;
+/** A build of this image takes until `end`, however slow the machine. `begun`: the host has the one of this release. */
+function heldBuild(image: string) {
+  const asked = `docker.io/library/${image}`; // what the host is told to build
+  rig.builds.set(asked, { ms: Infinity });
+  return {
+    begun: (d: string) => rig.until('its build', async () => (await rig.release(d)).template_id),
+    end: () => { rig.builds.set(asked, { ms: 0 }); },
+  };
+}
 
 dbTest('every VM of a release is told the paths of its volumes, whatever the app\'s variables say; one without volumes nothing', async () => {
   const [a, b] = [await shared(), await shared()];
@@ -83,7 +95,7 @@ dbTest('a deploy whose volumes never come fails, and says what the app waits for
 
 dbTest('an edit, a rollback, a restart and a start build an image again that does not wait; one that does is used as it is', async () => {
   const { monitorPass } = await import('./monitor');
-  const app = await rig.create('web:after-old', 'old', await onVolume());
+  const app = await rig.create(byDigest('a'), 'old', await onVolume());
   const edit = async (path: string) => rig.ended((await rig.call('PATCH', `/${app.id}`, { health_path: path })).body.deployment.id);
   const back = async (to: number) => rig.ended((await rig.call('POST', `/${app.id}/rollback`, { to_release: to })).body.deployment.id);
   const one = await rig.ended(app.d);
@@ -101,7 +113,7 @@ dbTest('an edit, a rollback, a restart and a start build an image again that doe
   await makeOld(one);
   const five = await back(1);
   await rig.settled(app.id);
-  expect([five.status, five.source.image, five.restore_of, five.config.health_path, step(five, 'build')]).toEqual(['live', 'web:after-old', one.id, '/', 'done']);
+  expect([five.status, five.source.image, five.restore_of, five.config.health_path, step(five, 'build')]).toEqual(['live', byDigest('a'), one.id, '/', 'done']);
   expect(await log(five.id)).toContain('This release was built again');
   expect(new Set([one, four, five].map((d) => d.template_id)).size).toBe(3);
 
@@ -121,18 +133,20 @@ dbTest('an edit, a rollback, a restart and a start build an image again that doe
   await makeOld(six);
   await rig.call('POST', `/${app.id}/stop`);
   await rig.until('the stop', async () => (await pg`SELECT state FROM sandboxes WHERE id = ${six.sandbox_id}`)[0]!.state === 'stopped');
-  rig.builds.set('web:after-old', { ms: 1500 });
+  const build = heldBuild(byDigest('a'));
   const start = await rig.call('POST', `/${app.id}/start`);
   expect([start.status, start.body.op, start.body.state]).toEqual([202, 'start', 'deploying']);
+  await build.begun(start.body.deployment.id);
   await monitorPass(); await monitorPass();
   expect((await rig.release(start.body.deployment.id)).status).toBe('building');
+  build.end();
   expect((await rig.ended(start.body.deployment.id)).status).toBe('live');
   expect(await askedOf(six.sandbox_id)).toBe('create stop start stop');
   await remove(app.id);
 });
 
-dbTest('with a release command it is refused instead, and nothing changes', async () => {
-  const app = await rig.createWithCmd('web:after-cmd', 'cmd', ['bin/migrate'], await onVolume());
+dbTest.each(['cmd', 'tag'])('with a release command, or an image\'s tag, it is refused instead, and nothing changes: %s', async (why) => {
+  const app = why === 'cmd' ? await rig.createWithCmd('web:after-cmd', why, ['bin/migrate'], await onVolume()) : await rig.create('web:after-cmd', why, await onVolume());
   const one = await rig.ended(app.d);
   const two = await rig.ended(await rig.deploy(app.id, 'web:after-cmd2'));
   await rig.settled(app.id);
@@ -151,35 +165,38 @@ dbTest('with a release command it is refused instead, and nothing changes', asyn
   const { stopped_at } = await rig.app(app.id);
   await refused(rig.call('POST', `/${app.id}/start`));
   expect(await rig.app(app.id)).toMatchObject({ stopped_at, state: 'stopped', current_deployment_id: two.id });
-  // What it says to do starts the app, and runs the command.
+  // What it says to do starts the app, and runs the command if there is one.
   const next = await rig.ended(await rig.deploy(app.id, 'web:after-cmd2'));
-  expect([next.status, step(next, 'build'), step(next, 'release')]).toEqual(['live', 'done', 'done']);
+  expect([next.status, step(next, 'build'), step(next, 'release')]).toEqual(['live', 'done', why === 'cmd' ? 'done' : 'skipped']);
   await remove(app.id);
 });
 
 dbTest('without room for the VM of an image built again, the deploy ends and says why, and the VM there is goes on', async () => {
   const { monitorPass } = await import('./monitor');
   const was = { bootMaxMs: worker.TUNING.bootMaxMs, roomMs: worker.TUNING.roomMs };
-  const app = await rig.create('web:after-full', 'full', await onVolume());
+  const app = await rig.create(byDigest('b'), 'full', await onVolume());
   const one = await rig.ended(app.d);
   await rig.settled(app.id);
   await makeOld(one);
   try {
     Object.assign(worker.TUNING, { bootMaxMs: 400, roomMs: 100 });
-    rig.builds.set('web:after-full', { ms: 1000 });
     for (const op of ['restart', 'start']) {
       if (op === 'start') {
         await rig.call('POST', `/${app.id}/stop`);
         await rig.until('the stop', async () => (await pg`SELECT state FROM sandboxes WHERE id = ${one.sandbox_id}`)[0]!.state === 'stopped');
       }
+      const build = heldBuild(byDigest('b'));
       const { body } = await rig.call('POST', `/${app.id}/${op}`);
-      await rig.until('its build', async () => (await rig.release(body.deployment.id)).status === 'building');
+      // The host has the build before it is full: a build that finds no host is another failure (build_failed).
+      await build.begun(body.deployment.id);
       rig.full.add(rig.host);
+      await rig.until('a full host', async () => await host() === 'draining');
+      build.end();
       const d = await rig.ended(body.deployment.id);
       expect([op, d.status, d.error.code, d.error.step]).toEqual([op, 'failed', 'boot_failed', 'boot']);
       expect(d.error.message).toMatch(/capacity|room/i);
       rig.full.clear();
-      await rig.until('room', async () => (await pg`SELECT state FROM hosts WHERE id = ${rig.host}`)[0]!.state === 'ready');
+      await rig.until('room', async () => await host() === 'ready');
     }
     await monitorPass();
     await rig.until('its VM', async () => (await askedOf(one.sandbox_id)).endsWith('stop start'));
