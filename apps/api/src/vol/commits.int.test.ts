@@ -607,6 +607,28 @@ dbTest('a merge batch that changes nothing finishes its jobs and leaves head whe
   expect(await completeMerge(hostId, body)).toEqual({ headCommitId: v.head, seq: 1 });
 });
 
+dbTest('a sub_path mount\'s commit carries its removed copies to the merge, never foreign-only', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume();
+  await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v.id}`;
+  const mount = newMountId(), id = newCommitId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, sub_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/data', 'docs', 1, ${v.head}, ${v.head}, 'mounted')`;
+  // One of the head it was given, and one it never had (dropped).
+  const removed = [{ path: 'a.txt', vid: v.head.slice(3) }];
+  const r = await submitCommit({ volumeId: v.id, commitId: id, baseCommitId: v.head, mountId: mount, subPath: 'docs', imageSha: sha('8'), indexSha: sha('9'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox', foreignOnly: true,
+    stats: { removed_copies: [...removed, { path: 'b.txt', vid: newCommitId().slice(3) }] } });
+  expect(r.outcome).toBe('queued');
+  let sent: any;
+  for (let i = 0; i < 50 && !sent; i++) {
+    const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id}`;
+    sent = rows[0]?.payload.jobs.find((j: any) => j.side.commitId === id);
+    if (!sent) await Bun.sleep(20);
+  }
+  expect([sent.subPath, sent.removed]).toEqual(['docs', removed]);
+});
+
 dbTest('a commit carrying removed copies is merged even with the base\'s image, never foreign-only, and the job names them', async () => {
   const { submitCommit } = await import('./commits');
   const v = await volume();
