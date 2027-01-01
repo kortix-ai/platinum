@@ -535,7 +535,7 @@ func (w *writeBehind) seedStaged(m *Mount) {
 	}
 	shas := map[int64]string{}
 	if act := m.ls.Load().active; act != nil {
-		s.seededEpoch = max(s.seededEpoch, act.id)
+		s.wholeThrough = max(s.wholeThrough, act.id)
 	}
 	for _, p := range todo {
 		p.seeding = true

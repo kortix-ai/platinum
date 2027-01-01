@@ -2929,7 +2929,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			}
 		} else {
 			req.PendingBlocks, req.PendingNodes, req.L2Node = shas, nodes, node
-			stats.SettlesBehind = bjob != nil && !retried && !e.recovered && len(shas) == len(bjob.Blocks)
+			stats.SettlesBehind = bjob != nil && !retried && !e.unsure.Load() && len(shas) == len(bjob.Blocks)
 			// The PUTs (or the chunk write) start once SubmitCommit has
 			// answered (or this commit gave up after sending it), never
 			// before the control plane recorded the rows. A try that never

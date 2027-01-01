@@ -78,6 +78,9 @@ func (m *Mount) SetFormat(ctx context.Context, format int) (int, error) {
 		m.st.Policy = was
 		return was.Format, err
 	}
+	if act := m.ls.Load().active; act != nil {
+		act.unsure.Store(true) // write-behind may have stored its blocks whole
+	}
 	log.Printf("[vold] %s format %d -> %d (from its next commit)", m.key(), max(was.Format, 1), format)
 	return format, nil
 }

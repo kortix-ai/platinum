@@ -2,6 +2,8 @@
 
 package vold
 
+import "math"
+
 // What a commit stored behind its ack really uploaded.
 //
 // Such a commit is recorded before its chunk write, so its stats count every
@@ -12,12 +14,16 @@ package vold
 //
 // Only when that number is all the commit stored. Anything else reports
 // nothing, and the whole count stays:
-//   - a commit tried more than once, or an epoch of an earlier process: an
-//     earlier try may have stored chunks this one only found;
+//   - a commit tried more than once: an earlier try may have stored chunks
+//     this one only found;
+//   - an epoch this process did not write alone from its start, or one open
+//     when its mount left format 1 (epoch.unsure);
 //   - a job that failed once, fell back to whole blocks, or was resumed after
 //     a restart (the receipt is not on disk);
 //   - a seed (stagebehind.go) of this epoch or a later one: its chunks were
-//     uploaded outside any commit's count.
+//     uploaded outside any commit's count;
+//   - a mount that ever put a guest's flush off the host (flushdur.go): those
+//     blocks go to the store whole, at once or later (flushkeep.go).
 type settleReceipt struct {
 	m     *Mount
 	epoch int
@@ -31,11 +37,18 @@ func (r *settleReceipt) stored(res ChunkedResult) *int64 {
 	}
 	s := &r.m.wb
 	s.mu.Lock()
-	seeded := s.seededEpoch >= r.epoch
+	whole := s.wholeThrough >= r.epoch
 	s.mu.Unlock()
-	if seeded {
+	if whole {
 		return nil
 	}
 	n := res.UploadedBytes
 	return &n
+}
+
+// keepWhole: no commit of this mount reports what it stored from here on.
+func (m *Mount) keepWhole() {
+	m.wb.mu.Lock()
+	m.wb.wholeThrough = math.MaxInt
+	m.wb.mu.Unlock()
 }

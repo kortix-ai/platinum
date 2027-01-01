@@ -173,15 +173,19 @@ dbTest('only the report that ends the commit settles it, once, and bytes stored 
 
 dbTest('concurrent reports through two control planes settle a commit at most once', async () => {
   const v = await volume();
-  let base = v.head;
+  let base = v.head, settled = 0;
   for (let i = 0; i < 12; i++) {
     const blocks = shas(8);
     const c = base = await commit(v, blocks, { base });
-    await Promise.all([report(c, blocks, 500), report(c, blocks, 500), report(c, blocks.slice(0, 5), 500), report(c, [...blocks].reverse(), 500)]);
+    // Every other round all reports are whole, and one of them must settle it.
+    const all = i % 2 === 0;
+    await Promise.all([report(c, blocks, 500), report(c, blocks, 500), ...(all ? [] : [report(c, blocks.slice(0, 5), 500)]), report(c, [...blocks].reverse(), 500)]);
     expect((await pg`SELECT 1 FROM volume_pending_commits WHERE commit_id = ${c} AND cardinality(shas) > 0`).length).toBe(0);
     // A report that only shrank the row leaves the whole count (safe); none subtracts twice.
-    expect([500, 8 * MIB]).toContain(await counted(c));
+    expect(all ? [500] : [500, 8 * MIB]).toContain(await counted(c));
+    if (all) settled++;
   }
+  expect(settled).toBe(6);
 });
 
 dbTest('anything not proven keeps the whole count', async () => {
@@ -217,7 +221,7 @@ dbTest('anything not proven keeps the whole count', async () => {
 });
 
 dbTest('blocks handed to another host to copy whole keep the whole count, whenever the writer comes back', async () => {
-  const { reconcileFastAck, __setHeartbeatWatch } = await import('./fastack');
+  const { blocksToCopy, reconcileFastAck, __setHeartbeatWatch } = await import('./fastack');
   const writer = await makeHost(pg, { state: 'ready' });
   try {
     await pg`UPDATE hosts SET regional_cache_enabled = true, region = 'settle-test', last_heartbeat = now() WHERE id IN (${host}, ${other}, ${writer})`;
@@ -225,13 +229,15 @@ dbTest('blocks handed to another host to copy whole keep the whole count, whenev
     const ab = shas(4), bb = shas(4);
     const ca = await commit(a, ab, { writer });
     const cb = await commit(b, bb, { writer });
+    // A commit that may still settle is never read into a copy, whenever it landed.
+    expect(await blocksToCopy({ volume_id: a.id, host_id: writer, l2_node: 'l2-1' })).toEqual([]);
     await report(cb, bb, 10, writer); // b settled before the writer went silent
     await pg`UPDATE volume_pending_commits SET created_at = now() - interval '1 minute' WHERE commit_id = ${ca}`;
     await pg`UPDATE hosts SET last_heartbeat = now() - interval '5 minutes' WHERE id = ${writer}`;
     __setHeartbeatWatch(Date.now() - 60_000);
     await reconcileFastAck();
     const cmds = await pg`SELECT payload FROM host_commands WHERE op = 'volume.flush_l2' AND payload->>'fromHostId' = ${writer}`;
-    expect(cmds.map((x: any) => x.payload.volumeId)).toEqual([a.id]);
+    expect(cmds.map((x: any) => [x.payload.volumeId, [...x.payload.blocks].sort()])).toEqual([[a.id, [...ab].sort()]]);
     await report(ca, ab, 10, writer);
     expect(await counted(ca)).toBe(4 * MIB);
     expect(await counted(cb)).toBe(10);

@@ -589,12 +589,9 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
     // writer's own figure would not count: its commits keep the whole count
     // (settledSql). Before the read below, so a commit that settled first is
     // no longer pending there and nothing of it is copied.
-    await db.execute(sql`UPDATE volume_pending_commits SET provisional_bytes = NULL
+    await bg.execute(sql`UPDATE volume_pending_commits SET provisional_bytes = NULL
       WHERE host_id = ${g.host_id} AND org_id = ${g.org_id} AND lost_at IS NULL AND provisional_bytes IS NOT NULL`);
-    const rows = await bg.execute(sql`
-      SELECT DISTINCT sha FROM ${PENDING_ROWS}
-       WHERE volume_id = ${g.volume_id} AND host_id = ${g.host_id} AND lost_at IS NULL AND l2_node IS NOT DISTINCT FROM ${g.l2_node}
-       LIMIT ${FLUSH_L2_BATCH}`) as Array<{ sha: string }>;
+    const rows = await blocksToCopy(g);
     if (!rows.length) continue; // the writer came back and reported them
     const { s3PrefixFor } = await import('./mounts');
     await enqueueHostCommand({
@@ -605,6 +602,18 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
     dispatched++;
   }
   return { dispatched };
+}
+
+/**
+ * The pending blocks of a silent writer that another host may store whole:
+ * none of a commit that may still settle (one the writer landed just now).
+ */
+export async function blocksToCopy(g: { volume_id: string; host_id: string; l2_node: string | null }): Promise<Array<{ sha: string }>> {
+  return await retentionDb().execute(sql`
+    SELECT DISTINCT b.sha FROM ${PENDING_ROWS} b
+     WHERE b.volume_id = ${g.volume_id} AND b.host_id = ${g.host_id} AND b.lost_at IS NULL AND b.l2_node IS NOT DISTINCT FROM ${g.l2_node}
+       AND NOT EXISTS (SELECT 1 FROM volume_pending_commits c WHERE c.commit_id = b.commit_id AND c.host_id = b.host_id AND c.provisional_bytes IS NOT NULL)
+     LIMIT ${FLUSH_L2_BATCH}`) as Array<{ sha: string }>;
 }
 
 /**

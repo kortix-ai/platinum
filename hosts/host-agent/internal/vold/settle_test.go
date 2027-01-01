@@ -93,10 +93,10 @@ func TestBehindReportsNothingUncertain(t *testing.T) {
 		settles bool
 	}{
 		{name: "a second try of the commit", before: func(_ *behindRig, e *epoch) { e.tried.Store(true) }},
-		{name: "an epoch of an earlier process", before: func(_ *behindRig, e *epoch) { e.recovered = true }},
+		{name: "an epoch of an earlier process", before: func(_ *behindRig, e *epoch) { e.unsure.Store(true) }},
 		{name: "a seed beside the write", settles: true, during: func(r *behindRig, e *epoch) {
 			r.m.wb.mu.Lock()
-			r.m.wb.seededEpoch = e.id + 1
+			r.m.wb.wholeThrough = e.id + 1
 			r.m.wb.mu.Unlock()
 		}},
 		{name: "a write that failed once", settles: true, during: func(r *behindRig, _ *epoch) {
@@ -184,5 +184,64 @@ func TestBehindSeededCommitReportsNoStoredBytes(t *testing.T) {
 	}
 	if n := settled(t, r, bc, e.commitID); n == nil {
 		t.Fatal("the commit after it reported nothing")
+	}
+}
+
+// The mount's own paths that store bytes outside a commit, or hand an epoch
+// another's blocks, keep the next commit's whole count. Where the mark is the
+// epoch's, the commit after it reports again.
+func TestBehindOtherUploadsReportNoStoredBytes(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name  string
+		setup func(*testing.T, *behindRig)
+		after bool // a later commit reports
+	}{
+		{name: "a guest flush put off the host", setup: func(t *testing.T, r *behindRig) {
+			raw := behindTextBytes(rand.New(rand.NewSource(5)), BlockSize)
+			if _, err := r.m.putFlushObject(ctx, sum(raw).String(), raw); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "a move from format 1", after: true, setup: func(t *testing.T, r *behindRig) {
+			r.m.st.Policy.Format = 1
+			if f, err := r.m.SetFormat(ctx, FormatChunked); err != nil || f != FormatChunked {
+				t.Fatal(f, err)
+			}
+		}},
+		{name: "an older epoch folded in", after: true, setup: func(t *testing.T, r *behindRig) {
+			settleWrite(t, r, 80, 6, 1)
+			settleWrite(t, r, 81, 5, 1)
+			if _, err := r.m.foldOnce(); err != nil || len(r.m.ls.Load().frozen) != 1 {
+				t.Fatalf("%d frozen: %v", len(r.m.ls.Load().frozen), err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, bc := settleRig(t, newBehindRig, 16*BlockSize)
+			if err := r.m.writeAt(ctx, behindTextBytes(rand.New(rand.NewSource(79)), 2*BlockSize), 0); err != nil {
+				t.Fatal(err)
+			}
+			c.setup(t, r)
+			var e *epoch
+			if fz := r.m.ls.Load().frozen; len(fz) > 0 {
+				e = fz[len(fz)-1]
+			} else {
+				e = takeEpoch(t, r.m)
+			}
+			if _, err := r.m.commitEpoch(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+			if n := settled(t, r, bc, e.commitID); n != nil {
+				t.Fatalf("reported %d", *n)
+			}
+			e = settleWrite(t, r, 90, 10, 2)
+			if _, err := r.m.commitEpoch(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+			if n := settled(t, r, bc, e.commitID); (n != nil) != c.after {
+				t.Fatalf("the commit after it reported %v, want a figure: %v", n, c.after)
+			}
+		})
 	}
 }

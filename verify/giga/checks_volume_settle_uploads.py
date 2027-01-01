@@ -28,7 +28,7 @@ def _usage(ctx, v):
 
 def _round(ctx, v, sid, mid, n, within_s):
     """Save 16 MiB of text. (bytes the save was recorded with, bytes the volume's usage grew by once it settled or
-    `within_s` passed, whether the writing host offered to settle it)."""
+    `within_s` passed)."""
     before = _usage(ctx, v)
     ctx.exec(sid, f"yes '{line(n).decode().rstrip()}' | head -c {SIZE} > /data/round-{n}.txt && sync")
     commit = sandbox_commit(ctx, sid, mid)["commit_id"]
@@ -36,13 +36,12 @@ def _round(ctx, v, sid, mid, n, within_s):
     mine = next((c for c in (hist or {}).get("commits") or [] if c.get("id") == commit), None)
     if code != 200 or mine is None:
         raise Fail(f"commit {commit} is not in the volume's history -> {code}")
-    stats = mine.get("stats") or {}
-    whole = int(stats.get("uploaded_bytes") or 0)
+    whole = int((mine.get("stats") or {}).get("uploaded_bytes") or 0)
     end = clock() + within_s
     while True:
         grew = _usage(ctx, v) - before
         if grew < whole // 4 or clock() > end:
-            return whole, grew, stats.get("settles_behind") is True
+            return whole, grew
         time.sleep(1)
 
 
@@ -61,13 +60,14 @@ def settle_uploads(ctx):
             end, n = clock() + GRANT_S + SETTLE_S, 0
             while True:
                 n += 1
-                whole, grew, offered = _round(ctx, v, sid, mid, n, SETTLE_S)
+                whole, grew = _round(ctx, v, sid, mid, n, SETTLE_S)
                 if whole >= SIZE and grew < whole // 4:
                     break
                 if clock() > end:
-                    if not offered:
-                        raise Skip("the host's saves are not ones it settles (an older host-agent, or no save behind the ack)")
-                    raise Fail(f"{SETTLE_S} s after a {whole}-byte save of text the volume still counts {grew} bytes of it")
+                    if whole < SIZE:
+                        raise Skip(f"this target stores a save before it answers: {whole} bytes counted for {SIZE} written, nothing to settle")
+                    raise Fail(f"{SETTLE_S} s after a {whole}-byte save of text the volume still counts {grew} bytes of it "
+                               "(a host-agent without settlement does this too)")
             ctx.metric("save_counted_whole_bytes", whole)
             ctx.metric("save_counted_settled_bytes", grew)
             want = (line(n) * (SIZE // len(line(n)) + 1))[:SIZE]
