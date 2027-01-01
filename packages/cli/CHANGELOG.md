@@ -49,7 +49,8 @@
   `pt app set ID --clear-image-login` forgets it, from the next deploy on.
 - `--start-timeout MINUTES` (1-15, usually 3) and `--release-timeout MINUTES` (1-30, usually 5) on `pt app create`, `pt app deploy
   <folder>` and `pt app set` are how long an app may take to start, and its release command to run; 0 goes back to the usual time.
-  `pt app set` with these alone deploys nothing: they count from the next deploy.
+  `pt app set` with these alone deploys nothing: they count from the next deploy. `start_timeout` and `release_timeout` in
+  `platinum.toml` do the same.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

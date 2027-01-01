@@ -67,6 +67,12 @@ test('create and a folder\'s deploy take them; a static site has no use for them
   const r = await pt('deploy', dir, ...MINUTES);
   // Only what differs is an edit, in the one release that brings the folder.
   expect([r.code, wrote(), r.err.includes('also changes release_timeout_minutes')]).toEqual([0, [['PATCH', '/v1/apps/app_1', { release_timeout_minutes: 30, source: uploaded }]], true]);
+  // And so from its platinum.toml: one that is wrong names the line it is on.
+  writeFileSync(join(dir, 'platinum.toml'), 'name = "shop"\nstart_timeout = 10\nrelease_timeout = 25\n'); calls = [];
+  expect([(await pt('deploy', dir)).code, wrote()]).toEqual([0, [['PATCH', '/v1/apps/app_1', { release_timeout_minutes: 25, source: uploaded }]]]);
+  writeFileSync(join(dir, 'platinum.toml'), 'name = "shop"\nstart_timeout = 16\n'); calls = [];
+  expect([(await pt('deploy', dir)).err.includes('platinum.toml line 2: --start-timeout must be a whole number from 0 to 15'), wrote()]).toEqual([true, []]);
+  rmSync(join(dir, 'platinum.toml'));
   calls = [];
   expect((await pt('deploy', dir, '--static', '--start-timeout', '5')).err).toContain('--start-timeout: a static site runs no process');
   expect((await pt('deploy', 'app_1', '--start-timeout', '5')).err).toContain('--start-timeout: only when deploying a folder');
