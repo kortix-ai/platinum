@@ -2929,6 +2929,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			}
 		} else {
 			req.PendingBlocks, req.PendingNodes, req.L2Node = shas, nodes, node
+			stats.SettlesBehind = bjob != nil && !retried && !e.recovered && len(shas) == len(bjob.Blocks)
 			// The PUTs (or the chunk write) start once SubmitCommit has
 			// answered (or this commit gave up after sending it), never
 			// before the control plane recorded the rows. A try that never
@@ -3027,6 +3028,10 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	awaitReports()
 	if err == nil {
 		cpr.landed()
+		if req.Stats.SettlesBehind {
+			// Answered, so no later try of the commit stores anything.
+			bjob.receipt = &settleReceipt{m: m, epoch: e.id}
+		}
 	}
 	if err != nil {
 		m.d.dropMetaPending(e.commitID)

@@ -2242,6 +2242,9 @@ export const volumePendingCommits = pgTable('volume_pending_commits', {
   nodes: text('nodes').array(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lostAt: timestamp('lost_at', { withTimezone: true }),
+  // What the commit's uploaded bytes count for these blocks, whole, while the writer may still replace it with what
+  // they really stored (vol/fastack.ts settledSql). Null: the whole count stays.
+  provisionalBytes: bigint('provisional_bytes', { mode: 'number' }),
 }, (t) => ({
   pk: primaryKey({ columns: [t.commitId, t.hostId] }),
   volumeIdx: index('volume_pending_commits_volume_idx').on(t.volumeId).where(sql`${t.lostAt} is null`),

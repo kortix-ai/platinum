@@ -69,6 +69,9 @@ type mountWB struct {
 	reserved int
 	// dying: staged shas let go while a seed reads them.
 	dying map[string]*stagePin
+	// seededEpoch: the newest epoch that was open when a seed started
+	// (settle.go).
+	seededEpoch int
 }
 
 type writeBehind struct {

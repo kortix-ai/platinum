@@ -299,7 +299,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
 // filesFastPath: one org's /files requests read the sandbox row from the exec cache (filesFastPathEnabled).
 // filesPutStreamNew: one org's plain PUT /files of a new file reaches the guest while it uploads (filesPutStreamNewEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'captchaHedge', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'restoreOneTrip', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'createReserveSetwise', 'completeCrossProcess', 'deletePoolShare', 'capacityGivebackSetwise', 'sandboxPoolBatchClaim', 'filesFastPath', 'filesPutStreamNew']);
+// volSettleUploads: one org's commits stored behind the ack count what they really uploaded (volSettleUploadsEnabled).
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'captchaHedge', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'restoreOneTrip', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'createReserveSetwise', 'completeCrossProcess', 'deletePoolShare', 'capacityGivebackSetwise', 'sandboxPoolBatchClaim', 'filesFastPath', 'filesPutStreamNew', 'volSettleUploads']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -341,6 +342,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'maxRunners',
   'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   'volStoredBudget',
+  // Volumes: a commit stored behind its ack counts what it uploaded once that is known (volSettleUploadsEnabled).
+  'volSettleUploads',
   'sfsWriteOpsPerSec',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
@@ -5534,6 +5537,16 @@ export const STORED_BYTES_FACTOR = 4;
 /** One bounded, exact-volume incident recovery grant per org; absent means the normal budget. */
 export const VOL_STORED_BUDGET_MAX = 10 * 1024 * GIB_BYTES;
 type VolStoredBudgetGrant = { volumeId: string; bytes: number };
+/**
+ * Whether the stored-bytes budgets count an org's commits stored behind the ack by what they really uploaded, once the
+ * writing host reports it (vol/fastack.ts settledSql), instead of every changed block whole until the next daily sweep.
+ * The org's volSettleUploads grant only (limits.org_overrides), off without it. Read when a commit lands. Billing is
+ * the same either way.
+ */
+export function volSettleUploadsEnabled(orgId: string): boolean {
+  return volOrgFlag(orgId, 'volSettleUploads', () => false);
+}
+
 export function volStoredBudgetError(value: unknown): string | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'must be {volumeId, bytes}';
   const o = value as Record<string, unknown>;

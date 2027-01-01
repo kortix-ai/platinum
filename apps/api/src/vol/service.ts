@@ -1331,12 +1331,13 @@ const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'u
  * that, plus what open writes and uploads have reserved. Between sweeps the
  * growth is the bill's own cap (raw uploads, before dedup and compression),
  * so a limit is stricter than the bill; the next sweep brings both to the
- * same measured number. One exception: a volume left unmeasured past
+ * same measured number. With the org's volSettleUploads, a commit stored behind its
+ * ack counts what it uploaded once that is proven (fastack.ts settledSql). One exception: a volume left unmeasured past
  * STORED_UNMEASURED_MS counts at most its size cap of growth (staleCapped).
  *
  * `growthSinceSweep` is the uploaded-since-sweep sum for the volumes `where`
- * selects. It reads volume_commit_uploads, the same per-commit number (UPLOADED)
- * kept by triggers on volume_commits (0166), so the sum is an index-only range
+ * selects. It reads volume_commit_uploads, the per-commit number (UPLOADED, or
+ * less once settled) kept by triggers on volume_commits (0166), so the sum is an index-only range
  * per volume; read from volume_commits it was one wide heap page per commit
  * (prod 2026-11-01: ~11.6k pages for one org, 7-30 s, 503 at the 30 s timeout).
  */

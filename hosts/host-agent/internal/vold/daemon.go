@@ -1009,6 +1009,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 			return nil, fmt.Errorf("%s epoch %d: %w", dir, r.E, err)
 		}
 		e.commitID = r.CommitID
+		e.recovered = true
 		e.crash = r.Crash || r.LiveCrash
 		e.live.Store(r.LiveCrash)
 		fw, future := recordStamp(r.FirstWrite)

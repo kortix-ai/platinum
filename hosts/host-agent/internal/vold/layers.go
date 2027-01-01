@@ -92,6 +92,9 @@ type epoch struct {
 	// epoch). Its next try looks the commit up before writing the commit's
 	// files (lookupLanded).
 	tried atomic.Bool
+	// recovered: opened from an earlier process's state, whose tries and
+	// seeds of it this process knows nothing of (settleReceipt).
+	recovered bool
 	// landed: the epoch's commit landed (or it held nothing), so the base
 	// holds it. A fold into the next epoch does not set it.
 	landed atomic.Bool

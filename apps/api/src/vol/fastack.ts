@@ -24,12 +24,14 @@
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
+import { volSettleUploadsEnabled } from '../config';
 import { hosts, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumePendingCommits } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { captureMessage } from '../observability';
 import { notifyVol, headKey, mountKey } from './events';
 import { VOL_V_INLINE_META } from './meta';
+import { BLOCK_SIZE } from './format';
 
 /** A writer silent this long has its pending blocks copied from L2 by another host. */
 const FAST_ACK_SILENT_MS = 30_000;
@@ -71,9 +73,11 @@ type Tx = any;
  * The statement that records a fast-acked commit's pending blocks, unsent, for
  * a batch: one row for the commit, its blocks in an array (each block once, at
  * the node it was first named with). The node array is kept only when some
- * block went elsewhere than c.l2Node.
+ * block went elsewhere than c.l2Node. c.settles: the writer may report what
+ * the blocks really stored (settledSql; the commit's stats.settles_behind), if
+ * the org has that on.
  */
-export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]) {
+export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null; settles?: boolean }, shas: string[], nodes?: string[]) {
   const node = new Map<string, string | null>();
   shas.forEach((sha, i) => { if (!node.has(sha)) node.set(sha, nodes?.[i] || c.l2Node); });
   const uniq = [...node.keys()];
@@ -82,6 +86,7 @@ export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: str
   return [tx.insert(volumePendingCommits).values({
     commitId: c.commitId, hostId: c.hostId, orgId: c.orgId, volumeId: c.volumeId, l2Node: c.l2Node,
     shas: uniq, nodes: spread ? perBlock : null,
+    provisionalBytes: c.settles && volSettleUploadsEnabled(c.orgId) ? uniq.length * BLOCK_SIZE : null,
   }).onConflictDoNothing()];
 }
 
@@ -277,10 +282,11 @@ export const durableSeqOnAdvance = (volumeId: string, seq: number | SQL, ownPend
  * rows a volume.flush_l2 on it was asked to copy); durable_seq advances and a
  * merge that was waiting on them is dispatched. With `settle`, the volumes
  * are added to it instead, for the caller to settle once after several
- * reports (settleFlushed).
+ * reports (settleFlushed). `storedBytes`: what the writer's whole write of
+ * commitId uploaded (settledSql).
  */
 export async function blocksFlushed(hostId: string, shas: string[], commitId?: string | null, fromHostId?: string | null,
-  scope?: { volumeId: string; orgId: string }, settle?: Set<string>): Promise<number> {
+  scope?: { volumeId: string; orgId: string }, settle?: Set<string>, storedBytes?: number): Promise<number> {
   if (!shas.length) return 0;
   const owner = fromHostId ?? hostId;
   const vols = new Set<string>();
@@ -288,7 +294,7 @@ export async function blocksFlushed(hostId: string, shas: string[], commitId?: s
   for (let i = 0; i < shas.length; i += 5000) {
     const part = [...new Set(shas.slice(i, i + 5000))];
     const emptied: Array<{ commit_id: string; host_id: string }> = [];
-    for (const r of await db.execute(flushedSql(owner, part, commitId ?? null, scope ?? null)) as Array<{ volume_id: string; n: number; commit_id: string | null; host_id: string | null; remaining: number | null }>) {
+    for (const r of await db.execute(flushedSql(owner, part, commitId ?? null, scope ?? null, storedBytes ?? null)) as Array<{ volume_id: string; n: number; commit_id: string | null; host_id: string | null; remaining: number | null }>) {
       vols.add(r.volume_id);
       n += Number(r.n);
       if (r.remaining === 0 && r.commit_id && r.host_id) emptied.push({ commit_id: r.commit_id, host_id: r.host_id });
@@ -314,6 +320,24 @@ export async function settleFlushed(vols: Iterable<string>): Promise<void> {
 }
 
 /**
+ * The commit's uploads, counted whole when it was recorded, become what its
+ * write uploaded: for the row that flushedSql's `done` deletes, in the same
+ * statement. Deleting the commit's last pending row is what proves every one
+ * of its blocks is in S3, and it happens once, so a repeated, late or
+ * concurrent report finds no row and changes nothing.
+ *
+ * Only volume_commit_uploads changes, the budgets' number: the bill reads
+ * volume_commits.stats (recordSweep). The row keeps its created_at, so a
+ * sweep whose cutoff passed it has dropped it from the sum either way. It
+ * only ever goes down, so a growth snapshot taken before stays an upper bound.
+ */
+const settledSql = (commitId: string, storedBytes: number) => sql`, settled AS (
+      UPDATE volume_commit_uploads u SET uploaded_bytes = u.uploaded_bytes - done.provisional_bytes + ${storedBytes}::bigint
+        FROM done WHERE done.commit_id = ${commitId} AND u.commit_id = done.commit_id
+         AND done.provisional_bytes <= u.uploaded_bytes AND done.provisional_bytes > ${storedBytes}::bigint
+    )`;
+
+/**
  * One statement for one report: the legacy rows of these blocks go, a
  * per-commit row whose blocks are all named goes, and every other row naming
  * any of them has them taken out of its arrays. The arrays are recomputed
@@ -322,7 +346,7 @@ export async function settleFlushed(vols: Iterable<string>): Promise<void> {
  * end empty (remaining = 0), and the caller deletes it. Answers (volume_id, blocks
  * cleared, and for a shrunk row its key and what is left) per row touched.
  */
-function flushedSql(owner: string, part: string[], commitId: string | null, scope: { volumeId: string; orgId: string } | null): SQL {
+function flushedSql(owner: string, part: string[], commitId: string | null, scope: { volumeId: string; orgId: string } | null, storedBytes: number | null): SQL {
   const arr = sql`${pgTextArray(part)}::text[]`;
   const which = (t: 'volume_pending_blocks' | 'volume_pending_commits') => {
     const r = sql.raw(t);
@@ -341,7 +365,7 @@ function flushedSql(owner: string, part: string[], commitId: string | null, scop
       RETURNING volume_id
     ), done AS (
       DELETE FROM volume_pending_commits WHERE ${which('volume_pending_commits')} AND volume_pending_commits.shas <@ ${arr}
-      RETURNING commit_id, host_id, volume_id, cardinality(shas) AS n
+      RETURNING commit_id, host_id, volume_id, cardinality(shas) AS n, provisional_bytes
     ), part AS (
       UPDATE volume_pending_commits SET
         nodes = CASE WHEN volume_pending_commits.nodes IS NULL THEN NULL ELSE
@@ -350,7 +374,7 @@ function flushedSql(owner: string, part: string[], commitId: string | null, scop
        WHERE ${which('volume_pending_commits')} AND volume_pending_commits.shas && ${arr}
          AND (volume_pending_commits.commit_id, volume_pending_commits.host_id) NOT IN (SELECT commit_id, host_id FROM done)
       RETURNING commit_id, host_id, volume_id, cardinality(shas) AS n
-    )
+    )${commitId && storedBytes !== null ? settledSql(commitId, storedBytes) : sql``}
     SELECT volume_id, 1 AS n, NULL::text AS commit_id, NULL::text AS host_id, NULL::int AS remaining FROM legacy
     UNION ALL SELECT volume_id, n, NULL, NULL, NULL FROM done
     UNION ALL SELECT part.volume_id, GREATEST(COALESCE(before.n, 0) - part.n, 0), part.commit_id, part.host_id, part.n FROM part
@@ -561,10 +585,17 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
        ORDER BY random() LIMIT 1
     `) as Array<{ id: string }>;
     if (!target) continue; // vol_fast_ack_pending_age pages if this lasts
+    // Another host is about to store this writer's blocks whole, which the
+    // writer's own figure would not count: its commits keep the whole count
+    // (settledSql). Before the read below, so a commit that settled first is
+    // no longer pending there and nothing of it is copied.
+    await db.execute(sql`UPDATE volume_pending_commits SET provisional_bytes = NULL
+      WHERE host_id = ${g.host_id} AND org_id = ${g.org_id} AND lost_at IS NULL AND provisional_bytes IS NOT NULL`);
     const rows = await bg.execute(sql`
       SELECT DISTINCT sha FROM ${PENDING_ROWS}
        WHERE volume_id = ${g.volume_id} AND host_id = ${g.host_id} AND lost_at IS NULL AND l2_node IS NOT DISTINCT FROM ${g.l2_node}
        LIMIT ${FLUSH_L2_BATCH}`) as Array<{ sha: string }>;
+    if (!rows.length) continue; // the writer came back and reported them
     const { s3PrefixFor } = await import('./mounts');
     await enqueueHostCommand({
       hostId: target.id, sandboxId: null, op: 'volume.flush_l2',
