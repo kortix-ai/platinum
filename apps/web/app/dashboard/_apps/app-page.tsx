@@ -12,7 +12,7 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import { GithubMark } from '@/components/github-mark';
 import { pullUrl } from '@/lib/appPreviews';
 import {
-  appsHref, appTabs, errorOf, ERROR_TITLE, fmtSleep, isActive, isAsleep, isStarting, releaseTitle, runsInVm, sizeText, sourceLabel, STEP_LABEL, stepsOf, vmsText, whyUnhealthy, withAnswer, type App, type AppsRoute, type AppTab,
+  appsHref, appTabs, errorOf, ERROR_TITLE, fmtSleep, healthOf, isActive, isAsleep, isStarting, releaseTitle, runsInVm, sizeText, sourceLabel, STEP_LABEL, stepsOf, vmsText, whyUnhealthy, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, NewTab, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
@@ -159,11 +159,11 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
 }
 
 function Facts({ app }: { app: App }) {
-  const s = app.source, vm = runsInVm(app);
+  const s = app.source, vm = runsInVm(app), health = healthOf(app);
   const facts: Array<[string, React.ReactNode]> = [
     ['Source', <span key="s" className="ap-meta-item min-w-0"><SourceMark source={s} size={15} /><span className="truncate" title={sourceLabel(s)}>{sourceLabel(s)}</span></span>],
     ...(vm ? [
-      ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
+      ['Health check', <span key="h" className={`truncate ${health.by === 'program' ? '' : 'font-mono'}`} title={health.ask}>{health.ask}</span>],
       ['Size', sizeText(app)],
       ...(vmsText(app) ? [['VMs', vmsText(app)]] : []),
     ] as Array<[string, React.ReactNode]> : []),
@@ -187,9 +187,9 @@ function Notice({ app, change, actions }: { app: App; change: Change<App>; actio
   const all = app.deployments ?? [], last = all[0];
   if (app.state === 'stopped') return <Alert title="This app is stopped">{app.access_mode === 'none' ? 'It does not run until you start it.' : 'Its URL does not answer until you start it.'}</Alert>;
   if ((app.state === 'degraded' && !isStarting(app)) || app.health === 'unhealthy') {
-    const why = whyUnhealthy(app);
-    return <Alert variant="warning" title="The health check is failing" actions={<LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'logs' })}>View logs</LinkButton>}>
-      {why.length ? <Why lines={why} /> : <span><code>{app.healthPath || '/'}</code> on port {app.port} does not answer 2xx or 3xx.</span>}</Alert>;
+    const why = whyUnhealthy(app), health = healthOf(app);
+    return <Alert variant="warning" title={health.by === 'program' ? 'The program is not running' : 'The health check is failing'} actions={<LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'logs' })}>View logs</LinkButton>}>
+      {why.length ? <Why lines={why} /> : health.by === 'program' ? health.fails : <span><code>{health.by === 'cmd' ? health.ask : app.healthPath || '/'}</code>{health.by === 'http' && ` on port ${app.port}`} {health.fails}</span>}</Alert>;
   }
   if (last?.status === 'failed') {
     const e = errorOf(last), step = stepsOf(last).find((s) => s.status === 'failed');

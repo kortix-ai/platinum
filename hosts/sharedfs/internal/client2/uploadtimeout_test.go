@@ -23,7 +23,12 @@ func TestUploadTimeoutPerChunk(t *testing.T) {
 	}
 	t.Cleanup(func() { c.Close(); f.Close() })
 	ino := create(t, c, "big")
-	data := rnd((putWidth + putWidth/2) * int(cs))
+	// Random at each chunk's start only: what is sent is small, so a busy
+	// machine does not add its own time to every PUT.
+	data := make([]byte, (putWidth+putWidth/2)*int(cs))
+	for i := 0; i < len(data); i += int(cs) {
+		copy(data[i:], rnd(64))
+	}
 	f.PutDelay.Store(int64(1800 * time.Millisecond)) // 1.5 × putWidth PUTs, putWidth wide: ~3.6 s in all, each under ReqTimeout
 	t0 := time.Now()
 	writeAll(t, c, ino, 0, data)

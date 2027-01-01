@@ -327,6 +327,89 @@ test('an app with no address says so: nothing to open, no sleep to set, no domai
   });
 });
 
+test('an app that nobody opens shows a port, and what HTTP answers will do, only while it is asked over HTTP', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', health_cmd: null, health_allow_auth: false };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  const line = 'Leave it empty if the app answers no HTTP.';
+  const shown = (node: any) => [/Port/.test([...node.querySelectorAll('label')].map((l: any) => l.textContent).join()), /Healthy on 401/.test(node.textContent), node.textContent.includes(line)];
+  await mount(api, page('settings'), async ({ node, type, press }) => {
+    assert.deepEqual(shown(node), [true, true, true]);
+    await type('Port', ''); await type('Health path', '');
+    assert.deepEqual(shown(node), [false, false, false]);
+    await press(/^Save/);   // the port that is not shown neither stops it nor is sent
+    assert.deepEqual(sent, [{ health_path: null }]);
+  });
+  now = { ...now, healthPath: null };
+  await mount(api, page('settings'), async ({ node, press, type }) => {
+    assert.deepEqual(shown(node), [false, false, false]);
+    await type('Health path', '/up'); assert.deepEqual(shown(node), [true, true, true]);
+    await type('Health command', 'pg_isready'); assert.deepEqual(shown(node), [false, false, false]);
+    await press(/^Public$/); assert.deepEqual(shown(node), [true, false, false], 'its address needs a port');
+    await type('Health command', ''); assert.deepEqual(shown(node), [true, true, false]);
+  });
+});
+
+test('the health path an app gets with an address is the one the page shows, and one that has an address already keeps what it has', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', healthPath: null, health_cmd: null, health_allow_auth: false };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  const path = (node: any) => [...node.querySelectorAll('input')].find((i: any) => i.closest('.ui-field')?.textContent.startsWith('Health path'))?.placeholder;
+  const opens = async (typed: string | null, want: object) => mount(api, page('settings'), async ({ node, type, press, text }) => {
+    assert.equal(path(node), 'None: its program runs');
+    await press(/^Public$/); assert.equal(path(node), '/'); assert.match(text(), /Healthy on 401/);
+    if (typed) await type('Health path', typed);
+    await press(/^Save/); assert.deepEqual(sent.pop(), want);
+  });
+  await opens(null, { access_mode: 'public', health_path: '/' }); await opens('/up', { access_mode: 'public', health_path: '/up' });
+  now = { ...now, health_cmd: ['ask'] };
+  await mount(api, page('settings'), async ({ node, press }) => {
+    await press(/^Public$/); assert.equal(path(node), undefined, 'not asked while there is a command');
+    await press(/^Save/); assert.deepEqual(sent.pop(), { access_mode: 'public' });
+  });
+  now = { ...now, access_mode: 'public', url: 'https://shop.apps.test', health_cmd: null };
+  await mount(api, page('settings'), async ({ node, type, press, text }) => {
+    assert.equal(path(node), 'None: its program runs'); assert.doesNotMatch(text(), /Healthy on 401/);
+    await type('Display name', 'Shop'); await press(/^Save/); assert.deepEqual(sent.pop(), { name: 'Shop' });
+  });
+});
+
+test('an app that nobody opens has an extra port only if it has one saved, and that is not held against a port it does not show', async () => {
+  const sent: any[] = []; let now: App = { ...APP, port: 8080, access_mode: 'none', url: '', healthPath: null, health_cmd: null, ports: {} };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  await mount(api, page('settings'), async ({ text, press }) => {
+    assert.doesNotMatch(text(), /Extra port/); await press(/^Public$/); assert.match(text(), /Extra port/);
+  });
+  now = { ...now, ports: { admin: 8080 } };
+  await mount(api, page('settings'), async ({ text, type, press }) => {
+    assert.match(text(), /Extra port/);
+    await type('Name', 'ops'); await press(/^Save/); assert.deepEqual(sent, [{ ports: { ops: 8080 } }]);
+  });
+});
+
+test('how an app is asked whether it is well: a command, or whether its program runs, for one that nobody opens', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', health_cmd: null };
+  const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, ...(body.health_cmd !== undefined ? { health_cmd: body.health_cmd } : {}), ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}) }; return { ...now, redeploy_queued: false }; };
+  await mount({ get: reads(() => now), patch }, page('settings'), async ({ node, press, type }) => {
+    await type('Health path', ''); await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { health_path: null });
+    const cmd = node.querySelector('textarea[aria-label="Health command"]');
+    await act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(cmd), 'value')!.set!.call(cmd, 'pg_isready -q'); cmd.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { health_cmd: ['pg_isready', '-q'] }, 'and the path is not sent again');
+  });
+  const shows = (app: Partial<App>, ...says: RegExp[]) => mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? { ...now, state: 'degraded', currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live' }], ...app } : p.includes('/metrics') ? { points: [] } : []) },
+    <AppPage route={{ page: 'app', id: 'app_1', tab: 'overview' }} />, async ({ text }) => { for (const s of says) assert.match(text(), s); });
+  await shows({ healthPath: null, health_cmd: null }, /Its program runs/, /The program is not running/);
+  await shows({ healthPath: null, health_cmd: ['pg_isready', '-q'] }, /pg_isready -q does not exit 0/);
+  await shows({ healthPath: '/up', health_cmd: null }, /:80\/up/, /\/up on port 80 does not answer 2xx or 3xx/);
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    await press(/^Docker image$/); await type('Image', 'postgres:17'); await press(/^No address$/);
+    assert.doesNotMatch(text(), /Health path/);
+    await deploy(); await type('Health command', 'pg_isready -q'); await deploy(); await press(/^Public$/); await deploy();
+    assert.deepEqual(sent.map((b) => [b.port, b.health_path, b.health_cmd]), [[undefined, undefined, undefined], [undefined, undefined, ['pg_isready', '-q']], [8080, '/', undefined]]);
+  });
+});
+
 const dom = (status: AppCustomDomain['status'], more: Partial<AppCustomDomain> = {}): AppCustomDomain => ({
   id: 'dom_1', hostname: 'www.shop.dev', status, verified_at: null, created_at: '2026-12-01T00:00:00Z', failing_since: null, reason: null,
   dns_instructions: { txt: { type: 'TXT', host: '_platinum-verify.www.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'www.shop.dev', target: 'shop.apps.test' }, is_apex: false, apex_note: null }, ...more,
@@ -611,6 +694,111 @@ test('a chart of several lines names each, says which one has no sample, and bre
     assert.equal(node.querySelector('[role="slider"]').getAttribute('aria-valuetext').split(' at ')[0], 'p50 23 ms, p95 no sample');
     assert.deepEqual([...node.querySelectorAll('path')].map((p: any) => p.getAttribute('d').split('M').length - 1), [2, 2]);
   });
+});
+
+test('a command that the API took is no reason to refuse another edit in Settings, however long it is as one line', async () => {
+  const long = ['run', 'x'.repeat(3000), 'y'.repeat(3000)], sent: any[] = [];
+  let app: App = { ...APP, start_cmd: long, release_cmd: long, health_cmd: long };
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ type, press }) => { await type('Display name', 'Shop'); await press(/^Save/); });
+  assert.deepEqual(sent, [{ name: 'Shop' }]);
+});
+
+test('the login of an image is asked for behind Private image, kept by its user name, and its password never comes back', async () => {
+  const image = 'r.example.com/acme/web:1', sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'image', image } };
+  const patch = async (_: string, body: any) => { sent.push(body.source); const { token, ...s } = { image: (app.source as any).image, ...body.source }; return (app = { ...app, source: s.username ? { ...s, has_token: true } : s }); };
+  const labels = (node: any) => [...node.querySelectorAll('label')].map((l: any) => l.textContent);
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
+    assert.ok(!labels(node).some((l) => /^User name/.test(l)), 'closed until it is asked for');
+    await press(/^Private image$/); await type('User name', 'robot'); await press(/^Save/);
+    assert.match(node.textContent, /Enter the password or access token/); assert.deepEqual(sent, []);
+    await type('Password or access token', 'open sesame'); await press(/^Save/);
+  });
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
+    const secret = node.querySelector('input[type="password"][autocomplete="new-password"][placeholder^="Stored"]');
+    assert.equal(secret.value, ''); assert.doesNotMatch(node.innerHTML, /open sesame/);
+    const offers = () => [!!node.querySelector('input[type="password"][placeholder^="Stored"]'), /Clear it to remove the login/.test(node.textContent)];
+    await type('Image', 'r.example.com/acme/api:1'); assert.deepEqual(offers(), [false, true]);
+    await press(/^Save/); assert.match(node.textContent, /Enter the password or access token/); assert.equal(sent.length, 1);
+    await type('Image', 'r.example.com/acme/web:2'); assert.deepEqual(offers(), [true, true]); await press(/^Save/);
+  });
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type }) => { await type('User name', ''); await press(/^Save/); });
+  assert.deepEqual(sent, [{ kind: 'image', image, username: 'robot', token: 'open sesame' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }, { kind: 'image', token: null }]);
+});
+
+test('a password typed before its user name stays, the bar says a login alone deploys nothing, and one added elsewhere shows', async () => {
+  const image = 'r.example.com/acme/web:1', sent: any[] = [], live = { deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  let app: App = { ...APP, ...live, source: { kind: 'image', image } };
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, field, text, button, settle }) => {
+    await settle(); await press(/^Private image$/);
+    for (const typed of ['o', 'op', 'open sesame']) { await type('Password or access token', typed); assert.equal(field('Password or access token').value, typed); }
+    await type('User name', 'robot'); assert.equal(field('Password or access token').value, 'open sesame');
+    assert.match(text(), /does not redeploy the app\. The login is used from the next deploy/); assert.doesNotMatch(text(), /Save and redeploy|Saving redeploys/); assert.ok(button(/^Save$/));
+    await type('Image', 'r.example.com/acme/web:2'); assert.match(text(), /Saving redeploys the app/); assert.ok(button(/^Save and redeploy$/));
+    await type('Image', image); await press(/^Save$/);
+  });
+  assert.deepEqual(sent, [{ source: { kind: 'image', image, username: 'robot', token: 'open sesame' } }]);
+  app = { ...app, source: { kind: 'image', image } };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ settle, node, field }) => {
+    await settle(); assert.equal(node.querySelector('input[type="password"]'), null);
+    app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } };
+    await act(async () => { const { document: page, Event } = (globalThis as any).window; page.dispatchEvent(new Event('visibilitychange')); }); await settle();
+    assert.equal(field('User name').value, 'robot');
+  });
+  await mount({ get: async () => [] }, <NewApp />, async ({ press, type, field }) => {
+    await press(/^Docker image$/); await press(/^Private image$/); await type('Password or access token', 'open'); await type('Image', image);
+    assert.equal(field('Password or access token').value, 'open');
+  });
+});
+
+test('saving a login does not bring back an image that the app had when the page was opened, and keeps what was typed', async () => {
+  const one = 'r.example.com/acme/web:1', two = 'r.example.com/acme/web:2', sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'image', image: one, username: 'robot', has_token: true } };
+  const patch = async (_: string, body: any) => { sent.push(body); return app; };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, field, text }) => {
+    await type('Password or access token', 'open sesame'); await type('Display name', 'Shop');
+    app = { ...app, source: { kind: 'image', image: two, username: 'robot', has_token: true } };
+    await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /was given another image while this page was open/);
+    assert.deepEqual([field('Image').value, field('User name').value, field('Password or access token').value, field('Display name').value], [two, 'robot', 'open sesame', 'Shop']);
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ source: { kind: 'image', image: two, username: 'robot', token: 'open sesame' }, name: 'Shop' }]);
+  // An image that was typed here is meant, and a repository by now takes no login of an image.
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Image', one); app = { ...app, source: { kind: 'image', image: 'nginx:1.27' } }; await press(/^Save/);
+    assert.deepEqual(sent.splice(0).slice(1), [{ source: { kind: 'image', image: one, username: 'robot' } }]);
+    assert.doesNotMatch(text(), /another image while/);
+  });
+  app = { ...app, source: { kind: 'image', image: one, username: 'robot', has_token: true } };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Password or access token', 'open sesame'); app = { ...app, source: { kind: 'git', repo: 'https://github.com/acme/shop' } }; await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /another image while/);
+  });
+});
+
+test('the login of an image, a health command and no address are one edit, which redeploys the app; the login alone does not', async () => {
+  const image = 'r.example.com/acme/db:1', login = { kind: 'image', image, username: 'robot', token: 'open sesame' }, sent: any[] = [];
+  let app: App = { ...APP, access_mode: 'public', health_cmd: null, source: { kind: 'image', image }, deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  const patch = async (_: string, body: any) => { sent.push(body); return app; };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text, button, settle }) => {
+    await settle(); await press(/^Private image$/); await type('User name', 'robot'); await type('Password or access token', 'open sesame');
+    assert.ok(button(/^Save$/)); assert.match(text(), /does not redeploy the app/);
+    await type('Health command', 'pg_isready -q'); await press(/^No address$/); await press(/^Save and redeploy$/);
+  });
+  assert.deepEqual(sent, [{ source: login, health_cmd: ['pg_isready', '-q'], access_mode: 'none' }]);
+});
+
+test('a password without its user name is asked about, also when another change is saved with it', async () => {
+  const sent: any[] = [];
+  await mount({ get: reads(() => APP), patch: async (_: string, body: any) => { sent.push(body); return APP; } }, page('settings'), async ({ press, type, text }) => {
+    await press(/^Private image$/); await type('Password or access token', 'open sesame'); await type('Display name', 'Shop'); await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /Enter the user name/);
+    await type('Password or access token', ''); await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ name: 'Shop' }]);
 });
 
 for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {

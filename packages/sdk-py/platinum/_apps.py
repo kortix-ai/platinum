@@ -427,7 +427,8 @@ class _Apps:
         - ``slug``: one DNS label, the first part of the app's URL.
         - ``port``: the port the app serves HTTP on. A static site needs none.
         - ``source``, one of:
-          ``{"kind": "image", "image"}``: pinned, by a tag other than ``latest`` or by digest;
+          ``{"kind": "image", "image", "username", "token"}``: pinned, by a tag other than ``latest`` or by digest; the last
+          two are the login of a registry that asks for one (``token`` is never shown again);
           ``{"kind": "git", "repo", "ref", "subdir", "dockerfile", "token", "connection_id"}``: a private repository needs
           ``token`` (never shown again) or ``connection_id``;
           ``{"kind": "source", "context_s3_key", "dockerfile"}``: a build context uploaded with
@@ -469,6 +470,8 @@ class _Apps:
         """Edit the app; the arguments mean what they do in :meth:`create`. One left out is not changed, and ``None``
         clears one that can be empty. An edit of what runs queues a release, and the live one serves until it is replaced;
         the name, ``replicas``, sleep, access and ``auto_deploy`` apply without one.
+
+        ``source={"kind": "image", "token": None}`` removes the login of the image the app has, and deploys nothing.
 
         ``env_mode`` says how ``runtime_env`` and ``build_env`` apply. ``"replace"`` (the API's default): a plain value the
         edit does not name is removed, a secret it does not name is kept. ``"merge"``: only the keys named change. In both,

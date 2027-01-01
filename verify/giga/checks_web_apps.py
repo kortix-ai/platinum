@@ -27,6 +27,7 @@ MARKERS = (
     "Create deploy hook",
     "Release command",
     "Start command",
+    "Health command",
     '"Use port "',
     "Whoever can open the app can open this address too.",
     "Search everything kept",
@@ -46,6 +47,9 @@ MARKERS = (
     "ap-why",  # what a failing health check saw
     "Automatic number of VMs",
     "The number of VMs stays as it is",
+    "Leave it empty if the app answers no HTTP.",
+    "Stored encrypted and used only to pull the image.",
+    "The login is used from the next deploy.",
 )
 
 

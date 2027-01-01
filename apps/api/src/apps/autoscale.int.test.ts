@@ -332,6 +332,20 @@ dbTest('its owner sets a range: at once within it, no release, and what the plat
   await remove(a.id);
 });
 
+dbTest('an app that nothing opens, known only by its program running, goes up and down by its CPU too', async () => {
+  const w = await rig.call('POST', '/', { slug: rig.slug(), access_mode: 'none', health_path: null, source: { kind: 'image', image: 'web:1' }, autoscale: { min: 1, max: 3 } });
+  const id = w.body.id as string;
+  expect((await rig.ended(w.body.deployment.id)).status).toBe('live');
+  await rig.settled(id); await monitorPass();
+  await cpu(id, 92); await monitorPass();
+  expect((await view(id)).autoscale_last).toMatchObject({ from: 1, to: 2 });
+  await rig.until('two VMs', async () => await serving(id) === 2);
+  await monitorPass();
+  await cpu(id, 5); await quiet(id, 5, 2); await longAgo(id); await monitorPass();
+  expect(await wants(id)).toBe(1);
+  await remove(id);
+});
+
 dbTest('while a range is on, the number is the platform\'s: setting another is refused, and turning the range off keeps it or takes the one sent', async () => {
   const a = await live({ autoscale: { min: 1, max: 4 } });
   const no = await patch(a.id, { replicas: 3 });

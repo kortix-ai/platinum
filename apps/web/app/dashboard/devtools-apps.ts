@@ -14,7 +14,7 @@ import { BUILDS, COMPUTE, HOURS_PER_MONTH, STORAGE } from '../../lib/pricing';
 export { MockReply };
 
 type Source =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   | { kind: 'static'; bundle_s3_key: string };
@@ -30,7 +30,7 @@ type Dpl = {
   cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; listens?: number; reused?: number;
 };
 type MockApp = {
-  id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
+  id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string | null; healthCmd?: string[] | null;
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   scaled?: { from: number; to: number; reason: string }; scaleWaits?: string;
@@ -272,7 +272,7 @@ function appView(a: MockApp, now: number) {
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, replicas: a.vms ?? 1, autoscale: a.scale ?? null, autoscale_last: a.scale && a.scaled ? { at: iso(now - 12 * MIN), ...a.scaled } : null, autoscale_waits: (a.scale && a.scaleWaits) || null, watch_paths: a.watch ?? [], state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null, deploy_hook: a.hookMade ? { created_at: iso(a.hookMade) } : null, ports: a.ports ?? {}, port_urls: Object.fromEntries(Object.keys(a.ports ?? {}).map((name) => [name, `https://${a.slug}--${name}.${DOMAIN}/`])),
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, health_cmd: a.healthCmd ?? null, start_cmd: a.startCmd ?? null, deploy_hook: a.hookMade ? { created_at: iso(a.hookMade) } : null, ports: a.ports ?? {}, port_urls: Object.fromEntries(Object.keys(a.ports ?? {}).map((name) => [name, `https://${a.slug}--${name}.${DOMAIN}/`])),
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: a.access === 'none' ? '' : `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -620,7 +620,7 @@ const toEnv = (body: any, before: Env): Env => {
   }
   return out;
 };
-const toSource = (s: any): Source => { if (s?.kind !== 'git') return s; const { token, ...rest } = s; return { ...rest, has_token: !!token }; };
+const toSource = (s: any): Source => { if (s?.kind !== 'git' && s?.kind !== 'image') return s; const { token, ...rest } = s; return s.kind === 'git' ? { ...rest, has_token: !!token } : { ...rest, ...(rest.username ? { has_token: true } : {}) }; };
 
 export function mockAppsWrite(method: string, path: string, body: any): any {
   if (PROD) return undefined;
@@ -628,7 +628,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   if (method === 'POST' && p === '/v1/apps') {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(nextIndex(), now, {
-      slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
+      slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port ?? 8080, healthPath: body.health_path || (body.access_mode !== 'none' || body.port ? '/' : null), healthCmd: body.health_cmd ?? null, age: 0,
       cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), vms: body.replicas ?? 1, sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, ports: body.ports ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
@@ -669,7 +669,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   const endPending = () => { const on = a.dpls.filter((d) => !ended(d, now)); for (const d of on) d.cancelled = now; return mayHaveRun(on); };
   if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted', ...endPending() }; }
   if (method === 'PATCH' && !m[2]) {
-    const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null, a.startCmd ?? null, a.ports ?? {}]), before = shape();
+    const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null, a.startCmd ?? null, a.ports ?? {}, a.healthCmd ?? null]), before = shape();
     if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
       const mode = body.access_mode ?? a.access ?? 'public', open = mode === 'public' || mode === 'none', secret = open ? null : body.access_secret ?? a.accessSecret ?? null;
       if (open && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
@@ -684,13 +684,15 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.watch_paths) { a.watch = body.watch_paths; a.leftOut = null; }
     if (a.scale) a.vms = Math.min(a.scale.max, Math.max(a.scale.min, a.vms ?? 1));
     if (body.sleep_after_minutes !== undefined) { a.sleepAfter = body.sleep_after_minutes || null; if (!a.sleepAfter) a.asleep = false; }   // applied live, no release
-    if (body.source) a.source = toSource(body.source);
+    if (body.source) a.source = toSource(body.source.kind === 'image' && a.source.kind === 'image' ? { image: a.source.image, ...body.source } : body.source);
     for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];
     if (body.build_env) a.buildEnv = toEnv(body.build_env, a.buildEnv);
     if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);
     if (body.volumes !== undefined) a.volumes = body.volumes || {};
     if (body.release_cmd !== undefined) a.releaseCmd = body.release_cmd;
     if (body.start_cmd !== undefined) a.startCmd = body.start_cmd;
+    if (body.health_path === null) a.healthPath = null;
+    if (body.health_cmd !== undefined) a.healthCmd = body.health_cmd;
     if (body.ports !== undefined) a.ports = body.ports ?? {};
     if (body.previews) setPreviews(a, body.previews);
     const d = before !== shape() && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;

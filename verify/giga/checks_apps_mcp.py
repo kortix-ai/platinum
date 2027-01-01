@@ -1,8 +1,10 @@
 """The app tools of the hosted MCP endpoint, as an agent uses them (packages/mcp/src/appTools.ts). Beside
 checks_apps.py, whose rules hold here too: Apps is turned on for this org alone, and put back after."""
+import secrets
 import time
 
 from checks_apps import DEPLOY_S, IMAGE, _name, _named, apps_on
+from checks_apps_image_login import IMAGE as IMAGE_ASKS
 from checks_deep_volumes import _VOL, Vols
 from core import Fail, check
 
@@ -178,3 +180,33 @@ def mcp_autoscale(ctx):
             if (shown.get("replicas"), shown.get("autoscale", "not shown")) != want:
                 raise Fail(f"after {edit} app_get shows {shown.get('replicas')} VM(s) and the range {shown.get('autoscale', 'not shown')}, want {want}")
             ctx.metric("apps_mcp_autoscale_steps", n + 1)
+
+
+@check("apps.mcp_image_login", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_image_login(ctx):
+    """Over MCP an app gets the login of its image's registry; app_get says who it signs in as, a password without a user
+    name is refused, null removes the login, and no answer says a password. No image is pulled."""
+    token, said = f"giga-{secrets.token_hex(12)}", []
+    with apps_on(ctx) as apps:
+        def ask(tool, **args):
+            err, text, data = _mcp(ctx, tool, **args)
+            said.append(text + str(data))
+            return err, text, data
+
+        slug, image = _name(ctx), {"kind": "image", "image": f"{IMAGE_ASKS}:1"}
+        err, text, a = ask("app_deploy", slug=slug, port=80, source={**image, "username": "robot", "token": token})
+        _named(apps, slug)
+        if err:
+            raise Fail("app_deploy with a login was refused")
+        shown = f"image {IMAGE_ASKS}:1 (signs in as robot, its password is stored)"
+        if shown not in ask("app_get", app_id=a["app_id"])[1]:
+            raise Fail("app_get does not say who the app signs in as")
+        if not ask("app_deploy", app_id=a["app_id"], source={**image, "token": token})[0]:
+            raise Fail("a password without a user name was taken")
+        # Without the image: the one the app has is kept, and nothing is deployed.
+        err, text, gone = ask("app_deploy", app_id=a["app_id"], source={"kind": "image", "token": None})
+        if err or gone.get("deployment") or "signs in as" in ask("app_get", app_id=a["app_id"])[1]:
+            raise Fail("token: null did not remove the login")
+        ctx.metric("apps_mcp_image_login_steps", 4)
+    if any(token in s for s in said):
+        raise Fail("an answer says the password")

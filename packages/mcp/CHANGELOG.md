@@ -17,6 +17,7 @@
   (manage). One that is pending, suspended or failing shows the DNS records it needs.
 - `app_deploy` takes `volumes` and `release_cmd`, and `app_get` shows an app's. An answer that ended a release, and a
   release that failed, say when its release command may have run.
+- `app_deploy` takes `health_cmd`, asked in place of the health path, `health_path: null`, and no port with `access_mode: 'none'`.
 - `app_deploy` takes `access_mode: 'none'`, an app with no address, and what shows an app's URL says that it has none.
 - `app_deploy` takes `start_cmd`, what an app starts with in place of its image's command, and `app_get` shows it. An API
   that cannot set it yet is told apart: the tool says so and changes nothing.
@@ -31,6 +32,9 @@
   cannot set it yet is told apart in the same way.
 - `app_deploy` takes `autoscale`, a range in which the platform chooses `replicas` by the app's CPU load. `app_get` shows it, the
   last change and why, and what is in its way now.
+- An `image` source of `app_deploy` takes `username` and `token`, the login of a registry that asks for one;
+  `{ kind: "image", token: null }` removes it and deploys nothing. `app_get` says who
+  the app signs in as, never the token.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

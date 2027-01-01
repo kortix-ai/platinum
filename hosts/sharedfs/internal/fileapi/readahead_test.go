@@ -158,12 +158,14 @@ func TestReadAheadCancel(t *testing.T) {
 	for n, end := s.gets.Load(), time.Now().Add(5*time.Second); s.gets.Load() < n+2 && time.Now().Before(end); {
 		time.Sleep(time.Millisecond)
 	}
+	n := s.gets.Load()
 	cancel()
 	res.Body.Close()
 	r.heldNone(t)
-	n := s.gets.Load()
 	time.Sleep(300 * time.Millisecond)
-	if d := s.gets.Load() - n; d > 0 {
+	// Each fetch may have a request on its way, and begin one more before
+	// the server sees that the reader left. With all its tries it has four.
+	if d := s.gets.Load() - n; d > 2*aheadChunks {
 		t.Fatalf("%d more fetches after the reader left", d)
 	}
 }
