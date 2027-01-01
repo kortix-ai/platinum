@@ -430,3 +430,25 @@ def metrics_sampled(ctx):
         for k in ("cpu_pct", "mem_mb", "mem_limit_mb", "disk_used_mb", "disk_limit_mb"):
             ctx.metric(k, last[k])
         return f"{len(stored)} minutes of {vm}: {last['mem_mb']} of {last['mem_limit_mb']} MB, disk {last['disk_used_mb']} of {last['disk_limit_mb']} MB"
+
+
+@check("apps.metrics_own_memory", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def metrics_own_memory(ctx):
+    """An app that writes a large file fills its VM's memory with the file's cache. The last hour's points tell that VM number and what the app's programs hold apart, once a VM reports the latter."""
+    with apps_on(ctx) as apps:
+        app = apps.create({"kind": "image", "image": IMAGE}, cpu=1, ram_mb=1024, disk_gb=4)
+        apps.live(app["id"], app["deployment"]["id"])
+        # On the disk: /tmp is in memory in a VM.
+        apps.call("POST", f"/{app['id']}/exec", {"cmd": ["sh", "-c", "dd if=/dev/zero of=/big bs=1M count=900 2>/dev/null; cat /big >/dev/null"], "timeout_ms": 60_000})
+        written = time.time()
+
+        def later():  # measured after the write, by reports of after it
+            return [p for p in apps.call("GET", f"/{app['id']}/metrics?range=1h")["points"] if p["t"] > written + 45 and p["mem_mb"] is not None]
+        p = _until("a minute after the write", later, 300, 5)[-1]
+        ctx.metric("mem_mb", p["mem_mb"])
+        if "mem_own_mb" not in p:
+            raise Skip(f"no VM of this target reports its memory yet, and the point says so by leaving it out: {p}")
+        ctx.metric("mem_own_mb", p["mem_own_mb"])
+        if not 0 < p["mem_own_mb"] < p["mem_own_limit_mb"] <= 1024 or p["mem_mb"] - p["mem_own_mb"] < 300:
+            raise Fail(f"900 MB of file cache, and the point is {p}")
+        return f"the VM has {p['mem_mb']} MB in use, the app's programs hold {p['mem_own_mb']} of {p['mem_own_limit_mb']} MB"

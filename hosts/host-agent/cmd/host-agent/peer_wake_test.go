@@ -91,7 +91,7 @@ func TestEveryBootPathWakesThePeerReconcile(t *testing.T) {
 		src := srcOf(t, f)
 		for _, loc := range assign.FindAllStringIndex(src, -1) {
 			fn := src[strings.LastIndex(src[:loc[0]], "\nfunc ")+1:]
-			if strings.HasPrefix(fn, "func trackVM(") {
+			if strings.HasPrefix(fn, "func trackVMLocked(") {
 				continue
 			}
 			rest := src[loc[0]:]

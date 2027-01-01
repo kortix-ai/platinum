@@ -338,7 +338,7 @@ func TestSourceGuardReapDiskDeletesOffTheBeat(t *testing.T) {
 		t.Fatal("sweepJailTrash no longer deletes")
 	}
 	trash := fn("trashJailDir")
-	for _, want := range []string{"vms[sid]", "isPendingRecovery(sid)", "chPidForSock(", "mountedUnder(src)"} {
+	for _, want := range []string{"vmGone(sid)", "mountedUnder(src)"} {
 		k := strings.Index(trash, want)
 		if k < 0 {
 			t.Fatalf("trashJailDir lost its %s guard", want)

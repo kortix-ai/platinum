@@ -63,6 +63,10 @@ describe('resolvePublic / pinnedFetch', () => {
     for (const url of ['https://logs.example.com/', 'https://logs.example.com:443/']) await expect(pinnedFetch(url, { port: 443, refuse: (a) => a === '192.0.2.7', timeoutMs: 100 }, lookup)).rejects.toMatchObject({ reason: 'blocked_address' });
     // Neither rule in the way: dialed, and nothing answers there.
     await expect(pinnedFetch('https://logs.example.com/', { port: 443, refuse: () => false, timeoutMs: 100 }, lookup)).rejects.not.toBeInstanceOf(EgressRefused);
+    // Asked again before each address is dialed: here from the second time the first is asked about.
+    const asked: string[] = [];
+    await expect(pinnedFetch('https://logs.example.com/', { refuse: (a) => asked.push(a) > 2, timeoutMs: 100 }, async () => ['192.0.2.8', '192.0.2.7'])).rejects.toMatchObject({ reason: 'blocked_address' });
+    expect(asked).toEqual(['192.0.2.8', '192.0.2.7', '192.0.2.8']);
     expect(looked).toBe(3);
   });
 });

@@ -25,6 +25,8 @@ const CALLS: Record<string, [calls: number, ...places: string[]]> = {
   'api/providers.ts': [1, 'cloud_providers.secrets_enc'],
   'api/webhooks.ts': [1, 'webhooks.secret_enc'],
   'apps/env.ts': [1, 'apps.previews'],
+  'apps/imageLogin.ts': [1, 'apps.source'],
+  'apps/logTargets.ts': [1, 'app_log_targets.secret_enc'],
   'buildToken.ts': [1, 'host_commands.payload'],
   'browsers/captcha.ts': [1, 'browser_captcha_solves.solution_enc'],
   'browsers/credentials.ts': [1, 'browser_credentials.secret_enc'],
@@ -59,4 +61,6 @@ test('each kind names places that are there and nobody else does, and writes whe
     expect(k.places.filter((p) => SEALED[p] !== null)).toEqual([]);
     expect([k.name, k.scope]).toEqual([k.name, ownerOf(table)]);
   }
+  // And every place that is this command's to do has one: a run says of none that it cannot do it.
+  expect(Object.keys(SEALED).filter((p) => SEALED[p] === null && !places.includes(p))).toEqual([]);
 });

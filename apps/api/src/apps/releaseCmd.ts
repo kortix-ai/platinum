@@ -1,4 +1,4 @@
-// How a release command is started in its VM: the way the app itself would be,
+// How a release command, and a health command, is started in its VM: the way the app itself would be,
 // in the image's WORKDIR as the image's USER. A command sent to the guest agent
 // starts in the agent's own directory as root, so `npm run migrate` found no
 // package.json and left files the app could not write.
@@ -25,7 +25,7 @@
 
 /** The command is "$@": nothing of it is ever read as shell. */
 export const RELEASE_SH = String.raw`unset PT_APP_CMD
-_pt_rel_refuse() { echo "pt-release: $1; the release command was not run" >&2; exit 126; }
+_pt_rel_refuse() { echo "pt-release: $1; the command was not run" >&2; exit 126; }
 _pt_rel_dir=
 if [ -f /etc/pt-app-workdir ]; then
   IFS= read -r _pt_rel_dir < /etc/pt-app-workdir
@@ -100,10 +100,12 @@ _pt_rel_groups=--clear-groups
 if setpriv --reuid "$_pt_rel_uid" --regid "$_pt_rel_gid" "$_pt_rel_groups" -- /bin/sh -c "$_pt_rel_is" "$_pt_rel_as" 2>/dev/null; then
   exec setpriv --reuid "$_pt_rel_uid" --regid "$_pt_rel_gid" "$_pt_rel_groups" -- "$@"
 fi
-# These take only a user that has an entry. This VM is for this one command, so it can be given one.
+# These take only a user that has an entry, so it is given one: once, as a health command comes here every few seconds for
+# as long as the VM lives. Two that come at the same moment can both add it, the same line twice, and nobody after them does.
 if [ -z "$_pt_rel_name" ]; then
   _pt_rel_name=pt-release
-  printf '\npt-release:x:%s:%s::/:/bin/sh\n' "$_pt_rel_uid" "$_pt_rel_gid" >> /etc/passwd
+  _pt_rel_find /etc/passwd "$_pt_rel_name"
+  [ -n "$_pt_rel_hit" ] || printf '\npt-release:x:%s:%s::/:/bin/sh\n' "$_pt_rel_uid" "$_pt_rel_gid" >> /etc/passwd
 fi
 if runuser -u "$_pt_rel_name" -- /bin/sh -c "$_pt_rel_is" "$_pt_rel_as" 2>/dev/null; then
   exec runuser -u "$_pt_rel_name" -- "$@"

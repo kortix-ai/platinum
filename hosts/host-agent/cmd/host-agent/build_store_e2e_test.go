@@ -365,6 +365,13 @@ func TestOwnStoreE2E(t *testing.T) {
 		}
 		unchanged(t)
 	})
+	t.Run("more than its memory", func(t *testing.T) {
+		buildMemory(t, 1)
+		if logs, err := build("st-memory", dockerfile("a=x; while :; do a=$a$a; done"), "", ownStore); err != (errBuildMemory{1}) {
+			t.Errorf("%v\n%s", err, logs)
+		}
+		unchanged(t)
+	})
 	t.Run("an agent that is killed and started again", func(t *testing.T) {
 		agent := exec.Command(os.Args[0], "-test.run", "^TestOwnStoreE2E$")
 		agent.Env = append(os.Environ(), "PT_STORE_E2E_CHILD="+dockerfile("sleep 987003"))

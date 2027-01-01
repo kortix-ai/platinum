@@ -15,6 +15,7 @@ import {
   COMPONENTS,
   REQUEST_BODIES,
   REQUEST_MEDIA_TYPES,
+  apiKeyOf,
   documentedResponses,
   QUERY_PARAMS,
   HEADER_PARAMS,
@@ -159,10 +160,24 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/sweep-failed':       'Delete sandboxes stuck in failed state',
   'GET /v1/sandboxes/{id}/logs':           'Read sandbox serial/boot logs',
   'GET /v1/sandboxes/{id}/metrics':        'Get sandbox CPU, memory and disk metrics',
+  'POST /v1/apps/projects':               'Create a project, to group apps in',
+  'GET /v1/apps/projects':                'List the organization\'s projects',
+  'GET /v1/apps/projects/{id}':           'Get a project',
+  'PATCH /v1/apps/projects/{id}':         'Rename a project',
+  'DELETE /v1/apps/projects/{id}':        'Delete a project; no app is deleted with it',
+  'GET /v1/apps/log-targets':              'List the places the organization\'s app logs are sent to, and how each does',
+  'POST /v1/apps/log-targets':             'Send the logs of all apps, or of one, to an address of your own',
+  'PATCH /v1/apps/log-targets/{id}':       'Change a log target\'s address or headers, or start one again that was switched off',
+  'DELETE /v1/apps/log-targets/{id}':      'Stop sending logs to a target, and drop what waits for it',
+  'POST /v1/apps/log-targets/{id}/test':   'Send one test line to a log target now',
   'GET /v1/apps/{id}/alerts':              'Get an app\'s alerts, how each stands, and the last that fired',
   'PUT /v1/apps/{id}/alerts/{kind}':       'Change one alert of an app',
   'DELETE /v1/apps/{id}/alerts/{kind}':    'Set one alert of an app back to its default',
   'GET /v1/apps/{id}':                     'Get an app, its latest releases and what its GitHub connection allows',
+  'POST /v1/apps/{id}/deploy-hook':       'Make an app\'s deploy hook, or replace it',
+  'DELETE /v1/apps/{id}/deploy-hook':     'Remove an app\'s deploy hook',
+  'POST /v1/apps/{id}/deploy-hook/run':   'Deploy an app by its deploy hook (public)',
+  'POST /v1/apps/{id}/git-push':          'Tell an app of a push to its repository (public, signed)',
   'GET /v1/apps/{id}/previews':            'List an app\'s pull request previews, with what one costs and how many there can be',
   'POST /v1/apps/{id}/previews/{number}/deploy': 'Deploy a pull request\'s newest commit as a preview, whatever became of it before',
   'POST /v1/apps/{id}/exec':               'Run a command in one of an app\'s VMs',
@@ -448,13 +463,13 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
   for (const { method, path, params } of liveOps(app, hidden)) {
     const m = method.toLowerCase();
     const key = `${method} ${path}`;
-    const secured = path.startsWith('/v1') || path.startsWith('/internal');
+    const { security, asks } = apiKeyOf(key);
     const pathParams = params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
     const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
     const reqBody = REQUEST_BODIES[key];
     // Responses: typed from the registry when present, else the generic 200.
     const responses = documentedResponses(key);
-    if (secured) responses['401'] = { description: 'Unauthorized' };
+    if (asks) responses['401'] = { description: 'Unauthorized' };
     (paths[path] ??= {})[m] = {
       tags: [tagFor(path)],
       summary: SUMMARIES[key] ?? key,
@@ -463,7 +478,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
       ...(DEPRECATED_VOLUME_OPERATIONS[key] ? { deprecated: true, description: `Deprecated. Use instead: ${DEPRECATED_VOLUME_OPERATIONS[key]}.` } : {}),
       ...(parameters.length ? { parameters } : {}),
       ...(reqBody ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: reqBody } } } } : {}),
-      ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
+      ...(security ? { security } : {}),
       responses,
     };
   }
