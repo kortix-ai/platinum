@@ -148,3 +148,41 @@ func TestSubleaseWaitsForTheGrantInFlight(t *testing.T) {
 	}
 	t.Skip("every grant was done before the sublease was asked")
 }
+
+// The lease may come after sublease looked for it and before it looks for a
+// request in flight: it is found all the same.
+func TestSubleaseOfALeaseGrantedMeanwhile(t *testing.T) {
+	a, _, _ := realPair(t, nil)
+	d := sharedMkdir(t, a, 1, "d")
+	a.requestLease(d, "mkdir")
+	a.awaitGrant(d)
+	l := a.leaseFor(d)
+	if l == nil {
+		t.Fatal("no lease on a new directory")
+	}
+	for i := 0; i < 100; i++ {
+		// in flight again, until the lock is free
+		a.dl.lmu.Lock()
+		delete(a.dl.leases, d)
+		answered := make(chan struct{})
+		a.dl.pending[d] = answered
+		said := make(chan string, 1)
+		go func() {
+			v, errno := a.sublease(d)
+			said <- fmt.Sprintf("%s %v", v, errno)
+		}()
+		time.Sleep(time.Millisecond) // it waits for the lock to look for the lease
+		go func() {
+			a.dl.lmu.Lock()
+			a.dl.leases[d] = l
+			delete(a.dl.pending, d)
+			close(answered)
+			a.dl.lmu.Unlock()
+		}()
+		time.Sleep(time.Millisecond) // the grant is next in line
+		a.dl.lmu.Unlock()
+		if v := <-said; !strings.HasPrefix(v, "ok ") {
+			t.Fatalf("round %d: sublease of a directory with a lease: %q", i, v)
+		}
+	}
+}
