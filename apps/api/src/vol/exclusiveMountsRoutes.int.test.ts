@@ -465,7 +465,8 @@ dbTest('what a lost host still sends lands only when nobody has had the volume s
         await pass('2 minutes');
       } else if (step === 'W gets it') {
         await pg`UPDATE volume_mounts SET retry_at = now() WHERE sandbox_id = ${w}`;
-        expect((await retryHeldMounts()).attached, step).toBe(1);
+        await retryHeldMounts(); // another test's mount may be due as well
+        expect((await row(w)).retry_at, step).toBeNull();
       } else if (step === 'its host fails W') {
         expect(await holdAfterHostFailure((await row(w)).id, { code: 'attach_failed' }), step).toBe(true);
       } else if (step === 'W leaves') {
