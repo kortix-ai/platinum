@@ -18,10 +18,33 @@ import type { Context, Next } from 'hono';
 // looks dead during exactly the incident this gate exists to survive. Memoized,
 // so the hot path stays an array lookup.
 let originsMemo: string[] | null = null;
+
+/**
+ * The public site's own origins, allowed to CALL the API from a browser.
+ *
+ * `PT_DASHBOARD_ORIGINS` is empty unless someone sets it, and the dashboard
+ * itself never needed CORS: it reaches the API through Next's same-origin
+ * rewrites. A browser SDK, a docs snippet, or `fetch('https://api.platinum.dev
+ * /v1/...')` straight from platinum.dev does need it, and got no
+ * `access-control-allow-origin` at all (audit 2026-10-23).
+ *
+ * These are OUR origins — same trust level as the cookie domain — so they are
+ * defaults, not wildcards. Self-host sets `PT_SITE_ORIGINS` (comma-separated)
+ * and can drop the platinum.dev pair by setting it explicitly.
+ */
+function siteOrigins(): string[] {
+  const configured = (process.env.PT_SITE_ORIGINS ?? '')
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  if (configured.length) return configured;
+  if (process.env.PT_PRODUCTION !== '1') return [];
+  return ['https://platinum.dev', 'https://www.platinum.dev'];
+}
+
 function origins(): string[] {
   if (originsMemo === null) {
-    originsMemo = (process.env.PT_DASHBOARD_ORIGINS ?? '')
+    const dashboard = (process.env.PT_DASHBOARD_ORIGINS ?? '')
       .split(',').map((s) => s.trim()).filter(Boolean);
+    originsMemo = [...new Set([...siteOrigins(), ...dashboard])];
   }
   return originsMemo;
 }
