@@ -62,7 +62,7 @@ func pinStopImage(sourceID, childID string) (cloneImage, stopSnapMeta, error) {
 	vmsMu.Lock()
 	_, running := vms[sourceID]
 	vmsMu.Unlock()
-	if running {
+	if running || vmRunsUntracked(sourceID) {
 		return cloneImage{}, meta, errMemoryCloneSourceRunning
 	}
 	srcJail := filepath.Join(dataRoot, "vms", sourceID)

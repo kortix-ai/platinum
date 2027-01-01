@@ -3363,14 +3363,7 @@ func handle(ctx context.Context, c hostCommand) {
 				// run without them, or its writes land on its rootfs. The result
 				// carries the code and the caps the CP records on the template,
 				// so a template without support is refused up front next time.
-				stopVM(p.SandboxID)
-				refused.closeDisks()
-				errMsg = refused.Error()
-				res := map[string]any{"code": refused.Code, "guestCaps": refused.GuestCaps}
-				if refused.mountFailed {
-					res["volumeMountFailed"] = true
-				}
-				result = res
+				result, errMsg = refused.createFailed(stopVM(p.SandboxID))
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 				break
 			}
@@ -3470,6 +3463,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = sandboxDeleteDeferral(p.SandboxID)
 			break
 		}
+		defer noteStopDeadline(p.SandboxID, c)()
 		// Revoke this sandbox's storage credential before anything else, and
 		// unconditionally: it costs nothing when there is none, and a credential
 		// that outlives its sandbox is one waiting to be inherited by whatever
@@ -3656,12 +3650,28 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("restore: recover interrupted stop snapshot publication: %v", rerr)
 			break
 		}
-		// restoreVM kills the running guest. Its volumes commit first, while
-		// it can still freeze, and close; otherwise the guest's last writes
-		// die with it and the old devices stay open behind the new VM.
-		if len(volSandboxMounts(p.SandboxID)) > 0 {
-			volFinalCommitAndClose(p.SandboxID, true, false)
+		// The running guest ends here. Its volumes commit first, while it can
+		// still freeze, and close once it has ended: closed under a guest that
+		// still runs they could be another sandbox's while it writes on. Its disk
+		// is kept until the snapshot's replaces it, for a restore that fails.
+		ran := vmMayRun(p.SandboxID)
+		volFinalCommit(p.SandboxID, ran)
+		volHoldForTeardown(p.SandboxID)
+		if serr := endVMForRestart(p.SandboxID, true, "restore"); serr != nil {
+			errMsg = fmt.Sprintf("restore: %v", serr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
 		}
+		if ran {
+			// Nothing of an earlier stop holds after this run: not its memory
+			// image, which is older than the disk, nor the address kept for it,
+			// which the snapshot's own memory image may need.
+			if serr := stampForceTerminatedStop(jailDirFor(p.SandboxID), ""); serr != nil {
+				log.Printf("[host-agent] sandbox %s: the memory image of an earlier stop could not be marked disk-only: %v", p.SandboxID, serr)
+			}
+			releaseStoppedIPHold(p.SandboxID)
+		}
+		volCloseAll(p.SandboxID, false)
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		restoreMounts := volParseMounts(p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, restoreMounts); verr != nil {
@@ -3687,8 +3697,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// A volume could not be mounted: never run with an empty
 			// directory in its place. Same teardown as a guest that never
 			// answered; the mounts are parked for the next start.
-			stopVMKeepDisk(p.SandboxID)
-			refused.closeDisks()
+			refused.closeDisks(stopVMKeepDisk(p.SandboxID))
 			errMsg = "restore: " + refused.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if herr := reseedReplayedImage(p.SandboxID, p.SnapshotID); herr != nil {
@@ -4750,16 +4759,17 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-placing it where the cmd would have written. We pass the
 		// staged file path AS the templateRootfsPath so startVM clones from
 		// IT instead of the template's pristine image.
-		// A copy still running here commits its volumes before it goes away.
-		if len(volSandboxMounts(p.SandboxID)) > 0 {
-			volFinalCommitAndClose(p.SandboxID, true, false)
-		}
+		// A copy still running here commits its volumes before it goes away, and
+		// they close once it has.
+		volFinalCommit(p.SandboxID, vmMayRun(p.SandboxID))
+		volHoldForTeardown(p.SandboxID)
 		if serr := endVMForRestart(p.SandboxID, false, "restore from a backup"); serr != nil { // safe even if not running
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup: %v", serr)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
+		volCloseAll(p.SandboxID, false)
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); verr != nil {
 			_ = os.RemoveAll(stageDir)
@@ -4776,13 +4786,12 @@ func handle(ctx context.Context, c hostCommand) {
 		} else if !waitForGuestReady(p.SandboxID, 30*time.Second+gpuReadyTimeout(p.Gpus, p.RamMb)-guestReadyTimeout()) {
 			_ = os.RemoveAll(stageDir)
 			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
-			volAbortBoot(p.SandboxID)
 			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
+			volAbortBoot(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		} else if refused := volAfterBoot(ctx, p.SandboxID, volBootFailStart); refused != nil && refused.mountFailed {
 			_ = os.RemoveAll(stageDir)
-			stopVM(p.SandboxID)
-			refused.closeDisks()
+			refused.closeDisks(stopVM(p.SandboxID))
 			errMsg = "restore_from_backup: " + refused.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		} else {
@@ -5098,7 +5107,10 @@ func handle(ctx context.Context, c hostCommand) {
 		if rootVol {
 			stop = func() error { return stopRootVolume(p.SandboxID) }
 		}
+		stopEnds := noteStopDeadline(p.SandboxID, c)
 		stopErr := stop()
+		stopEnds()
+		outcome := takeStopOutcome(p.SandboxID)
 		// The hints were for this stop only, whichever path it took.
 		noteStopGuestHung(p.SandboxID, false)
 		noteStopDiscardMemory(p.SandboxID, false)
@@ -5148,7 +5160,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// stop's own answer says it rather than the next start (stop_memory.go).
 			// And how it stopped: stopPath, and saved (crash_consistent when the
 			// guest did not answer and CH was killed before the commit).
-			if r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), takeStopOutcome(p.SandboxID)); r != nil {
+			if r := withStopOutcome(stopCompletionResult(p.SandboxID, rootVol), outcome); r != nil {
 				result = r
 			}
 		}
@@ -7126,9 +7138,7 @@ func releaseDeadVM(sandboxID, who string, clean bool, epoch uint64) {
 	// for good, its last writes never landed, and a cold boot of the same
 	// sandbox opened a second generation next to it. A root disk is booted
 	// whole by the next start, on any host.
-	if len(volSandboxMounts(sandboxID)) > 0 {
-		volFinalCommitAndClose(sandboxID, false, false)
-	}
+	volFinalCommitAndClose(sandboxID)
 
 	// Best-effort capacity release via commands/complete. No commandId to
 	// attribute, so use a synthetic one. The CP releases capacity when
@@ -9338,9 +9348,16 @@ func (p warmChunksPayload) snapRefs() SnapRefs {
 //     the source jail after a transfer. Nothing on the receiving side reads
 //     them (resume only looks at rootfs.ext4 and stop-snap/ at the jail root),
 //     so shipping them costs bytes, not correctness.
+//
+// A VM that is still here, or a last write of one, could change the disk under the copy
+// or after it: the command fails, to be sent again. (Never in words that contain "cannot
+// stat": those tell the control plane that the sandbox's data is lost.)
 func prepareJailForCopy(sandboxID, jailDir string) (excludes []string, err error) {
 	if _, statErr := os.Lstat(jailDir); os.IsNotExist(statErr) {
 		return nil, nil
+	}
+	if !vmGone(sandboxID) {
+		return nil, errors.New("the sandbox's VM has not ended on this host, or its last write has not landed yet; try again")
 	}
 	// Volume block nodes and the volume helper socket are this host's view of
 	// devices the volume daemon serves; volume data travels through its own

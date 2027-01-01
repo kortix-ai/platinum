@@ -49,7 +49,6 @@ type endingVM struct {
 
 	// For the one with the turn.
 	begun   bool
-	owes    bool // the last caller was told that it may still run: its volumes are open
 	probed  time.Time
 	alerted bool
 }
@@ -75,17 +74,23 @@ var (
 
 // endVM ends the VM of a sandbox, whichever way this host has it: tracked, held for
 // recovery, or only as a hypervisor on its jail. nil says that no vCPU of it runs again:
-// its volumes can be closed, and the sandbox called stopped or deleted. An error says
-// that it may still run. Either way, what is left of it is followed.
+// its volumes can be closed, and the sandbox called stopped or deleted once they are. An
+// error says that it may still run: its volumes stay open, and the control plane has been
+// told that nobody else gets them. Either way, what is left of it is followed.
 //
 // still says whether the VM is still the one the caller means, asked under vmsMu before
 // anything is touched (nil: whatever is here; the caller has the sandbox's lifecycle
 // fence). keepDisk leaves the jail for a later start.
 func endVM(sandboxID string, keepDisk bool, why string, still func(now reportedVM) bool) error {
-	return endVMWithin(sandboxID, keepDisk, why, still, chTermGrace+chReapTimeout)
+	return endVMWithin(sandboxID, keepDisk, why, still, stopStep(sandboxID, chTermGrace+chReapTimeout, volCloseWait, vmEndFloor))
 }
 
-func endVMWithin(sandboxID string, keepDisk bool, why string, still func(now reportedVM) bool, budget time.Duration) error {
+func endVMWithin(sandboxID string, keepDisk bool, why string, still func(now reportedVM) bool, budget time.Duration) (err error) {
+	defer func() {
+		if err != nil && !errors.Is(err, errVMMovedOn) {
+			volKeepWithVM(sandboxID)
+		}
+	}()
 	deadline := time.Now().Add(budget)
 	found, sure := vmLook(sandboxID) // before the lock: it may read all of /proc
 	vmsMu.Lock()
@@ -155,7 +160,6 @@ func endVMWithin(sandboxID string, keepDisk bool, why string, still func(now rep
 		e.settle(keepDisk, t)
 		return nil
 	}
-	e.owes = !over
 	e.hold()
 	if !over {
 		return e.unfinished()
@@ -405,20 +409,16 @@ func (e *endingVM) followOnce(w stuckWatch) {
 	found, _ := vmLook(e.sandboxID)
 	e.add(found)
 	t := &deleteTeardownPlan{start: time.Now()}
-	over, ended := e.pass(true, t, 0)
-	if over && e.owes {
-		log.Printf("[host-agent] sandbox %s: its VM does not run any more; closing its volumes", e.sandboxID)
-		volCloseAll(e.sandboxID, true)
-		e.owes = false
-	}
-	if ended {
-		// Whoever began the end has kept this for a VM that might go on.
-		_, ip, _ := e.nic()
-		releaseCellS3IdentityAt(e.sandboxID, ip)
-		e.settle(true, t)
+	if _, ended := e.pass(true, t, 0); !ended {
+		e.watch(w)
 		return
 	}
-	e.watch(w)
+	// Whoever began the end has kept these for a VM that might go on. Its volumes are
+	// closed as soon as it cannot (volCloseLeft).
+	_, ip, _ := e.nic()
+	releaseCellS3IdentityAt(e.sandboxID, ip)
+	volStopListeners(e.sandboxID)
+	e.settle(true, t)
 }
 
 // unfinished is why the end of the VM is not known.
@@ -532,8 +532,8 @@ func vmRunsUntracked(sandboxID string) bool {
 	return here || !sure || !rootDiskFree(jailDirFor(sandboxID))
 }
 
-// vmGone reports whether nothing of a VM of this sandbox is left here: its files are
-// nobody's.
+// vmGone reports whether nothing of a VM of this sandbox is left here, not a last write
+// to its root disk either: its files are nobody's.
 func vmGone(sandboxID string) bool {
 	vmsMu.Lock()
 	tracked := vms[sandboxID] != nil

@@ -758,6 +758,8 @@ func startVolSupervisor(ctx context.Context) {
 			volUnflushedWire.Store(&unflushed)
 			volSaveWire.Store(&save)
 			noteVolSaveFresh()
+			volKnowListed(st.Mounts)
+			volCloseLeft(st.Mounts)
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
 				// A grant push that failed (the daemon was busy) is repaired

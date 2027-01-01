@@ -267,8 +267,8 @@ func TestTwoThatEndTheSameVM(t *testing.T) {
 			if got := sent(); !slices.Equal(got, []syscall.Signal{syscall.SIGTERM}) {
 				t.Errorf("signals %v", got)
 			}
-			if deleted := slices.Contains(keeps, false); isThere(jail) == deleted {
-				t.Errorf("its files are there=%v, deleted=%v", !deleted, deleted)
+			if there, deleted := isThere(jail), slices.Contains(keeps, false); there == deleted {
+				t.Errorf("its files are there=%v, deleted=%v", there, deleted)
 			}
 			wantLeft(t, id, false, false, true, false)
 		})
@@ -398,10 +398,15 @@ func TestAHeldVMGivesItsGPUsBack(t *testing.T) {
 func TestAVMThatItsCallerDoesNotMeanIsLeftAlone(t *testing.T) {
 	const id = "sbx_movedon"
 	cmd, _ := trackedVM(t, id, withVCPU)
+	newMountsVold(t, openMount(id, "vm_movedon", 1))
+	reports := recordVolReports(t)
 	sent := signalsSent(t)
 	err := endVM(id, true, "test", func(now reportedVM) bool { return now == reportedVM{vm: &vmEntry{}} })
 	if !errors.Is(err, errVMMovedOn) || len(sent()) != 0 || processGone(cmd.Process.Pid) || !isTracked(id) {
 		t.Fatalf("%v, signals %v, gone=%v tracked=%v", err, sent(), processGone(cmd.Process.Pid), isTracked(id))
+	}
+	if said := reports(); len(said) != 0 {
+		t.Fatalf("its volumes are said to be held: %v", said)
 	}
 }
 

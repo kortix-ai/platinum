@@ -43,17 +43,19 @@ func TestVolMountedReportsRideTheCompletion(t *testing.T) {
 			t.Fatal("a report after the take was carried")
 		}
 	})
-	t.Run("a refused boot still reports at once", func(t *testing.T) {
+	t.Run("a refused boot reports on its own", func(t *testing.T) {
 		g := withFakeBootGuest(t, map[string][]error{"/b": {errors.New("bad"), errors.New("bad"), errors.New("bad")}})
 		const sbx = "sbx_carry_refused"
 		take := volCarryReports(sbx)
 		stageBootDisks(sbx, "/a", "/b")
-		if refused := volAfterBoot(context.Background(), sbx, volBootFailCreate); refused == nil {
+		refused := volAfterBoot(context.Background(), sbx, volBootFailCreate)
+		if refused == nil {
 			t.Fatal("not refused")
 		}
+		refused.closeDisks(nil)
 		for _, id := range []string{"vm_a", "vm_b"} {
 			if r := g.reports[id]; r.State != "failed" {
-				t.Fatalf("report %s = %+v, want failed, sent at once", id, r)
+				t.Fatalf("report %s = %+v, want failed, sent", id, r)
 			}
 		}
 		if res, _ := volCarryResult(take(), nil, false); res != nil {

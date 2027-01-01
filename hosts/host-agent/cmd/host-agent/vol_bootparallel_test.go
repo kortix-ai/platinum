@@ -255,6 +255,7 @@ func TestVolAfterBootMountsEveryVolumeAtOnce(t *testing.T) {
 		if refused == nil || refused.Code != "mount_path_in_use" {
 			t.Fatalf("refused = %+v, want mount_path_in_use (the first failing mount)", refused)
 		}
+		refused.closeDisks(nil)
 		for _, id := range []string{"vm_a", "vm_b", "vm_c"} {
 			if r := g.reports[id]; r.State != "failed" {
 				t.Fatalf("report %s = %+v, want failed", id, r)
@@ -341,6 +342,7 @@ func TestVolRootReportedWhileTheGuestBoots(t *testing.T) {
 		if refused == nil || !refused.mountFailed {
 			t.Fatalf("refused = %+v, want a mount failure", refused)
 		}
+		refused.closeDisks(nil)
 		mu.Lock()
 		defer mu.Unlock()
 		if len(order) == 0 || order[0] != "vm_root:mounted" {

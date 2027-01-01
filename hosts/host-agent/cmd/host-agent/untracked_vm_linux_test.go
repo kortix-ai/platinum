@@ -35,7 +35,7 @@ import (
 
 // untrackedVM is a sandbox whose hypervisor runs here and is not in vms[],
 // with an address and one volume. aliveAtCommit says whether it still ran when
-// its volume made the final commit.
+// its volume made its first final commit.
 type untrackedVM struct {
 	id, jail      string
 	cmd           *exec.Cmd
@@ -77,7 +77,8 @@ func newUntrackedVMLike(t *testing.T, id string, held bool, how string) untracke
 		addPending(id, &pendingVM{apiSock: filepath.Join(v.jail, "api.sock"), jailDir: v.jail, ip: untrackedIP, ipOct: 1<<8 | 7})
 	}
 	t.Cleanup(func() { dropPending(id); dropEndings() })
-	v.calls = recordingVold(t, id, "vm_"+id, func() { *v.aliveAtCommit = !v.ended() })
+	var first sync.Once
+	v.calls = recordingVold(t, id, "vm_"+id, func() { first.Do(func() { *v.aliveAtCommit = !v.ended() }) })
 	noteTeardownSandbox(t, id)
 	v.reports = recordVolReports(t)
 	stubPing(t, true)
@@ -148,10 +149,16 @@ func (v untrackedVM) failedEnd(t *testing.T) {
 // why it failed.
 func answer(t *testing.T, id, op, more string) (done bool, state any, errorMessage string) {
 	t.Helper()
+	return answerWithin(t, 30*time.Second, hostCommand{SandboxID: &id, Op: op}, more)
+}
+
+func answerWithin(t *testing.T, limit time.Duration, c hostCommand, more string) (done bool, state any, errorMessage string) {
+	t.Helper()
+	c.ID, c.Payload = "cmd_"+*c.SandboxID, json.RawMessage(`{"sandboxId":"`+*c.SandboxID+`"`+more+`}`)
 	completions := handlerTestCP(t)
-	runHandlerWithin(t, 30*time.Second, hostCommand{ID: "cmd_" + id, SandboxID: &id, Op: op,
-		Payload: json.RawMessage(`{"sandboxId":"` + id + `"` + more + `}`)})
-	got := completions()
+	runHandlerWithin(t, limit, c)
+	// What it tells the control plane besides, it says of no command.
+	got := slices.DeleteFunc(completions(), func(c map[string]any) bool { return c["commandId"] == nil })
 	if len(got) != 1 {
 		t.Fatalf("completions %v", got)
 	}
@@ -278,8 +285,8 @@ func TestAHeldVMsNetworkGoesBackOnceTheTAPFirst(t *testing.T) {
 			if !givenAway || !isReserved(untrackedIP) {
 				t.Fatalf("address given back=%v, still the next sandbox's=%v", givenAway, isReserved(untrackedIP))
 			}
-			if deleted := name == "delete"; kept() == deleted {
-				t.Fatalf("its disk is there=%v, deleted=%v", !deleted, deleted)
+			if there, deleted := kept(), name == "delete"; there == deleted {
+				t.Fatalf("its disk is there=%v, deleted=%v", there, deleted)
 			}
 		})
 	}
@@ -427,6 +434,7 @@ func TestDeleteWaitsWhileNothingProvesTheVMGone(t *testing.T) {
 			v.wantKept(t)
 			readable()
 			followToItsEnd(t, v.id)
+			closeLeft()
 			v.wantEnded(t)
 		})
 	}
@@ -652,12 +660,13 @@ func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 	}
 }
 
-// snapshottingCH makes the VM's hypervisor take its memory image. then is run
-// after it, in the image's folder.
-func snapshottingCH(t *testing.T, v untrackedVM, then string) {
+// snapshottingCH makes a VM's hypervisor take its memory image. then is run after
+// it, in the image's folder. The refused commands fail.
+func snapshottingCH(t *testing.T, then string, refused ...string) {
 	t.Helper()
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "ch-remote"), []byte(`#!/bin/sh
+case " `+strings.Join(refused, " ")+` " in *" $3 "*) exit 1;; esac
 [ "$3" = snapshot ] || exit 0
 cd "${4#file://}" && echo '{}' > config.json && echo ram > memory-ranges && echo '{}' > state.json; `+then+`
 `), 0o755); err != nil {
@@ -673,7 +682,7 @@ func TestAStopThatIsGivenUpLeavesNoMemoryImage(t *testing.T) {
 	v.track(t)
 	stopSnap := filepath.Join(v.jail, "stop-snap")
 	// The stop cannot write down which one it is, its last step before the kill.
-	snapshottingCH(t, v, "mkdir "+filepath.Base(snapshotIncarnationPath(stopSnap)))
+	snapshottingCH(t, "mkdir "+filepath.Base(snapshotIncarnationPath(stopSnap)))
 	if err := pauseAndSave(v.id, "cmd_stop"); err == nil || v.ended() {
 		t.Fatalf("not given up (%v)", err)
 	}
@@ -839,17 +848,18 @@ func TestNoVMStartsBesideOneThatIsBeingEnded(t *testing.T) {
 	}
 }
 
-// Nor does a restore from a backup, which replaces its disk.
-func TestARestoreFromABackupEndsTheEarlierVMFirst(t *testing.T) {
+// restoreFromABackup answers for one that never comes to a boot: the volume it names does
+// not open here.
+func restoreFromABackup(t *testing.T, id string) (done bool, state any, errorMessage string) {
+	t.Helper()
 	if !haveTool(t, "zstd") || !haveTool(t, "tar") {
 		t.Skip("needs tar + zstd")
 	}
-	v := newUntrackedVM(t, "sbx_untrackedrestore", false)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, v.id+".rootfs.ext4"), []byte("a disk"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, id+".rootfs.ext4"), []byte("a disk"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	backup, err := exec.Command("tar", "-I", "zstd", "-cf", "-", "-C", dir, v.id+".rootfs.ext4").Output()
+	backup, err := exec.Command("tar", "-I", "zstd", "-cf", "-", "-C", dir, id+".rootfs.ext4").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -869,14 +879,7 @@ func TestARestoreFromABackupEndsTheEarlierVMFirst(t *testing.T) {
 	store, check := s3Client, guestFSRunHook
 	s3Client, guestFSRunHook = client, func(guestFSTool) ([]byte, error) { return nil, nil }
 	t.Cleanup(func() { s3Client, guestFSRunHook = store, check })
-
-	heal := withDeafKill(t)
-	done, state, why := answer(t, v.id, "sandbox.restore_from_backup", `,"s3Key":"backup","kernelPath":"/dev/null"`)
-	if done || state != "failed-start" || !strings.Contains(why, "outlived SIGKILL") || !isThere(v.jail) {
-		t.Fatalf("done=%v, state %v, %q, its files there=%v", done, state, why, isThere(v.jail))
-	}
-	heal()
-	followToItsEnd(t, v.id)
+	return answer(t, id, "sandbox.restore_from_backup", `,"s3Key":"backup","kernelPath":"/dev/null","volMounts":[{"mountId":"vm_next","mountPath":"/data"}]`)
 }
 
 // One process that nothing places makes the delete of every sandbox wait whose VM it
@@ -926,7 +929,8 @@ func TestDeleteOfAVMWhoseMainThreadHasLeft(t *testing.T) {
 }
 
 // The volumes of one that would not end stay open under it, and are closed once: a later
-// close would be that of the next VM on them.
+// close would be that of the next VM on them. They do not wait for its last write to its
+// root disk, which they have nothing to do with.
 func TestTheVolumesOfAVMThatEndsLateAreClosedOnce(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedonce", true)
 	landed, heal := lockRootDisk(t, v.jail), withDeafKill(t)
@@ -934,12 +938,17 @@ func TestTheVolumesOfAVMThatEndsLateAreClosedOnce(t *testing.T) {
 		t.Fatal("deleted while it runs")
 	}
 	followNow(v.id)
+	closeLeft()
 	v.wantKept(t)
 	heal()
 	soon(t, "it is over", func() bool { followNow(v.id); return !vmMayRun(v.id) })
-	followNow(v.id)
+	closeLeft()
+	if got := strings.Join(v.calls(), ","); !strings.HasSuffix(got, "close") || !vmEnding(v.id) {
+		t.Fatalf("volume calls %q, its end still followed=%v", got, vmEnding(v.id))
+	}
 	landed()
 	followToItsEnd(t, v.id)
+	closeLeft()
 	v.wantEnded(t)
 	if got := strings.Join(v.calls(), ","); strings.Count(got, "close") != 1 {
 		t.Fatalf("volume calls %q", got)
@@ -963,6 +972,7 @@ func TestAVMThatOutlivesItsLastDeleteIsEndedByTheHost(t *testing.T) {
 				}
 			}
 			followNow(v.id)
+			closeLeft()
 			v.wantKept(t)
 			if _, told := beat()[v.id]; told {
 				t.Fatal("the control plane still hears of a VM that is being ended")
@@ -972,6 +982,7 @@ func TestAVMThatOutlivesItsLastDeleteIsEndedByTheHost(t *testing.T) {
 			}
 			heal()
 			followToItsEnd(t, v.id)
+			closeLeft()
 			v.wantEnded(t)
 		})
 	}
@@ -1009,6 +1020,7 @@ func TestWhatIsLeftOfADeferredDeleteIsReaped(t *testing.T) {
 	}
 	heal()
 	followToItsEnd(t, id)
+	closeLeft()
 	v.wantEnded(t)
 	if jail, scratch := reported(); !jail || !scratch || !isReserved(untrackedIP) {
 		t.Fatalf("reported: its jail=%v, its scratch disk=%v; its address held for it=%v", jail, scratch, isReserved(untrackedIP))
@@ -1156,7 +1168,7 @@ func TestAVMThatIsSlowAtTheAgentsStartIsHeld(t *testing.T) {
 			answer()
 			<-recovered
 			volReconcileStartup(nil)
-			time.Sleep(100 * time.Millisecond) // for a close that must not come
+			closeLeft()
 
 			if !isPendingRecovery(id) {
 				t.Error("it is not held")
@@ -1197,9 +1209,9 @@ func TestAHalfGoneVMKeepsItsAddress(t *testing.T) {
 	}
 }
 
-// The volumes that an agent finds open at its start are closed once their VM cannot run
-// any more, and not before: its process may hang, or be slow to say whose it is.
-func TestAnAgentThatStartsClosesTheVolumesOfAVMThatIsOver(t *testing.T) {
+// The volumes that an agent finds open are closed once their VM cannot run any more, and
+// not before: its process may hang, or be slow to say whose it is.
+func TestVolumesOfAVMThatIsOverAreClosed(t *testing.T) {
 	killed := func(t *testing.T, v untrackedVM) {
 		withDeafKill(t)
 		_ = endVM(v.id, true, "test", nil)
@@ -1217,13 +1229,12 @@ func TestAnAgentThatStartsClosesTheVolumesOfAVMThatIsOver(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVMLike(t, "sbx_leftopen", false, c.how)
 			c.since(t, v)
-			volReconcileStartup(nil)
-			if c.closed {
-				soon(t, "its volumes are closed", func() bool { return len(v.reports()) > 0 })
-				return
+			closeLeft()
+			got, r := strings.Join(v.calls(), ","), v.reports()["vm_"+v.id]
+			if c.closed && (got != "commit without a freeze,close" || r.State != "unmounted") {
+				t.Errorf("volume calls %q, reported %+v; want its last writes committed, and it closed", got, r)
 			}
-			time.Sleep(100 * time.Millisecond) // for a close that must not come
-			if got := v.calls(); len(got) != 0 {
+			if !c.closed && strings.Contains(got, "close") {
 				t.Errorf("volume calls %q under a VM that may still write", got)
 			}
 		})

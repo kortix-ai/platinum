@@ -108,6 +108,7 @@ func TestVolAfterBootGoesOnWithoutAFailedOptionalMount(t *testing.T) {
 		if refused == nil || !refused.mountFailed {
 			t.Fatalf("refused = %+v, want the required mount to fail the boot", refused)
 		}
+		refused.closeDisks(nil)
 		for _, id := range []string{"vm_drives", "vm_data"} {
 			if r := g.reports[id]; r.State != "failed" {
 				t.Fatalf("report %s = %+v, want failed", id, r)
@@ -151,11 +152,19 @@ func TestVolAfterBootGoesOnWithoutAFailedOptionalMount(t *testing.T) {
 			t.Fatalf("dropped = %v", *dropped)
 		}
 		// With a required mount beside it, the boot is refused as before.
-		withFakeBootGuest(t, nil)
+		g = withFakeBootGuest(t, nil)
 		volGuestSupportFn = func(context.Context, string, bool) (bool, []string, error) { return false, []string{"exec1"}, nil }
 		stageDisks("sbx_opt_f", stagedDisk{"/drives", optional}, stagedDisk{"/data", nil})
-		if refused := volAfterBoot(context.Background(), "sbx_opt_f", volBootFailCreate); refused == nil {
+		refused := volAfterBoot(context.Background(), "sbx_opt_f", volBootFailCreate)
+		if refused == nil {
 			t.Fatal("a required mount on a guest with no volume verbs must refuse the boot")
+		}
+		if len(g.reports) != 0 {
+			t.Fatalf("reported %v while its VM is up: the next sandbox gets the volumes", g.reports)
+		}
+		refused.closeDisks(nil)
+		if g.reports["vm_drives"].State != "failed" || g.reports["vm_data"].State != "failed" {
+			t.Fatalf("reports = %+v, want both failed", g.reports)
 		}
 	})
 }

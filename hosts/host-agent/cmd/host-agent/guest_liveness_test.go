@@ -164,7 +164,7 @@ func stubHungSteps(t *testing.T, kill, commit, close time.Duration) *hungSteps {
 	h := &hungSteps{t0: time.Now(), at: map[string]time.Duration{}}
 	pk, pc, pcl, pkd := hungStopKill, hungStopCommit, hungStopClose, hungStopKillKeepDisk
 	hungStopKill = func(string) error { time.Sleep(kill); h.note("kill"); return nil }
-	hungStopKillKeepDisk = func(string) { time.Sleep(kill); h.note("kill") }
+	hungStopKillKeepDisk = func(string) error { time.Sleep(kill); h.note("kill"); return nil }
 	hungStopCommit = func(_ string, budget, _ time.Duration) map[string]bool {
 		d := commit
 		if d > budget {
