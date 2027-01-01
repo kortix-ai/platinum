@@ -3,7 +3,7 @@
 // What is about every app rather than one of them: the pages under Apps in the sidebar. What belongs to one app
 // (its logs, variables, settings) stays in that app's tabs.
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { GitCommit, Trash } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
 import { Button } from '@/components/ui/button';
@@ -35,9 +35,21 @@ export function AppsSubnav({ active }: { active: boolean }) {
 
 export function AllDeployments() {
   const { api } = useApps();
-  const { data, error, reload } = useLive<AppDeployment[]>('all-deployments', async () => { const r = await api.get('/v1/apps/deployments', { quiet: true }); return Array.isArray(r) ? r : []; },
-    (rows) => rows?.some((d) => isActive(d.status)) ? 4000 : 20_000);
-  const now = useNow(!!data?.some((d) => isActive(d.status)));
+  // How many are asked for. All of them are read each time, so that nothing is missing between two when a new release comes on top.
+  const [pages, setPages] = useState(1);
+  const { data: shown, error, reload } = useLive<{ rows: AppDeployment[]; pages: number; more: boolean }>('all-deployments', async () => {
+    const rows: AppDeployment[] = [];
+    for (let n = 1, cursor = ''; ; n++) {
+      const r = await api.get(`/v1/apps/deployments?limit=100${cursor && `&cursor=${encodeURIComponent(cursor)}`}`, { quiet: true });
+      // An API from before the list had pages answers with the newest 100.
+      if (Array.isArray(r)) return { rows: r, pages: n, more: false };
+      rows.push(...(r?.deployments ?? []));
+      if (!r?.next_cursor || n >= pages) return { rows, pages: n, more: !!r?.next_cursor };
+      cursor = r.next_cursor;
+    }
+  }, (s) => s?.rows.some((d) => isActive(d.status)) ? 4000 : 20_000);
+  const data = shown?.rows, now = useNow(!!data?.some((d) => isActive(d.status)));
+  useEffect(() => { if (pages > 1) reload(); }, [pages]);
   if (!data) return error ? <LoadError what="the deployments" error={error} retry={reload} /> : <RowsSkeleton />;
   return (
     <>
@@ -63,6 +75,7 @@ export function AllDeployments() {
           })}
         </ul>
       )}
+      {shown?.more && <Button size="sm" className="mt-3" loading={pages > shown.pages && !error} onClick={() => (pages > shown.pages ? reload() : setPages(pages + 1))}>Show more</Button>}
     </>
   );
 }

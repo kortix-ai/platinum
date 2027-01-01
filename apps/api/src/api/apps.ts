@@ -18,19 +18,20 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections } from '../apps/schema';
+import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections, isSite } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
-import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
+import { appUrl } from '../appDomain';
+import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sameSource, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
+import { LoginRefused, keepLogin, loginFields, removeLogin, sealLogin } from '../apps/imageLogin';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
+  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, configOf, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
-import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
+import { NOT_SHOWN, logPage, logText, readLog, type Tx } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
 import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
 import { redact } from '../apps/redact';
@@ -39,9 +40,11 @@ import { GitHubError } from '../github/client';
 import { carryOut, markLive, markRestarting, markUnknown, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
+import { PortsZ, portLabel, portUrls, portsIn, portsRefusal } from '../apps/ports';
 import { isPreviewSlug } from '../apps/previewName';
 import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
+import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, appsPage, deploymentsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -49,12 +52,13 @@ import { answersRefusal, appTemplates, fillIn, templateView } from '../apps/temp
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
-import { spendRefusal } from '../apps/spend';
+import { forget } from '../apps/autoscale';
+import { moreVmsRefusal, spendRefusal } from '../apps/spend';
+import { WatchPathsZ, skips } from '../apps/watchPaths';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
-import { olderRuns, vmsOf } from '../apps/vms';
-import { orgPoolViolation, poolExceededBody } from '../orgPool';
+import { vmsOf } from '../apps/vms';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
@@ -63,11 +67,13 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, gitHubName, repoAccess, type RepoAccess, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
+import { finiteInt } from './queryInt';
 import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
+import { hookView, makeHook, removeHook } from './appDeployHook';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 import { gitTokenField } from '../gitToken';
@@ -90,7 +96,8 @@ import { appTelemetry } from './observe/usage';
 /** Days a deleted app's slug stays with the org that deleted it (see the create route). */
 export const SLUG_HOLD_DAYS = 30;
 const SourceZ = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: imageRefZ }),
+  // username and token: the login of its registry, when it asks for one (apps/imageLogin.ts). The token is write-only.
+  z.object({ kind: z.literal('image'), image: imageRefZ, ...loginFields }),
   // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
@@ -108,20 +115,31 @@ const SourceZ = z.discriminatedUnion('kind', [
     // OR a reusable git_connections row (PAT / GitHub App) — resolved to a token
     // at build time. Preferred over an inline token.
     connection_id: z.string().min(1).max(64).optional(),
+    // Left out of the source without a word, the app would get a VM. Not every control plane builds a site yet.
+    static_dir: z.never({ message: 'not available yet; build the folder yourself and deploy it as a static site' }).optional(),
   }),
   // static: files served as they are, no VM. A key from POST /v1/apps/static/presign, for this org.
   z.object({ kind: z.literal('static'), bundle_s3_key: uploadKeyField(), spa: z.boolean().optional() }),
 ]);
 
-type SourceIn = z.infer<typeof SourceZ>;
+const [ImageZ, ...OtherSourceZ] = SourceZ.options;
+/** An edit can also leave the image out, with `token: null`: the login goes, and the app keeps the image it has by then. */
+const SourceEditZ = z.discriminatedUnion('kind', [
+  ImageZ.partial({ image: true }).refine((s) => s.image !== undefined || s.token === null, { path: ['image'], message: 'Required' }),
+  ...OtherSourceZ,
+]);
+
+type SourceIn = z.infer<typeof SourceEditZ>;
 
 /**
  * A source as it is stored: its inline token encrypted, never in plaintext. The
  * token is write-only, so a client editing the branch cannot send it back; for
  * the same repository the stored one is kept (`token: null` removes it). For
- * another repository it is dropped: it was given for that one.
+ * another repository it is dropped: it was given for that one. An image's login is kept the
+ * same way, and one that cannot be used is refused.
  */
 export function sealSource(input: SourceIn, stored?: AppSource): AppSource {
+  if (input.kind === 'image') return input.image === undefined ? removeLogin(stored) : sealLogin({ ...input, image: input.image }, stored);
   if (input.kind !== 'git') return input;
   const { token, ...rest } = input;
   if (token) return { ...rest, token_enc: encrypt(token) };
@@ -236,9 +254,6 @@ export async function handleGithubCallback(c: any): Promise<Response> {
 const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
   source?.kind === 'image' && source.image !== undefined ? floatingImageRefusal(source.image) : null;
 
-const appUrl = (slug: string): string =>
-  appsDomain() ? `${appScheme()}://${appAuthority(slug)}/` : '';
-
 /** For an answer that ended these deploys: the release command of one had been sent, so what it changes may have changed. */
 const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { release_cmd_may_have_run: true } : {});
 
@@ -246,7 +261,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, autoscale: _autoscale, healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes: _start, releaseTimeoutMinutes: _release, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -255,8 +270,12 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     buildEnv: Object.fromEntries(Object.entries(maskEnv(buildEnv)).flatMap(([k, v]) => v.secret ? [] : [[k, v.value]])),
     build_env: maskEnv(buildEnv),
     source: maskSource(a.source),
-    url: appUrl(a.slug),
+    // Empty when it has no address.
+    url: a.accessMode === 'none' ? '' : appUrl(a.slug),
     runtime_env: maskEnv(runtimeEnv),
+    // What a VM of its next release gets, by the same call: cpu, ramMb and diskGb with the usual size for each that is null.
+    // A static site has no VM.
+    size: isSite(a.source) ? null : vmSize(configOf(a)),
     health_allow_auth: healthAllowAuth,
     // The secret is write-only: whether one is set, never it or its ciphertext.
     access_mode: accessMode,
@@ -264,9 +283,18 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     volumes: a.volumes ?? {},
     release_cmd: releaseCmd ?? null,
     start_cmd: startCmd ?? null,
+    // Asks whether the app is well, in place of its health path. With neither: well while its program runs.
+    health_cmd: healthCmd ?? null,
+    ports: a.ports ?? {},
+    // Where it answers on each of them; nowhere without an address.
+    port_urls: a.accessMode === 'none' ? {} : portUrls(a),
     auto_deploy: autoDeploys(a),
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
+    // What a push has to touch to be deployed; none = every push is.
+    watch_paths: watchPaths ?? [],
+    // Its address is shown once, when it is made: here only whether there is one.
+    deploy_hook: hookView(deployHook),
     stopped_at: stoppedAt,
     // Idle minutes before the VM sleeps until the next request; null = always on.
     sleep_after_minutes: sleepAfterMinutes ?? null,
@@ -530,8 +558,14 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
         // Its signature covers the mounts the app had, and no others.
         if (itsMounts && !sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
         if (await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
+        const last = await newestRelease(app.id, x.tx);
         // Another release was queued since the branch was read, maybe of a newer commit: read it again, out of the lock.
-        if ((await newestRelease(app.id, x.tx))?.id !== seen) return null;
+        if (last?.id !== seen) return null;
+        const skipped = last && ['live', ...PENDING].includes(last.status) ? skips(x.app, payload, commit, last.commit?.sha) : null;
+        if (skipped) {
+          await x.save({ skippedPush: skipped });
+          return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} changes nothing in the paths that this app watches` });
+        }
         return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
       });
       if (answer) return answer;
@@ -629,7 +663,7 @@ export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect |
 }
 
 /** The database refuses a text with a NUL in it, so no row has such an id. */
-const noRowId = (id: string): boolean => id.includes('\0');
+export const noRowId = (id: string): boolean => id.includes('\0');
 
 /** The answer to what needs the app's VM, when it has none. */
 const noVm = async (app: AppRow) => ({ error: (await liveRelease(app))?.siteId ? 'a static site has no VM: nothing runs in it, and nothing is logged' : 'the app has no live release yet', code: 'not_running' });
@@ -646,7 +680,7 @@ const ExecBody = z.object({
   vm: z.unknown().optional(),
 });
 
-/** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. Kept but without effect on a static site: it has no VM. */
+/** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. Kept but without effect on a static site, which has no VM, and with access `none`: nobody could wake it. */
 const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
 const sleepIn = (v: number | null | undefined): number | null => (v ? v : null);
 
@@ -661,32 +695,46 @@ const LONG_CMD = `at most ${CMD_MAX_BYTES} bytes in all; put a longer one in a s
 const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
   .refine(fitsCmd, LONG_CMD);
 /**
- * What starts the app in place of the image's own command, as an argv: in the image's folder, as its user. The image's
- * /bin/sh starts it and interprets nothing in it (apps/startCmd.ts); to have it read by a shell, name one. An argument
+ * What starts the app in place of the image's own command, or asks it whether it is well, as an argv: in the image's
+ * folder, as its user. The image's /bin/sh starts it and interprets nothing in it (apps/startCmd.ts, releaseCmd.ts); to have it read by a shell, name one. An argument
  * may be empty; the program may not, and one that starts with "-" would be an option to that shell.
  */
 const StartCmdZ = z.array(execWord(4096)).min(1).max(64)
   .refine((cmd) => !/^(-|$)/.test(cmd[0] ?? ''), 'the first word is the program to run; it must not be empty or start with "-"')
   .refine(fitsCmd, LONG_CMD);
-/** A deploy runs the commands the app has. One given here was ignored, and the old one ran. */
+/** What a deploy takes from the app as it is. Given here it was ignored, and the caller was not told. */
 const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; change that with PATCH /v1/apps/:id` }).optional();
 
-/**
- * A release can answer on a port beside its main one, but not every control plane sends a visitor there yet, and one
- * that does not would answer that there is no such app. Null asks for none, so it is taken.
- */
-const NoPortsYetZ = z.null({ message: 'not available yet; the app answers on its main port' }).optional();
+/** A control plane from before projects would take one and forget it. */
+const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
+
+/** How long a release may take, which a control plane from before does not know: it would keep to the usual time. */
+const NoLimitYetZ = z.null({ message: 'not available yet; an app has 3 minutes to start, and a release command 5' }).optional();
+/** Refused until every control plane keeps to it (apps/autoscale.ts): one from before this would drop it without a word. */
+const NoAutoscaleYetZ = z.null({ message: 'not available yet; set `replicas`' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
+/** What an app with neither an address nor a port is told as its PORT: one that any user may listen on. Nobody asks it. */
+const NO_PORT = 8080;
+/** Where an app from a repository answers when its owner gives no port and its Dockerfile exposes none (apps/expose.ts). */
+const GIT_PORT = 3000;
 /** Upload URLs for static sites, per org: well above any deploy pipeline. */
 const STATIC_PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 10, burst: 30 });
 const STATIC_PRESIGN_S = 900;
 const FOREIGN_UPLOAD = { error: 'static bundle key does not belong to this organization', code: 'bad_request' } as const;
-const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again', code: 'upload_expired' } as const;
+export const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again', code: 'upload_expired' } as const;
 
 /** How many VMs the app runs on, each of its whole size. No part of a release: a change of it deploys nothing. */
 const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
+const AUTOSCALE_ON = { error: 'the platform sets the number of VMs of this app; change the range in `autoscale`, or send `autoscale: null` with `replicas` to set it yourself', code: 'autoscale_on' } as const;
+type Several = Pick<AppRow, 'replicas' | 'autoscale'>;
+/** What an edit makes of the number of VMs and its range, or null: the number was sent, and the range decides. The same number again is no edit. */
+function severalEdit(had: Several, edit: Partial<Several>): Several | null {
+  const range = edit.autoscale === undefined ? had.autoscale : edit.autoscale, n = edit.replicas ?? had.replicas;
+  if (!range) return { replicas: n, autoscale: null };
+  return n === had.replicas ? { replicas: Math.min(range.max, Math.max(range.min, n)), autoscale: range } : null;
+}
 
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
@@ -696,14 +744,22 @@ const CreateBody = z.object({
     .refine((slug) => !slug.includes('--'), 'no two hyphens in a row: "--" is kept for the other ports of an app'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
-  // Required unless the source is static.
+  // Required unless the source is static, or a repository: its Dockerfile can say it (apps/expose.ts). Nor does an app
+  // need one that has no address and is not asked over HTTP.
   port: z.number().int().min(1).max(65535).optional(),
-  health_path: z.string().min(1).max(512).default('/'),
+  // Null and no health_cmd: well while its program runs (apps/health.ts). Left out: '/', or null with neither an address nor a port.
+  health_path: z.string().min(1).max(512).nullable().optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
-  ports: NoPortsYetZ,
+  ports: PortsZ,
+  project_id: NoProjectYetZ,
+  health_cmd: StartCmdZ.nullable().optional(),
+  start_timeout_minutes: NoLimitYetZ,
+  release_timeout_minutes: NoLimitYetZ,
+  autoscale: NoAutoscaleYetZ,
   auto_deploy: z.boolean().optional(),
+  watch_paths: WatchPathsZ,
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
   // The least of each is tooSmall's to say (apps/size.ts).
@@ -718,7 +774,11 @@ const CreateBody = z.object({
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
   volumes: z.unknown().optional(),
 }).superRefine((b, ctx) => {
-  if (b.port === undefined && b.source?.kind !== 'static') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+  if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') {
+    if (b.access_mode !== 'none') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+    else if (typeof b.health_path === 'string') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required: health_path is asked on it' });
+  }
+  if (b.watch_paths?.length && b.source?.kind !== 'git') ctx.addIssue({ code: 'custom', path: ['watch_paths'], message: 'only an app from a git repository is deployed by a push' });
 });
 
 /** What a deploy of a template takes. Everything else is the template's, and the app's own to change afterwards. */
@@ -733,19 +793,25 @@ const TemplateDeployBody = z.strictObject({
 
 const PatchBody = z.object({
   name: z.string().max(128).nullable().optional(),
-  source: SourceZ.optional(),
+  source: SourceEditZ.optional(),
   port: z.number().int().min(1).max(65535).optional(),
   runtime_env: EnvEditZ.optional(),
   build_env: EnvEditZ.optional(),
   // replace (the default): a plain variable the edit does not name is removed.
   // merge: only the variables it names change (apps/env.ts patchEnv).
   env_mode: z.enum(['replace', 'merge']).optional(),
-  health_path: z.string().min(1).max(512).optional(),
+  health_path: z.string().min(1).max(512).nullable().optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
-  ports: NoPortsYetZ,
+  ports: PortsZ,
+  project_id: NoProjectYetZ,
+  health_cmd: StartCmdZ.nullable().optional(),
+  start_timeout_minutes: NoLimitYetZ,
+  release_timeout_minutes: NoLimitYetZ,
+  autoscale: NoAutoscaleYetZ,
   auto_deploy: z.boolean().optional(),
+  watch_paths: WatchPathsZ,
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
   disk_gb: z.number().int().max(100).nullable().optional(),
@@ -766,23 +832,28 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
   if (now.stoppedAt && now.stoppedAt.getTime() !== asked.stoppedAt?.getTime()) throw new AppStopped();
 }
 
-/** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
-
-/** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
-async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
-  if (more <= 0) return null;
-  const older = await olderRuns();
-  if (older) return { status: 409, body: { error: 'the platform is being updated, and part of it cannot run an app on several VMs yet; try again in a few minutes', code: 'update_in_progress' } };
-  if (older === null) return { status: 409, body: { error: 'this installation cannot run an app on several VMs: its control plane needs a direct connection to its database, not one through a pooler', code: 'several_vms_unsupported' } };
-  const size = vmSize({ cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb });
-  const full = await orgPoolViolation(db, a.orgId, more * size.cpu, more * size.ram_mb, more * size.disk_gb);
-  return full && { status: 429, body: poolExceededBody(full) };
+/** Whether an app has this name, or another org deleted one that had it within SLUG_HOLD_DAYS. */
+async function slugTaken(slug: string, orgId: string): Promise<boolean> {
+  const rows = await db.execute(sqlExpr`
+    SELECT 1 FROM apps
+     WHERE lower(slug) = lower(${slug}) AND (deleted_at IS NULL OR (org_id <> ${orgId} AND deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS})))
+     LIMIT 1`) as any[];
+  return rows.length > 0;
 }
+/** An app from before "--" was kept for ports can have the address of one. It keeps it. */
+async function portNameTaken(slug: string, ports: Record<string, number> | null | undefined, orgId: string) {
+  for (const name of Object.keys(ports ?? {})) {
+    if (await slugTaken(portLabel(slug, name), orgId)) return { error: `'${portLabel(slug, name)}' is the name of an app already; give the port another name than '${name}'`, code: 'slug_taken' };
+  }
+  return null;
+}
+
+/** Fields of a PATCH that no release has. */
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews']);
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
-  constructor(readonly code: 'access_secret_required' | 'access_secret_unused' | 'access_secret_invalid', message: string) { super(message); }
+  constructor(readonly code: 'access_secret_required' | 'access_secret_unused' | 'access_secret_invalid' | 'previews_need_address', message: string) { super(message); }
 }
 
 type StoredAccess = Pick<AppRow, 'accessMode' | 'accessSecretEnc'>;
@@ -791,15 +862,15 @@ const ruleOf = (a: StoredAccess) => accessRule({ mode: a.accessMode, secretEnc: 
 
 /**
  * What an edit makes of the app's access, or null when the rule stays what it
- * was: the same secret sent again would only be sealed anew. `public` keeps no
- * secret. `password` and `token` need one, sent now or already stored; a secret
+ * was: the same secret sent again would only be sealed anew. `public` and `none`
+ * keep no secret. `password` and `token` need one, sent now or already stored; a secret
  * sent without one of them is refused rather than silently dropped.
  */
 function accessEdit(stored: StoredAccess, edit: { access_mode?: AppRow['accessMode']; access_secret?: string | null }): StoredAccess | null {
   if (edit.access_mode === undefined && edit.access_secret === undefined) return null;
   const mode = edit.access_mode ?? stored.accessMode;
-  let next = PUBLIC;
-  if (mode === 'public') {
+  let next: StoredAccess = { accessMode: mode, accessSecretEnc: null };
+  if (mode === 'public' || mode === 'none') {
     if (typeof edit.access_secret === 'string') throw new AccessRefused('access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
   } else {
     const secret = edit.access_secret === undefined ? openSecret(stored.accessSecretEnc ?? null) : edit.access_secret;
@@ -840,7 +911,7 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
   try { return await work(); }
   catch (e) {
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
-    if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
+    if (e instanceof Refused || e instanceof LoginRefused) return c.json({ error: e.message, code: e instanceof LoginRefused ? e.code : 'bad_source', hint: e.hint }, 400);
     if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
@@ -902,14 +973,16 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
   // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
   // webhook registrations elsewhere, and a new owner claiming it at once
   // would receive that traffic (review 2026-11-16).
-  const [taken] = await db.execute(sqlExpr`
-    SELECT org_id FROM apps
-     WHERE lower(slug) = lower(${body.slug}) AND org_id <> ${auth.orgId}
-       AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
-     LIMIT 1`) as any[];
-  if (taken) {
+  if (await slugTaken(body.slug, auth.orgId)) {
     return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
   }
+  // The port it gets where none is said; from a repository its Dockerfile may name another one yet.
+  const git = body.source?.kind === 'git', portless = body.port === undefined && body.access_mode === 'none' && body.source?.kind !== 'static';
+  const port = body.port ?? (git ? GIT_PORT : portless ? NO_PORT : STATIC_PORT);
+  const noPort = portsRefusal({ slug: body.slug, source: body.source ?? { kind: 'image' }, port, ports: portsIn(body.ports) });
+  if (noPort) return c.json(noPort, 400);
+  const held = await portNameTaken(body.slug, body.ports, auth.orgId);
+  if (held) return c.json(held, 409);
 
   const source = body.source && sealSource(body.source);
   if (await uploadGone(null, source)) return c.json(UPLOAD_GONE, 409);
@@ -924,9 +997,9 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
       source: source ?? { kind: 'image', image: '' },
       buildEnv: sealEnv(body.build_env),
       runtimeEnv: sealEnv(body.runtime_env),
-      port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
-      releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
-      autoDeploy: body.auto_deploy ?? true,
+      port, portTaken: body.port === undefined && git ? GIT_PORT : null, healthPath: body.health_path !== undefined ? body.health_path : portless ? null : '/', healthCmd: body.health_cmd ?? null, healthAllowAuth: body.health_allow_auth ?? false,
+      releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null, ports: portsIn(body.ports),
+      autoDeploy: body.auto_deploy ?? true, watchPaths: body.watch_paths?.length ? body.watch_paths : null,
       cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
       region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
       ...access,
@@ -948,6 +1021,16 @@ async function created(c: any, { id, d }: { id: string; d: DeploymentRow | null 
   return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage }, ...beside }, end.status === 'live' ? 201 : 502);
 }
 
+/**
+ * The page that is asked for, or the refusal of a cursor that is not ours. Asked for one (`paged`), a list says where the
+ * next begins. A client from before asks for none and gets a plain list, the newest.
+ */
+function pageAsked(c: any, max: number) {
+  const limit = c.req.query('limit'), cursor = c.req.query('cursor'), after = cursor ? parseCursor(cursor) : null;
+  if (cursor && !after) return c.json({ error: 'cursor: pass next_cursor from an earlier page unchanged', code: 'bad_request' }, 400) as Response;
+  return { paged: limit !== undefined || cursor !== undefined, limit: finiteInt(limit, { min: 1, max, fallback: max })!, after };
+}
+
 export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', (c) => refusals(c, async () => {
@@ -960,10 +1043,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
-    const auth = c.get('auth');
-    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt), isNull(apps.previewOf)))
-      .orderBy(desc(apps.createdAt)).limit(200);
-    return c.json(await viewsOf(rows));
+    const auth = c.get('auth'), ask = pageAsked(c, APPS_PAGE_MAX);
+    if (ask instanceof Response) return ask;
+    const { rows, next } = await appsPage(orgScope(auth, apps), ask.limit, ask.after);
+    const views = await viewsOf(rows);
+    return c.json(ask.paged ? { apps: views, next_cursor: next } : views);
   })
 
   // Programs that are ready to run as an app (apps/templates.ts). Static: it outranks '/:id'.
@@ -1022,17 +1106,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // '/connections': it outranks '/:id'.
   .get('/deployments', async (c) => {
     const g = gate(c); if (g) return g;
-    const auth = c.get('auth');
-    // Through the org's apps: releases are indexed by app, not by org.
-    const mine = await db.select().from(apps).where(and(eq(apps.orgId, auth.orgId), isNull(apps.deletedAt), isNull(apps.previewOf))).limit(1000);
-    if (!mine.length) return c.json([]);
-    const rows = await db.select().from(appDeployments).where(inArray(appDeployments.appId, mine.map((a) => a.id)))
-      .orderBy(desc(appDeployments.createdAt)).limit(100);
-    const byId = new Map(mine.map((a) => [a.id, a]));
-    return c.json(rows.map((d) => {
-      const a = byId.get(d.appId)!;
-      return { ...deploymentView(d), app: { id: a.id, slug: a.slug, name: a.name, state: a.state } };
-    }));
+    const auth = c.get('auth'), ask = pageAsked(c, DEPLOYMENTS_PAGE_MAX);
+    if (ask instanceof Response) return ask;
+    const { rows, next } = await deploymentsPage(auth.orgId, ask.limit, ask.after);
+    const views = rows.map(({ d, app }) => ({ ...deploymentView(d), app }));
+    return c.json(ask.paged ? { deployments: views, next_cursor: next } : views);
   })
 
   .post('/connections', async (c) => {
@@ -1060,7 +1138,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const rows = await db.select().from(gitConnections).where(and(orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`))
-      .orderBy(desc(gitConnections.createdAt)).limit(100);
+      .orderBy(desc(gitConnections.createdAt));
     // github_app tells the FE whether the zero-friction "Connect GitHub" button
     // is available (App registered) + where the install flow starts.
     return c.json({ connections: rows.map(maskConnection), github_app: { configured: githubAppConfigured(), slug: githubAppSlug(), install_path: '/v1/apps/github/install' } });
@@ -1124,8 +1202,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
     const [view] = await viewsOf([app], deployments);
+    // Of the newest release only: a deploy since then may have brought it.
+    const { release, ...skipped } = app.skippedPush ?? {};
     // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
-    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
+    return c.json({ ...view!, skipped_push: release && deployments[0]?.commit?.sha === release ? skipped : null, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which
@@ -1137,6 +1217,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = PatchBody.parse(await c.req.json());
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
     if (bad) return c.json(bad, 400);
+    const held = await portNameTaken(found.slug, body.ports, auth.orgId);
+    if (held) return c.json(held, 409);
     const merge = body.env_mode === 'merge';
     const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
     const size = { ...(body.cpu !== undefined ? { cpu: body.cpu } : {}), ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}), ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}) };
@@ -1150,12 +1232,20 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const source = body.source && sealSource(body.source, app.source);
       const bad = repoRefusal(source ?? app.source);
       if (bad) return c.json(bad, 400);
-      const moved = !!source && !sameAs(source, app.source);
+      if (body.watch_paths?.length && (source ?? app.source).kind !== 'git') return c.json({ error: 'watch_paths: only an app from a git repository is deployed by a push', code: 'bad_request' }, 400);
+      const moved = !!source && !sameSource(source, app.source);
+      // At most another login for the image it has: no release has that, so it ships nothing, nor what else waits to be.
+      const onlyLogin = source?.kind === 'image' && !moved;
       if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
+      const noPort = body.ports === undefined && body.port === undefined && !source ? null
+        : portsRefusal({ slug: app.slug, source: source ?? app.source, port: body.port ?? app.port, ports: body.ports !== undefined ? portsIn(body.ports) : app.ports });
+      if (noPort) return c.json(noPort, 400);
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
       if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
-      const no = await moreVmsRefusal((body.replicas ?? app.replicas) - app.replicas, { ...app, ...size });
+      const several = severalEdit(app, body);
+      if (!several) return c.json(AUTOSCALE_ON, 409);
+      const no = await moreVmsRefusal(several.replicas - app.replicas, { ...app, ...size });
       if (no) return c.json(no.body, no.status);
       // A new source is checked before it is saved, as on create.
       if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
@@ -1163,16 +1253,20 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await x.save({
         ...(body.name !== undefined ? { name: body.name } : {}),
         ...(source ? { source } : {}),
-        ...(body.port !== undefined ? { port: body.port } : {}),
+        ...(body.port !== undefined ? { port: body.port, portTaken: null } : {}),
+        // What was left out was by the paths it had: the next push is looked at anew.
+        ...(body.watch_paths && !sameAs(body.watch_paths, app.watchPaths ?? []) ? { watchPaths: body.watch_paths.length ? body.watch_paths : null, skippedPush: null } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
+        ...(body.health_cmd !== undefined ? { healthCmd: body.health_cmd } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),
         ...(body.start_cmd !== undefined ? { startCmd: body.start_cmd } : {}),
+        ...(body.ports !== undefined ? { ports: portsIn(body.ports) } : {}),
         ...size,
         ...(volumes !== undefined ? { volumes } : {}),
         ...(previews !== undefined ? { previews } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
-        ...(body.replicas !== undefined ? { replicas: body.replicas } : {}),
+        ...several,
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
@@ -1182,7 +1276,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Deploys on push back on: a push mounts the app's volumes.
       const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
       if (refused) throw refused;
+      if (x.app.accessMode === 'none' && x.app.previews?.on_since) {
+        throw new AccessRefused('previews_need_address', 'a preview is there to be looked at, so an app with previews needs an address: turn its previews off, or give it another access_mode');
+      }
       if (x.app.replicas !== app.replicas && !x.app.stoppedAt && x.app.currentSandboxId) resized = x.app.currentDeploymentId;
+      if (app.autoscale && !x.app.autoscale) await forget(x.tx, app.id);
       const since = x.app.previews?.on_since ?? null;
       if (since !== (app.previews?.on_since ?? null)) turned = since ? 'on' : 'off';
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
@@ -1190,7 +1288,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
       // Who decides about its VMs is made sure of first: that is where it is written.
       if (slept && sleepMinutesOf(x.app) === 0) { await vmsOf(x.tx, x.app); await markRestarting(x.app.id, x.tx); }
-      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k))) return { d: null, access };
+      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k) && !(k === 'source' && onlyLogin))) return { d: null, access };
       const d = await shipEdit(x, auth, moved);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
       if (!d) await admitAppVolumes(app.orgId, auth, mountsOf(x.app.source, x.app), x.tx);
@@ -1200,7 +1298,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { d, access } = done;
     // Access is the proxy's, not a release's: it applies from the next request, and
     // to sockets already open. Before anything else that could fail after the commit.
-    if (access) accessChanged(found, APP_ACCESS_CHANGED);
+    if (access) accessChanged(found, APP_ACCESS_CHANGED, ruleOf(access));
     await audit(auth, 'app.update', found.id, c, turned && { previews: turned });
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
     // The deploy worker adds them, or lets those too many finish what they have.
@@ -1228,7 +1326,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({
-      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'), ports: NoPortsYetZ,
+      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'),
+      volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: notOnDeploy('asks the app as it is set to'),
+      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ,
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
@@ -1238,6 +1338,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const bad = repoRefusal(source);
       if (bad) return c.json(bad, 400);
       if (source.kind === 'image' && !source.image) return null;
+      const noPort = portsRefusal({ ...x.app, source });
+      if (noPort) return c.json(noPort, 400);
       if (await uploadGone(x.app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const commit = await x.commitOf(source);
       // Deploying by hand starts a stopped app and ends a rollback's pause.
@@ -1249,6 +1351,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(auth, 'app.deploy', app.id, c);
     return queued(c, d);
   }))
+
+  // A secret address that deploys the app with one POST: made or replaced, and removed. The address itself is runHook's.
+  .post('/:id/deploy-hook', (c) => makeHook(c))
+  .delete('/:id/deploy-hook', (c) => removeHook(c))
 
   .get('/:id/deployments', async (c) => {
     const g = gate(c); if (g) return g;
@@ -1312,15 +1418,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const target = await rollbackTarget(x, body);
       if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
       if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
-      if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? (target.source.kind === 'static' ? 'its files are no longer kept' : 'its image is no longer kept') : 'it never went live'}`, code: 'no_rollback_target' }, 409);
+      if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? (isSite(target.source) ? 'its files are no longer kept' : 'its image is no longer kept') : 'it never went live'}`, code: 'no_rollback_target' }, 409);
       if (await mustNotRestore(target, app, x.tx)) throw new RestoreRefused();
       // What is building now would be replaced the moment it went live.
       const pending = await pendingIds(app.id, x.tx);
       await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
       const cfg = releaseConfig(target, app);
       await x.save({
-        source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
-        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, ports: cfg.ports ?? null,
+        source: keepLogin(target.source, app.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, healthCmd: cfg.health_cmd ?? null, ports: cfg.ports ?? null, startTimeoutMinutes: cfg.start_timeout_minutes ?? null, releaseTimeoutMinutes: cfg.release_timeout_minutes ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
       return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
@@ -1339,6 +1445,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     // Not an act() (deploys.ts), which refuses it by itself.
     if (app.previewOf) throw new PreviewRefused();
+    if (app.accessMode === 'none') return c.json({ error: "the app has no address: change its access_mode from 'none' first", code: 'app_has_no_address' }, 409);
     const body = await c.req.json().catch(() => null) as { hostname?: unknown } | null;
     const n = normalizeCustomDomain(body?.hostname);
     if (!n.ok) return c.json({ error: n.error, code: 'invalid_hostname' }, 400);
@@ -1388,7 +1495,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Where they are written: a region's copy may not have the one just added.
     const rows = await dbGlobal.select().from(appCustomDomains).where(eq(appCustomDomains.appId, app.id))
       .orderBy(asc(appCustomDomains.createdAt), asc(appCustomDomains.id)).limit(MAX_CUSTOM_DOMAINS_PER_APP * 2);
-    return c.json(rows.map((d) => domainView(d, app.slug)));
+    return c.json(rows.map((d) => domainView(d, app.slug, rows.find((t) => t.id === d.redirectTo)?.hostname)));
   })
 
   // Always looks at DNS now, whatever the domain's status. Right: it serves, taken
@@ -1406,7 +1513,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const seen = await checkDns(d, app.slug);
     if (isServing(d)) {
       const row = await recordCheck(d, seen);
-      if (seen.ok) return c.json(domainView(row, app.slug));
+      if (seen.ok) return c.json(domainView(row, app.slug, await targetOf(row)));
     }
     if (!seen.ok) {
       const again = seen.code === 'dns_timeout';
@@ -1451,16 +1558,48 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (out.lost) await announceSuspended(out.lost);
       await domainAudit(c, 'app.domain.verify', app.id, out.row);
     }
-    return c.json(domainView(out.row, app.slug));
+    return c.json(domainView(out.row, app.slug, await targetOf(out.row)));
+  })
+
+  // Where the domain sends its visitors: `redirect_to`, another domain of the app, or null to serve the app itself.
+  // Its own address, not a field of the POST: a control plane that knows no redirects refuses it, where it would pass
+  // over a field. No route is dropped for it: every control plane reads it again within a second (ROUTE_CACHE_TTL_MS).
+  .patch('/:id/domains/:did', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = await c.req.json().catch(() => null) as { redirect_to?: unknown } | null;
+    const to = body?.redirect_to === null ? null : normalizeCustomDomain(body?.redirect_to);
+    if (to && !to.ok) return c.json({ error: `redirect_to: ${to.error}`, code: 'invalid_redirect' }, 400);
+    const out = await dbGlobal.transaction(async (tx) => {
+      // Two of these cannot each point a domain at the other's, and neither goes away meanwhile.
+      await lockDomains(tx, app.id);
+      const all = await tx.select().from(appCustomDomains).where(and(eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId))).limit(MAX_CUSTOM_DOMAINS_PER_APP * 2);
+      const d = all.find((x) => x.id === c.req.param('did'));
+      if (!d) return null;
+      const t = to && all.find((x) => x.hostname === to.hostname);
+      const no = to && redirectRefusal(d, to.hostname, t || undefined, all);
+      if (no) return no;
+      const [row] = await tx.update(appCustomDomains).set({ redirectTo: t?.id ?? null }).where(eq(appCustomDomains.id, d.id)).returning();
+      // Gone since it was read: another app proved its name.
+      return row ? { row, to: t?.hostname } : null;
+    });
+    if (!out) return c.json({ error: 'domain not found' }, 404);
+    if ('error' in out) return c.json(out, 409);
+    await domainAudit(c, 'app.domain.update', app.id, out.row, { redirect_to: out.to ?? null });
+    return c.json(domainView(out.row, app.slug, out.to));
   })
 
   .delete('/:id/domains/:did', async (c) => {
     const g = gate(c); if (g) return g;
     const { app } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const [row] = await dbGlobal.delete(appCustomDomains).where(and(
-      eq(appCustomDomains.id, c.req.param('did')), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId),
-    )).returning();
+    const row = await dbGlobal.transaction(async (tx) => {
+      await lockDomains(tx, app.id);
+      return (await tx.delete(appCustomDomains).where(and(
+        eq(appCustomDomains.id, c.req.param('did')), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId),
+      )).returning())[0];
+    });
     if (!row) return c.json({ error: 'domain not found' }, 404);
     evictDomainRoute(row.hostname, app.id);
     await domainAudit(c, 'app.domain.delete', app.id, row);
@@ -1604,9 +1743,11 @@ async function appExec(c: any, named?: string): Promise<Response> {
 
 /** One writer at a time on a hostname's rows, across apps, orgs and control planes. */
 const lockHostname = (hostname: string) => sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`app-domain:${hostname}`}))`;
-function domainView(d: DomainRow, slug: string) {
+function domainView(d: DomainRow, slug: string, redirectTo?: string) {
   return {
     id: d.id, app_id: d.appId, hostname: d.hostname, status: d.status, verified_at: d.verifiedAt, created_at: d.createdAt,
+    // The app's domain its visitors are sent to, while that one serves; null: it serves the app itself.
+    redirect_to: redirectTo ?? null,
     // Its DNS as last answered: failing since when and why, for a domain that still serves or was suspended.
     checked_at: d.checkedAt, failing_since: d.failingSince,
     reason: d.checkCode ? { code: d.checkCode, message: d.checkError } : null,
@@ -1628,8 +1769,21 @@ async function loadDomain(app: AppRow, did: string): Promise<DomainRow | undefin
   )).limit(1);
   return d;
 }
-const domainAudit = (c: any, action: string, appId: string, d: DomainRow) =>
-  writeAudit(c, action, { resourceType: 'app', resourceId: appId, sync: true, metadata: { domain_id: d.id, hostname: d.hostname } });
+/** Holds the app's row, for whoever sets a redirect between its domains or removes one. */
+const lockDomains = (tx: Tx, appId: string) => tx.select({ id: apps.id }).from(apps).where(eq(apps.id, appId)).for('update').limit(1);
+/** The hostname a domain sends its visitors to. */
+const targetOf = async (d: DomainRow): Promise<string | undefined> => d.redirectTo
+  ? (await dbGlobal.select({ hostname: appCustomDomains.hostname }).from(appCustomDomains).where(eq(appCustomDomains.id, d.redirectTo)).limit(1))[0]?.hostname : undefined;
+/** Why `d` cannot send its visitors to `hostname`: only to a domain of the same app that serves, and in one step. */
+function redirectRefusal(d: DomainRow, hostname: string, t: DomainRow | undefined, all: DomainRow[]): { error: string; code: string } | null {
+  if (hostname === d.hostname) return { error: `${hostname} cannot redirect to itself`, code: 'redirect_loop' };
+  if (!t || !isServing(t)) return { error: t ? `${hostname} is ${t.status}: verify it first` : `${hostname} is not a domain of this app: add and verify it first`, code: 'redirect_not_serving' };
+  const on = all.find((x) => x.id === t.redirectTo), from = all.find((x) => x.redirectTo === d.id);
+  if (on) return { error: `${hostname} redirects to ${on.hostname} itself: redirect to ${on.hostname === d.hostname ? 'a domain that does not' : on.hostname}`, code: 'redirect_chain' };
+  return from ? { error: `${from.hostname} redirects to ${d.hostname}: change that one first`, code: 'redirect_chain' } : null;
+}
+const domainAudit = (c: any, action: string, appId: string, d: DomainRow, more = {}) =>
+  writeAudit(c, action, { resourceType: 'app', resourceId: appId, sync: true, metadata: { domain_id: d.id, hostname: d.hostname, ...more } });
 
 function execOutputTooLarge(maxBytes: number = MAX_RPC_REPLY_BYTES) {
   return {
@@ -1723,14 +1877,15 @@ async function stopApp(c: any): Promise<Response> {
     // From here a visit that was waking it cannot: its claim is taken back, or finds the app stopped.
     const down = await wanted(app.id, d) === 'down';
     if (down) await takeBackVisit(vm);
-    return down ? platform.stopVm(d, vm) : null;
+    if (!down) return null;
+    return await platform.askToEnd(vm) ? platform.stopVm(d, vm) : 'asked' as const;
   }));
   const state = await refreshAppState(app.id);
-  // Already down; or on its way up, woken just before: stopped as soon as it is.
-  if (stops.some((r) => r && r.status >= 400)) await carryOut(app.id);
+  // Already down; or on its way up, woken just before: stopped as soon as it is. Or its program is still ending.
+  if (stops.some((r) => r === 'asked' || (r && r.status >= 400))) await carryOut(app.id);
   // One it was being given beside those is deleted.
   await makeDue(d.id);
-  return c.json({ id: app.id, op: 'stop', state, sandbox: stops.find((r) => r && r.status < 400)?.body ?? null, ...await mayHaveRun(out) });
+  return c.json({ id: app.id, op: 'stop', state, sandbox: stops.flatMap((r) => (r && r !== 'asked' && r.status < 400 ? [r.body] : []))[0] ?? null, ...await mayHaveRun(out) });
 }
 
 /** What the monitor is told of an app its owner wants up. A static site is up already: there is no VM to wait for. */

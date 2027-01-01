@@ -477,11 +477,9 @@ func TestTheStagerReleasesTheFenceItWasHanded(t *testing.T) {
 // background, "stop, then restore" is the NORMAL sequence.
 //
 // The residual audit that preceded this change called sandbox.restore safe
-// because restoreVM opens with stopVM(sandboxID) "safe even if not running",
-// assumed to RemoveAll the jaildir. It does not. teardownVM does
-// `v, ok := vms[id]; delete(vms, id); if !ok { return }` — and a STOPPED sandbox
-// is already out of vms[] (stopVMKeepDisk removed it), so stopVM returns having
-// touched nothing and the restore overwrites the rootfs under the live clone.
+// because restoreVM first ends the sandbox's VM, assumed to RemoveAll the
+// jaildir. It does not: a STOPPED sandbox has no VM left to end, so the restore
+// overwrites the rootfs under the live clone.
 
 func fencedCaseBody(t *testing.T, caseLabel string) string {
 	t.Helper()

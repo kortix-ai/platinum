@@ -721,9 +721,12 @@ const (
 type flushedBlock struct {
 	commit string
 	sha    string
+	stored *int64 // FlushedReport.StoredBytes
 }
 
-func (d *Daemon) noteFlushed(commit, sha string) {
+func (d *Daemon) noteFlushed(commit, sha string) { d.noteFlushedStored(commit, sha, nil) }
+
+func (d *Daemon) noteFlushedStored(commit, sha string, stored *int64) {
 	if _, ok := d.cfg.CP.(BlocksCP); !ok {
 		return
 	}
@@ -733,7 +736,7 @@ func (d *Daemon) noteFlushed(commit, sha string) {
 		// heard about from the L2 itself (volume.flush_l2).
 		d.flushed = d.flushed[len(d.flushed)/2:]
 	}
-	d.flushed = append(d.flushed, flushedBlock{commit: commit, sha: sha})
+	d.flushed = append(d.flushed, flushedBlock{commit: commit, sha: sha, stored: stored})
 	d.flushedMu.Unlock()
 }
 
@@ -823,7 +826,7 @@ func (d *Daemon) reportFlushedBatch(bb BlocksBatchCP) bool {
 		if !ok && len(reports) < flushedBatchCommits && total < flushedBatchShas {
 			i, ok = len(reports), true
 			idx[f.commit] = i
-			reports = append(reports, FlushedReport{CommitID: f.commit})
+			reports = append(reports, FlushedReport{CommitID: f.commit, StoredBytes: f.stored})
 		}
 		if !ok || total >= flushedBatchShas || len(reports[i].Shas) >= flushedBatch {
 			owner = append(owner, -1)

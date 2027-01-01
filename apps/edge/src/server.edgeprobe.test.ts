@@ -9,8 +9,8 @@
 //   keys differ (the drift that caused it) → no-such-sandbox, from the database
 //   keys differ and the database is silent → route-lookup-unavailable, fast
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { join } from 'node:path';
 import { startFakePostgres, TEXT } from './fakePostgres.fixture';
+import { EDGE_BOOT_LIMIT_MS, startEdge, stopEdges } from './edgeProcess.fixture';
 import { edgeProbeHeaders, edgeRouteSourceOf, edgeProbeHost, EDGE_PROBE_PORT, EDGE_PROBE_SHORT_ID } from './edgeProbe';
 import { resolveRouteHintSecret, decodeRouteHint } from './routeHint';
 import { parseSandboxHost } from './sandboxHost';
@@ -23,29 +23,14 @@ const answer = (sql: string) => (/token_revocations/.test(sql)
   : { columns: [{ name: 'id', type: TEXT }], rows: [] });   // no sandbox row: the probe's id never exists
 let healthy: ReturnType<typeof startFakePostgres>;
 let silent: ReturnType<typeof startFakePostgres>;
-const procs: ReturnType<typeof Bun.spawn>[] = [];
 
-async function spawnEdge(pgPort: number, extra: Record<string, string>): Promise<number> {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const port = l.port; l.stop(true);
-  const proc = Bun.spawn([process.execPath, join(import.meta.dir, 'server.ts')], {
-    env: {
-      PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp',
-      EDGE_PORT: String(port), DATABASE_URL: `postgres://edge:edge@127.0.0.1:${pgPort}/platinum`,
-      EDGE_HMAC_SECRET: HMAC_KEY, EDGE_DB_LOOKUP_TIMEOUT_MS: '300',
-      CONTROL_PLANE_URL: 'http://127.0.0.1:9', ADMIN_TOKEN: 'edgeprobe-test-admin', PT_DIRECT_TCP: '0',
-      ...extra,
-    },
-    stdout: 'pipe', stderr: 'pipe',
-  });
-  procs.push(proc);
-  let out = '';
-  for (const stream of [proc.stdout, proc.stderr] as ReadableStream<Uint8Array>[]) {
-    void (async () => { const d = new TextDecoder(); for await (const c of stream) out += d.decode(c); })();
-  }
-  for (let i = 0; i < 200 && !out.includes('[edge-proxy] listening on'); i++) await Bun.sleep(25);
-  if (!out.includes('[edge-proxy] listening on')) throw new Error(`edge did not start:\n${out}`);
-  return port;
+async function spawnEdge(name: string, pgPort: number, extra: Record<string, string>): Promise<number> {
+  return (await startEdge(name, {
+    DATABASE_URL: `postgres://edge:edge@127.0.0.1:${pgPort}/platinum`,
+    EDGE_HMAC_SECRET: HMAC_KEY, EDGE_DB_LOOKUP_TIMEOUT_MS: '300',
+    CONTROL_PLANE_URL: 'http://127.0.0.1:9', ADMIN_TOKEN: 'edgeprobe-test-admin',
+    ...extra,
+  })).port;
 }
 
 /** One probe exactly as hostHealth.ts edgeAnswersAt sends it. */
@@ -61,12 +46,12 @@ beforeAll(async () => {
   healthy = startFakePostgres(answer);
   silent = startFakePostgres(answer, { hangIf: (sql) => /FROM sandboxes/.test(sql) });
   [agree, drifted, driftedSilent] = await Promise.all([
-    spawnEdge(healthy.port, {}),                                         // prod after #3249: derived key on both ends
-    spawnEdge(healthy.port, { EDGE_HINT_SECRET: 'a-different-key' }),    // the host's key differs from the CP's
-    spawnEdge(silent.port, { EDGE_HINT_SECRET: 'a-different-key' }),     // ...and its database goes silent
+    spawnEdge('agree', healthy.port, {}),                                              // prod after #3249: derived key on both ends
+    spawnEdge('drifted', healthy.port, { EDGE_HINT_SECRET: 'a-different-key' }),       // the host's key differs from the CP's
+    spawnEdge('driftedSilent', silent.port, { EDGE_HINT_SECRET: 'a-different-key' }),  // ...and its database goes silent
   ]);
-});
-afterAll(() => { for (const p of procs) p.kill(); healthy?.stop(); silent?.stop(); });
+}, EDGE_BOOT_LIMIT_MS);
+afterAll(() => { stopEdges(); healthy?.stop(); silent?.stop(); });
 
 test('the probe is a sandbox request: the edge parses its Host, and its hint names that sandbox', async () => {
   expect(parseSandboxHost(edgeProbeHost())).toEqual({ port: EDGE_PROBE_PORT, shortId: EDGE_PROBE_SHORT_ID });

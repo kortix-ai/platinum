@@ -71,7 +71,12 @@ export function writeTerminalCreateMounts(tx: any, plan: TerminalCreateMountPlan
     // then rootvol shared locks in volume-id order, then live writer checks.
     tx.insert(volumeMounts).values(plan.rows),
     ...ids.map(id => sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`rootvol:${id}`}))`),
-    sql`SELECT sandbox_spawn_validate_mount_plan(${plan.sandboxId}, ${plan.orgId}, ${JSON.stringify(plan.checks)}::jsonb)`,
+    // The plan is for block volumes. One made shared since it was prepared
+    // (driveToShared.ts: the rows' foreign keys waited for that) is refused as
+    // any changed plan is, PTA05: an empty plan never matches the rows.
+    sql`SELECT sandbox_spawn_validate_mount_plan(${plan.sandboxId}, ${plan.orgId}, (CASE WHEN EXISTS (
+          SELECT 1 FROM volumes WHERE id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) AND fs_type <> 'block')
+          THEN '[]' ELSE ${JSON.stringify(plan.checks)} END)::jsonb)`,
     sql`SELECT set_config('lock_timeout', current_setting('pt.mount_prior_timeout'), true)`,
   ]);
   const first = Promise.all(sent);
