@@ -2492,6 +2492,566 @@ class BrowserPoolResource(BaseModel):
     cap: int
 
 
+class Kind4(Enum):
+    image = 'image'
+
+
+class AppSource1(BaseModel):
+    """
+    What an app is made from.
+    """
+    kind: Kind4
+    image: str = Field(..., description='With a tag other than `latest`, or a digest.')
+    username: constr(min_length=1, max_length=256) | None = Field(None, description='For a registry that asks for a login, with `token`.')
+    token: constr(min_length=1, max_length=4096) | None = Field(None, description='The password or access token that goes with it. It is never shown again. Not sent, the stored login is kept while the image stays in the same repository; null removes it.')
+
+
+class Kind5(Enum):
+    source = 'source'
+
+
+class AppSource2(BaseModel):
+    """
+    An uploaded folder, built from its Dockerfile, or without one by what is in it.
+    """
+    kind: Kind5
+    context_s3_key: str = Field(..., description='From POST /v1/templates/from-build/presign, of this organization.')
+    dockerfile: constr(min_length=1, max_length=256) | None = None
+
+
+class Kind6(Enum):
+    git = 'git'
+
+
+class AppSource3(BaseModel):
+    """
+    A git repository, built in the same way.
+    """
+    kind: Kind6
+    repo: constr(max_length=512) = Field(..., description='Its http(s) address, with no user, password, query or fragment in it.')
+    ref: constr(min_length=1, max_length=200) | None = Field(None, description='A branch, or a tag. Its default branch when it is not set.')
+    subdir: constr(max_length=200) | None = Field(None, description='The folder in it that the app is in.')
+    dockerfile: constr(min_length=1, max_length=256) | None = None
+    token: str | None = Field(None, description='For a private repository. It is never shown again. Not sent, the stored one is kept while the repository stays the same; null removes it.')
+    connection_id: constr(min_length=1, max_length=64) | None = Field(None, description='A stored connection of the organization to use in place of a token.')
+
+
+class Kind7(Enum):
+    static = 'static'
+
+
+class AppSource4(BaseModel):
+    """
+    A static site: files that are served as they are, without a VM.
+    """
+    kind: Kind7
+    bundle_s3_key: str = Field(..., description='From POST /v1/apps/static/presign, of this organization.')
+    spa: bool | None = Field(None, description='A path without a file, and without an extension, answers with index.html.')
+
+
+class AppSource(RootModel[AppSource1 | AppSource2 | AppSource3 | AppSource4]):
+    root: AppSource1 | AppSource2 | AppSource3 | AppSource4 = Field(..., description='What an app is made from.')
+
+
+class Kind8(Enum):
+    image = 'image'
+
+
+class HasToken(Enum):
+    """
+    Absent when no login is stored, and on a release.
+    """
+    boolean_True = True
+
+
+class AppSourceView1(BaseModel):
+    """
+    What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
+    """
+    kind: Kind8
+    image: str
+    username: str | None = Field(None, description='The user name its registry is given.')
+    has_token: HasToken | None = Field(None, description='Absent when no login is stored, and on a release.')
+
+
+class Kind9(Enum):
+    source = 'source'
+
+
+class AppSourceView2(BaseModel):
+    """
+    What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
+    """
+    kind: Kind9
+    context_s3_key: str
+    dockerfile: str | None = None
+
+
+class Kind10(Enum):
+    git = 'git'
+
+
+class AppSourceView3(BaseModel):
+    """
+    What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
+    """
+    kind: Kind10
+    repo: str
+    ref: str | None = None
+    subdir: str | None = None
+    dockerfile: str | None = None
+    connection_id: str | None = None
+    has_token: bool
+
+
+class Kind11(Enum):
+    static = 'static'
+
+
+class AppSourceView4(BaseModel):
+    """
+    What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
+    """
+    kind: Kind11
+    bundle_s3_key: str
+    spa: bool | None = None
+
+
+class AppSourceView(RootModel[AppSourceView1 | AppSourceView2 | AppSourceView3 | AppSourceView4]):
+    root: AppSourceView1 | AppSourceView2 | AppSourceView3 | AppSourceView4 = Field(..., description='What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.')
+
+
+class State13(Enum):
+    """
+    `created`: nothing was deployed yet. `degraded`: not all of it that should serve does. `failed`: none of its releases ever served, and the newest failed.
+    """
+    created = 'created'
+    deploying = 'deploying'
+    running = 'running'
+    sleeping = 'sleeping'
+    degraded = 'degraded'
+    stopped = 'stopped'
+    failed = 'failed'
+
+
+class Health1(Enum):
+    """
+    What its health check said last.
+    """
+    healthy = 'healthy'
+    unhealthy = 'unhealthy'
+    sleeping = 'sleeping'
+    unknown = 'unknown'
+
+
+class RuntimeEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class BuildEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class Size1(BaseModel):
+    """
+    What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM.
+    """
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+
+
+class Volumes(BaseModel):
+    volume: str = Field(..., description='Its id.')
+    read_only: bool | None = None
+    subdir: str | None = None
+
+
+class AccessMode(Enum):
+    """
+    `none`: it has no address.
+    """
+    public = 'public'
+    password = 'password'
+    token = 'token'
+    none = 'none'
+
+
+class DeployHook(BaseModel):
+    """
+    Whether the app has a deploy hook. Its address is shown once, when it is made.
+    """
+    created_at: AwareDatetime
+
+
+class AppInfo(BaseModel):
+    id: str
+    orgId: str
+    slug: str = Field(..., description='Its name in its URL.')
+    name: str | None
+    url: str = Field(..., description='It stays the same over all releases. Empty for an app without an address, and where this API serves no apps domain.')
+    state: State13 = Field(..., description='`created`: nothing was deployed yet. `degraded`: not all of it that should serve does. `failed`: none of its releases ever served, and the newest failed.')
+    health: Health1 = Field(..., description='What its health check said last.')
+    source: AppSourceView
+    port: int = Field(..., description='Where it listens for HTTP. One that has neither an address nor a port has a number here too, which nobody asks.')
+    healthPath: str | None = Field(..., description='null: it is not asked over HTTP.')
+    health_allow_auth: bool
+    health_cmd: list[str] | None = Field(..., description='The command that says whether it is well, in place of its health path. With neither: it is well while its program runs.')
+    ports: dict[str, int] = Field(..., description='The ports it answers on beside `port`, by name.')
+    port_urls: dict[str, str] = Field(..., description='The URL of each of them. Empty where it has none.')
+    release_cmd: list[str] | None
+    start_cmd: list[str] | None
+    runtime_env: dict[str, RuntimeEnv]
+    build_env: dict[str, BuildEnv]
+    buildEnv: dict[str, str] = Field(..., deprecated=True, description='The values of `build_env` that are not secret.')
+    cpu: int | None = Field(..., description='null: the usual size, as for the two after it.')
+    ramMb: int | None
+    diskGb: int | None
+    size: Size1 | None = Field(..., description="What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM.")
+    replicas: int = Field(..., description='How many VMs it is to run on.')
+    region: str | None
+    volumes: dict[str, Volumes] = Field(..., description='By the path in the app.')
+    access_mode: AccessMode = Field(..., description='`none`: it has no address.')
+    has_access_secret: bool = Field(..., description='A password or a token is stored.')
+    auto_deploy: bool = Field(..., description='A push deploys it now: that is turned on, and not paused.')
+    auto_deploy_paused_by: str | None = Field(..., description='`rollback`: a rollback paused it, until the next deploy by hand.')
+    watch_paths: list[str] = Field(..., description='The folders and files of its repository that a push has to touch to be deployed. Empty: every push is.')
+    deploy_hook: DeployHook | None = Field(..., description='Whether the app has a deploy hook. Its address is shown once, when it is made.')
+    sleep_after_minutes: int | None = Field(..., description='null: it is always on.')
+    stopped_at: AwareDatetime | None = Field(..., description='Since when it is stopped by hand.')
+    currentDeploymentId: str | None = Field(..., description='The release that serves.')
+    currentSandboxId: str | None = Field(..., description='A VM of it.')
+    createdAt: AwareDatetime
+    createdBy: str | None
+    updatedAt: AwareDatetime
+    deletedAt: AwareDatetime | None
+
+
+class Status8(Enum):
+    queued = 'queued'
+    building = 'building'
+    booting = 'booting'
+    checking = 'checking'
+    live = 'live'
+    superseded = 'superseded'
+    failed = 'failed'
+    cancelled = 'cancelled'
+
+
+class ReleaseCmdMayHaveRun(Enum):
+    """
+    It ended without going live after its release command was sent, which may have run.
+    """
+    boolean_True = True
+
+
+class AppDeploymentRef(BaseModel):
+    """
+    A release that was queued.
+    """
+    id: str
+    seq: int = Field(..., description='Its number: 1, 2, 3 and so on.')
+    status: Status8
+    error: str | None = Field(None, description='Only of one that was waited for: why it did not go live.')
+    release_cmd_may_have_run: ReleaseCmdMayHaveRun | None = Field(None, description='It ended without going live after its release command was sent, which may have run.')
+
+
+class Status9(Enum):
+    """
+    `superseded`: it served, and another took its place; or another was queued before it began.
+    """
+    queued = 'queued'
+    building = 'building'
+    booting = 'booting'
+    checking = 'checking'
+    live = 'live'
+    superseded = 'superseded'
+    failed = 'failed'
+    cancelled = 'cancelled'
+
+
+class EnvSnapshot(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class Trigger(Enum):
+    """
+    What queued it: the new app, a deploy by hand, a push, a change of the app, a rollback, or its deploy hook.
+    """
+    create = 'create'
+    manual = 'manual'
+    push = 'push'
+    env = 'env'
+    rollback = 'rollback'
+    hook = 'hook'
+
+
+class Commit(BaseModel):
+    """
+    Of a git repository.
+    """
+    sha: str
+    branch: str | None
+    message: str | None
+    author: str | None
+
+
+class Name(Enum):
+    """
+    `release`: its release command is run. `switch`: visitors are sent to it.
+    """
+    build = 'build'
+    release = 'release'
+    boot = 'boot'
+    health = 'health'
+    switch = 'switch'
+
+
+class Status10(Enum):
+    pending = 'pending'
+    running = 'running'
+    done = 'done'
+    failed = 'failed'
+    skipped = 'skipped'
+
+
+class Step(BaseModel):
+    name: Name = Field(..., description='`release`: its release command is run. `switch`: visitors are sent to it.')
+    status: Status10
+    started_at: AwareDatetime | None
+    finished_at: AwareDatetime | None
+
+
+class Code(Enum):
+    build_failed = 'build_failed'
+    release_failed = 'release_failed'
+    boot_failed = 'boot_failed'
+    health_failed = 'health_failed'
+    quota = 'quota'
+    cancelled = 'cancelled'
+    internal = 'internal'
+
+
+class Step1(Enum):
+    """
+    Where it failed.
+    """
+    build = 'build'
+    release = 'release'
+    boot = 'boot'
+    health = 'health'
+    switch = 'switch'
+    NoneType_None = None
+
+
+class Error4(BaseModel):
+    """
+    Why it did not go live.
+    """
+    code: Code
+    step: Step1 | None = Field(..., description='Where it failed.')
+    message: str
+    hint: str | None = Field(..., description='What can be done about it.')
+    listens_on: int | None = Field(None, description='The port the app listens on in place of the one it is set to, when its health check failed for that.')
+
+
+class AppDeployment(BaseModel):
+    """
+    One release of an app.
+    """
+    id: str
+    appId: str
+    orgId: str
+    seq: int = Field(..., description='Its number: 1, 2, 3 and so on.')
+    status: Status9 = Field(..., description='`superseded`: it served, and another took its place; or another was queued before it began.')
+    source: AppSourceView
+    env_snapshot: dict[str, EnvSnapshot] = Field(..., description='The variables that it runs with.')
+    trigger: Trigger = Field(..., description='What queued it: the new app, a deploy by hand, a push, a change of the app, a rollback, or its deploy hook.')
+    commit: Commit | None = Field(..., description='Of a git repository.')
+    rollback_of: str | None = Field(..., description='The release that it brings back.')
+    steps: list[Step] = Field(..., description='In the order they are taken.')
+    error: Error4 | None = Field(..., description='Why it did not go live.')
+    errorMessage: str | None
+    release_cmd_may_have_run: ReleaseCmdMayHaveRun | None = Field(None, description='It ended without going live after its release command was sent, which may have run.')
+    can_rollback: bool = Field(..., description='It served once, and what it is made of is still kept.')
+    templateId: str | None
+    sandboxId: str | None
+    createdAt: AwareDatetime
+    createdBy: str | None
+    started_at: AwareDatetime | None
+    finished_at: AwareDatetime | None
+    duration_ms: int | None = Field(..., description='Until now for one that is under way. null: it has not begun.')
+
+
+class AppDeploymentEnd(AppDeploymentRef):
+    """
+    A release that was waited for: `status` is `live`, or how it ended, or how far it had come after 20 minutes.
+    """
+    deployment: AppDeploymentRef
+    rolled_back_to: int | None = Field(None, description='Of a rollback: the number of the release that it brings back.')
+
+
+class Redeployed(Enum):
+    """
+    Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.
+    """
+    boolean_True = True
+
+
+class AppMutation(AppInfo):
+    deployment: AppDeploymentRef | None = Field(None, description='The release that this queued. Absent when there is none.')
+    redeploy_queued: bool | None = Field(None, description='Of a change: it queued a release.')
+    redeployed: Redeployed | None = Field(None, description='Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.')
+
+
+class AppProject(BaseModel):
+    """
+    A project that groups apps.
+    """
+    id: str
+    name: str
+    created_at: AwareDatetime
+    created_by: str | None
+    updated_at: AwareDatetime
+
+
+class AccessMode1(Enum):
+    public = 'public'
+    password = 'password'
+    token = 'token'
+    none = 'none'
+
+
+class Ask(BaseModel):
+    key: str
+    ask: str = Field(..., description='What it is for.')
+
+
+class AppTemplate(BaseModel):
+    """
+    A program that is ready to run as an app.
+    """
+    id: str
+    name: str
+    about: str = Field(..., description='What it is, in a line.')
+    docs: str = Field(..., description='The address of its own documentation.')
+    image: str
+    port: int
+    health_path: str
+    cpu: int
+    ram_mb: int
+    sleep_after_minutes: int = Field(..., description='0: it is always on.')
+    access_mode: AccessMode1
+    asks: list[Ask] = Field(..., description='The variables that `env` of a deploy has to give.')
+    note: str | None = Field(..., description='What to know before it is used.')
+
+
+class Status11(Enum):
+    """
+    `pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.
+    """
+    pending = 'pending'
+    verified = 'verified'
+    active = 'active'
+    suspended = 'suspended'
+
+
+class Code1(Enum):
+    txt_missing = 'txt_missing'
+    dns_not_pointed = 'dns_not_pointed'
+    dns_timeout = 'dns_timeout'
+    claimed = 'claimed'
+
+
+class Reason(BaseModel):
+    """
+    What was wrong with it last.
+    """
+    code: Code1
+    message: str | None
+
+
+class Type11(Enum):
+    TXT = 'TXT'
+
+
+class Txt(BaseModel):
+    """
+    It proves that the hostname is yours.
+    """
+    type: Type11
+    host: str
+    value: str
+
+
+class Type12(Enum):
+    CNAME = 'CNAME'
+
+
+class Cname(BaseModel):
+    """
+    It sends visitors to the app.
+    """
+    type: Type12
+    host: str
+    target: str
+
+
+class DnsInstructions(BaseModel):
+    """
+    The records to set.
+    """
+    txt: Txt = Field(..., description='It proves that the hostname is yours.')
+    cname: Cname = Field(..., description='It sends visitors to the app.')
+    is_apex: bool = Field(..., description='It is a domain itself, such as example.com. Most DNS providers let that have no CNAME.')
+    apex_note: str | None = Field(..., description='What to do in place of that.')
+
+
+class AppCustomDomain(BaseModel):
+    """
+    A hostname of yours that serves an app once it is verified.
+    """
+    id: str
+    app_id: str
+    hostname: str
+    status: Status11 = Field(..., description='`pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.')
+    verified_at: AwareDatetime | None
+    created_at: AwareDatetime
+    checked_at: AwareDatetime | None = Field(..., description='When its DNS was looked at last.')
+    failing_since: AwareDatetime | None = Field(..., description='Since when its DNS is wrong; null while it is right.')
+    reason: Reason | None = Field(..., description='What was wrong with it last.')
+    redirect_to: str | None = Field(..., description='The hostname of the app that its visitors are sent to. null: it serves the app itself.')
+    dns_instructions: DnsInstructions = Field(..., description='The records to set.')
+
+
+class Provider2(Enum):
+    github = 'github'
+
+
+class Kind12(Enum):
+    """
+    `pat`: an access token that somebody gave. `github_app_installation`: the GitHub App, installed there.
+    """
+    pat = 'pat'
+    github_app_installation = 'github_app_installation'
+
+
+class GitConnection(BaseModel):
+    """
+    A way to read private repositories, for all apps of the organization. What it signs in with is never shown.
+    """
+    id: str = Field(..., description="The `connection_id` of an app's source.")
+    provider: Provider2
+    kind: Kind12 = Field(..., description='`pat`: an access token that somebody gave. `github_app_installation`: the GitHub App, installed there.')
+    name: str | None
+    account_login: str | None = Field(..., description='The account on GitHub that it is of.')
+    installation_id: int | None
+    created_at: AwareDatetime
+
+
 class GithubAllowed(Enum):
     yes = 'yes'
     no = 'no'
@@ -2505,16 +3065,6 @@ class PausedBy(Enum):
     moved = 'moved'
     disconnected = 'disconnected'
     NoneType_None = None
-
-
-class RuntimeEnv(BaseModel):
-    secret: bool
-    value: str | None = Field(None, description='Absent for a secret.')
-
-
-class BuildEnv(BaseModel):
-    secret: bool
-    value: str | None = Field(None, description='Absent for a secret.')
 
 
 class Missing(BaseModel):

@@ -56,7 +56,50 @@ const ImageSpec: JSON = {
 
 // An app's variables as they are shown (apps/env.ts maskEnv).
 const APP_ENV: JSON = { type: 'object', additionalProperties: { type: 'object', properties: { secret: { type: 'boolean' }, value: { type: 'string', description: 'Absent for a secret.' } }, required: ['secret'] } };
+/** The same as they are set (apps/env.ts EnvInZ): `edit` also takes what leaves one as it is, or removes it. */
+const appEnvIn = (edit: boolean, description: string): JSON => {
+  const value: JSON = { type: 'object', properties: { value: { type: 'string', maxLength: 65536 }, secret: { type: 'boolean', description: 'It is stored encrypted and never shown again.' } }, required: ['value'] };
+  return {
+    type: 'object', propertyNames: { pattern: '^[A-Za-z_][A-Za-z0-9_]*$', maxLength: 256 }, description,
+    additionalProperties: edit ? { oneOf: [value, { type: 'object', description: 'Leaves it as it is stored.', properties: { keep: { type: 'boolean', enum: [true] } }, required: ['keep'], additionalProperties: false }, { type: 'null', description: 'Removes it.' }] } : value,
+  };
+};
+const APP_VOLUMES_IN: JSON = {
+  type: ['object', 'null'], description: 'By the path in the app: a volume, or one with options. One that is mounted writable must be a shared volume. null or {}: none.',
+  additionalProperties: { oneOf: [{ type: 'string', description: 'Its name or id.' }, { type: 'object', properties: {
+    volume: { type: 'string', description: 'Its name or id.' }, read_only: { type: 'boolean' }, subdir: { type: 'string', description: 'The folder in the volume that is mounted, in place of all of it.' },
+  }, required: ['volume'], additionalProperties: false }] },
+};
+/** What a new app and a change of one both take (api/apps.ts CreateBody, PatchBody); a change can also put a size back to the usual one with null. */
+const appFields = (edit: boolean): Record<string, JSON> => {
+  const size = (maximum: number, description: string): JSON => ({ type: edit ? ['integer', 'null'] : 'integer', maximum, description });
+  return {
+    name: { type: edit ? ['string', 'null'] : 'string', maxLength: 128 },
+    source: edit ? { oneOf: [ref('AppSource'), { type: 'object', description: 'Removes the login of its image, which stays as it is.', properties: { kind: { type: 'string', enum: ['image'] }, token: { type: 'null' } }, required: ['kind', 'token'], additionalProperties: false }] } : ref('AppSource'),
+    port: { type: 'integer', minimum: 1, maximum: 65535, description: 'Where the app listens for HTTP.' + (edit ? '' : ' Required of an app from an image or an uploaded folder, unless its `access_mode` is `none` and no health path is given. From a repository: what its Dockerfile exposes, or 3000.') },
+    health_path: { type: ['string', 'null'], minLength: 1, maxLength: 512, description: 'A release is asked this before it serves, and has to answer 2xx or 3xx. null: it is not asked over HTTP.' + (edit ? '' : ' Not sent: `/`, or null for an app with neither an address nor a port.') },
+    health_cmd: { type: ['array', 'null'], items: { type: 'string', maxLength: 4096 }, minItems: 1, maxItems: 64, description: 'A command that is run in the app\'s VM in place of asking its health path: the app is well when it exits 0. The program and its arguments, not a shell line. null: none. With neither this nor a health path, the app is well while its program runs.' },
+    ports: { type: ['object', 'null'], maxProperties: 1, propertyNames: { pattern: '^[a-z0-9]+(-[a-z0-9]+)*$' }, additionalProperties: { type: 'integer', minimum: 1, maximum: 65535 }, description: 'One more port that it answers on, by a name that becomes part of its address: {"admin": 9000}. Who may open the app may open it too. null or {}: none.' },
+    health_allow_auth: { type: 'boolean', description: 'Its health path may also answer 401 or 403: for an app that asks for a login on every path.' },
+    release_cmd: { type: ['array', 'null'], items: { type: 'string', minLength: 1, maxLength: 4096 }, minItems: 1, maxItems: 64, description: 'A command that is run once for each release before it serves, in a VM of its own: a database migration, say. The program and its arguments, not a shell line. If it fails, the release does not go live. null: none.' },
+    start_cmd: { type: ['array', 'null'], items: { type: 'string', maxLength: 4096 }, minItems: 1, maxItems: 64, description: 'What the app is started with in place of its image\'s command: the program and its arguments, not a shell line. null: the image\'s own.' },
+    auto_deploy: { type: 'boolean', ...(edit ? {} : { default: true }), description: 'A push to the branch of an app that is built from a repository deploys it.' },
+    watch_paths: { type: 'array', items: { type: 'string', maxLength: 200 }, maxItems: 20, description: 'The folders and files of its repository that a push has to touch to be deployed, such as `apps/web`. Empty: every push is.' },
+    runtime_env: appEnvIn(edit, 'The variables that the app runs with.'),
+    build_env: appEnvIn(edit, 'The variables that it is built with.'),
+    cpu: size(16, 'vCPUs of each VM. 1 when it is not set.'),
+    ram_mb: size(32768, 'Memory of each VM. 512 when it is not set.'),
+    disk_gb: size(100, 'Disk of each VM. 2 when it is not set.'),
+    sleep_after_minutes: { type: ['integer', 'null'], minimum: 0, maximum: 1440, description: 'After so long without a visit it sleeps, and the next visit wakes it. 0 or null: it is always on.' },
+    replicas: { type: 'integer', minimum: 1, maximum: 10, ...(edit ? {} : { default: 1 }), description: 'How many VMs it runs on, each of the whole size.' + (edit ? ' A change of this alone deploys nothing.' : '') },
+    access_mode: { type: 'string', enum: ['public', 'password', 'token', 'none'], ...(edit ? {} : { default: 'public' }), description: 'Who may open its URL: anyone, or who has its password or token. `none`: it has no address, as a worker that nobody visits. A change applies at once, without a release.' },
+    access_secret: { type: ['string', 'null'], minLength: 8, maxLength: 512, description: 'The password or the token. It is never shown again.' },
+    volumes: APP_VOLUMES_IN,
+  };
+};
 
+const APP_SLUG: JSON = { type: 'string', minLength: 1, maxLength: 63, pattern: '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$', description: 'Its name in its URL, which nobody else can have. No two hyphens in a row, and no end like -pr-12-1a2b3c4d.' };
+const PROJECT_NAME: JSON = { type: 'string', minLength: 1, maxLength: 64, description: 'Every project of the organization has another one.' };
 const LOG_TARGET_HEADERS: JSON = { type: 'object', maxProperties: 5, additionalProperties: { type: 'string', maxLength: 2048 }, description: 'Sent with every request, such as {"authorization": "Bearer …"}. Kept encrypted and never shown again.' };
 
 // ── shared component schemas (referenced by $ref) ──
@@ -2243,6 +2286,202 @@ export const COMPONENTS: Record<string, JSON> = {
     required: ['used', 'cap'],
   },
   // apps/github.ts repoAccess.
+  AppSource: {
+    description: 'What an app is made from.',
+    oneOf: [
+      { type: 'object', properties: { kind: { type: 'string', enum: ['image'] }, image: { type: 'string', description: 'With a tag other than `latest`, or a digest.' },
+        username: { type: 'string', minLength: 1, maxLength: 256, description: 'For a registry that asks for a login, with `token`.' },
+        token: { type: ['string', 'null'], minLength: 1, maxLength: 4096, description: 'The password or access token that goes with it. It is never shown again. Not sent, the stored login is kept while the image stays in the same repository; null removes it.' },
+      }, required: ['kind', 'image'] },
+      { type: 'object', description: 'An uploaded folder, built from its Dockerfile, or without one by what is in it.', properties: {
+        kind: { type: 'string', enum: ['source'] }, context_s3_key: { type: 'string', description: 'From POST /v1/templates/from-build/presign, of this organization.' },
+        dockerfile: { type: 'string', minLength: 1, maxLength: 256 },
+      }, required: ['kind', 'context_s3_key'] },
+      { type: 'object', description: 'A git repository, built in the same way.', properties: {
+        kind: { type: 'string', enum: ['git'] }, repo: { type: 'string', maxLength: 512, description: 'Its http(s) address, with no user, password, query or fragment in it.' },
+        ref: { type: 'string', minLength: 1, maxLength: 200, description: 'A branch, or a tag. Its default branch when it is not set.' }, subdir: { type: 'string', maxLength: 200, description: 'The folder in it that the app is in.' },
+        dockerfile: { type: 'string', minLength: 1, maxLength: 256 },
+        token: { type: ['string', 'null'], description: 'For a private repository. It is never shown again. Not sent, the stored one is kept while the repository stays the same; null removes it.' },
+        connection_id: { type: 'string', minLength: 1, maxLength: 64, description: 'A stored connection of the organization to use in place of a token.' },
+      }, required: ['kind', 'repo'] },
+      { type: 'object', description: 'A static site: files that are served as they are, without a VM.', properties: {
+        kind: { type: 'string', enum: ['static'] }, bundle_s3_key: { type: 'string', description: 'From POST /v1/apps/static/presign, of this organization.' },
+        spa: { type: 'boolean', description: 'A path without a file, and without an extension, answers with index.html.' },
+      }, required: ['kind', 'bundle_s3_key'] },
+    ],
+  },
+  AppSourceView: {
+    description: 'What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.',
+    oneOf: [
+      { type: 'object', properties: { kind: { type: 'string', enum: ['image'] }, image: { type: 'string' }, username: { type: 'string', description: 'The user name its registry is given.' }, has_token: { type: 'boolean', enum: [true], description: 'Absent when no login is stored, and on a release.' } }, required: ['kind', 'image'] },
+      { type: 'object', properties: { kind: { type: 'string', enum: ['source'] }, context_s3_key: { type: 'string' }, dockerfile: { type: 'string' } }, required: ['kind', 'context_s3_key'] },
+      { type: 'object', properties: {
+        kind: { type: 'string', enum: ['git'] }, repo: { type: 'string' }, ref: { type: 'string' }, subdir: { type: 'string' }, dockerfile: { type: 'string' }, connection_id: { type: 'string' }, has_token: { type: 'boolean' },
+      }, required: ['kind', 'repo', 'has_token'] },
+      { type: 'object', properties: { kind: { type: 'string', enum: ['static'] }, bundle_s3_key: { type: 'string' }, spa: { type: 'boolean' } }, required: ['kind', 'bundle_s3_key'] },
+    ],
+  },
+  // api/apps.ts appView.
+  AppInfo: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, orgId: { type: 'string' },
+      slug: { type: 'string', description: 'Its name in its URL.' },
+      name: { type: ['string', 'null'] },
+      url: { type: 'string', description: 'It stays the same over all releases. Empty for an app without an address, and where this API serves no apps domain.' },
+      state: { type: 'string', enum: ['created', 'deploying', 'running', 'sleeping', 'degraded', 'stopped', 'failed'], description: '`created`: nothing was deployed yet. `degraded`: not all of it that should serve does. `failed`: none of its releases ever served, and the newest failed.' },
+      health: { type: 'string', enum: ['healthy', 'unhealthy', 'sleeping', 'unknown'], description: 'What its health check said last.' },
+      source: ref('AppSourceView'),
+      port: { type: 'integer', description: 'Where it listens for HTTP. One that has neither an address nor a port has a number here too, which nobody asks.' },
+      healthPath: { type: ['string', 'null'], description: 'null: it is not asked over HTTP.' }, health_allow_auth: { type: 'boolean' },
+      health_cmd: { type: ['array', 'null'], items: { type: 'string' }, description: 'The command that says whether it is well, in place of its health path. With neither: it is well while its program runs.' },
+      ports: { type: 'object', additionalProperties: { type: 'integer' }, description: 'The ports it answers on beside `port`, by name.' },
+      port_urls: { type: 'object', additionalProperties: { type: 'string' }, description: 'The URL of each of them. Empty where it has none.' },
+      release_cmd: { type: ['array', 'null'], items: { type: 'string' } }, start_cmd: { type: ['array', 'null'], items: { type: 'string' } },
+      runtime_env: APP_ENV, build_env: APP_ENV,
+      buildEnv: { type: 'object', additionalProperties: { type: 'string' }, deprecated: true, description: 'The values of `build_env` that are not secret.' },
+      cpu: { type: ['integer', 'null'], description: 'null: the usual size, as for the two after it.' }, ramMb: { type: ['integer', 'null'] }, diskGb: { type: ['integer', 'null'] },
+      size: { type: ['object', 'null'], description: 'What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform\'s usual size for each of them that is null. Null for a static site, which has no VM.',
+        properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } }, required: ['cpu', 'ram_mb', 'disk_gb'] },
+      replicas: { type: 'integer', description: 'How many VMs it is to run on.' },
+      region: { type: ['string', 'null'] },
+      volumes: { type: 'object', description: 'By the path in the app.', additionalProperties: { type: 'object', properties: {
+        volume: { type: 'string', description: 'Its id.' }, read_only: { type: 'boolean' }, subdir: { type: 'string' },
+      }, required: ['volume'] } },
+      access_mode: { type: 'string', enum: ['public', 'password', 'token', 'none'], description: '`none`: it has no address.' },
+      has_access_secret: { type: 'boolean', description: 'A password or a token is stored.' },
+      auto_deploy: { type: 'boolean', description: 'A push deploys it now: that is turned on, and not paused.' },
+      auto_deploy_paused_by: { type: ['string', 'null'], description: '`rollback`: a rollback paused it, until the next deploy by hand.' },
+      watch_paths: { type: 'array', items: { type: 'string' }, description: 'The folders and files of its repository that a push has to touch to be deployed. Empty: every push is.' },
+      deploy_hook: { type: ['object', 'null'], description: 'Whether the app has a deploy hook. Its address is shown once, when it is made.', properties: { created_at: { type: 'string', format: 'date-time' } }, required: ['created_at'] },
+      sleep_after_minutes: { type: ['integer', 'null'], description: 'null: it is always on.' },
+      stopped_at: { type: ['string', 'null'], format: 'date-time', description: 'Since when it is stopped by hand.' },
+      currentDeploymentId: { type: ['string', 'null'], description: 'The release that serves.' }, currentSandboxId: { type: ['string', 'null'], description: 'A VM of it.' },
+      createdAt: { type: 'string', format: 'date-time' }, createdBy: { type: ['string', 'null'] }, updatedAt: { type: 'string', format: 'date-time' }, deletedAt: { type: ['string', 'null'], format: 'date-time' },
+    },
+    required: ['id', 'orgId', 'slug', 'name', 'url', 'state', 'health', 'source', 'port', 'healthPath', 'health_allow_auth', 'health_cmd', 'ports', 'port_urls', 'release_cmd', 'start_cmd', 'runtime_env', 'build_env', 'buildEnv',
+      'cpu', 'ramMb', 'diskGb', 'size', 'replicas', 'region', 'volumes', 'access_mode', 'has_access_secret', 'auto_deploy', 'auto_deploy_paused_by', 'watch_paths', 'deploy_hook', 'sleep_after_minutes', 'stopped_at',
+      'currentDeploymentId', 'currentSandboxId', 'createdAt', 'createdBy', 'updatedAt', 'deletedAt'],
+  },
+  // apps/deploys.ts deploymentRef.
+  AppDeploymentRef: {
+    type: 'object',
+    description: 'A release that was queued.',
+    properties: {
+      id: { type: 'string' }, seq: { type: 'integer', description: 'Its number: 1, 2, 3 and so on.' },
+      status: { type: 'string', enum: ['queued', 'building', 'booting', 'checking', 'live', 'superseded', 'failed', 'cancelled'] },
+      error: { type: ['string', 'null'], description: 'Only of one that was waited for: why it did not go live.' },
+      release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'It ended without going live after its release command was sent, which may have run.' },
+    },
+    required: ['id', 'seq', 'status'],
+  },
+  // apps/deploys.ts deploymentView.
+  AppDeployment: {
+    type: 'object',
+    description: 'One release of an app.',
+    properties: {
+      id: { type: 'string' }, appId: { type: 'string' }, orgId: { type: 'string' },
+      seq: { type: 'integer', description: 'Its number: 1, 2, 3 and so on.' },
+      status: { type: 'string', enum: ['queued', 'building', 'booting', 'checking', 'live', 'superseded', 'failed', 'cancelled'], description: '`superseded`: it served, and another took its place; or another was queued before it began.' },
+      source: ref('AppSourceView'),
+      env_snapshot: { ...APP_ENV, description: 'The variables that it runs with.' },
+      trigger: { type: 'string', enum: ['create', 'manual', 'push', 'env', 'rollback', 'hook'], description: 'What queued it: the new app, a deploy by hand, a push, a change of the app, a rollback, or its deploy hook.' },
+      commit: { type: ['object', 'null'], description: 'Of a git repository.', properties: {
+        sha: { type: 'string' }, branch: { type: ['string', 'null'] }, message: { type: ['string', 'null'] }, author: { type: ['string', 'null'] },
+      }, required: ['sha', 'branch', 'message', 'author'] },
+      rollback_of: { type: ['string', 'null'], description: 'The release that it brings back.' },
+      steps: { type: 'array', description: 'In the order they are taken.', items: { type: 'object', properties: {
+        name: { type: 'string', enum: ['build', 'release', 'boot', 'health', 'switch'], description: '`release`: its release command is run. `switch`: visitors are sent to it.' },
+        status: { type: 'string', enum: ['pending', 'running', 'done', 'failed', 'skipped'] },
+        started_at: { type: ['string', 'null'], format: 'date-time' }, finished_at: { type: ['string', 'null'], format: 'date-time' },
+      }, required: ['name', 'status', 'started_at', 'finished_at'] } },
+      error: { type: ['object', 'null'], description: 'Why it did not go live.', properties: {
+        code: { type: 'string', enum: ['build_failed', 'release_failed', 'boot_failed', 'health_failed', 'quota', 'cancelled', 'internal'] },
+        step: { type: ['string', 'null'], enum: ['build', 'release', 'boot', 'health', 'switch', null], description: 'Where it failed.' },
+        message: { type: 'string' }, hint: { type: ['string', 'null'], description: 'What can be done about it.' },
+        listens_on: { type: 'integer', description: 'The port the app listens on in place of the one it is set to, when its health check failed for that.' },
+      }, required: ['code', 'step', 'message', 'hint'] },
+      errorMessage: { type: ['string', 'null'] },
+      release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'It ended without going live after its release command was sent, which may have run.' },
+      can_rollback: { type: 'boolean', description: 'It served once, and what it is made of is still kept.' },
+      templateId: { type: ['string', 'null'] }, sandboxId: { type: ['string', 'null'] },
+      createdAt: { type: 'string', format: 'date-time' }, createdBy: { type: ['string', 'null'] },
+      started_at: { type: ['string', 'null'], format: 'date-time' }, finished_at: { type: ['string', 'null'], format: 'date-time' },
+      duration_ms: { type: ['integer', 'null'], description: 'Until now for one that is under way. null: it has not begun.' },
+    },
+    required: ['id', 'appId', 'orgId', 'seq', 'status', 'source', 'env_snapshot', 'trigger', 'commit', 'rollback_of', 'steps', 'error', 'errorMessage', 'can_rollback', 'templateId', 'sandboxId',
+      'createdAt', 'createdBy', 'started_at', 'finished_at', 'duration_ms'],
+  },
+  AppDeploymentEnd: {
+    description: 'A release that was waited for: `status` is `live`, or how it ended, or how far it had come after 20 minutes.',
+    allOf: [ref('AppDeploymentRef'), { type: 'object', properties: {
+      deployment: ref('AppDeploymentRef'), rolled_back_to: { type: 'integer', description: 'Of a rollback: the number of the release that it brings back.' },
+    }, required: ['deployment'] }],
+  },
+  AppMutation: {
+    allOf: [ref('AppInfo'), { type: 'object', properties: {
+      deployment: { ...ref('AppDeploymentRef'), description: 'The release that this queued. Absent when there is none.' },
+      redeploy_queued: { type: 'boolean', description: 'Of a change: it queued a release.' },
+      redeployed: { type: 'boolean', enum: [true], description: 'Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.' },
+    } }],
+  },
+  // api/appProjects.ts view.
+  AppProject: {
+    type: 'object',
+    description: 'A project that groups apps.',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, created_at: { type: 'string', format: 'date-time' }, created_by: { type: ['string', 'null'] }, updated_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'created_at', 'created_by', 'updated_at'],
+  },
+  // apps/templates.ts templateView.
+  AppTemplate: {
+    type: 'object',
+    description: 'A program that is ready to run as an app.',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, about: { type: 'string', description: 'What it is, in a line.' }, docs: { type: 'string', description: 'The address of its own documentation.' },
+      image: { type: 'string' }, port: { type: 'integer' }, health_path: { type: 'string' }, cpu: { type: 'integer' }, ram_mb: { type: 'integer' },
+      sleep_after_minutes: { type: 'integer', description: '0: it is always on.' }, access_mode: { type: 'string', enum: ['public', 'password', 'token', 'none'] },
+      asks: { type: 'array', description: 'The variables that `env` of a deploy has to give.', items: { type: 'object', properties: { key: { type: 'string' }, ask: { type: 'string', description: 'What it is for.' } }, required: ['key', 'ask'] } },
+      note: { type: ['string', 'null'], description: 'What to know before it is used.' },
+    },
+    required: ['id', 'name', 'about', 'docs', 'image', 'port', 'health_path', 'cpu', 'ram_mb', 'sleep_after_minutes', 'access_mode', 'asks', 'note'],
+  },
+  // api/apps.ts domainView.
+  AppCustomDomain: {
+    type: 'object',
+    description: 'A hostname of yours that serves an app once it is verified.',
+    properties: {
+      id: { type: 'string' }, app_id: { type: 'string' }, hostname: { type: 'string' },
+      status: { type: 'string', enum: ['pending', 'verified', 'active', 'suspended'], description: '`pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.' },
+      verified_at: { type: ['string', 'null'], format: 'date-time' }, created_at: { type: 'string', format: 'date-time' },
+      checked_at: { type: ['string', 'null'], format: 'date-time', description: 'When its DNS was looked at last.' },
+      failing_since: { type: ['string', 'null'], format: 'date-time', description: 'Since when its DNS is wrong; null while it is right.' },
+      reason: { type: ['object', 'null'], description: 'What was wrong with it last.', properties: {
+        code: { type: 'string', enum: ['txt_missing', 'dns_not_pointed', 'dns_timeout', 'claimed'] }, message: { type: ['string', 'null'] },
+      }, required: ['code', 'message'] },
+      redirect_to: { type: ['string', 'null'], description: 'The hostname of the app that its visitors are sent to. null: it serves the app itself.' },
+      dns_instructions: { type: 'object', description: 'The records to set.', properties: {
+        txt: { type: 'object', description: 'It proves that the hostname is yours.', properties: { type: { type: 'string', enum: ['TXT'] }, host: { type: 'string' }, value: { type: 'string' } }, required: ['type', 'host', 'value'] },
+        cname: { type: 'object', description: 'It sends visitors to the app.', properties: { type: { type: 'string', enum: ['CNAME'] }, host: { type: 'string' }, target: { type: 'string' } }, required: ['type', 'host', 'target'] },
+        is_apex: { type: 'boolean', description: 'It is a domain itself, such as example.com. Most DNS providers let that have no CNAME.' },
+        apex_note: { type: ['string', 'null'], description: 'What to do in place of that.' },
+      }, required: ['txt', 'cname', 'is_apex', 'apex_note'] },
+    },
+    required: ['id', 'app_id', 'hostname', 'status', 'verified_at', 'created_at', 'checked_at', 'failing_since', 'reason', 'redirect_to', 'dns_instructions'],
+  },
+  // api/apps.ts maskConnection.
+  GitConnection: {
+    type: 'object',
+    description: 'A way to read private repositories, for all apps of the organization. What it signs in with is never shown.',
+    properties: {
+      id: { type: 'string', description: 'The `connection_id` of an app\'s source.' }, provider: { type: 'string', enum: ['github'] },
+      kind: { type: 'string', enum: ['pat', 'github_app_installation'], description: '`pat`: an access token that somebody gave. `github_app_installation`: the GitHub App, installed there.' },
+      name: { type: ['string', 'null'] }, account_login: { type: ['string', 'null'], description: 'The account on GitHub that it is of.' },
+      installation_id: { type: ['integer', 'null'] }, created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'provider', 'kind', 'name', 'account_login', 'installation_id', 'created_at'],
+  },
   AppGithubAccess: {
     type: 'object',
     description: 'What the app\'s connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.',
@@ -2949,6 +3188,72 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {},
     additionalProperties: false,
   },
+  'POST /v1/apps': {
+    type: 'object',
+    description: 'Without a `source` the app is made and nothing is deployed.',
+    properties: {
+      slug: APP_SLUG,
+      region: { type: 'string', minLength: 1, maxLength: 64, description: 'Only one that this API serves itself, which it is without this.' },
+      ...appFields(false),
+    },
+    required: ['slug'],
+  },
+  'PATCH /v1/apps/{id}': {
+    type: 'object',
+    description: 'What is left out stays as it is. A change to what a release is made of queues one, and the release that serves is not touched. Not for an app that was never deployed, or is stopped: there the change waits for its deploy, or its start.',
+    properties: {
+      ...appFields(true),
+      env_mode: { type: 'string', enum: ['replace', 'merge'], default: 'replace', description: 'How `runtime_env` and `build_env` apply. `replace`: a plain variable that they do not name is removed, a secret one is kept. `merge`: only those that they name change.' },
+      previews: { type: 'object', description: 'Of its pull requests: whether they get one, and the variables that one is given.', properties: {
+        enabled: { type: 'boolean' }, runtime_env: appEnvIn(true, 'What a preview runs with.'), build_env: appEnvIn(true, 'What it is built with.'),
+      }, additionalProperties: false },
+    },
+  },
+  'POST /v1/apps/{id}/deploy': {
+    type: 'object',
+    description: 'Without a `source`, what the app is made from already: of a git repository, the newest commit of its branch. It starts an app that is stopped, and lets pushes deploy again after a rollback.',
+    properties: { source: { ...ref('AppSource'), description: 'The app is made from this from now on.' } },
+  },
+  'POST /v1/apps/{id}/rollback': {
+    type: 'object',
+    description: 'The code, the variables and the size of that release become the app\'s. Without either field: the release that served before this one. Pushes deploy nothing after it, until the next deploy by hand.',
+    properties: { to_release: { type: 'integer', description: 'By its number.' }, to_deployment_id: { type: 'string', description: 'By its id.' } },
+  },
+  'POST /v1/apps/{id}/domains': {
+    type: 'object',
+    properties: { hostname: { type: 'string', description: 'Such as app.example.com: no scheme, port, path or wildcard.' } },
+    required: ['hostname'],
+  },
+  'PATCH /v1/apps/{id}/domains/{did}': {
+    type: 'object',
+    properties: { redirect_to: { type: ['string', 'null'], description: 'Another hostname of the app, which serves. null: this one serves the app itself.' } },
+    required: ['redirect_to'],
+  },
+  'POST /v1/apps/projects': { type: 'object', properties: { name: PROJECT_NAME }, required: ['name'], additionalProperties: false },
+  'PATCH /v1/apps/projects/{id}': { type: 'object', properties: { name: PROJECT_NAME }, additionalProperties: false },
+  'POST /v1/apps/templates/{id}/deploy': {
+    type: 'object',
+    properties: {
+      slug: APP_SLUG, name: { type: 'string', maxLength: 128, description: 'The template\'s when it is not set.' },
+      region: { type: 'string', minLength: 1, maxLength: 64, description: 'Only one that this API serves itself, which it is without this.' },
+      env: { type: 'object', additionalProperties: { type: 'string' }, description: 'The answers to what the template `asks` for: all of them, and nothing else.' },
+      access_secret: { type: 'string', minLength: 8, maxLength: 512, description: 'The password or the token of an app that is not public. Not sent, one is made up, and is in the answer.' },
+    },
+    required: ['slug'],
+    additionalProperties: false,
+  },
+  'POST /v1/apps/connections': {
+    type: 'object',
+    properties: {
+      token: { type: 'string', minLength: 1, maxLength: 4096, description: 'An access token of GitHub. It is stored encrypted and never shown again.' },
+      name: { type: 'string', maxLength: 128, description: 'The account it is of when it is not set.' },
+    },
+    required: ['token'],
+  },
+  'POST /v1/apps/static/presign': {
+    type: 'object',
+    properties: { size_bytes: { type: 'integer', minimum: 1, maximum: 262144000, description: 'How large the upload will be: the address then takes exactly that. Without it, one that is too large is refused only when it is deployed.' } },
+  },
   'POST /v1/apps/log-targets': {
     type: 'object',
     properties: {
@@ -3500,6 +3805,22 @@ export const RESPONSE_ALSO: Record<string, Record<string, { content?: Record<str
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
+/** A list that comes in pages to who asks for one, and as plain rows, the newest `max`, to who does not (api/apps.ts pageAsked). */
+const paged = (name: string, items: JSON, max: number, description: string): Record<string, JSON> => ({
+  '200': { description, oneOf: [
+    { type: 'array', maxItems: max, items, description: 'Without `limit` and `cursor`: the newest alone, and no word of whether there are more.' },
+    { type: 'object', description: 'With either of them.', properties: {
+      [name]: { type: 'array', maxItems: max, items }, next_cursor: { type: ['string', 'null'], description: 'Ask with it for the next page; null on the last.' },
+    }, required: [name, 'next_cursor'] },
+  ] },
+  '400': { ...ref('ApiError'), description: 'The cursor is not one that this list gave.' },
+});
+/** An answer that has no `code` when it is the thing in the path that is not there. */
+const noSuch = (what: string): JSON => ({ type: 'object', description: `There is no such ${what}.`, properties: { error: { type: 'string' }, code: { type: 'string' } }, required: ['error'] });
+const NO_PROJECT: JSON = { ...ref('ApiError'), description: '`project_not_found`' };
+const MADE_FROM_TEMPLATE: JSON = { allOf: [ref('AppMutation'), { type: 'object', properties: { generated: { type: 'object', description: 'What was made up for this app. It is in this answer and in no other.', properties: {
+  env: { type: 'object', additionalProperties: { type: 'string' } }, access_secret: { type: 'string', description: 'Its password or token, when none was sent and it is not public.' },
+}, required: ['env'] } }, required: ['generated'] }] };
 const LOG_TARGETS_OFF = { ...ref('ApiError'), description: '`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app.' } as JSON;
 /** How the routes that read an app's saved logs and metrics refuse. */
 const OBSERVE_REFUSALS: Record<string, JSON> = {
@@ -3513,6 +3834,23 @@ const TELEMETRY_UNCERTAIN: JSON = { type: ['string', 'null'], format: 'date-time
 const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.', items: { type: 'object', properties: {
   since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
 }, required: ['since', 'until'] } };
+const APP_QUEUED: JSON = { type: 'object', description: 'It is queued.', properties: {
+  queued: { type: 'boolean', enum: [true] }, deployment: ref('AppDeploymentRef'),
+  rolling_back_to: { type: 'integer', description: 'Of a rollback: the number of the release that it brings back.' },
+  release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'Of a rollback: it ended a release whose release command had been sent, and may have run.' },
+}, required: ['queued', 'deployment'] };
+const APP_OP_VM: Record<string, JSON> = { sandbox: { type: ['object', 'null'], additionalProperties: true, description: 'What a VM of it answered, as the same route of a sandbox does. null: it has none, or it was that already.' } };
+const appOp = (op: string, more: Record<string, JSON>, required: string[]): JSON => ({ type: 'object', properties: {
+  id: { type: 'string' }, op: { type: 'string', enum: [op] }, state: { type: ['string', 'null'], description: 'The app\'s, now.' }, ...more,
+}, required: ['id', 'op', 'state', ...required] });
+const DOMAIN_FIELDS = (COMPONENTS.AppCustomDomain as { properties: Record<string, JSON> }).properties;
+const DNS_REFUSAL: JSON = { type: 'object', properties: {
+  error: { type: 'string' }, code: { type: 'string', enum: ['txt_missing', 'dns_not_pointed', 'dns_timeout'] },
+  details: { type: 'object', description: 'What was found, at most 10 of each.', properties: {
+    txt_found: { type: 'array', items: { type: 'string' } }, cname_found: { type: 'array', items: { type: 'string' } }, addresses_found: { type: 'array', items: { type: 'string' } },
+  }, required: ['txt_found', 'cname_found', 'addresses_found'] },
+  status: DOMAIN_FIELDS.status!, failing_since: DOMAIN_FIELDS.failing_since!, dns_instructions: DOMAIN_FIELDS.dns_instructions!,
+}, required: ['error', 'code', 'details', 'status', 'failing_since', 'dns_instructions'] };
 const APP_LOG_LINE: JSON = { type: 'object', properties: {
   id: { type: 'string', description: 'The same for one line however often it is asked for.' },
   t: { type: 'string', format: 'date-time', description: 'When it was read from the VM, usually within seconds of being printed.' },
@@ -3846,6 +4184,134 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '400': ref('ApiError'),
   },
+  'POST /v1/apps': {
+    '201': ref('AppMutation'),
+    '400': { ...ref('ApiError'), description: 'Among others: `bad_source`, `repo_not_found`, `ref_not_found`, `region_unsupported`, `spec_below_minimum`, `access_secret_required`, `port_refused`.' },
+    '403': ref('ApiError'),
+    '404': noSuch('volume that it names'),
+    '409': { ...ref('ApiError'), description: '`slug_taken`, also by an app that another organization deleted in the last 30 days, or by one that has the address of a port. `upload_expired`: upload it again. `update_in_progress`: several VMs cannot be had for some minutes. `several_vms_unsupported`: nor ever, on this installation.' },
+    '429': { ...ref('ApiError'), description: '`org_app_quota_exceeded`, or `pool_exceeded` when the organization has no room for so many VMs.' },
+    '502': { oneOf: [ref('AppMutation'), ref('ApiError')], description: 'The app of a `wait_for_state=live` whose first release did not go live, or `git_unreachable`: then there is no app.' },
+  },
+  'GET /v1/apps': paged('apps', ref('AppInfo'), 200, 'The newest first. Without previews of pull requests: those are in GET /v1/apps/{id}/previews.'),
+  'PATCH /v1/apps/{id}': {
+    '200': { ...ref('AppMutation'), description: 'Also when it was waited for a release that did not go live: `deployment` says so.' },
+    '400': { ...ref('ApiError'), description: 'As for a new app. `env_key_not_stored`: a variable to keep is not there. `no_image_login`: there is no login to remove. `previews_need_address`: an app with previews cannot have `access_mode` `none`.' },
+    '403': ref('ApiError'),
+    '404': noSuch('app, or volume that it names'),
+    '409': { ...ref('ApiError'), description: '`app_is_preview`: it follows its pull request. `app_stopped`: it was stopped meanwhile. `source_changed`: its source was, again and again. `previews_unavailable`: it cannot have previews, and `reason` says why. `region_unsupported`: there are none in this region yet. `slug_taken`: another app has the address of its port. `upload_expired`, `update_in_progress`, `several_vms_unsupported`: as for a new app.' },
+    '429': { ...ref('ApiError'), description: '`pool_exceeded`: the organization has no room for so many VMs.' },
+    '502': { ...ref('ApiError'), description: '`git_unreachable`' },
+  },
+  'DELETE /v1/apps/{id}': {
+    '200': { type: 'object', description: 'It serves nobody from now on, and its VMs go. Its slug stays with the organization for 30 days.', properties: {
+      id: { type: 'string' }, state: { type: 'string', enum: ['deleted'] },
+      release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'A release was ended by this after its release command was sent, which may have run.' },
+    }, required: ['id', 'state'] },
+    '404': noSuch('app'),
+  },
+  'POST /v1/apps/{id}/stop': {
+    '200': { ...appOp('stop', { ...APP_OP_VM, release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'This ended a release whose release command had been sent, and may have run.' } }, ['sandbox']), description: 'It serves nobody, and no visit wakes it, until it is started or deployed.' },
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`no_release`: nothing of it serves yet. `app_is_preview`: it follows its pull request.' },
+  },
+  'POST /v1/apps/{id}/start': {
+    '200': appOp('start', APP_OP_VM, ['sandbox']),
+    '202': { ...appOp('start', { deployment: ref('AppDeploymentRef') }, ['deployment']), description: 'With a new release: the app was changed while it was stopped, or its VM is gone.' },
+    '403': ref('ApiError'),
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`no_release`, `app_is_preview`: as for a stop. `app_stopped`: it was stopped, or given a new release, meanwhile. `restore_refused`: its release has a release command, and would have to be built again.' },
+    default: { ...ref('ApiError'), description: 'None of its VMs could be started, which is told as POST /v1/sandboxes/{id}/start tells it. The app is stopped as it was.' },
+  },
+  'POST /v1/apps/{id}/restart': {
+    '200': { ...appOp('restart', { sandbox: { type: 'null' } }, ['sandbox']), description: 'A static site: it has no process to restart.' },
+    '202': { ...appOp('restart', { deployment: { ...ref('AppDeploymentRef'), description: 'Only when it takes a new release, as its VM is gone.' } }, []), description: 'The release that serves is booted again from its disk, one VM after the other. Changes that were made to the app since wait for its next release.' },
+    '403': ref('ApiError'),
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`app_stopped`: start it. The others are as for a start.' },
+    default: { ...ref('ApiError'), description: 'Its VM could not be restarted, which is told as the routes of a sandbox tell it.' },
+  },
+  'POST /v1/apps/{id}/domains': {
+    '201': { ...ref('AppCustomDomain'), description: 'It is `pending`: `dns_instructions` says what to set before it is verified.' },
+    '400': { ...ref('ApiError'), description: '`invalid_hostname`' },
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`domain_exists`: this app has it already. `domain_taken`: another app has it, and its DNS still says so. `app_is_preview`: a preview has no domains of its own. `app_has_no_address`: its `access_mode` is `none`.' },
+    '429': { ...ref('ApiError'), description: '`domain_limit_exceeded`: an app can have 10.' },
+    '503': { ...ref('ApiError'), description: '`dns_timeout`: another app has it, and DNS did not say whether that is still so. Try again in a moment.' },
+  },
+  'GET /v1/apps/{id}/domains': { '200': { type: 'array', items: ref('AppCustomDomain'), description: 'The oldest first.' }, '404': noSuch('app') },
+  'POST /v1/apps/{id}/domains/{did}/verify': {
+    '200': { ...ref('AppCustomDomain'), description: 'Its DNS is right: it serves.' },
+    '400': { ...ref('ApiError'), description: '`invalid_hostname`: it became a name that no app can have.' },
+    '404': noSuch('app or domain'),
+    '409': { ...ref('ApiError'), description: '`domain_taken`: another app has it, and its DNS still says so.' },
+    '422': { ...DNS_REFUSAL, description: 'Its DNS is wrong: `txt_missing` or `dns_not_pointed`. A domain that serves goes on for some days all the same.' },
+    '503': { oneOf: [DNS_REFUSAL, ref('ApiError')], description: '`dns_timeout`: DNS did not answer, and nothing was decided. Try again in a moment.' },
+  },
+  'PATCH /v1/apps/{id}/domains/{did}': {
+    '200': ref('AppCustomDomain'),
+    '400': { ...ref('ApiError'), description: '`invalid_redirect`: `redirect_to` is no hostname that an app can have.' },
+    '404': noSuch('app or domain'),
+    '409': { ...ref('ApiError'), description: '`redirect_not_serving`: the other one is not of this app, or not verified. `redirect_loop`: it is the same one. `redirect_chain`: one of the two redirects, or is redirected to, already.' },
+  },
+  'DELETE /v1/apps/{id}/domains/{did}': {
+    '200': { type: 'object', description: 'It serves the app no more.', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+    '404': noSuch('app or domain'),
+  },
+  'GET /v1/apps/projects': { '200': { type: 'array', maxItems: 50, items: ref('AppProject'), description: 'By name.' } },
+  'POST /v1/apps/projects': {
+    '201': ref('AppProject'), '400': ref('ApiError'), '409': { ...ref('ApiError'), description: '`project_name_taken`, in any case of its letters.' },
+    '429': { ...ref('ApiError'), description: '`project_limit_exceeded`: an organization can have 50.' },
+  },
+  'GET /v1/apps/projects/{id}': { '200': ref('AppProject'), '404': NO_PROJECT },
+  'PATCH /v1/apps/projects/{id}': { '200': ref('AppProject'), '400': ref('ApiError'), '404': NO_PROJECT, '409': { ...ref('ApiError'), description: '`project_name_taken`' } },
+  'DELETE /v1/apps/projects/{id}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+    '404': NO_PROJECT, '409': { ...ref('ApiError'), description: '`project_has_apps`: `apps` names them.' },
+  },
+  'GET /v1/apps/templates': { '200': { type: 'object', properties: { templates: { type: 'array', items: ref('AppTemplate') } }, required: ['templates'] } },
+  'POST /v1/apps/templates/{id}/deploy': {
+    '201': MADE_FROM_TEMPLATE,
+    '400': { ...ref('ApiError'), description: '`template_needs_env`: `missing` says which variables. `template_env_unknown`: the template does not ask for those in `unknown`. The others are as for a new app.' },
+    '403': ref('ApiError'),
+    '404': { ...ref('ApiError'), description: '`template_not_found`' },
+    '409': { ...ref('ApiError'), description: '`slug_taken`' },
+    '429': { ...ref('ApiError'), description: '`org_app_quota_exceeded`' },
+    '502': { ...MADE_FROM_TEMPLATE, description: 'With `wait_for_state=live`: the app is there, and its first release did not go live.' },
+  },
+  'POST /v1/apps/connections': { '201': ref('GitConnection'), '400': { ...ref('ApiError'), description: '`bad_token`: GitHub does not take it.' } },
+  'GET /v1/apps/connections': { '200': { type: 'object', properties: {
+    connections: { type: 'array', maxItems: 100, items: ref('GitConnection'), description: 'The newest first.' },
+    github_app: { type: 'object', description: 'To connect without a token.', properties: {
+      configured: { type: 'boolean', description: 'This API has a GitHub App.' }, slug: { type: 'string' }, install_path: { type: 'string', description: 'The route that says where it is installed.' },
+    }, required: ['configured', 'slug', 'install_path'] },
+  }, required: ['connections', 'github_app'] } },
+  'DELETE /v1/apps/connections/{cid}': {
+    '200': { type: 'object', description: 'An app that is built through it keeps serving, and cannot be built again until its source says otherwise.', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+    '404': noSuch('connection'),
+  },
+  'GET /v1/apps/connections/{cid}/repos': {
+    '200': { type: 'object', properties: {
+      repos: { type: 'array', description: 'A page of those that it can read.', items: { type: 'object', properties: {
+        full_name: { type: 'string', description: 'owner/name' }, private: { type: 'boolean' }, default_branch: { type: 'string' }, clone_url: { type: 'string', description: 'The `repo` of an app\'s source.' },
+      }, required: ['full_name', 'private', 'default_branch', 'clone_url'] } },
+      next_cursor: { type: ['string', 'null'], description: 'Ask with it for the next page; null when there is none. A page can be empty and not be the last.' },
+    }, required: ['repos', 'next_cursor'] },
+    '404': noSuch('connection'),
+    '502': { ...ref('ApiError'), description: '`github_error`: GitHub did not list them.' },
+  },
+  'GET /v1/apps/github/install': {
+    '200': { type: 'object', properties: { url: { type: 'string', description: 'Where the GitHub App is installed. Open it within 15 minutes, in a browser where you are signed in here: the connection is there once you come back.' } }, required: ['url'] },
+    '400': { ...ref('ApiError'), description: '`github_app_unconfigured`: this API has no GitHub App. `user_required`: only a person who is signed in can do it.' },
+  },
+  'POST /v1/apps/static/presign': {
+    '200': { type: 'object', properties: {
+      key: { type: 'string', description: 'The `bundle_s3_key` of an app\'s source. It is of use for most of a day.' }, upload_url: { type: 'string', description: 'PUT a .tar.gz of the folder here.' }, expires_in_s: { type: 'integer', description: 'How long the address takes it.' },
+    }, required: ['key', 'upload_url', 'expires_in_s'] },
+    '413': { ...ref('ApiError'), description: '`upload_too_large`' },
+    '429': { ...ref('ApiError'), description: '`rate_limited`: wait for the seconds in `retry-after`.' },
+    '503': { ...ref('ApiError'), description: '`unavailable`: this API has no object storage.' },
+  },
   'GET /v1/apps/log-targets': { '200': { type: 'object', properties: {
     log_targets: { type: 'array', items: ref('AppLogTarget') }, limit: { type: 'integer', description: 'How many an organization can have.' },
   }, required: ['log_targets', 'limit'] }, '404': LOG_TARGETS_OFF },
@@ -3865,24 +4331,64 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   }, required: ['alerts', 'events', 'channels'] } },
   'PUT /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
-  'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
-    id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
-    size: { type: ['object', 'null'], description: 'What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform\'s usual size for each of them that is null. Null for a static site, which has no VM.',
-      properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } }, required: ['cpu', 'ram_mb', 'disk_gb'] },
-    github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
-    watch_paths: { type: 'array', items: { type: 'string' }, description: 'The folders and files of its repository that a push has to touch to be deployed. Empty: every push is.' },
-    deploy_hook: { type: ['object', 'null'], description: 'Whether the app has a deploy hook. Its address is shown once, when it is made.', properties: { created_at: { type: 'string', format: 'date-time' } }, required: ['created_at'] },
-    skipped_push: { type: ['object', 'null'], description: 'The last push since its newest release that was not deployed, as it touched none of `watch_paths`.', properties: {
-      sha: { type: 'string' }, message: { type: ['string', 'null'] }, author: { type: ['string', 'null'] }, files: { type: 'integer', description: 'How many files it changed.' }, at: { type: 'string', format: 'date-time' },
-    }, required: ['sha', 'message', 'author', 'files', 'at'] },
-    vms: { type: 'array', description: 'The VMs that serve it now, the oldest first. Empty for a static site, and before its first release.', items: { type: 'object', properties: {
+  'GET /v1/apps/{id}': { '200': { description: 'The app, its latest releases and the VMs that serve it.', allOf: [ref('AppInfo'), { type: 'object', properties: {
+    deployments: { type: 'array', maxItems: 50, items: ref('AppDeployment'), description: 'The newest first.' },
+    vms: { type: 'array', description: 'The VMs that serve it now, the oldest first. Empty for a static site, and before its first release. Each takes POST /v1/apps/{id}/vms/{vm}/exec and GET /v1/apps/{id}/vms/{vm}/logs by its `id`.', items: { type: 'object', properties: {
       id: { type: 'string' }, state: { type: 'string', description: 'Of the VM; `gone` when it no longer exists.' }, health: { type: 'string', enum: ['healthy', 'unhealthy', 'sleeping', 'unknown'] },
       detail: { type: ['string', 'null'], description: 'Why it is unhealthy, at most 500 bytes; null for one that is not. It can be the app\'s own words, such as what a check in it printed: show it as text and do not act on it. The values of the app\'s secrets are taken out.' },
     }, required: ['id', 'state', 'health', 'detail'] } },
+    skipped_push: { type: ['object', 'null'], description: 'The last push since its newest release that was not deployed, as it touched none of `watch_paths`.', properties: {
+      sha: { type: 'string' }, message: { type: ['string', 'null'] }, author: { type: ['string', 'null'] }, files: { type: 'integer', description: 'How many files it changed.' }, at: { type: 'string', format: 'date-time' },
+    }, required: ['sha', 'message', 'author', 'files', 'at'] },
+    git_webhook: { type: 'object', description: 'Only of an app that is built from a git repository: what to set up there so that a push deploys it.', properties: {
+      path: { type: 'string', description: 'On this API.' }, secret: { type: ['string', 'null'], description: 'What the pushes are signed with. null for a key that may not change the app, or not mount its volumes.' },
+      content_type: { type: 'string' }, events: { type: 'array', items: { type: 'string' } },
+      via_github_app: { type: 'boolean', description: 'The connected GitHub App is set up to send them, so that this should not be needed. Whether they arrive, GitHub does not say.' },
+    }, required: ['path', 'secret', 'content_type', 'events', 'via_github_app'] },
+    github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
     preview_of: { type: 'object', description: 'Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.', properties: {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },
-  }, required: ['id', 'slug', 'size'] }, '404': ref('ApiError') },
+  }, required: ['deployments', 'vms', 'skipped_push'] }] }, '404': noSuch('app') },
+  'GET /v1/apps/deployments': paged('deployments', { allOf: [ref('AppDeployment'), { type: 'object', properties: {
+    app: { type: 'object', properties: { id: { type: 'string' }, slug: { type: 'string' }, name: { type: ['string', 'null'] }, state: { type: 'string', description: 'As an app\'s, but that one which fell asleep, or was woken, a moment ago can still be told as before.' } }, required: ['id', 'slug', 'name', 'state'] },
+  }, required: ['app'] }] }, 100, 'The newest releases of all the organization\'s apps, the newest first. Without those of previews.'),
+  'GET /v1/apps/{id}/deployments': { '200': { type: 'array', maxItems: 200, items: ref('AppDeployment'), description: 'The newest first.' }, '404': noSuch('app') },
+  'GET /v1/apps/{id}/deployments/{d}': {
+    '200': { allOf: [ref('AppDeployment'), { type: 'object', properties: { build_logs: { type: 'string', description: 'All of its log so far.' } }, required: ['build_logs'] }] },
+    '404': noSuch('release'),
+  },
+  'GET /v1/apps/{id}/deployments/{d}/logs': {
+    '200': { type: 'object', description: 'What its build printed, and after a failed health check what the app did.', properties: {
+      text: { type: 'string', description: 'What came after `cursor`.' }, cursor: { type: 'integer', description: 'Ask with it for what comes next.' }, done: { type: 'boolean', description: 'Nothing more will come.' },
+    }, required: ['text', 'cursor', 'done'] },
+    '404': noSuch('release'),
+  },
+  'POST /v1/apps/{id}/deployments/{d}/cancel': {
+    '202': { type: 'object', properties: {
+      deployment: { type: 'object', properties: { id: { type: 'string' }, seq: { type: 'integer' }, status: { type: 'string', enum: ['cancelled'] } }, required: ['id', 'seq', 'status'] },
+      release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'Its release command had been sent, and may have run.' },
+    }, required: ['deployment'] },
+    '404': noSuch('release'),
+    '409': { ...ref('ApiError'), description: '`not_cancellable`: visitors are being sent to it already, or it is over. Its `status` says which.' },
+  },
+  'POST /v1/apps/{id}/deploy': {
+    '200': { ...ref('AppDeploymentEnd'), description: 'With `wait_for_state=live`: it is live.' },
+    '202': APP_QUEUED,
+    '400': { ...ref('ApiError'), description: 'Among others: `bad_source`, `repo_not_found`, `ref_not_found`, `port_refused`.' },
+    '403': ref('ApiError'),
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`no_source`: the app has nothing to deploy yet. `app_is_preview`: it follows its pull request. `app_stopped`: it was stopped meanwhile. `source_changed`: its source was, again and again. `upload_expired`: upload it again.' },
+    '502': { oneOf: [ref('AppDeploymentEnd'), ref('ApiError')], description: 'With `wait_for_state=live`: it did not go live. Or `git_unreachable`: then nothing was queued.' },
+  },
+  'POST /v1/apps/{id}/rollback': {
+    '200': { ...ref('AppDeploymentEnd'), description: 'With `wait_for_state=live`: it is live.' },
+    '202': APP_QUEUED,
+    '403': ref('ApiError'),
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`no_rollback_target`: there is no such release, it never served, or what it is made of is no longer kept. `already_live`: it is the one that serves. `restore_refused`: it has a release command, and would have to be built again. `app_is_preview`, `app_stopped`: as for a deploy.' },
+    '502': { ...ref('AppDeploymentEnd'), description: 'With `wait_for_state=live`: it did not go live.' },
+  },
   'POST /v1/apps/{id}/deploy-hook': { '201': { type: 'object', description: 'The hook, and the end of the one before it.', properties: {
     path: { type: 'string', description: 'Its secret address on this API, shown this once. One POST to it, with no body, deploys the app as it is. What follows `?key=` is its key: a tool that can send a header sends it as `Authorization: Bearer` instead, as a proxy on the way can log an address.' }, created_at: { type: 'string', format: 'date-time' },
   }, required: ['path', 'created_at'] }, '404': ref('ApiError') },
@@ -4543,6 +5049,7 @@ const ATTRIBUTION_QUERY: JSON[] = [
   q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Disks: why, recorded as the commit\'s message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload\'s JSON body.' }),
 ];
 
+const WAIT_FOR_LIVE = q('wait_for_state', 'string', false, { enum: ['live'], description: 'Answer when the release that this queues has ended, or after 20 minutes. Without it the answer comes at once.' });
 /** Which lines, for every route over an app's saved logs. */
 const LOG_FILTERS: JSON[] = [
   q('q', 'string', false, { maxLength: 256, description: 'Plain text the line has, in any case. A trace id or a VM\'s id also finds the lines of that trace or VM.' }),
@@ -4552,12 +5059,26 @@ const LOG_FILTERS: JSON[] = [
   q('trace', 'string', false, { description: 'Lines with this trace id, 32 hex digits.' }),
 ];
 
+const appPage = (maximum: number): JSON[] => [
+  q('limit', 'integer', false, { minimum: 1, maximum, default: maximum, description: 'How many on a page.' }),
+  q('cursor', 'string', false, { description: 'The `next_cursor` of the page before.' }),
+];
 export const QUERY_PARAMS: Record<string, JSON[]> = {
   'POST /v1/apps/{id}/deploy-hook/run': [q('key', 'string', false, { description: 'The key of the hook. Or send it as `Authorization: Bearer`, which counts alone when both are there.' })],
   'GET /v1/deploy/plan': [
     q('repo', 'string', true, { description: 'A public GitHub repository, `owner/name` or its github.com URL.' }),
     q('ref', 'string', false, { description: 'A branch or a tag. Without it, the default branch.' }),
     q('dir', 'string', false, { description: 'The folder that holds `platinum.json`. Without it, the root.' }),
+  ],
+  'GET /v1/apps': appPage(200), 'GET /v1/apps/deployments': appPage(100),
+  'POST /v1/apps': [WAIT_FOR_LIVE], 'POST /v1/apps/templates/{id}/deploy': [WAIT_FOR_LIVE],
+  'PATCH /v1/apps/{id}': [WAIT_FOR_LIVE],
+  'POST /v1/apps/{id}/deploy': [WAIT_FOR_LIVE],
+  'POST /v1/apps/{id}/rollback': [WAIT_FOR_LIVE],
+  'GET /v1/apps/{id}/deployments/{d}/logs': [q('cursor', 'integer', false, { minimum: 0, default: 0, description: 'The `cursor` of the last answer. Without it, from the start.' })],
+  'GET /v1/apps/connections/{cid}/repos': [
+    q('q', 'string', false, { description: 'Only those with this in their name, in any case.' }),
+    q('cursor', 'integer', false, { minimum: 1, maximum: 100000, description: 'The `next_cursor` of the page before.' }),
   ],
   'GET /v1/apps/{id}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/vms/{vm}/logs': [q('lines', 'integer')],

@@ -45,6 +45,10 @@ const PUBLIC_BILLING_PATHS = new Set([
 // PTXP-only (flags.ptxp_enabled): never in the public reference.
 const HIDDEN_PATHS = new Set(['/v1/sandboxes/{id}/migrate', '/v1/sandboxes/{id}/layout']);
 
+// Apps are granted to one organization at a time. The control plane leaves them out of its spec (hiddenApiPrefixes in
+// apps/api/src/server.ts); the committed spec the console image is built from describes them, for the SDKs' types.
+const isHiddenPath = (path: string) => HIDDEN_PATHS.has(path) || /^\/v1\/apps(\/|$)/.test(path);
+
 // Sidebar copy for the tags we keep (falls back to the tag name).
 const TAG_TITLES: Record<string, string> = {
   sandboxes: 'Sandboxes',
@@ -72,7 +76,7 @@ async function fetchSpec() {
   return fetchJsonWithRetry(`${API}/openapi.json`);
 }
 
-async function loadSpec() {
+export async function loadSpec() {
   const spec = await fetchSpec();
   normalizeMediaTypes(spec);
 
@@ -89,7 +93,7 @@ async function loadSpec() {
   for (const [path, ops] of Object.entries<any>(spec.paths ?? {})) {
     // Public reference = the /v1 surface. Health probes, installer scripts
     // and other root-level plumbing don't belong here.
-    if (!path.startsWith('/v1/') || HIDDEN_PATHS.has(path)) {
+    if (!path.startsWith('/v1/') || isHiddenPath(path)) {
       delete spec.paths[path];
       continue;
     }
